@@ -285,10 +285,12 @@ fn render_describe_overview(ov: &SubstrateOverview) -> String {
     out.push('\n');
     out.push('\n');
     let _ = writeln!(out, "grammar: {}", ov.grammar_hint);
-    let _ = write!(
-        out,
-        "next   : s2 describe <domain> | s2 ask \"<intent>\" | s2 this"
-    );
+    out.push_str(&format_next(&[
+        "s2 doctor",
+        "s2 this",
+        "s2 describe <domain>",
+        "s2 ask \"<goal>\"",
+    ]));
 
     out
 }
@@ -394,15 +396,31 @@ fn render_describe_domain(desc: &DomainDescriptor) -> String {
         }
     }
 
-    trim_trailing_newline(out)
+    let next_line = match desc.domain.as_str() {
+        "lan" => format_next(&["s2 lan cards", "s2 lan/all doctor", "s2 watch lan"]),
+        "doctor" => format_next(&["s2 doctor", "s2 this", "s2 snapshot"]),
+        "this" | "card" => {
+            let self_cmd = format!("s2 {}", desc.domain);
+            format_next(&[&self_cmd, "s2 doctor", "s2 snapshot"])
+        }
+        domain => {
+            let self_cmd = format!("s2 {domain}");
+            let watch_cmd = format!("s2 watch {domain}");
+            format_next(&[&self_cmd, &watch_cmd, "s2 doctor"])
+        }
+    };
+    let mut out = trim_trailing_newline(out);
+    out.push_str("\n\n");
+    out.push_str(&next_line);
+    out
 }
 
 fn render_ask(ask: &AskResponse) -> String {
     let mut out = String::new();
+    let _ = writeln!(out, "ASK CATALOG: \"{}\" (target: {})", ask.query, ask.target);
     let _ = writeln!(
         out,
-        "ASK: \"{}\" (target: {}, cold/inert: {})",
-        ask.query, ask.target, ask.cold_inert
+        "  Command directions only — run one of the commands below for live host data."
     );
 
     if ask.matches.is_empty() {
@@ -410,24 +428,37 @@ fn render_ask(ask: &AskResponse) -> String {
     } else {
         for m in &ask.matches {
             out.push('\n');
+            let perm_label = if m.auth_status.eq_ignore_ascii_case("ok") {
+                "ready"
+            } else {
+                m.auth_status.as_str()
+            };
             let _ = writeln!(
                 out,
-                "#{} [{:.2}] {} | auth: {}",
-                m.rank, m.score, m.domain, m.auth_status
+                "#{} [{:.2}] {} (permissions: {})",
+                m.rank, m.score, m.domain, perm_label
             );
-            let _ = writeln!(out, "  intent : {}", m.intent);
-            let _ = writeln!(out, "  cli    : {}", m.cli);
+            let _ = writeln!(out, "  what   : {}", m.intent);
+            let _ = writeln!(out, "  run    : {}", m.cli);
             let _ = writeln!(out, "  web    : {}", m.web);
             let _ = writeln!(out, "  schema : {}", m.schema_cmd);
         }
     }
 
+    out.push('\n');
     if !ask.tip.is_empty() {
-        out.push('\n');
         let _ = writeln!(out, "tip: {}", ask.tip);
     }
+    let next_line = match ask.matches.first() {
+        Some(first) => {
+            let desc_cmd = format!("s2 describe {}", first.domain);
+            format_next(&["run a command above", "s2 doctor", &desc_cmd])
+        }
+        None => format_next(&["run a command above", "s2 doctor", "s2 describe"]),
+    };
+    out.push_str(&next_line);
 
-    trim_trailing_newline(out)
+    out
 }
 
 // ============================================================================
@@ -558,13 +589,20 @@ fn render_host_rollup(r: &ThisRollup) -> String {
         if r.anomaly_count > r.top_anomalies.len() {
             let _ = writeln!(
                 out,
-                "    ... {} more; run `s2 doctor` for full audit",
+                "    ... {} more",
                 r.anomaly_count - r.top_anomalies.len()
             );
         }
     }
 
-    trim_trailing_newline(out)
+    out.push('\n');
+    out.push_str(&format_next(&[
+        "s2 doctor",
+        "s2 card",
+        "s2 snapshot",
+        "s2 watch services",
+    ]));
+    out
 }
 
 fn render_card(card: &MachineCard) -> String {
@@ -653,7 +691,14 @@ fn render_card(card: &MachineCard) -> String {
         }
     );
 
-    trim_trailing_newline(out)
+    out.push('\n');
+    out.push_str(&format_next(&[
+        "s2 doctor",
+        "s2 lan cards",
+        "s2 snapshot",
+        "s2 watch services",
+    ]));
+    out
 }
 
 fn render_snapshot(snapshot: &HostSnapshot, saved_to: Option<&str>) -> String {
@@ -676,7 +721,16 @@ fn render_snapshot(snapshot: &HostSnapshot, saved_to: Option<&str>) -> String {
         snapshot.process_names.len(),
         snapshot.anomaly_keys.len()
     );
-    trim_trailing_newline(out)
+    out.push('\n');
+    let next_line = match saved_to {
+        Some(path) => {
+            let diff_cmd = format!("s2 diff {path}");
+            format_next(&[&diff_cmd, "s2 doctor", "s2 watch services"])
+        }
+        None => format_next(&["s2 doctor", "s2 watch services"]),
+    };
+    out.push_str(&next_line);
+    out
 }
 
 fn render_diff(diff: &HostDiff) -> String {
@@ -696,66 +750,71 @@ fn render_diff(diff: &HostDiff) -> String {
 
     if diff.clean {
         let _ = writeln!(out, "  status    : no structural drift detected since baseline");
-        return trim_trailing_newline(out);
+    } else {
+        if !diff.sockets_added.is_empty() || !diff.sockets_removed.is_empty() {
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "SOCKETS (+{} / -{}):",
+                diff.sockets_added.len(),
+                diff.sockets_removed.len()
+            );
+            for s in &diff.sockets_added {
+                let _ = writeln!(out, "  + {s}");
+            }
+            for s in &diff.sockets_removed {
+                let _ = writeln!(out, "  - {s}");
+            }
+        }
+
+        if !diff.services_changed.is_empty() {
+            out.push('\n');
+            let _ = writeln!(out, "SERVICES CHANGED ({}):", diff.services_changed.len());
+            for svc in &diff.services_changed {
+                let _ = writeln!(out, "  ~ {}: {} -> {}", svc.id, svc.before, svc.after);
+            }
+        }
+
+        if !diff.processes_added.is_empty() || !diff.processes_removed.is_empty() {
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "PROCESSES (+{} / -{}):",
+                diff.processes_added.len(),
+                diff.processes_removed.len()
+            );
+            for p in &diff.processes_added {
+                let _ = writeln!(out, "  + {p}");
+            }
+            for p in &diff.processes_removed {
+                let _ = writeln!(out, "  - {p}");
+            }
+        }
+
+        if !diff.anomalies_added.is_empty() || !diff.anomalies_removed.is_empty() {
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "ANOMALIES (+{} / -{}):",
+                diff.anomalies_added.len(),
+                diff.anomalies_removed.len()
+            );
+            for a in &diff.anomalies_added {
+                let _ = writeln!(out, "  + {a}");
+            }
+            for a in &diff.anomalies_removed {
+                let _ = writeln!(out, "  - {a}");
+            }
+        }
     }
 
-    if !diff.sockets_added.is_empty() || !diff.sockets_removed.is_empty() {
-        out.push('\n');
-        let _ = writeln!(
-            out,
-            "SOCKETS (+{} / -{}):",
-            diff.sockets_added.len(),
-            diff.sockets_removed.len()
-        );
-        for s in &diff.sockets_added {
-            let _ = writeln!(out, "  + {s}");
-        }
-        for s in &diff.sockets_removed {
-            let _ = writeln!(out, "  - {s}");
-        }
-    }
-
-    if !diff.services_changed.is_empty() {
-        out.push('\n');
-        let _ = writeln!(out, "SERVICES CHANGED ({}):", diff.services_changed.len());
-        for svc in &diff.services_changed {
-            let _ = writeln!(out, "  ~ {}: {} -> {}", svc.id, svc.before, svc.after);
-        }
-    }
-
-    if !diff.processes_added.is_empty() || !diff.processes_removed.is_empty() {
-        out.push('\n');
-        let _ = writeln!(
-            out,
-            "PROCESSES (+{} / -{}):",
-            diff.processes_added.len(),
-            diff.processes_removed.len()
-        );
-        for p in &diff.processes_added {
-            let _ = writeln!(out, "  + {p}");
-        }
-        for p in &diff.processes_removed {
-            let _ = writeln!(out, "  - {p}");
-        }
-    }
-
-    if !diff.anomalies_added.is_empty() || !diff.anomalies_removed.is_empty() {
-        out.push('\n');
-        let _ = writeln!(
-            out,
-            "ANOMALIES (+{} / -{}):",
-            diff.anomalies_added.len(),
-            diff.anomalies_removed.len()
-        );
-        for a in &diff.anomalies_added {
-            let _ = writeln!(out, "  + {a}");
-        }
-        for a in &diff.anomalies_removed {
-            let _ = writeln!(out, "  - {a}");
-        }
-    }
-
-    trim_trailing_newline(out)
+    out.push('\n');
+    out.push_str(&format_next(&[
+        "s2 doctor",
+        "s2 snapshot",
+        "s2 watch services",
+    ]));
+    out
 }
 
 fn render_fleet_result(
@@ -834,7 +893,18 @@ fn render_doctor(report: &DoctorReport) -> String {
         }
     }
 
-    trim_trailing_newline(out)
+    let next_line = match report
+        .findings
+        .first()
+        .map(|f| f.inspect_cmd.trim())
+        .filter(|cmd| !cmd.is_empty())
+    {
+        Some(inspect_cmd) => format_next(&[inspect_cmd, "s2 snapshot", "s2 watch services"]),
+        None => format_next(&["s2 this", "s2 card", "s2 snapshot", "s2 watch services"]),
+    };
+    out.push('\n');
+    out.push_str(&next_line);
+    out
 }
 
 fn write_anomaly_line(out: &mut String, f: &AnomalyFinding, indent: &str) {
@@ -870,12 +940,8 @@ fn render_query_result(
 
     if rows.is_empty() {
         let _ = writeln!(out, "  (no matching rows)");
-        let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
-        return out;
-    }
-
-    // Single-row vertical key-value card: show EVERY field untruncated!
-    if rows.len() == 1 && rows[0].is_object() {
+    } else if rows.len() == 1 && rows[0].is_object() {
+        // Single-row vertical key-value card: show EVERY field untruncated!
         let flat = flatten_object_ordered(&rows[0], domain, explicit_select);
         let key_width = flat
             .iter()
@@ -886,53 +952,72 @@ fn render_query_result(
             let formatted = format_card_value(&k, &v);
             let _ = writeln!(out, "  {k:<key_width$} : {formatted}");
         }
-        let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
-        return out;
-    }
+    } else {
+        // Multi-row aligned table view.
+        let flattened_rows: Vec<HashMap<String, Value>> = rows
+            .iter()
+            .map(|row| {
+                let mut map = HashMap::new();
+                collect_flat_map(row, None, &mut map);
+                map
+            })
+            .collect();
 
-    // Multi-row aligned table view.
-    let flattened_rows: Vec<HashMap<String, Value>> = rows
-        .iter()
-        .map(|row| {
-            let mut map = HashMap::new();
-            collect_flat_map(row, None, &mut map);
-            map
-        })
-        .collect();
-
-    let columns = choose_table_columns(domain, &flattened_rows, details, explicit_select);
-    if columns.is_empty() {
-        for r in rows {
-            let _ = writeln!(out, "  {}", format_scalar_value(r));
-        }
-        let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
-        return out;
-    }
-
-    let headers: Vec<&str> = columns.iter().map(String::as_str).collect();
-    let right_align: Vec<bool> = columns
-        .iter()
-        .map(|col| is_numeric_column(col, &flattened_rows))
-        .collect();
-
-    let truncate_long = !details && explicit_select.is_none();
-    let table_rows: Vec<Vec<String>> = flattened_rows
-        .iter()
-        .map(|row_map| {
-            columns
+        let columns = choose_table_columns(domain, &flattened_rows, details, explicit_select);
+        if columns.is_empty() {
+            for r in rows {
+                let _ = writeln!(out, "  {}", format_scalar_value(r));
+            }
+        } else {
+            let headers: Vec<&str> = columns.iter().map(String::as_str).collect();
+            let right_align: Vec<bool> = columns
                 .iter()
-                .map(|col| {
-                    let val = row_map.get(col).unwrap_or(&Value::Null);
-                    format_table_cell(col, val, truncate_long)
-                })
-                .collect()
-        })
-        .collect();
+                .map(|col| is_numeric_column(col, &flattened_rows))
+                .collect();
 
-    out.push_str(&render_table(&headers, &table_rows, &right_align));
-    out.push('\n');
-    let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
+            let truncate_long = !details && explicit_select.is_none();
+            let table_rows: Vec<Vec<String>> = flattened_rows
+                .iter()
+                .map(|row_map| {
+                    columns
+                        .iter()
+                        .map(|col| {
+                            let val = row_map.get(col).unwrap_or(&Value::Null);
+                            format_table_cell(col, val, truncate_long)
+                        })
+                        .collect()
+                })
+                .collect();
+
+            out.push_str(&render_table(&headers, &table_rows, &right_align));
+            out.push('\n');
+        }
+    }
+
+    let _ = writeln!(out, "rows: {count} (of {total_unfiltered} total)");
+    out.push_str(&query_result_next_line(domain, rows));
     out
+}
+
+fn query_result_next_line(domain: &str, rows: &[Value]) -> String {
+    if domain == "lan" {
+        let first_id = rows
+            .first()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = first_id {
+            let peer_doctor = format!("s2 lan/{id} doctor");
+            format_next(&[&peer_doctor, "s2 lan/all doctor", "s2 watch lan"])
+        } else {
+            format_next(&["s2 lan/all doctor", "s2 watch lan"])
+        }
+    } else {
+        let desc_cmd = format!("s2 describe {domain}");
+        let watch_cmd = format!("s2 watch {domain}");
+        format_next(&[&desc_cmd, &watch_cmd, "s2 doctor"])
+    }
 }
 
 fn render_mutation(r: &MutationReceipt) -> String {
@@ -983,7 +1068,16 @@ fn render_mutation(r: &MutationReceipt) -> String {
     if !r.inspect_native.is_empty() {
         let _ = writeln!(out, "  inspect       : {}", r.inspect_native);
     }
-    trim_trailing_newline(out)
+    out.push('\n');
+    let watch_cmd = format!("s2 watch services {}", r.entity_id);
+    let next_line = if r.dry_run {
+        format_next(&["drop --dry-run to apply", &watch_cmd])
+    } else {
+        let service_cmd = format!("s2 service {}", r.entity_id);
+        format_next(&[&service_cmd, &watch_cmd, "s2 doctor"])
+    };
+    out.push_str(&next_line);
+    out
 }
 
 fn render_batch(mode: BatchMode, results: &[S2Response]) -> String {
@@ -1399,6 +1493,10 @@ fn write_table_line(out: &mut String, cells: &[&str], widths: &[usize], right_al
 // Formatting Utilities
 // ============================================================================
 
+fn format_next(items: &[&str]) -> String {
+    format!("next: {}", items.join("  |  "))
+}
+
 fn format_blast_radius_preview(total_count: usize, services: &[String], max_items: usize) -> String {
     if services.is_empty() || max_items == 0 {
         return String::new();
@@ -1551,7 +1649,7 @@ mod tests {
 
         let ask = render_response(&engine.execute_str(r#"ask "gpu vram""#).unwrap());
         assert!(ask.contains("#1 ["));
-        assert!(ask.contains("cli    :"));
+        assert!(ask.contains("run    :"));
         assert!(ask.contains("web    :"));
     }
 
@@ -1846,5 +1944,280 @@ mod tests {
         assert!(fleet_text.contains("FAILURES (1):"));
         assert!(fleet_text.contains("- dead-box: connection refused"));
         assert!(!fleet_text.contains('\x1b'));
+    }
+
+    #[test]
+    fn render_ask_clearly_marks_cold_catalog_and_avoids_ambiguous_ok() {
+        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+        let ask = engine.ask("audit os issues");
+        let first_domain = ask.matches[0].domain.clone();
+        let text = render_response(&S2Response::Ask(ask));
+        assert!(text.contains("ASK CATALOG: \"audit os issues\""));
+        assert!(
+            text.contains("Command directions only — run one of the commands below for live host data.")
+        );
+        assert!(text.contains("  run    : s2 doctor"));
+        assert!(text.contains("(permissions: ready)"));
+        assert!(!text.contains("auth: ok"));
+        assert_eq!(
+            text.lines().last(),
+            Some(
+                format!(
+                    "next: run a command above  |  s2 doctor  |  s2 describe {first_domain}"
+                )
+                .as_str()
+            )
+        );
+        assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn renders_uniform_next_affordance_across_all_primary_renderers() {
+        use s2_engine::FixtureFleetProvider;
+        use s2_spec::ServiceDelta;
+        use std::collections::BTreeMap;
+
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        ));
+
+        let assert_footer = |label: &str, text: &str, expected_last_line: &str| {
+            assert!(!text.contains('\x1b'), "ANSI escape found in {label}");
+            assert!(!text.ends_with('\n'), "trailing newline found in {label}");
+            assert_eq!(
+                text.lines().last(),
+                Some(expected_last_line),
+                "unexpected next footer for {label}:\n{text}"
+            );
+        };
+
+        // 1. ask (matches and no matches)
+        let ask_match = engine.ask("gpu vram");
+        let ask_first = ask_match.matches[0].domain.clone();
+        assert_footer(
+            "ask (matches)",
+            &render_response(&S2Response::Ask(ask_match)),
+            &format!("next: run a command above  |  s2 doctor  |  s2 describe {ask_first}"),
+        );
+        let ask_empty = AskResponse {
+            query: "zzz_unmatched_query".into(),
+            target: "this".into(),
+            cold_inert: true,
+            matches: Vec::new(),
+            tip: String::new(),
+        };
+        assert_footer(
+            "ask (no matches)",
+            &render_response(&S2Response::Ask(ask_empty)),
+            "next: run a command above  |  s2 doctor  |  s2 describe",
+        );
+
+        // 2. describe overview
+        let ov = render_response(&engine.execute_str("describe").unwrap());
+        assert_footer(
+            "describe overview",
+            &ov,
+            "next: s2 doctor  |  s2 this  |  s2 describe <domain>  |  s2 ask \"<goal>\"",
+        );
+
+        // 3. describe domain variants: lan, this, card, doctor, devices
+        assert_footer(
+            "describe lan",
+            &render_response(&engine.execute_str("describe lan").unwrap()),
+            "next: s2 lan cards  |  s2 lan/all doctor  |  s2 watch lan",
+        );
+        assert_footer(
+            "describe this",
+            &render_response(&engine.execute_str("describe this").unwrap()),
+            "next: s2 this  |  s2 doctor  |  s2 snapshot",
+        );
+        assert_footer(
+            "describe card",
+            &render_response(&engine.execute_str("describe card").unwrap()),
+            "next: s2 card  |  s2 doctor  |  s2 snapshot",
+        );
+        assert_footer(
+            "describe doctor",
+            &render_response(&engine.execute_str("describe doctor").unwrap()),
+            "next: s2 doctor  |  s2 this  |  s2 snapshot",
+        );
+        assert_footer(
+            "describe devices",
+            &render_response(&engine.execute_str("describe devices").unwrap()),
+            "next: s2 devices  |  s2 watch devices  |  s2 doctor",
+        );
+
+        // 4. host rollup (`s2 this`)
+        let this_text = render_response(&engine.execute_str("this").unwrap());
+        assert!(this_text.contains("s2 doctor"));
+        assert_footer(
+            "this",
+            &this_text,
+            "next: s2 doctor  |  s2 card  |  s2 snapshot  |  s2 watch services",
+        );
+
+        // 5. card (`s2 card`)
+        let card_text = render_response(&engine.execute_str("this card").unwrap());
+        assert_footer(
+            "card",
+            &card_text,
+            "next: s2 doctor  |  s2 lan cards  |  s2 snapshot  |  s2 watch services",
+        );
+
+        // 6. doctor (with findings and healthy/no findings)
+        let doctor_resp = engine.execute_str("this doctor").unwrap();
+        let first_inspect = match &doctor_resp {
+            S2Response::Doctor(report) => report.findings[0].inspect_cmd.clone(),
+            other => panic!("expected Doctor response, got {other:?}"),
+        };
+        assert_footer(
+            "doctor (findings)",
+            &render_response(&doctor_resp),
+            &format!("next: {first_inspect}  |  s2 snapshot  |  s2 watch services"),
+        );
+        let healthy_doctor = DoctorReport {
+            hostname: "node-zero".into(),
+            healthy: true,
+            anomaly_count: 0,
+            total_checks_evaluated: 12,
+            findings: Vec::new(),
+        };
+        assert_footer(
+            "doctor (healthy)",
+            &render_response(&S2Response::Doctor(healthy_doctor)),
+            "next: s2 this  |  s2 card  |  s2 snapshot  |  s2 watch services",
+        );
+
+        // 7. query results: devices (multi-row, single-row, empty) and lan (with peer id and empty)
+        assert_footer(
+            "devices (multi)",
+            &render_response(&engine.execute_str("this devices").unwrap()),
+            "next: s2 describe devices  |  s2 watch devices  |  s2 doctor",
+        );
+        assert_footer(
+            "devices (single)",
+            &render_response(&engine.execute_str("this device gpu-0").unwrap()),
+            "next: s2 describe devices  |  s2 watch devices  |  s2 doctor",
+        );
+        assert_footer(
+            "devices (empty)",
+            &render_response(&engine.execute_str("this devices where id = nope").unwrap()),
+            "next: s2 describe devices  |  s2 watch devices  |  s2 doctor",
+        );
+
+        let lan_resp = engine.execute_str("lan cards").unwrap();
+        let first_lan_id = match &lan_resp {
+            S2Response::QueryResult { rows, .. } => {
+                rows[0]["id"].as_str().unwrap().to_owned()
+            }
+            other => panic!("expected QueryResult for lan cards, got {other:?}"),
+        };
+        assert_footer(
+            "lan (non-empty)",
+            &render_response(&lan_resp),
+            &format!("next: s2 lan/{first_lan_id} doctor  |  s2 lan/all doctor  |  s2 watch lan"),
+        );
+        assert_footer(
+            "lan (empty)",
+            &render_response(&engine.execute_str("lan cards where id = nonexistent").unwrap()),
+            "next: s2 lan/all doctor  |  s2 watch lan",
+        );
+
+        // 8. snapshot (with and without saved_to)
+        let snap = HostSnapshot {
+            timestamp_ms: 1_700_000_000_000,
+            hostname: "node-zero".into(),
+            dram_used_mb: 12_288,
+            vram_used_mb: 4_096,
+            sockets: vec![],
+            services: BTreeMap::new(),
+            process_names: BTreeMap::new(),
+            anomaly_keys: vec![],
+        };
+        assert_footer(
+            "snapshot (saved_to Some)",
+            &render_response(&S2Response::Snapshot {
+                snapshot: snap.clone(),
+                saved_to: Some("baseline.json".into()),
+            }),
+            "next: s2 diff baseline.json  |  s2 doctor  |  s2 watch services",
+        );
+        assert_footer(
+            "snapshot (saved_to None)",
+            &render_response(&S2Response::Snapshot {
+                snapshot: snap.clone(),
+                saved_to: None,
+            }),
+            "next: s2 doctor  |  s2 watch services",
+        );
+
+        // 9. diff (clean and drifted)
+        let clean_diff = HostDiff::between(&snap, &snap);
+        assert_footer(
+            "diff (clean)",
+            &render_response(&S2Response::Diff(clean_diff)),
+            "next: s2 doctor  |  s2 snapshot  |  s2 watch services",
+        );
+        let drifted_diff = HostDiff {
+            baseline_hostname: "node-zero".into(),
+            baseline_timestamp_ms: 1_000,
+            current_timestamp_ms: 2_000,
+            dram_delta_mb: 128,
+            vram_delta_mb: 0,
+            sockets_added: vec![],
+            sockets_removed: vec![],
+            services_changed: vec![ServiceDelta {
+                id: "Spooler".into(),
+                before: "down".into(),
+                after: "up".into(),
+            }],
+            processes_added: vec![],
+            processes_removed: vec![],
+            anomalies_added: vec![],
+            anomalies_removed: vec![],
+            clean: false,
+        };
+        assert_footer(
+            "diff (drifted)",
+            &render_response(&S2Response::Diff(drifted_diff)),
+            "next: s2 doctor  |  s2 snapshot  |  s2 watch services",
+        );
+
+        // 10. mutation (dry_run true and false)
+        let dry_mut = render_response(
+            &engine
+                .execute_str("this service Spooler restart --dry-run")
+                .unwrap(),
+        );
+        assert_footer(
+            "mutation (dry_run)",
+            &dry_mut,
+            "next: drop --dry-run to apply  |  s2 watch services Spooler",
+        );
+        let live_receipt = MutationReceipt {
+            domain: "services".into(),
+            entity_id: "Spooler".into(),
+            verb: "restart".into(),
+            dry_run: false,
+            outcome: ReceiptOutcome::converged,
+            converged: true,
+            backend: "win32/scm".into(),
+            elevation_required: true,
+            pre_status: "down".into(),
+            post_status: "up".into(),
+            expected_status: "up".into(),
+            elapsed_ms: 42,
+            blast_radius_count: 0,
+            blast_radius: vec![],
+            message: "Restarted Spooler".into(),
+            native_action: "sc.exe start Spooler".into(),
+            inspect_native: "sc.exe qc Spooler".into(),
+        };
+        assert_footer(
+            "mutation (live)",
+            &render_response(&S2Response::Mutation(live_receipt)),
+            "next: s2 service Spooler  |  s2 watch services Spooler  |  s2 doctor",
+        );
     }
 }

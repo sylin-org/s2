@@ -87,10 +87,19 @@ On OpenAI Codex (`gpt-6.3-astra`):
 ### 3. Cold Shell Causes Catastrophic Timeouts on Mid-Tier & High-Effort Agents
 `glm-5.3-flash` timed out at `300s` (`0/3`) trying to crawl Windows via PowerShell, yet immediately jumped to **`3/3` exact evidence** on both `s2_ask` (`202.55s`) and `s2_doctor` (`210.84s`, cutting input tokens by **44%** from 434k → 243k).
 
-### 4. `s2_ask` vs. `s2_doctor` Uncovered an Actionable UX Bug for 4B Models
-- **`gpt-6.3-astra` (`low`/`medium`), `glm-5.3-flash`, and `qwen3:14b (no-think)` (`23.21s`!)** all navigated cleanly from `s2 ask` alone to **`3/3` exact evidence** without ever being told `doctor` exists.
-- **`qwen3:4b-instruct`**, however, called `s2 ask` 6 times, saw `auth: ok` in the cold catalog output, and **mistook the cold command suggestions for actual live telemetry**, concluding the machine was healthy without executing a single live query!
-- **Direct product takeaway:** `s2 ask`'s human CLI output should lead with an unmistakable warning banner — e.g. `COLD CATALOG LOOKUP (no host telemetry was read — execute one of the commands below)` — and avoid printing bare `ok` next to unexecuted command templates.
+### 4. Closed-Loop Experiment: Directional `s2 ask` + Universal `next:` Affordances
+- **Initial finding:** `gpt-6.3-astra` (`low`/`medium`), `glm-5.3-flash`, and `qwen3:14b (no-think)` (`23.21s`!) all navigated cleanly from `s2 ask` alone to **`3/3` exact evidence** without ever being told `doctor` exists. Meanwhile, `qwen3:4b-instruct` called `s2 ask` 6 times, saw `auth: ok` in the cold catalog output, and **mistook the cold command catalog for live telemetry**, concluding the machine was healthy (`0/3`) without running a single live query.
+- **Fix shipped in `crates/s2-cli/src/render.rs`:**
+  1. Framed `s2 ask` explicitly as directional guidance (`Command directions only — run one of the commands below for live host data.`), renamed `cli :` → `run :`, and replaced ambiguous `auth: ok` with `(permissions: ready)`.
+  2. Added a uniform, deterministic **`next:` HATEOAS affordance footer** across all 10 primary CLI renderers (`ask`, `describe`, `this`, `card`, `doctor`, queries, `lan`, `snapshot`, `diff`, and `mutation`), exposing the structural lifecycle (`ask → card/this → doctor → inspect → --dry-run → snapshot → diff → watch`) without guessing user intent.
+- **Before vs. After on `s2_ask` (zero mention of `doctor`, local RX 7900 XTX):**
+
+| Local Model (`s2_ask`) | Before (Cold Catalog `auth: ok`) | After (Directional `ask` + `next:`) |
+|---|---|---|
+| **`qwen3:4b-instruct` (`no-think`, 2.5 GB)** | `6.04s` · `0/3` (`0/3` exact) | **`14.0s` · `3/3` recall, `3/3` exact** *(followed `next:` → `doctor`, `devices`, `bt-10`, `MapsBroker`!)* |
+| **`qwen3:4b-instruct` (`thinking`, 2.5 GB)** | `5.47s` · `0/3` (`0/3` exact) | **`11.6s` · `3/3` recall, `3/3` exact** *(7 calls!)* |
+| **`qwen3:14b` (`thinking`, 9.3 GB)** | `42.60s` · `1/3` (`1/3` exact) | **`55.2s` · `3/3` recall, `3/3` exact** |
+| **`qwen3:30b-a3b` (`no-think`, 18 GB MoE)** | `55.12s` · `2/3` (`1/3` exact) | **`33.18s`–`37.81s` · `2/3`** *(1.66× faster; called `s2 describe` + `s2 devices` directly without `s2 ask`, and 299-row `s2 services` output exceeded the harness's 10 KB tail clip)* |
 
 ### 5. Reproducibility
 Both harnesses live in-repo:
