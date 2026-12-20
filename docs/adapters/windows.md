@@ -12,13 +12,14 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-windows/src/identity
 
 | Capability Handle | Advertising Status | Subsystem / Scope |
 | :--- | :--- | :--- |
-| `dxgi_vram` | Advertised (`identity.rs`) | DXGI 1.4 hardware GPU enumeration, DisplayLink mirror suppression, budget-derived VRAM usage (`memory.rs`) |
-| `setupapi_cfgmgr32` | Advertised (`identity.rs`) | Present PnP device tree, PCI display count cross-check, `HDC` AHCI controllers, PCIe/USB/NIC link physics (`devices.rs`) |
+| `dxgi_vram` | Advertised (`identity.rs`) | DXGI 1.4 hardware GPU enumeration, DisplayLink mirror suppression, budget fallback VRAM headroom (`memory.rs`) |
+| `pdh_gpu_memory` | Advertised (`identity.rs`) | Win32 PDH `\GPU Adapter Memory(*)\Dedicated Usage` & `\Shared Usage` true cross-process VRAM/shared accounting keyed by `AdapterLuid` (`memory.rs`) |
+| `setupapi_cfgmgr32` | Advertised (`identity.rs`) | Present PnP device tree, PCI display count cross-check, `HDC` AHCI controllers, PCIe/USB (`EX_V2` SuperSpeed)/NIC link physics (`devices.rs`) |
 | `win32_scm` | Advertised (`identity.rs`) | Win32 Service Control Manager enumeration, O(1) lookup, reverse-BFS blast radius fallback, dry-run & convergence verbs (`services.rs`) |
 | `win32_scm_notify` | Advertised (`identity.rs`) | Alertable `NotifyServiceStatusChangeW` + `SleepEx` event-driven service watch (`services.rs`) |
 | `iphelper_sockets` | Advertised (`identity.rs`) | IP Helper TCP/UDP IPv4/IPv6 table enumeration and network byte-order decoding (`sockets.rs`) |
 | `ntfs_vss` | Advertised (`identity.rs`) | NTFS/ReFS fixed-volume VSS capability facet synthesis (`storage.rs` + `s2-spec`) |
-| `nt_process_info` | Ledger handle (bundled in adapter; planned Machine Card split) | Unprivileged `NtQuerySystemInformation(SystemProcessInformation)` process & `svchost.exe` memory inspection (`processes.rs`) |
+| `nt_process_info` | Advertised (`identity.rs`) | Unprivileged `NtQuerySystemInformation(SystemProcessInformation)` process & `svchost.exe` memory inspection (`processes.rs`) |
 | `win32_host` | Ledger handle (bundled in adapter; planned Machine Card split) | Registry build-aware Windows 11 normalization and cached `GetSystemTimes` CPU sampler (`host.rs`) |
 | `shell_native_linq` | Cross-OS Northbound Contract (`s2-engine`) | Zero-quote path targets (`lan/all`) and keyword connectors (`then`, `also`) immune to PowerShell splatting & 5.1 comma stripping |
 
@@ -118,3 +119,29 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-windows/src/identity
 - **Code & Test Anchor:**
   - `crates/s2-engine/src/linq_parser.rs`: `parse_tokens`, `parse_command_str`, `BatchMode`
   - `crates/s2-engine/src/lib.rs`: `watch_stream_detects_changed_fields_and_mutate_then_watch_converges`, `where_precedence_parens_string_ops_in_null_and_json_roundtrip`
+
+---
+
+### 8. DXGI `Budget` vs. Win32 PDH `\GPU Adapter Memory(*)\Dedicated Usage`
+
+- **OS Quirk / Trap:** While `IDXGIAdapter3::QueryVideoMemoryInfo().Budget` (Lesson #2) improves on per-process `CurrentUsage`, `Budget` is only a heuristic OS allocation ceiling (WDDM reserves a static slice of VRAM for desktop/system overhead and does not reflect exact cross-process committed GPU memory bytes). True host-wide GPU memory accounting on Windows 10/11 lives in the unprivileged WDDM performance counters `\GPU Adapter Memory(*)\Dedicated Usage` and `\GPU Adapter Memory(*)\Shared Usage`, whose instance names encode the adapter LUID with **`HighPart` first and `LowPart` second**: `luid_0x{HighPart:08x}_0x{LowPart:08x}_phys_0`.
+- **Observed Live Symptom:** On `leo-desktop-01` (24 GiB AMD Radeon RX 7900 XTX), DXGI `Budget` reported static WDDM budget headroom instead of the actual ~3.8 GiB dedicated VRAM and ~523 MiB shared system aperture actively held across desktop, browser, and GPU processes.
+- **Adapter Decision:** Enable `Win32_System_Performance` (`PdhOpenQueryW`, `PdhAddEnglishCounterW`, `PdhCollectQueryData`, `PdhGetFormattedCounterArrayW`, `PdhCloseQuery` behind an RAII `OwnedPdhQuery` guard) and query both `\GPU Adapter Memory(*)\Dedicated Usage` and `\GPU Adapter Memory(*)\Shared Usage` in a single `PdhCollectQueryData` sample (`query_pdh_gpu_memory_by_luid`). Parse `luid_0x{high}_0x{low}_phys_{n}` case-insensitively (`parse_pdh_gpu_luid_instance`) into `(luid.LowPart, luid.HighPart)` and join against each hardware `DxgiGpuInfo`. Use PDH `used_mb.min(total_mb)` + `available_mb = total_mb.saturating_sub(used_mb)` when present (for dedicated VRAM when `pdh_ded_mb > 0`, and for shared aperture whenever the LUID entry exists), falling back gracefully to the DXGI `Budget` formula if PDH is unavailable or omits an adapter. Advertise `pdh_gpu_memory` alongside `dxgi_vram` in `identity.rs`.
+- **Capability Handle:** `pdh_gpu_memory` + `dxgi_vram`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-windows/Cargo.toml`: `Win32_System_Performance`
+  - `crates/s2-adapter-windows/src/identity.rs`: `adapter_info` (`"pdh_gpu_memory"`)
+  - `crates/s2-adapter-windows/src/memory.rs`: `OwnedPdhQuery`, `parse_pdh_gpu_luid_instance`, `query_pdh_gpu_memory_by_luid`, `collect_memory_pools`
+  - `crates/s2-adapter-windows/src/lib.rs`: `parse_pdh_gpu_luid_instance`, `live_info_is_cold_and_valid`, `live_memory_pools_dram_commit_and_dxgi`
+
+---
+
+### 9. USB 3.x `IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2` SuperSpeed Flags & Struct Layout
+
+- **OS Quirk / Trap:** On Windows xHCI (`usbhub3.sys`), the legacy `IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX` (`USB_NODE_CONNECTION_INFORMATION_EX::Speed`) frequently caps reported `Speed` at `UsbHighSpeed (2)` even for peripherals actively negotiated at USB 3.0 SuperSpeed (5 Gbps) or USB 3.1/3.2 SuperSpeed+ (10 Gbps). The authoritative SuperSpeed status is reported by `IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2` (`#[repr(C, packed(1))]`, 16 bytes, `SupportedUsbProtocols.ul = 0x07` for `Usb110 | Usb200 | Usb300`) in `USB_NODE_CONNECTION_INFORMATION_EX_V2_FLAGS` (`usbioctl.h` bit order: bit 0 `0x01` = `DeviceIsOperatingAtSuperSpeedOrHigher`, bit 1 `0x02` = `DeviceIsSuperSpeedCapableOrHigher`, bit 2 `0x04` = `DeviceIsOperatingAtSuperSpeedPlusOrHigher`, bit 3 `0x08` = `DeviceIsSuperSpeedPlusCapableOrHigher`).
+- **Observed Live Symptom:** On `leo-desktop-01`, the DisplayLink USB 3.0 composite adapter (`VID_17E9&PID_4301`, `USB3.0 UHD HDMI Adapter` + `DisplayLink Audio`) on Port 24 genuinely negotiated SuperSpeed (`EX_V2` `Flags = 0x03`), yet `devices.rs` previously matched `conn.Speed == 2` without consulting `EX_V2` bit 0 (`DeviceIsOperatingAtSuperSpeedOrHigher`), falsely flagging `mon-2`, `mon-3`, and `audio-9` as `USB 2.0 High-Speed (480 / 5000 Mbps)` (`bus.bottlenecked: true`) in `s2 this doctor`.
+- **Adapter Decision:** Extract a pure, unit-tested decoder `decode_usb_link_info(conn_speed, bcd_usb, is_hub, v2_flags)` in `devices.rs` that checks `EX_V2` operating flags (`0x04` SuperSpeed+ -> `10_000 Mbps`, `0x01` SuperSpeed -> `5_000 Mbps`) **before** falling back to legacy `conn_speed` (`0`/`1`/`2`), while preserving genuine bottleneck detection when a SuperSpeed-capable device (`0x02` or `bcdUSB >= 0x0300`) runs with `operating_ss == false` (`480 / 5000 Mbps`, `bus.bottlenecked: true`).
+- **Capability Handle:** `setupapi_cfgmgr32`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-windows/src/devices.rs`: `decode_usb_link_info`, `collect_usb_link_speeds`
+  - `crates/s2-adapter-windows/src/lib.rs`: `decode_usb_link_info_superspeed_v2_flags`, `live_devices_and_gpu_exports`

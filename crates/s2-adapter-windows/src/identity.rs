@@ -18,6 +18,7 @@ pub fn adapter_info() -> AdapterInfo {
         elevation,
         capabilities: vec![
             "dxgi_vram".into(),
+            "pdh_gpu_memory".into(),
             "win32_scm".into(),
             "win32_scm_notify".into(),
             "setupapi_cfgmgr32".into(),

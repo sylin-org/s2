@@ -1,14 +1,39 @@
-use crate::win32_util::{bytes_to_mb, from_wide_slice};
+use crate::win32_util::{bytes_to_mb, from_pwstr, from_wide_slice, to_wide};
 use s2_engine::S2Error;
 use s2_spec::{MemoryMedium, MemoryPool, RawMemoryPoolAtom};
+use std::collections::HashMap;
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
     IDXGIFactory1,
 };
+use windows::Win32::System::Performance::{
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
+
+struct OwnedPdhQuery(PDH_HQUERY);
+
+impl OwnedPdhQuery {
+    fn raw(&self) -> PDH_HQUERY {
+        self.0
+    }
+}
+
+impl Drop for OwnedPdhQuery {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = PdhCloseQuery(self.0);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DxgiGpuInfo {
@@ -17,6 +42,8 @@ pub struct DxgiGpuInfo {
     pub vendor: String,
     pub vendor_id: u32,
     pub device_id: u32,
+    pub luid_low: u32,
+    pub luid_high: i32,
     pub dedicated_vram_mb: u64,
     pub local_used_mb: u64,
     pub local_budget_mb: u64,
@@ -148,6 +175,8 @@ pub fn enumerate_dxgi_gpus() -> Vec<DxgiGpuInfo> {
             vendor,
             vendor_id: desc.VendorId,
             device_id: desc.DeviceId,
+            luid_low: desc.AdapterLuid.LowPart,
+            luid_high: desc.AdapterLuid.HighPart,
             dedicated_vram_mb,
             local_used_mb,
             local_budget_mb,
@@ -205,17 +234,34 @@ pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
         }));
     }
 
-    // 3. Hardware GPU Dedicated VRAM & Shared System Aperture via DXGI 1.4
-    for gpu in enumerate_dxgi_gpus() {
+    // 3. Hardware GPU Dedicated VRAM & Shared System Aperture via DXGI 1.4 + Win32 PDH
+    let dxgi_gpus = enumerate_dxgi_gpus();
+    let pdh_gpu_mem = if dxgi_gpus.is_empty() {
+        HashMap::new()
+    } else {
+        query_pdh_gpu_memory_by_luid()
+    };
+
+    for gpu in dxgi_gpus {
+        let pdh_usage = pdh_gpu_mem.get(&(gpu.luid_low, gpu.luid_high)).copied();
+
         if gpu.dedicated_vram_mb > 0 {
-            let vram_avail_mb = if gpu.local_budget_mb > 0 {
-                gpu.local_budget_mb
-                    .min(gpu.dedicated_vram_mb)
-                    .saturating_sub(gpu.local_used_mb)
-            } else {
-                gpu.dedicated_vram_mb.saturating_sub(gpu.local_used_mb)
+            let (vram_used_mb, vram_avail_mb) = match pdh_usage {
+                Some((pdh_ded_mb, _)) if pdh_ded_mb > 0 => {
+                    let used = pdh_ded_mb.min(gpu.dedicated_vram_mb);
+                    (used, gpu.dedicated_vram_mb.saturating_sub(used))
+                }
+                _ => {
+                    let avail = if gpu.local_budget_mb > 0 {
+                        gpu.local_budget_mb
+                            .min(gpu.dedicated_vram_mb)
+                            .saturating_sub(gpu.local_used_mb)
+                    } else {
+                        gpu.dedicated_vram_mb.saturating_sub(gpu.local_used_mb)
+                    };
+                    (gpu.dedicated_vram_mb.saturating_sub(avail), avail)
+                }
             };
-            let vram_used_mb = gpu.dedicated_vram_mb.saturating_sub(vram_avail_mb);
             pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
                 id: format!("vram-gpu-{}", gpu.index),
                 name: format!("{} Dedicated VRAM", gpu.name),
@@ -228,14 +274,22 @@ pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
         }
 
         if gpu.shared_system_mb > 0 {
-            let shared_avail_mb = if gpu.non_local_budget_mb > 0 {
-                gpu.non_local_budget_mb
-                    .min(gpu.shared_system_mb)
-                    .saturating_sub(gpu.non_local_used_mb)
-            } else {
-                gpu.shared_system_mb.saturating_sub(gpu.non_local_used_mb)
+            let (shared_used_mb, shared_avail_mb) = match pdh_usage {
+                Some((_, pdh_shared_mb)) => {
+                    let used = pdh_shared_mb.min(gpu.shared_system_mb);
+                    (used, gpu.shared_system_mb.saturating_sub(used))
+                }
+                None => {
+                    let avail = if gpu.non_local_budget_mb > 0 {
+                        gpu.non_local_budget_mb
+                            .min(gpu.shared_system_mb)
+                            .saturating_sub(gpu.non_local_used_mb)
+                    } else {
+                        gpu.shared_system_mb.saturating_sub(gpu.non_local_used_mb)
+                    };
+                    (gpu.shared_system_mb.saturating_sub(avail), avail)
+                }
             };
-            let shared_used_mb = gpu.shared_system_mb.saturating_sub(shared_avail_mb);
             pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
                 id: format!("shared-gpu-{}", gpu.index),
                 name: format!("{} Shared System Aperture", gpu.name),
@@ -249,6 +303,145 @@ pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
     }
 
     Ok(pools)
+}
+
+/// Parse a Windows PDH `\GPU Adapter Memory(*)` instance name of the form
+/// `luid_0x{high:08x}_0x{low:08x}_phys_{n}` (case-insensitive) into `(luid.LowPart, luid.HighPart)`.
+///
+/// Note: Windows PDH formats the LUID with `HighPart` first and `LowPart` second, e.g.
+/// `luid_0x00000000_0x00012e66_phys_0` -> `(0x0001_2e66_u32, 0_i32)`.
+pub(crate) fn parse_pdh_gpu_luid_instance(instance: &str) -> Option<(u32, i32)> {
+    let trimmed = instance.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower.strip_prefix("luid_")?;
+    let mut parts = rest.split('_');
+    let high_part = parts.next()?.strip_prefix("0x")?;
+    let low_part = parts.next()?.strip_prefix("0x")?;
+    let phys_tag = parts.next()?;
+    let phys_idx = parts.next()?;
+    if phys_tag != "phys" || phys_idx.is_empty() || !phys_idx.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let high_u32 = u32::from_str_radix(high_part, 16).ok()?;
+    let low_u32 = u32::from_str_radix(low_part, 16).ok()?;
+    Some((low_u32, high_u32 as i32))
+}
+
+/// Query true cross-process GPU Dedicated & Shared memory usage via Win32 PDH
+/// (`\GPU Adapter Memory(*)\Dedicated Usage` and `\GPU Adapter Memory(*)\Shared Usage`).
+///
+/// Returns a map from `(luid.LowPart, luid.HighPart)` to `(dedicated_used_mb, shared_used_mb)`.
+/// Fails gracefully to an empty map if the PDH provider is unavailable.
+pub(crate) fn query_pdh_gpu_memory_by_luid() -> HashMap<(u32, i32), (u64, u64)> {
+    let mut raw_query = PDH_HQUERY::default();
+    if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut raw_query) } != ERROR_SUCCESS.0
+        || raw_query.is_invalid()
+    {
+        return HashMap::new();
+    }
+    let query = OwnedPdhQuery(raw_query);
+
+    let ded_path = to_wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+    let shared_path = to_wide(r"\GPU Adapter Memory(*)\Shared Usage");
+
+    let mut ded_counter = PDH_HCOUNTER::default();
+    let mut shared_counter = PDH_HCOUNTER::default();
+    let ded_ok = unsafe {
+        PdhAddEnglishCounterW(query.raw(), PCWSTR(ded_path.as_ptr()), 0, &mut ded_counter)
+    } == ERROR_SUCCESS.0
+        && !ded_counter.is_invalid();
+    let shared_ok = unsafe {
+        PdhAddEnglishCounterW(
+            query.raw(),
+            PCWSTR(shared_path.as_ptr()),
+            0,
+            &mut shared_counter,
+        )
+    } == ERROR_SUCCESS.0
+        && !shared_counter.is_invalid();
+
+    if !ded_ok && !shared_ok {
+        return HashMap::new();
+    }
+
+    if unsafe { PdhCollectQueryData(query.raw()) } != ERROR_SUCCESS.0 {
+        return HashMap::new();
+    }
+
+    let mut bytes_by_luid: HashMap<(u32, i32), (u64, u64)> = HashMap::new();
+
+    if ded_ok {
+        for (luid, bytes) in read_pdh_gpu_counter_bytes(ded_counter) {
+            let entry = bytes_by_luid.entry(luid).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(bytes);
+        }
+    }
+
+    if shared_ok {
+        for (luid, bytes) in read_pdh_gpu_counter_bytes(shared_counter) {
+            let entry = bytes_by_luid.entry(luid).or_insert((0, 0));
+            entry.1 = entry.1.saturating_add(bytes);
+        }
+    }
+
+    bytes_by_luid
+        .into_iter()
+        .map(|(luid, (ded_bytes, shared_bytes))| {
+            (luid, (bytes_to_mb(ded_bytes), bytes_to_mb(shared_bytes)))
+        })
+        .collect()
+}
+
+fn read_pdh_gpu_counter_bytes(counter: PDH_HCOUNTER) -> Vec<((u32, i32), u64)> {
+    let mut buf_size: u32 = 0;
+    let mut item_count: u32 = 0;
+    let probe_status = unsafe {
+        PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut buf_size, &mut item_count, None)
+    };
+    if probe_status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
+        return Vec::new();
+    }
+
+    let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let cap_elems = (buf_size as usize).div_ceil(item_size);
+    let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> =
+        vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); cap_elems];
+    let mut actual_buf_size = (cap_elems * item_size) as u32;
+    let mut actual_count: u32 = 0;
+
+    let read_status = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_LARGE,
+            &mut actual_buf_size,
+            &mut actual_count,
+            Some(buf.as_mut_ptr()),
+        )
+    };
+    if read_status != ERROR_SUCCESS.0 {
+        return Vec::new();
+    }
+
+    let count = (actual_count as usize).min(buf.len());
+    let mut out = Vec::with_capacity(count);
+    for item in &buf[..count] {
+        let cstatus = item.FmtValue.CStatus;
+        if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
+            continue;
+        }
+        let name = unsafe { from_pwstr(item.szName) };
+        let Some(luid) = parse_pdh_gpu_luid_instance(&name) else {
+            continue;
+        };
+        let raw_val = unsafe { item.FmtValue.Anonymous.largeValue };
+        if raw_val >= 0 {
+            out.push((luid, raw_val as u64));
+        }
+    }
+    out
 }
 
 pub fn pci_vendor_name(vendor_id: u32) -> String {

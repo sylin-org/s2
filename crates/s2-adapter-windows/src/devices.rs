@@ -65,11 +65,77 @@ struct DiskInterfaceInfo {
     bus_family: BusFamily,
 }
 
-#[derive(Clone, Debug)]
-struct UsbLinkInfo {
-    speed_mbps: u64,
-    max_mbps: Option<u64>,
-    link_detail: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsbLinkInfo {
+    pub(crate) speed_mbps: u64,
+    pub(crate) max_mbps: Option<u64>,
+    pub(crate) link_detail: String,
+}
+
+// `USB_NODE_CONNECTION_INFORMATION_EX_V2_FLAGS` bitmask from Windows SDK `usbioctl.h`:
+//   Bit 0 (0x01): DeviceIsOperatingAtSuperSpeedOrHigher
+//   Bit 1 (0x02): DeviceIsSuperSpeedCapableOrHigher
+//   Bit 2 (0x04): DeviceIsOperatingAtSuperSpeedPlusOrHigher
+//   Bit 3 (0x08): DeviceIsSuperSpeedPlusCapableOrHigher
+const USB_V2_OPERATING_SS: u32 = 0x01;
+const USB_V2_CAPABLE_SS: u32 = 0x02;
+const USB_V2_OPERATING_SSP: u32 = 0x04;
+const USB_V2_CAPABLE_SSP: u32 = 0x08;
+
+/// Decode USB negotiated link speed and rated capability from legacy `EX` (`Speed`, `bcdUSB`,
+/// `DeviceIsHub`) combined with authoritative `EX_V2` SuperSpeed / SuperSpeedPlus `Flags`.
+///
+/// On Windows xHCI (`usbhub3.sys`), `IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX` frequently
+/// caps `Speed` at `UsbHighSpeed (2)` for USB 3.x devices; `EX_V2` bit 0 (`0x01`) and bit 2
+/// (`0x04`) are the authoritative indicators of active SuperSpeed / SuperSpeedPlus negotiation.
+pub(crate) fn decode_usb_link_info(
+    conn_speed: u8,
+    bcd_usb: u16,
+    is_hub: bool,
+    v2_flags: u32,
+) -> Option<UsbLinkInfo> {
+    let operating_ssp = (v2_flags & USB_V2_OPERATING_SSP) != 0;
+    let capable_ssp = (v2_flags & USB_V2_CAPABLE_SSP) != 0 || operating_ssp;
+    let operating_ss = (v2_flags & USB_V2_OPERATING_SS) != 0 || operating_ssp;
+    let capable_ss = (v2_flags & USB_V2_CAPABLE_SS) != 0 || operating_ss || bcd_usb >= 0x0300;
+
+    let (speed_mbps, proto_label) = if operating_ssp {
+        (10_000u64, "USB 3.1 SuperSpeed+")
+    } else if operating_ss || conn_speed == 3 {
+        (5_000u64, "USB 3.0 SuperSpeed")
+    } else {
+        match conn_speed {
+            0 => (2u64, "USB 1.0 Low-Speed"),
+            1 => (12u64, "USB 1.1 Full-Speed"),
+            2 => (480u64, "USB 2.0 High-Speed"),
+            _ => return None,
+        }
+    };
+
+    // USB 3.x hubs are dual-tier companion devices (simultaneous 2.0 + 3.0 hub halves);
+    // only non-hub peripherals running below their advertised SuperSpeed capability are bottlenecked.
+    let max_mbps = if is_hub {
+        Some(speed_mbps)
+    } else if capable_ssp {
+        Some(10_000u64.max(speed_mbps))
+    } else if capable_ss {
+        Some(5_000u64.max(speed_mbps))
+    } else {
+        Some(speed_mbps)
+    };
+
+    let link_detail = match max_mbps {
+        Some(max) if speed_mbps < max => {
+            format!("{proto_label} ({speed_mbps} / {max} Mbps)")
+        }
+        _ => format!("{proto_label} ({speed_mbps} Mbps)"),
+    };
+
+    Some(UsbLinkInfo {
+        speed_mbps,
+        max_mbps,
+        link_detail,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -564,49 +630,10 @@ fn collect_usb_link_speeds() -> HashMap<(u16, u16), UsbLinkInfo> {
             } else {
                 0
             };
-            // Bit 2: DeviceIsOperatingAtSuperSpeedPlusOrHigher, Bit 3: DeviceIsSuperSpeedPlusCapableOrHigher
-            let operating_ssp = (v2_flags & 0x04) != 0;
-            let capable_ssp = (v2_flags & 0x08) != 0;
-            // Bit 0: DeviceIsOperatingAtSuperSpeedOrHigher, Bit 1: DeviceIsSuperSpeedCapableOrHigher
-            let capable_ss = (v2_flags & 0x02) != 0 || bcd_usb >= 0x0300;
 
-            let (speed_mbps, proto_label) = match conn_speed {
-                0 => (2u64, "USB 1.0 Low-Speed"),
-                1 => (12u64, "USB 1.1 Full-Speed"),
-                2 => (480u64, "USB 2.0 High-Speed"),
-                3 => {
-                    if operating_ssp {
-                        (10_000u64, "USB 3.1 SuperSpeed+")
-                    } else {
-                        (5_000u64, "USB 3.0 SuperSpeed")
-                    }
-                }
-                _ => continue,
-            };
-
-            // USB 3.x hubs are dual-tier companion devices (simultaneous 2.0 + 3.0 hub halves);
-            // only non-hub peripherals running below their advertised SuperSpeed capability are bottlenecked.
-            let max_mbps = if is_hub {
-                Some(speed_mbps)
-            } else if capable_ssp {
-                Some(10_000u64.max(speed_mbps))
-            } else if capable_ss {
-                Some(5_000u64.max(speed_mbps))
-            } else {
-                Some(speed_mbps)
-            };
-
-            let link_detail = match max_mbps {
-                Some(max) if speed_mbps < max => {
-                    format!("{proto_label} ({speed_mbps} / {max} Mbps)")
-                }
-                _ => format!("{proto_label} ({speed_mbps} Mbps)"),
-            };
-
-            let candidate = UsbLinkInfo {
-                speed_mbps,
-                max_mbps,
-                link_detail,
+            let Some(candidate) = decode_usb_link_info(conn_speed, bcd_usb, is_hub, v2_flags)
+            else {
+                continue;
             };
             map.entry((vid, pid))
                 .and_modify(|existing: &mut UsbLinkInfo| {

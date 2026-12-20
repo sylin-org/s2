@@ -176,6 +176,7 @@ mod tests {
         assert!(!info.arch.is_empty());
         assert!(!info.caller_user.is_empty());
         assert!(info.capabilities.contains(&"dxgi_vram".to_string()));
+        assert!(info.capabilities.contains(&"pdh_gpu_memory".to_string()));
         assert!(info.capabilities.contains(&"win32_scm".to_string()));
         assert!(info.capabilities.contains(&"win32_scm_notify".to_string()));
         assert!(info.capabilities.contains(&"setupapi_cfgmgr32".to_string()));
@@ -361,6 +362,84 @@ mod tests {
             devices::infer_nic_rated_mbps("Intel(R) I211 Gigabit Network Connection"),
             Some(1_000)
         );
+    }
+
+    #[test]
+    fn parse_pdh_gpu_luid_instance() {
+        // Windows PDH formats `\GPU Adapter Memory(*)` as `luid_0x{HighPart}_0x{LowPart}_phys_{n}`.
+        assert_eq!(
+            memory::parse_pdh_gpu_luid_instance("luid_0x00000000_0x00012e66_phys_0"),
+            Some((0x0001_2e66, 0))
+        );
+        assert_eq!(
+            memory::parse_pdh_gpu_luid_instance("LUID_0x00000001_0xDEADBEEF_PHYS_1"),
+            Some((0xDEAD_BEEF, 1))
+        );
+        assert_eq!(
+            memory::parse_pdh_gpu_luid_instance("luid_0xffffffff_0x00000042_phys_0"),
+            Some((0x0000_0042, -1))
+        );
+        assert_eq!(memory::parse_pdh_gpu_luid_instance("_Total"), None);
+        assert_eq!(
+            memory::parse_pdh_gpu_luid_instance("luid_0x00000000_0x00012e66_eng_0"),
+            None
+        );
+        assert_eq!(
+            memory::parse_pdh_gpu_luid_instance("luid_0x00000000_0xZZZZ_phys_0"),
+            None
+        );
+    }
+
+    #[test]
+    fn decode_usb_link_info_superspeed_v2_flags() {
+        // Windows SDK `usbioctl.h` USB_NODE_CONNECTION_INFORMATION_EX_V2_FLAGS:
+        //   bit 0 (0x01) = DeviceIsOperatingAtSuperSpeedOrHigher
+        //   bit 1 (0x02) = DeviceIsSuperSpeedCapableOrHigher
+        //   bit 2 (0x04) = DeviceIsOperatingAtSuperSpeedPlusOrHigher
+        //   bit 3 (0x08) = DeviceIsSuperSpeedPlusCapableOrHigher
+        //
+        // Case 1: SuperSpeed active (Flags=0x03) even when legacy EX `conn.Speed` reports High-Speed (2).
+        let ss_active = devices::decode_usb_link_info(2, 0x0300, false, 0x03)
+            .expect("SuperSpeed active");
+        assert_eq!(ss_active.speed_mbps, 5_000);
+        assert_eq!(ss_active.max_mbps, Some(5_000));
+        assert!(ss_active.speed_mbps >= ss_active.max_mbps.unwrap());
+        assert_eq!(ss_active.link_detail, "USB 3.0 SuperSpeed (5000 Mbps)");
+
+        // Case 2: SuperSpeed capable but operating at USB 2.0 High-Speed (Flags=0x02, bit 0 clear).
+        let ss_bottlenecked = devices::decode_usb_link_info(2, 0x0210, false, 0x02)
+            .expect("SuperSpeed bottlenecked on USB 2.0");
+        assert_eq!(ss_bottlenecked.speed_mbps, 480);
+        assert_eq!(ss_bottlenecked.max_mbps, Some(5_000));
+        assert!(ss_bottlenecked.speed_mbps < ss_bottlenecked.max_mbps.unwrap());
+        assert_eq!(
+            ss_bottlenecked.link_detail,
+            "USB 2.0 High-Speed (480 / 5000 Mbps)"
+        );
+
+        // Case 3: SuperSpeedPlus active (Flags=0x0F) even when legacy EX `conn.Speed == 2`.
+        let ssp_active = devices::decode_usb_link_info(2, 0x0310, false, 0x0F)
+            .expect("SuperSpeedPlus active");
+        assert_eq!(ssp_active.speed_mbps, 10_000);
+        assert_eq!(ssp_active.max_mbps, Some(10_000));
+        assert_eq!(ssp_active.link_detail, "USB 3.1 SuperSpeed+ (10000 Mbps)");
+
+        // Case 4: SuperSpeedPlus capable but operating at SuperSpeed 5 Gbps (Flags=0x0B).
+        let ssp_bottlenecked = devices::decode_usb_link_info(2, 0x0310, false, 0x0B)
+            .expect("SuperSpeedPlus running at 5 Gbps");
+        assert_eq!(ssp_bottlenecked.speed_mbps, 5_000);
+        assert_eq!(ssp_bottlenecked.max_mbps, Some(10_000));
+        assert_eq!(
+            ssp_bottlenecked.link_detail,
+            "USB 3.0 SuperSpeed (5000 / 10000 Mbps)"
+        );
+
+        // Case 5: Ordinary USB 2.0 peripheral (Flags=0x00, bcdUSB=0x0200).
+        let usb2 = devices::decode_usb_link_info(2, 0x0200, false, 0x00)
+            .expect("USB 2.0 peripheral");
+        assert_eq!(usb2.speed_mbps, 480);
+        assert_eq!(usb2.max_mbps, Some(480));
+        assert_eq!(usb2.link_detail, "USB 2.0 High-Speed (480 Mbps)");
     }
 
     #[test]

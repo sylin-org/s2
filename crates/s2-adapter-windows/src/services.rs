@@ -228,15 +228,16 @@ pub fn execute_service_verb(
     } else {
         Vec::new()
     };
+    const BLAST_RADIUS_PREVIEW_LIMIT: usize = 10;
     let blast_radius_count = blast_radius.len();
     let blast_suffix = if blast_radius_count > 0 {
-        let preview = if blast_radius_count <= 8 {
+        let preview = if blast_radius_count <= BLAST_RADIUS_PREVIEW_LIMIT {
             blast_radius.join(", ")
         } else {
             format!(
-                "{}, +{} more",
-                blast_radius[..8].join(", "),
-                blast_radius_count - 8
+                "{}, ... (+{} more)",
+                blast_radius[..BLAST_RADIUS_PREVIEW_LIMIT].join(", "),
+                blast_radius_count - BLAST_RADIUS_PREVIEW_LIMIT
             )
         };
         format!("; blast radius: {blast_radius_count} running dependent(s) [{preview}]")

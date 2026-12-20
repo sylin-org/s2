@@ -234,6 +234,9 @@ fn render_help(guide: &HelpGuide) -> String {
         for ex in &guide.examples {
             let _ = writeln!(out, "  {ex}");
         }
+        if !guide.examples.iter().any(|e| e.contains(" also ")) {
+            let _ = writeln!(out, "  s2 this memory also storage");
+        }
     }
 
     trim_trailing_newline(out)
@@ -499,9 +502,9 @@ fn render_host_rollup(r: &ThisRollup) -> String {
         let _ = writeln!(out, "  gpu / vram   : none detected");
     }
 
-    let storage_used_gb = (r.storage_total_gb - r.storage_available_gb).max(0.0);
+    let storage_used_gib = (r.storage_total_gb - r.storage_available_gb).max(0.0);
     let storage_pct = if r.storage_total_gb > 0.0 {
-        (storage_used_gb / r.storage_total_gb) * 100.0
+        (storage_used_gib / r.storage_total_gb) * 100.0
     } else {
         0.0
     };
@@ -509,10 +512,10 @@ fn render_host_rollup(r: &ThisRollup) -> String {
         out,
         "  storage      : {} volume(s) | {} / {} ({:.1}% used, {} free)",
         r.storage_volumes,
-        format_gb(storage_used_gb),
-        format_gb(r.storage_total_gb),
+        format_gib(storage_used_gib),
+        format_gib(r.storage_total_gb),
         storage_pct,
-        format_gb(r.storage_available_gb),
+        format_gib(r.storage_available_gb),
     );
 
     let _ = writeln!(
@@ -1460,11 +1463,11 @@ fn format_mib(mb: u64) -> String {
     }
 }
 
-fn format_gb(gb: f64) -> String {
-    if gb >= 1024.0 {
-        format!("{:.2} TB", gb / 1024.0)
+fn format_gib(gib: f64) -> String {
+    if gib >= 1024.0 {
+        format!("{:.2} TiB", gib / 1024.0)
     } else {
-        format!("{gb:.1} GB")
+        format!("{gib:.1} GiB")
     }
 }
 
@@ -1534,6 +1537,7 @@ mod tests {
         assert!(help.contains("start|stop|restart|enable|disable"));
         assert!(help.contains("having exports"));
         assert!(help.contains("having dependencies"));
+        assert!(help.contains("s2 this memory also storage"));
 
         let ov = render_response(&engine.execute_str("describe").unwrap());
         assert!(ov.contains("DOMAIN"));
@@ -1559,6 +1563,7 @@ mod tests {
         assert!(rollup.contains("HOST TRIAGE: node-zero"));
         assert!(rollup.contains("dram"));
         assert!(rollup.contains("gpu / vram"));
+        assert!(rollup.contains("GiB") || rollup.contains("TiB"));
         assert!(rollup.contains("services"));
         assert!(rollup.contains("sockets"));
         assert!(rollup.contains("ATTENTION"));
