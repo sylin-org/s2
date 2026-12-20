@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>S² — Semantic Substrate Console</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+  <link rel="stylesheet" href="/ui/kit/kit.css">
+</head>
+<body class="runtime-ready">
+  <div class="app-shell" id="app-shell">
+    <header class="lampband">
+      <div class="lamp" id="lamp" aria-hidden="true">
+        <span class="lamp-halo"></span>
+        <span class="lamp-core"></span>
+      </div>
+
+      <div class="state">
+        <span class="state-word" id="state-word">Ready</span>
+        <span class="state-facts" id="state-facts" aria-live="polite">
+          <span class="state-fact fact-host" id="fact-host">Loading…</span>
+          <span class="state-fact fact-lan" id="fact-lan" hidden></span>
+          <span class="state-fact fact-anoms" id="fact-anoms" hidden></span>
+          <span class="state-fact fact-services" id="fact-services" hidden></span>
+        </span>
+        <span class="mode-chip" id="mode-chip" data-mode="rw" hidden>Read-write</span>
+      </div>
+
+      <button class="ask-trigger" type="button" id="open-ask-btn" aria-keyshortcuts="Control+K Meta+K">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+        <span>Ask</span>
+        <kbd aria-hidden="true">Ctrl K</kbd>
+      </button>
+
+      <nav class="tabs" aria-label="S² views">
+        <button class="tab active" type="button" data-view="cards" aria-current="page">Cards</button>
+        <button class="tab" type="button" data-view="workbench">Workbench</button>
+        <button class="tab" type="button" data-view="connect">Connect</button>
+        <button class="tab" type="button" data-view="settings">Settings</button>
+        <button class="tab" type="button" data-view="about">About</button>
+      </nav>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <!-- ==================== VIEW 1: CARDS ==================== -->
+      <section class="view split-view active" id="view-cards" data-page="cards" aria-labelledby="cards-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">This host &amp; LAN fleet (_s2._tcp.local.)</span>
+            <h1 id="cards-heading">Cards</h1>
+            <p>Pull-out machine cards, compiled doctor triage, and per-host hardware, service, and socket lenses.</p>
+          </div>
+          <div class="page-heading-actions">
+            <button class="ghost-button" type="button" id="cards-refresh">Refresh</button>
+          </div>
+        </div>
+
+        <div class="split-layout">
+          <aside class="rail" aria-label="Machines">
+            <div class="rail-top">
+              <div class="rail-search">
+                <label class="sr-only" for="cards-find">Find a machine</label>
+                <input id="cards-find" type="search" placeholder="Find a machine" autocomplete="off" spellcheck="false">
+                <kbd aria-hidden="true">/</kbd>
+              </div>
+            </div>
+            <div class="rail-list" id="cards-rail-list">
+              <div class="rail-empty">Loading host card and LAN peers…</div>
+            </div>
+          </aside>
+
+          <section class="detail-pane" id="cards-pane" aria-live="polite">
+            <div class="pane-in">
+              <p class="muted-note">Loading machine orientation…</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: WORKBENCH ==================== -->
+      <section class="view split-view" id="view-workbench" data-page="workbench" aria-labelledby="workbench-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">Shell-Native LINQ, describe &amp; live SSE watch</span>
+            <h1 id="workbench-heading">Workbench</h1>
+            <p>Compose zero-quote LINQ queries, inspect live domain schemas, or open a reactive SSE watch stream.</p>
+          </div>
+        </div>
+
+        <div class="split-layout">
+          <aside class="rail" aria-label="Domains and fields">
+            <div class="rail-top">
+              <div class="rail-search">
+                <label class="sr-only" for="wb-domain-find">Filter domains or fields</label>
+                <input id="wb-domain-find" type="search" placeholder="Filter domains" autocomplete="off" spellcheck="false">
+                <kbd aria-hidden="true">/</kbd>
+              </div>
+            </div>
+            <div class="rail-list" id="wb-domain-list">
+              <div class="rail-empty">Loading domains from /api/describe…</div>
+            </div>
+          </aside>
+
+          <section class="detail-pane" id="wb-pane">
+            <div class="pane-in">
+              <form class="composer-form" id="wb-form">
+                <label class="sr-only" for="wb-input">Shell-Native LINQ query or WireQuery JSON</label>
+                <input
+                  class="composer-input"
+                  id="wb-input"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  value="this services where status=up orderby id asc select id,category,pid,working_set_mb,exposure,dependents_running"
+                  placeholder="this services where status=up take 10 — or paste WireQuery JSON"
+                >
+                <button class="primary-button" type="submit" id="wb-run">Run</button>
+                <button class="ghost-button" type="button" id="wb-watch-toggle">Watch</button>
+                <button class="danger-button" type="button" id="wb-watch-stop" disabled>Stop</button>
+                <button class="ghost-button" type="button" id="wb-copy-cli">Copy CLI</button>
+              </form>
+
+              <div class="chip-row" id="wb-presets" style="margin-top: 10px;">
+                <button class="preset-chip" type="button" data-cmd="this card">this card</button>
+                <button class="preset-chip" type="button" data-cmd="lan cards">lan cards</button>
+                <button class="preset-chip" type="button" data-cmd="lan cards where dram_mb lt 8192 count">low-RAM LAN count</button>
+                <button class="preset-chip" type="button" data-cmd="lan/all doctor">lan/all doctor</button>
+                <button class="preset-chip" type="button" data-cmd="this devices where bus.bottlenecked">bottlenecked devices</button>
+                <button class="preset-chip" type="button" data-cmd="this devices having exports where domain=storage">storage exports</button>
+                <button class="preset-chip" type="button" data-cmd="this services where status=up and exposure=wildcard">wildcard services</button>
+                <button class="preset-chip" type="button" data-cmd="this services having dependencies where target=RpcSs">depends on RpcSs</button>
+                <button class="preset-chip" type="button" data-cmd="this memory having pools where medium=vram">GPU VRAM pools</button>
+                <button class="preset-chip" type="button" data-cmd="this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads">top RAM processes</button>
+                <button class="preset-chip" type="button" data-cmd="this sockets where state=listen and exposure ne loopback orderby port asc">exposed ports</button>
+                <button class="preset-chip" type="button" data-cmd="this service RpcSs stop --dry-run">dry-run stop RpcSs</button>
+              </div>
+
+              <div class="watch-bar" id="wb-watch-bar" hidden>
+                <label>
+                  Domain
+                  <select id="watch-domain">
+                    <option value="services">services</option>
+                    <option value="lan">lan</option>
+                    <option value="processes">processes</option>
+                    <option value="sockets">sockets</option>
+                    <option value="memory">memory</option>
+                    <option value="storage">storage</option>
+                    <option value="devices">devices</option>
+                    <option value="metrics">metrics</option>
+                  </select>
+                </label>
+                <label style="flex: 1 1 180px;">
+                  Filter
+                  <input id="watch-filter" type="text" style="width: 100%;" placeholder="where status=up select id,status" autocomplete="off" spellcheck="false">
+                </label>
+                <label>
+                  Every
+                  <input id="watch-every" type="text" value="1s" style="width: 66px;">
+                </label>
+                <label>
+                  Take
+                  <input id="watch-take" type="number" min="1" value="50" style="width: 68px;">
+                </label>
+                <label>
+                  <input id="watch-changes-only" type="checkbox">
+                  changes_only
+                </label>
+                <button class="primary-button sm" type="button" id="watch-start-btn">Start stream</button>
+              </div>
+
+              <div class="watch-stream-box" id="wb-watch-box" hidden>
+                <div class="watch-stream-head">
+                  <span id="watch-status">Idle — choose a domain and start streaming /api/watch/{domain}.</span>
+                  <button class="link-button" type="button" id="watch-clear-btn">Clear</button>
+                </div>
+                <div class="sse-stream" id="watch-stream"></div>
+              </div>
+
+              <div class="error-strip" id="wb-error" hidden></div>
+
+              <div class="results-bar">
+                <span class="results-meta" id="wb-meta">POST /api/exec — run a query or click any domain field in the rail.</span>
+                <div class="seg-row" role="tablist" aria-label="Result format">
+                  <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-wb-mode="table">Table</button>
+                  <button class="seg-btn" type="button" role="tab" aria-selected="false" data-wb-mode="json">JSON</button>
+                  <button class="seg-btn" type="button" role="tab" aria-selected="false" data-wb-mode="schema">Schema</button>
+                </div>
+              </div>
+
+              <div id="wb-output">
+                <p class="muted-note">Select a preset above or run a query to inspect live rows.</p>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: CONNECT ==================== -->
+      <section class="view split-view" id="view-connect" data-page="connect" aria-labelledby="connect-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">MCP, CLI, HTTP/SSE &amp; Rust embedding</span>
+            <h1 id="connect-heading">Connect</h1>
+            <p>Attach AI agents with the 2-tool MCP server (&lt;250 tokens), script from any shell, or call this daemon directly.</p>
+          </div>
+        </div>
+
+        <div class="split-layout">
+          <aside class="rail" aria-label="Clients and transports">
+            <div class="rail-list" id="connect-rail-list"></div>
+          </aside>
+
+          <section class="detail-pane" id="connect-pane">
+            <div class="pane-in" id="connect-pane-in"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: SETTINGS ==================== -->
+      <section class="view" id="view-settings" data-page="settings" aria-labelledby="settings-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">This screen, daemon posture &amp; watch defaults</span>
+            <h1 id="settings-heading">Settings</h1>
+            <p>Personal display preferences stay in this browser; daemon facts reflect the live process serving this console.</p>
+          </div>
+        </div>
+
+        <div class="settings">
+          <nav class="settings-rail" id="settings-rail" aria-label="Settings sections">
+            <button class="rail-entry active" type="button" id="rail-screen" data-settings-section="screen" aria-current="true">
+              <span class="rail-label">This screen</span>
+              <small class="rail-state" id="rail-screen-state">Comfortable, standard text, motion follows the system</small>
+            </button>
+            <button class="rail-entry" type="button" id="rail-daemon" data-settings-section="daemon">
+              <span class="rail-label">Daemon &amp; safety</span>
+              <small class="rail-state" id="rail-daemon-state">Loading manifest…</small>
+            </button>
+            <button class="rail-entry" type="button" id="rail-streams" data-settings-section="streams">
+              <span class="rail-label">Streams &amp; refresh</span>
+              <small class="rail-state" id="rail-streams-state">Every 1s · max 200 frames</small>
+            </button>
+          </nav>
+
+          <div class="settings-body">
+            <section class="settings-section" id="settings-screen" data-section="screen" aria-labelledby="settings-screen-title">
+              <h2 id="settings-screen-title">This screen</h2>
+              <p class="settings-note">Stored locally in this browser under <code>s2.screen</code>. Never transmitted.</p>
+              <div class="settings-row">
+                <span class="settings-label">Density</span>
+                <span class="settings-choices" role="group" aria-label="Density">
+                  <button class="choice chosen" type="button" data-personal="density" data-value="comfortable" aria-pressed="true">Comfortable</button>
+                  <button class="choice" type="button" data-personal="density" data-value="compact" aria-pressed="false">Compact</button>
+                </span>
+                <span class="settings-acts"></span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Text size</span>
+                <span class="settings-choices" role="group" aria-label="Text size">
+                  <button class="choice chosen" type="button" data-personal="text" data-value="standard" aria-pressed="true">Standard</button>
+                  <button class="choice" type="button" data-personal="text" data-value="large" aria-pressed="false">Large</button>
+                </span>
+                <span class="settings-acts"></span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Motion</span>
+                <span class="settings-choices" role="group" aria-label="Motion">
+                  <button class="choice chosen" type="button" data-personal="motion" data-value="system" aria-pressed="true">Follow the system</button>
+                  <button class="choice" type="button" data-personal="motion" data-value="reduced" aria-pressed="false">Reduced</button>
+                </span>
+                <span class="settings-acts"></span>
+              </div>
+            </section>
+
+            <section class="settings-section" id="settings-daemon" data-section="daemon" aria-labelledby="settings-daemon-title" hidden>
+              <h2 id="settings-daemon-title">Daemon &amp; safety</h2>
+              <p class="settings-note">Read-only facts reported by <code>GET /</code> (application/json). Restart <code>s2 serve</code> with <code>--read-only</code> to disable live mutations.</p>
+              <div id="settings-daemon-rows">
+                <p class="muted-note">Loading daemon manifest…</p>
+              </div>
+            </section>
+
+            <section class="settings-section" id="settings-streams" data-section="streams" aria-labelledby="settings-streams-title" hidden>
+              <h2 id="settings-streams-title">Streams &amp; refresh</h2>
+              <p class="settings-note">Defaults applied when opening live SSE streams on <code>/api/watch/{domain}</code>.</p>
+              <div class="settings-row">
+                <span class="settings-label">Watch poll interval</span>
+                <span class="settings-choices" role="group" aria-label="Default watch poll interval">
+                  <button class="choice chosen" type="button" data-stream-pref="every" data-value="1s" aria-pressed="true">1s</button>
+                  <button class="choice" type="button" data-stream-pref="every" data-value="2s" aria-pressed="false">2s</button>
+                  <button class="choice" type="button" data-stream-pref="every" data-value="5s" aria-pressed="false">5s</button>
+                </span>
+                <span class="settings-acts"></span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">Max stream frames</span>
+                <span class="settings-choices" role="group" aria-label="Maximum stream frames">
+                  <button class="choice" type="button" data-stream-pref="maxFrames" data-value="50" aria-pressed="false">50</button>
+                  <button class="choice chosen" type="button" data-stream-pref="maxFrames" data-value="200" aria-pressed="true">200</button>
+                </span>
+                <span class="settings-acts"></span>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 5: ABOUT ==================== -->
+      <section class="view" id="view-about" data-page="about" aria-label="About S²">
+        <div class="about">
+          <a class="tcg" id="about-card" href="https://github.com/sylin-org/s2" target="_blank" rel="noopener noreferrer">
+            <span class="sr-only">Open S² on GitHub.</span>
+            <span class="card-art">
+              <span class="mascot-halo" aria-hidden="true"></span>
+              <img class="mascot-echo" src="/ui/assets/s2-mascot.png" alt="" aria-hidden="true" width="192" height="192">
+              <img class="px mascot" src="/ui/assets/s2-mascot.png" alt="Strata, the S² mascot" width="192" height="192">
+            </span>
+            <span class="card-divider" aria-hidden="true"></span>
+            <span class="card-disc"><span class="ver" id="about-card-ver">0.1</span></span>
+            <span class="card-notch" aria-hidden="true"></span>
+            <span class="card-pane">
+              <span class="card-title"><span class="name">S²</span><span class="role">&middot; THE SUBSTRATE</span></span>
+              <span class="card-body">
+                <span class="orbs">
+                  <span class="orb orb-agent" title="Agent-native">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="4" y="9" width="16" height="11" rx="3"></rect>
+                      <path d="M12 9V5"></path>
+                      <circle cx="12" cy="4" r="1.2"></circle>
+                      <path d="M9.6 14h.01M14.4 14h.01"></path>
+                      <path d="M3 13v3M21 13v3"></path>
+                    </svg>
+                  </span>
+                  <span class="orb orb-network" title="Network">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="5" r="2.2"></circle>
+                      <circle cx="6" cy="18" r="2.2"></circle>
+                      <circle cx="18" cy="18" r="2.2"></circle>
+                      <path d="M11 7.1 7.2 15.8M13 7.1l3.8 8.7M8.2 18h7.6"></path>
+                    </svg>
+                  </span>
+                </span>
+                <span class="card-rules">Query hardware, services, sockets, and your LAN fleet in one plain language—locally or over MCP.</span>
+              </span>
+              <span class="card-foot"><span class="flavor">"Understand your machines."</span></span>
+            </span>
+            <span class="holo" aria-hidden="true"></span>
+            <span class="holo2" aria-hidden="true"></span>
+          </a>
+
+          <div class="about-copy">
+            <h1>S²</h1>
+            <p class="about-lede">A daemonless, single-binary semantic command and telemetry substrate for Windows, Linux, and your local LAN—built in Rust on LinqR so humans and AI agents inspect every machine with the same calm, typed language.</p>
+
+            <dl class="about-facts" id="about-facts">
+              <dt>Version</dt><dd id="about-version">—</dd>
+              <dt>Host</dt><dd id="about-host">—</dd>
+              <dt>Adapter</dt><dd id="about-adapter">—</dd>
+              <dt>Mode</dt><dd id="about-mode">—</dd>
+              <dt>Fleet</dt><dd id="about-fleet">—</dd>
+              <dt>Capabilities</dt><dd id="about-caps">—</dd>
+              <dt>License</dt><dd>Apache-2.0 OR MIT</dd>
+            </dl>
+
+            <p class="about-note">S² never phones home. No telemetry, no cloud account, no outbound requests beyond your own LAN.</p>
+
+            <div class="about-links">
+              <div class="about-group">
+                <h2>Documentation</h2>
+                <div class="about-group-list">
+                  <a class="about-link" href="https://github.com/sylin-org/s2#readme" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">README</span>
+                    <span class="about-link-blurb">Overview, live triage showcase, and workspace crates.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/s2/blob/main/docs/QUICKSTART.md" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">Quickstart</span>
+                    <span class="about-link-blurb">First five minutes from build to CLI, Web Console, and MCP.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/s2/blob/main/docs/HOWTO.md" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">How-To</span>
+                    <span class="about-link-blurb">Hardware bottleneck triage, dry-run planning, and Rust embedding.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/s2/blob/main/docs/adapters/README.md" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">Adapter Lessons</span>
+                    <span class="about-link-blurb">Native Windows (Win32/DXGI/SCM) and Linux (/proc, /sys) internals.</span>
+                  </a>
+                </div>
+              </div>
+
+              <div class="about-group">
+                <h2>Architecture &amp; Family</h2>
+                <div class="about-group-list">
+                  <a class="about-link" href="https://github.com/sylin-org/s2/blob/main/s2_semantic_substrate_rfc.md" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">RFC v0.3</span>
+                    <span class="about-link-blurb">Canonical archetypes, Shell-Native LINQ grammar, and fleet design.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/s2#blind-zero-shot-agent-proof" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">3-Arm Benchmark</span>
+                    <span class="about-link-blurb">Empirical accuracy, latency, and token comparison across models.</span>
+                  </a>
+                  <a class="about-link" href="https://github.com/sylin-org/LinqR" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">LinqR</span>
+                    <span class="about-link-blurb">Compile-time Queryable schemas, WireQuery ASTs, and #[rules] engine.</span>
+                  </a>
+                  <a class="about-link" href="https://sylin.org" target="_blank" rel="noopener noreferrer">
+                    <span class="about-link-title">Sylin Toolkit</span>
+                    <span class="about-link-blurb">Calm, local-first tools for humans and AI agents.</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Global Ask Modal Dialog (Ctrl K / Cmd K) -->
+  <dialog id="ask-dialog" class="ask-dialog" closedby="any" aria-labelledby="ask-dialog-title">
+    <div class="ask-head">
+      <div class="ask-head-title">
+        <h1 id="ask-dialog-title">Ask S²</h1>
+        <span class="badge ok">0-I/O intent resolver</span>
+      </div>
+      <button type="button" class="ghost-button sm" id="ask-close" aria-label="Close Ask dialog">Close</button>
+    </div>
+    <div class="ask-input-wrap">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+      <label class="sr-only" for="ask-query">Describe what you want to inspect</label>
+      <input
+        id="ask-query"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        autofocus
+        placeholder="e.g. gpu vram, slow usb-c cable, exposed ports, restart service…"
+      >
+      <kbd aria-hidden="true">Esc</kbd>
+    </div>
+    <div class="ask-results" id="ask-results" aria-live="polite">
+      <p class="muted-note">Type a goal to resolve exact S² CLI and HTTP queries without touching host hardware.</p>
+    </div>
+  </dialog>
+
+  <div class="notices" id="notices" aria-live="polite"></div>
+
+  <script src="/ui/kit/settings.js"></script>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

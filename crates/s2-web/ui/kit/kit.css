@@ -1,0 +1,308 @@
+/* ==========================================================================
+   Sylin web apps — shared screen settings kit for S².
+
+   Settings: the rail of sections, the section beside it, its rows, and the
+   personal settings a screen keeps for itself (`s2.screen` in localStorage).
+   Colours, curves, and spacing come from the page's own custom properties,
+   and widths are queried against the page's `shell` container.
+   ========================================================================== */
+
+/* ------------------------------ the page -------------------------------- */
+.settings {
+  display: grid;
+  grid-template-columns: 252px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.settings-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-rail .rail-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  width: 100%;
+  gap: 3px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  color: var(--ink-4);
+  text-align: left;
+  transition: color .25s var(--calm), background .25s var(--calm);
+}
+
+.settings-rail .rail-entry:hover {
+  color: var(--ink-2);
+  background: rgba(255, 255, 255, .035);
+}
+
+.settings-rail .rail-entry.active,
+.settings-rail .rail-entry[aria-current="true"] {
+  color: var(--ink);
+  background: rgba(255, 255, 255, .06);
+}
+
+.rail-label {
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.rail-state {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ink-4);
+  font: 400 11.5px/1.4 var(--mono);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.settings-rail .rail-entry.active .rail-state,
+.settings-rail .rail-entry[aria-current="true"] .rail-state {
+  color: var(--ink-3);
+}
+
+/* ------------------------------ a section ------------------------------- */
+.settings-body {
+  min-width: 0;
+}
+
+.settings-section {
+  padding: 6px 18px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.settings-section h2 {
+  margin: 12px 0 6px;
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 400;
+}
+
+.settings-note {
+  margin: 0 0 8px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.settings-row {
+  display: grid;
+  grid-template-columns: 164px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 14px;
+  min-height: 44px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-section .settings-row:last-of-type {
+  border-bottom: 0;
+}
+
+.settings-label {
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.settings-state {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.settings-state b {
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.settings-state small,
+.settings-detail {
+  overflow: hidden;
+  color: var(--ink-4);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+}
+
+.settings-detail {
+  font-family: var(--mono);
+  user-select: text;
+  word-break: break-word;
+  white-space: normal;
+}
+
+.settings-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.settings-choices {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.choice {
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--ink-3);
+  font-size: 12px;
+  transition: border-color .25s var(--calm), color .25s var(--calm), background .25s var(--calm);
+}
+
+.choice:hover {
+  border-color: rgba(255, 255, 255, .22);
+  color: var(--ink);
+}
+
+/* Chosen segment is a setting at rest: ink and wash, never the live accent. */
+.choice.chosen {
+  border-color: rgba(255, 255, 255, .4);
+  color: var(--ink);
+  background: rgba(255, 255, 255, .12);
+}
+
+/* ----------------------- personal settings on this screen ---------------- */
+.density-compact #main-content {
+  padding: 10px 14px 20px;
+}
+
+.density-compact .page-heading {
+  margin: 4px 0 12px;
+}
+
+.density-compact .machine-hero {
+  padding: 14px 16px;
+  gap: 12px;
+}
+
+.density-compact .metric-cell {
+  padding: 9px 11px;
+}
+
+.density-compact .data-table th,
+.density-compact .data-table td {
+  padding: 6px 10px;
+}
+
+.density-compact .rail-entry {
+  padding: 6px 10px;
+}
+
+.density-compact .settings-row {
+  min-height: 36px;
+  padding: 5px 0;
+}
+
+.density-compact .triage-row-btn {
+  padding: 8px 12px;
+}
+
+/* Large text scales the shell, modal dialog, and notices cleanly. */
+.text-large .app-shell,
+.text-large .ask-dialog,
+.text-large .notices {
+  zoom: 1.15;
+}
+
+/* Reduced motion stops what moves, regardless of system preference. */
+.motion-reduced *,
+.motion-reduced *::before,
+.motion-reduced *::after {
+  animation: none !important;
+  transition-duration: .001ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition-duration: .001ms !important;
+  }
+}
+
+/* Responsive settings adaptation via the `shell` container query. */
+@container shell (max-width: 719px) {
+  .settings {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .settings-rail {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .settings-rail .rail-entry {
+    flex: 1 1 150px;
+    width: auto;
+  }
+}
+
+@container shell (max-width: 820px) {
+  .settings-row {
+    grid-template-columns: 112px minmax(0, 1fr);
+  }
+
+  .settings-acts {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
+
+/* Windows High Contrast mode keeps borders and system highlights clear. */
+@media (forced-colors: active) {
+  .settings-rail .rail-entry {
+    border: 1px solid ButtonBorder;
+    color: ButtonText;
+  }
+
+  .settings-rail .rail-entry:hover {
+    border-color: Highlight;
+  }
+
+  .rail-state {
+    color: ButtonText;
+  }
+
+  .settings-rail .rail-entry.active,
+  .settings-rail .rail-entry[aria-current="true"] {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .settings-rail .rail-entry.active .rail-state,
+  .settings-rail .rail-entry[aria-current="true"] .rail-state {
+    color: HighlightText;
+  }
+
+  .settings-section {
+    border-color: CanvasText;
+  }
+
+  .settings-row {
+    border-bottom-color: ButtonBorder;
+  }
+
+  .choice {
+    border-color: ButtonBorder;
+    color: ButtonText;
+  }
+
+  .choice.chosen {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+}

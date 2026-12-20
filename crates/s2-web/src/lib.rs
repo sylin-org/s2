@@ -21,7 +21,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-const CONSOLE_HTML: &str = include_str!("console.html");
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const STYLES_CSS: &str = include_str!("../ui/styles.css");
+const KIT_CSS: &str = include_str!("../ui/kit/kit.css");
+const SETTINGS_JS: &str = include_str!("../ui/kit/settings.js");
+const APP_JS: &str = include_str!("../ui/app.js");
+const MASCOT_PNG: &[u8] = include_bytes!("../ui/assets/s2-mascot.png");
 
 /// Configuration options for the S² Web Adapter server.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,6 +51,11 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
     let state = AppState { engine, opts };
     axum::Router::new()
         .route("/", get(root_handler))
+        .route("/ui/styles.css", get(styles_css_handler))
+        .route("/ui/kit/kit.css", get(kit_css_handler))
+        .route("/ui/kit/settings.js", get(settings_js_handler))
+        .route("/ui/app.js", get(app_js_handler))
+        .route("/ui/assets/s2-mascot.png", get(mascot_png_handler))
         .route("/api", get(help_handler))
         .route("/api/help", get(help_handler))
         .route("/api/describe", get(describe_overview_handler))
@@ -449,7 +459,7 @@ struct DiscoveryManifest {
 async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     if wants_html(accept) {
-        return Html(CONSOLE_HTML).into_response();
+        return Html(INDEX_HTML).into_response();
     }
 
     let info = state.engine.adapter_info();
@@ -484,6 +494,32 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
     };
 
     Json(manifest).into_response()
+}
+
+async fn styles_css_handler() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS)
+}
+
+async fn kit_css_handler() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], KIT_CSS)
+}
+
+async fn settings_js_handler() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        SETTINGS_JS,
+    )
+}
+
+async fn app_js_handler() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        APP_JS,
+    )
+}
+
+async fn mascot_png_handler() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], MASCOT_PNG)
 }
 
 #[derive(Debug, Serialize)]
@@ -982,6 +1018,7 @@ mod tests {
         status: u16,
         headers: BTreeMap<String, String>,
         body: String,
+        body_bytes: Vec<u8>,
     }
 
     fn decode_chunked(raw: &str) -> String {
@@ -1028,9 +1065,13 @@ mod tests {
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await.unwrap();
-        let raw = String::from_utf8_lossy(&buf);
+        let split_pos = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("valid HTTP response");
+        let head = std::str::from_utf8(&buf[..split_pos]).expect("valid UTF-8 HTTP headers");
+        let raw_body_bytes = &buf[split_pos + 4..];
 
-        let (head, raw_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
         let mut lines = head.split("\r\n");
         let status_line = lines.next().expect("status line");
         let status: u16 = status_line
@@ -1047,19 +1088,25 @@ mod tests {
             }
         }
 
-        let decoded_body = if headers
+        let is_chunked = headers
             .get("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-        {
-            decode_chunked(raw_body)
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let decoded_body = if is_chunked {
+            decode_chunked(&String::from_utf8_lossy(raw_body_bytes))
         } else {
-            raw_body.to_owned()
+            String::from_utf8_lossy(raw_body_bytes).into_owned()
+        };
+        let body_bytes = if is_chunked {
+            decoded_body.as_bytes().to_vec()
+        } else {
+            raw_body_bytes.to_vec()
         };
 
         HttpResponse {
             status,
             headers,
             body: decoded_body,
+            body_bytes,
         }
     }
 
@@ -1108,7 +1155,7 @@ mod tests {
         let curl_manifest: Value = serde_json::from_str(&curl_res.body).unwrap();
         assert_eq!(curl_manifest["service"], "s2-semantic-substrate");
 
-        // 3. Browser `Accept: text/html,...` -> Dark-mode HTML Console
+        // 3. Browser `Accept: text/html,...` -> Sylin Night Garden HTML Console
         let html_res = http_request(
             srv.addr,
             "GET",
@@ -1125,19 +1172,74 @@ mod tests {
                 .is_some_and(|v| v.contains("text/html"))
         );
         assert!(html_res.body.contains("<!DOCTYPE html>"));
-        assert!(html_res.body.contains("System Substrate Console"));
-        assert!(html_res.body.contains("/api/watch/"));
-        assert!(html_res.body.contains("this devices where bus.bottlenecked"));
-        assert!(html_res.body.contains("this devices having exports where domain=storage"));
-        assert!(html_res.body.contains("this services where status=up and exposure=wildcard"));
-        assert!(html_res.body.contains("this services having dependencies where target=RpcSs"));
-        assert!(html_res.body.contains("LAN Fleet Cards"));
+        assert!(html_res.body.contains("S² — Semantic Substrate Console"));
+        assert!(html_res.body.contains("href=\"/ui/styles.css\""));
+        assert!(html_res.body.contains("href=\"/ui/kit/kit.css\""));
+        assert!(html_res.body.contains("src=\"/ui/kit/settings.js\""));
+        assert!(html_res.body.contains("src=\"/ui/app.js\""));
+        assert!(html_res.body.contains("src=\"/ui/assets/s2-mascot.png\""));
+        assert!(html_res.body.contains("id=\"ask-dialog\""));
+        assert!(html_res.body.contains("closedby=\"any\""));
         assert!(html_res.body.contains("_s2._tcp.local."));
-        assert!(html_res.body.contains("/api/lan/cards"));
+        assert!(html_res.body.contains("/api/watch/"));
         assert!(html_res.body.contains("data-cmd=\"this card\""));
         assert!(html_res.body.contains("data-cmd=\"lan cards\""));
         assert!(html_res.body.contains("data-cmd=\"lan cards where dram_mb lt 8192 count\""));
         assert!(html_res.body.contains("data-cmd=\"lan/all doctor\""));
+        assert!(html_res.body.contains("data-cmd=\"this devices where bus.bottlenecked\""));
+        assert!(
+            html_res
+                .body
+                .contains("data-cmd=\"this devices having exports where domain=storage\"")
+        );
+        assert!(
+            html_res
+                .body
+                .contains("data-cmd=\"this services where status=up and exposure=wildcard\"")
+        );
+        assert!(
+            html_res
+                .body
+                .contains("data-cmd=\"this services having dependencies where target=RpcSs\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_static_assets_served_with_expected_content_types() {
+        let srv = spawn_fixture_server().await;
+
+        let text_assets = [
+            ("/ui/styles.css", "text/css; charset=utf-8", "--argb: 251, 146, 60;"),
+            ("/ui/kit/kit.css", "text/css; charset=utf-8", ".density-compact"),
+            ("/ui/kit/settings.js", "text/javascript; charset=utf-8", "s2.screen"),
+            ("/ui/app.js", "text/javascript; charset=utf-8", "/api/lan/cards"),
+        ];
+
+        for (path, expected_ct, needle) in text_assets {
+            let res = http_request(srv.addr, "GET", path, &[], None).await;
+            assert_eq!(res.status, 200, "expected 200 for {path}");
+            assert_eq!(
+                res.headers.get("content-type").map(String::as_str),
+                Some(expected_ct),
+                "unexpected content-type for {path}"
+            );
+            assert!(
+                res.body.contains(needle),
+                "expected `{needle}` in asset {path}"
+            );
+        }
+
+        let png_res = http_request(srv.addr, "GET", "/ui/assets/s2-mascot.png", &[], None).await;
+        assert_eq!(png_res.status, 200);
+        assert_eq!(
+            png_res.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert!(
+            png_res.body_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "expected valid PNG magic signature"
+        );
+        assert_eq!(png_res.body_bytes.len(), MASCOT_PNG.len());
     }
 
     #[tokio::test]
