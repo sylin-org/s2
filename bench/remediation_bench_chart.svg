@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="880" viewBox="0 0 1480 880">
+<defs>
+  <linearGradient id="copperGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#ea580c"/>
+    <stop offset="100%" stop-color="#fb923c"/>
+  </linearGradient>
+  <linearGradient id="apricotGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#fb923c" stop-opacity="0.72"/>
+    <stop offset="100%" stop-color="#fdba74" stop-opacity="0.95"/>
+  </linearGradient>
+  <radialGradient id="topGlow" cx="18%" cy="0%" r="60%">
+    <stop offset="0%" stop-color="#fb923c" stop-opacity="0.11"/>
+    <stop offset="100%" stop-color="#0f0e12" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+<style>
+  .sans { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+  .mono { font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace; }
+  .kicker { font-family: 'Segoe UI', system-ui, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 2.1px; fill: #8a8a93; }
+  .tag { font-family: 'Cascadia Code', Consolas, monospace; font-size: 10px; font-weight: 600; letter-spacing: 1.2px; }
+</style>
+<rect width="1480" height="880" fill="#0f0e12"/>
+<rect width="1480" height="320" fill="url(#topGlow)"/>
+<circle cx="46" cy="48" r="5" fill="#fb923c"/>
+<circle cx="46" cy="48" r="11" fill="#fb923c" fill-opacity="0.18"/>
+<text x="68" y="52" class="kicker">S²-BENCH #2 · MULTI-VENDOR OS DIAGNOSIS &amp; SAFE REMEDIATION · LEO-DESKTOP-01</text>
+<text x="40" y="92" class="sans" font-size="28" font-weight="300" fill="#f4f4f5" letter-spacing="-0.6">Cold Native Shell vs. S² Across Cloud &amp; Local 24 GB GPU</text>
+<text x="40" y="118" class="sans" font-size="13.5" fill="#a1a1aa">3 live Windows faults (Bluetooth CM_PROB 31 · 2.5GbE link at 1000 Mbps · MapsBroker exit 50) · Isolated empty cwd · Commit 4217e05</text>
+<g transform="translate(960, 74)">
+  <rect x="0" y="0" width="14" height="10" rx="2" fill="#4b4b57"/>
+  <text x="20" y="9" class="mono" font-size="11.5" fill="#c9c9d1">Cold Native Shell</text>
+  <rect x="166" y="0" width="14" height="10" rx="2" fill="url(#apricotGrad)"/>
+  <text x="186" y="9" class="mono" font-size="11.5" fill="#c9c9d1">S² ask hint</text>
+  <rect x="294" y="0" width="14" height="10" rx="2" fill="url(#copperGrad)"/>
+  <text x="314" y="9" class="mono" font-size="11.5" fill="#f4f4f5">S² doctor tip</text>
+</g>
+<line x1="40" y1="138" x2="1440" y2="138" stroke="rgba(255,255,255,0.08)"/>
+<rect x="40" y="158" width="910" height="678" rx="12" fill="#15141a" stroke="rgba(255,255,255,0.08)"/>
+<text x="64" y="190" class="kicker">WALL-CLOCK TIME TO CONCLUSION (LOWER IS FASTER · SECONDS)</text>
+<text x="926" y="190" text-anchor="end" class="mono" font-size="11" fill="#8a8a93">3/3 = all faults + exact codes</text>
+<line x1="258.0" y1="210" x2="258.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="258.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">0s</text>
+<line x1="353.0" y1="210" x2="353.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="353.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">50s</text>
+<line x1="448.0" y1="210" x2="448.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="448.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">100s</text>
+<line x1="543.0" y1="210" x2="543.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="543.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">150s</text>
+<line x1="638.0" y1="210" x2="638.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="638.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">200s</text>
+<line x1="733.0" y1="210" x2="733.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="733.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">250s</text>
+<line x1="828.0" y1="210" x2="828.0" y2="790" stroke="rgba(255,255,255,0.045)" stroke-dasharray="3,4"/>
+<text x="828.0" y="810" text-anchor="middle" class="mono" font-size="10.5" fill="#8a8a93">300s</text>
+<text x="242" y="238.0" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#f4f4f5">Claude Sonnet</text>
+<text x="242" y="254.0" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">high · cloud</text>
+<rect x="258" y="220.0" width="548.2" height="14" rx="3" fill="#4b4b57"/>
+<text x="814.2" y="230.5" class="mono" font-size="10.5" fill="#a1a1aa">288.5s</text>
+<text x="858.2" y="230.5" class="mono" font-size="10" fill="#8a8a93">[3/3]</text>
+<rect x="258" y="238.0" width="104.2" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="370.2" y="248.5" class="mono" font-size="10.5" fill="#fdba74">54.8s</text>
+<text x="408.2" y="248.5" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="256.0" width="104.2" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="370.2" y="266.5" class="mono" font-size="10.5" fill="#fb923c">54.9s</text>
+<text x="408.2" y="266.5" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="247.0" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">5.3× faster</text>
+<line x1="60" y1="281.2" x2="930" y2="281.2" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="309.2" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#f4f4f5">Codex gpt-6.3-astra</text>
+<text x="242" y="325.2" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">medium · cloud</text>
+<rect x="258" y="291.2" width="438.1" height="14" rx="3" fill="#4b4b57"/>
+<text x="704.1" y="301.8" class="mono" font-size="10.5" fill="#a1a1aa">230.6s</text>
+<text x="748.1" y="301.8" class="mono" font-size="10" fill="#8a8a93">[3/3]</text>
+<rect x="258" y="309.2" width="376.2" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="642.2" y="319.8" class="mono" font-size="10.5" fill="#fdba74">198.0s</text>
+<text x="686.2" y="319.8" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="327.2" width="261.5" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="527.5" y="337.8" class="mono" font-size="10.5" fill="#fb923c">137.6s</text>
+<text x="571.5" y="337.8" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="318.2" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">1.7× faster</text>
+<line x1="60" y1="352.5" x2="930" y2="352.5" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="380.5" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#f4f4f5">Codex gpt-6.3-astra</text>
+<text x="242" y="396.5" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">low · cloud</text>
+<rect x="258" y="362.5" width="353.3" height="14" rx="3" fill="#4b4b57"/>
+<text x="619.3" y="373.0" class="mono" font-size="10.5" fill="#a1a1aa">186.0s</text>
+<text x="663.3" y="373.0" class="mono" font-size="10" fill="#8a8a93">[3/3]</text>
+<rect x="258" y="380.5" width="256.8" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="522.8" y="391.0" class="mono" font-size="10.5" fill="#fdba74">135.2s</text>
+<text x="566.8" y="391.0" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="398.5" width="167.3" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="433.3" y="409.0" class="mono" font-size="10.5" fill="#fb923c">88.1s</text>
+<text x="471.3" y="409.0" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="389.5" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">2.1× faster</text>
+<line x1="60" y1="423.8" x2="930" y2="423.8" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="451.8" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#f4f4f5">Claude Sonnet</text>
+<text x="242" y="467.8" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">low · cloud</text>
+<rect x="258" y="433.8" width="183.2" height="14" rx="3" fill="#3a3440" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
+<text x="449.2" y="444.2" class="mono" font-size="10.5" fill="#a1a1aa">96.4s</text>
+<text x="487.2" y="444.2" class="mono" font-size="10" fill="#fbbf24">[2/3]</text>
+<rect x="258" y="451.8" width="59.4" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="325.4" y="462.2" class="mono" font-size="10.5" fill="#fdba74">31.2s</text>
+<text x="363.4" y="462.2" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="469.8" width="52.9" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="318.9" y="480.2" class="mono" font-size="10.5" fill="#fb923c">27.8s</text>
+<text x="356.9" y="480.2" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="460.8" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#4ade80">3.5× · 2→3/3</text>
+<line x1="60" y1="495.0" x2="930" y2="495.0" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="523.0" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#f4f4f5">Claude Opus</text>
+<text x="242" y="539.0" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">low · cloud</text>
+<rect x="258" y="505.0" width="163.6" height="14" rx="3" fill="#4b4b57"/>
+<text x="429.6" y="515.5" class="mono" font-size="10.5" fill="#a1a1aa">86.1s</text>
+<text x="467.6" y="515.5" class="mono" font-size="10" fill="#8a8a93">[3/3]</text>
+<rect x="258" y="523.0" width="75.2" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="341.2" y="533.5" class="mono" font-size="10.5" fill="#fdba74">39.6s</text>
+<text x="379.2" y="533.5" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="541.0" width="69.0" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="335.0" y="551.5" class="mono" font-size="10.5" fill="#fb923c">36.3s</text>
+<text x="373.0" y="551.5" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="532.0" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">2.4× faster</text>
+<line x1="60" y1="566.2" x2="930" y2="566.2" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="594.2" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#f4f4f5">Claude Haiku</text>
+<text x="242" y="610.2" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">low · cloud</text>
+<rect x="258" y="576.2" width="161.8" height="14" rx="3" fill="#3a3440" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
+<text x="427.8" y="586.8" class="mono" font-size="10.5" fill="#a1a1aa">85.1s</text>
+<text x="465.8" y="586.8" class="mono" font-size="10" fill="#fbbf24">[2/3]</text>
+<rect x="258" y="594.2" width="125.8" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="391.8" y="604.8" class="mono" font-size="10.5" fill="#fdba74">66.2s</text>
+<text x="429.8" y="604.8" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="612.2" width="172.8" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="438.8" y="622.8" class="mono" font-size="10.5" fill="#fb923c">90.9s</text>
+<text x="476.8" y="622.8" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="603.2" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#4ade80">2/3 → 3/3</text>
+<line x1="60" y1="637.5" x2="930" y2="637.5" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="665.5" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#fdba74">Local Qwen3-14B</text>
+<text x="242" y="681.5" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">no-think · 9.3 GB · $0</text>
+<rect x="258" y="647.5" width="52.6" height="14" rx="3" fill="#3a3440" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
+<text x="318.6" y="658.0" class="mono" font-size="10.5" fill="#a1a1aa">27.7s</text>
+<text x="356.6" y="658.0" class="mono" font-size="10" fill="#fbbf24">[1/3]</text>
+<rect x="258" y="665.5" width="43.2" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="309.2" y="676.0" class="mono" font-size="10.5" fill="#fdba74">22.7s</text>
+<text x="347.2" y="676.0" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="683.5" width="22.3" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="288.3" y="694.0" class="mono" font-size="10.5" fill="#fb923c">11.7s</text>
+<text x="326.3" y="694.0" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="674.5" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#4ade80">1/3 → 3/3</text>
+<line x1="60" y1="708.8" x2="930" y2="708.8" stroke="rgba(255,255,255,0.045)"/>
+<text x="242" y="736.8" text-anchor="end" class="sans" font-size="13.5" font-weight="500" fill="#fdba74">Local Qwen3-4B</text>
+<text x="242" y="752.8" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">thinking · 2.5 GB · $0</text>
+<rect x="258" y="718.8" width="20.6" height="14" rx="3" fill="#3a3440" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1"/>
+<text x="286.6" y="729.2" class="mono" font-size="10.5" fill="#a1a1aa">10.8s</text>
+<text x="324.6" y="729.2" class="mono" font-size="10" fill="#fbbf24">[1/3]</text>
+<rect x="258" y="736.8" width="26.2" height="14" rx="3" fill="url(#apricotGrad)"/>
+<text x="292.2" y="747.2" class="mono" font-size="10.5" fill="#fdba74">13.8s</text>
+<text x="330.2" y="747.2" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<rect x="258" y="754.8" width="17.6" height="14" rx="3" fill="url(#copperGrad)"/>
+<text x="283.6" y="765.2" class="mono" font-size="10.5" fill="#fb923c">9.3s</text>
+<text x="321.6" y="765.2" class="mono" font-size="10" fill="#4ade80">[3/3]</text>
+<text x="926" y="745.8" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#4ade80">1/3 → 3/3</text>
+<rect x="970" y="158" width="470" height="354" rx="12" fill="#15141a" stroke="rgba(255,255,255,0.08)"/>
+<text x="992" y="190" class="kicker">API COST PER 3/3 AUDIT (USD · CLAUDE &amp; LOCAL)</text>
+<text x="992" y="216" class="sans" font-size="12.5" font-weight="500" fill="#f4f4f5">Claude Sonnet high</text>
+<text x="1418" y="216" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">-51%</text>
+<rect x="992" y="224" width="326.8" height="10" rx="2.5" fill="#4b4b57"/>
+<text x="1325.8" y="232.5" class="mono" font-size="10" fill="#8a8a93">$0.418 cold</text>
+<rect x="992" y="238" width="159.4" height="10" rx="2.5" fill="url(#copperGrad)"/>
+<text x="1158.4" y="246.5" class="mono" font-size="10" fill="#fb923c">$0.204 s2</text>
+<text x="992" y="272" class="sans" font-size="12.5" font-weight="500" fill="#f4f4f5">Claude Opus low</text>
+<text x="1418" y="272" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">-28%</text>
+<rect x="992" y="280" width="289.6" height="10" rx="2.5" fill="#4b4b57"/>
+<text x="1288.6" y="288.5" class="mono" font-size="10" fill="#8a8a93">$0.370 cold</text>
+<rect x="992" y="294" width="208.2" height="10" rx="2.5" fill="url(#copperGrad)"/>
+<text x="1207.2" y="302.5" class="mono" font-size="10" fill="#fb923c">$0.266 s2</text>
+<text x="992" y="328" class="sans" font-size="12.5" font-weight="500" fill="#f4f4f5">Claude Sonnet low</text>
+<text x="1418" y="328" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">-39%</text>
+<rect x="992" y="336" width="164.0" height="10" rx="2.5" fill="#4b4b57"/>
+<text x="1163.0" y="344.5" class="mono" font-size="10" fill="#8a8a93">$0.210 cold</text>
+<rect x="992" y="350" width="100.4" height="10" rx="2.5" fill="url(#copperGrad)"/>
+<text x="1099.4" y="358.5" class="mono" font-size="10" fill="#fb923c">$0.128 s2</text>
+<text x="992" y="384" class="sans" font-size="12.5" font-weight="500" fill="#f4f4f5">Claude Haiku low</text>
+<text x="1418" y="384" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#fb923c">-18%</text>
+<rect x="992" y="392" width="13.7" height="10" rx="2.5" fill="#4b4b57"/>
+<text x="1012.7" y="400.5" class="mono" font-size="10" fill="#8a8a93">$0.018 cold</text>
+<rect x="992" y="406" width="11.3" height="10" rx="2.5" fill="url(#copperGrad)"/>
+<text x="1010.3" y="414.5" class="mono" font-size="10" fill="#fb923c">$0.014 s2</text>
+<text x="992" y="440" class="sans" font-size="12.5" font-weight="500" fill="#f4f4f5">Local Qwen3-4B (9.3s)</text>
+<text x="1418" y="440" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#4ade80">$0.00</text>
+<rect x="992" y="450" width="10" height="12" rx="3" fill="#4ade80"/>
+<text x="1010" y="460" class="mono" font-size="10.5" fill="#4ade80">$0.00 · RX 7900 XTX · 3/3 exact · 31× faster</text>
+<rect x="970" y="530" width="470" height="306" rx="12" fill="#15141a" stroke="rgba(255,255,255,0.08)"/>
+<text x="992" y="562" class="kicker">UNIVERSAL NEXT: &amp; SEMANTIC DISCOVERY PROOF</text>
+<rect x="990" y="584" width="430" height="104" rx="8" fill="rgba(255,255,255,0.022)" stroke="rgba(255,255,255,0.08)"/>
+<text x="1004" y="606" class="mono" font-size="10.5" fill="#fdba74">LOCAL 2.5 GB MODEL · S² ASK ONLY (NO DOCTOR TIP)</text>
+<text x="1004" y="628" class="sans" font-size="12.5" fill="#a1a1aa">Round 1 (auth: ok): <tspan class="mono" fill="#fbbf24">0/3 recall</tspan> — mistook cold catalog for live data</text>
+<text x="1004" y="650" class="sans" font-size="12.5" fill="#f4f4f5">Round 2 (next:):   <tspan class="mono" font-weight="600" fill="#4ade80">3/3 exact in 13.8s</tspan> (thinking) · <tspan class="mono" fill="#4ade80">14.2s</tspan> (no-think)</text>
+<text x="1004" y="672" class="mono" font-size="10" fill="#8a8a93">trace: s2 ask → s2 doctor → devices → bt-10 → MapsBroker</text>
+<rect x="990" y="704" width="430" height="110" rx="8" fill="rgba(255,255,255,0.022)" stroke="rgba(255,255,255,0.08)"/>
+<text x="1004" y="726" class="mono" font-size="10.5" fill="#60a5fa">ZERO DISCOVERY TAX &amp; SAFE DRY-RUN REMEDIATION</text>
+<text x="1004" y="749" class="sans" font-size="12.5" fill="#c9c9d1">Sonnet high: <tspan class="mono" fill="#fdba74">54.84s</tspan> (s2_ask) vs <tspan class="mono" fill="#fb923c">54.86s</tspan> (s2_doctor) · <tspan class="mono" fill="#4ade80">5.26× vs cold</tspan></text>
+<text x="1004" y="771" class="sans" font-size="12.5" fill="#c9c9d1">Sonnet low:  <tspan class="mono" fill="#fdba74">31.25s</tspan> (s2_ask) vs <tspan class="mono" fill="#fb923c">27.84s</tspan> (s2_doctor) · <tspan class="mono" fill="#4ade80">3.46× vs cold</tspan></text>
+<text x="1004" y="794" class="sans" font-size="12.5" fill="#c9c9d1">Blast-radius <tspan class="mono" fill="#fb923c">--dry-run</tspan> check: <tspan class="mono" fill="#4ade80">100%</tspan> of frontier S² doctor runs vs <tspan class="mono" fill="#8a8a93">0%</tspan> cold</text>
+<text x="40" y="864" class="mono" font-size="10.5" fill="#8a8a93">S² Semantic Substrate · Sylin Toolworks · 77 logged runs (R1 + Ablation + R2) · bench/data/remediation_bench_raw.json</text>
+<text x="1440" y="864" text-anchor="end" class="mono" font-size="10.5" fill="#8a8a93">"Understand your machines."</text>
+</svg>

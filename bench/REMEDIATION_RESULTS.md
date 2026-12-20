@@ -1,5 +1,9 @@
 # S²-Bench #2: Multi-Vendor OS Diagnosis & Safe Remediation
 
+![S²-Bench #2: Cold Native Shell vs. S² Across Cloud and Local 24 GB GPU](remediation_bench_chart.png)
+
+> **Raw data & command traces:** [REMEDIATION_RAW_DATA.md](REMEDIATION_RAW_DATA.md) · [data/remediation_bench_raw.json](data/remediation_bench_raw.json) · [remediation_bench_chart.svg](remediation_bench_chart.svg)
+
 > **Goal:** Measure wall-clock time, API cost, token efficiency, diagnostic recall, and remediation safety across **four independent model vendors** — **Anthropic Claude (`haiku`, `sonnet`, `opus`)**, **OpenAI Codex (`gpt-6.3-astra`)**, **Zhipu GLM (`glm-5.3-flash` via OpenCode)**, and **Local 24 GB GPU (`Ollama` on `AMD Radeon RX 7900 XTX`: `qwen3:4b-instruct`, `qwen3:14b`, `qwen3:30b-a3b`)** — on a real live Windows workstation under three escalating levels of S² affordance (`cold` → `s2_ask` → `s2_doctor`).
 
 ---
