@@ -166,6 +166,10 @@ fn render_help(guide: &HelpGuide) -> String {
     let _ = writeln!(out, "  domains   : {}", guide.domains.join(", "));
     let _ = writeln!(
         out,
+        "  relations : having exports (devices) | having dependencies (services) | having pools (memory)"
+    );
+    let _ = writeln!(
+        out,
         "  operators : eq/=  ne  gt  ge  lt  le  in  contains  startswith  endswith  ieq  isnull  isnotnull  and  or  not"
     );
     out.push('\n');
@@ -177,7 +181,7 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
-        "  mutate    : s2 this service <id> start|stop|restart [--dry-run]"
+        "  mutate    : s2 this service <id> start|stop|restart|enable|disable [--dry-run]"
     );
     let _ = writeln!(
         out,
@@ -687,6 +691,23 @@ fn render_mutation(r: &MutationReceipt) -> String {
         "  backend       : {} | elevation_required: {} | elapsed: {}ms",
         r.backend, r.elevation_required, r.elapsed_ms
     );
+    if r.blast_radius_count > 0 {
+        let noun = if r.blast_radius_count == 1 {
+            "running dependent service"
+        } else {
+            "running dependent services"
+        };
+        let preview = format_blast_radius_preview(r.blast_radius_count, &r.blast_radius, 10);
+        if preview.is_empty() {
+            let _ = writeln!(out, "  blast_radius  : {} {noun}", r.blast_radius_count);
+        } else {
+            let _ = writeln!(
+                out,
+                "  blast_radius  : {} {noun} [{preview}]",
+                r.blast_radius_count
+            );
+        }
+    }
     let _ = writeln!(out, "  message       : {}", r.message);
     if !r.native_action.is_empty() {
         let _ = writeln!(out, "  native_action : {}", r.native_action);
@@ -763,20 +784,22 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "id",
             "class",
             "name",
-            "vendor",
             "binding",
             "port.connector",
+            "link_detail",
             "bus.bottlenecked",
-            "vram_mb",
+            "parent_id",
+            "export_target",
             "driver_service",
         ]),
         "services" => Some(&[
             "id",
             "status",
-            "start_mode",
             "category",
             "pid",
-            "crashed",
+            "working_set_mb",
+            "exposure",
+            "dependents_running",
             "description",
         ]),
         "processes" => Some(&[
@@ -1094,6 +1117,23 @@ fn write_table_line(out: &mut String, cells: &[&str], widths: &[usize], right_al
 // Formatting Utilities
 // ============================================================================
 
+fn format_blast_radius_preview(total_count: usize, services: &[String], max_items: usize) -> String {
+    if services.is_empty() || max_items == 0 {
+        return String::new();
+    }
+    let shown: Vec<&str> = services
+        .iter()
+        .take(max_items)
+        .map(String::as_str)
+        .collect();
+    let remaining = total_count.max(services.len()).saturating_sub(shown.len());
+    if remaining > 0 {
+        format!("{}, ... (+{remaining} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
 fn format_receipt_outcome(outcome: ReceiptOutcome) -> &'static str {
     match outcome {
         ReceiptOutcome::planned_dry_run => "planned_dry_run",
@@ -1199,6 +1239,9 @@ mod tests {
         assert!(help.contains("s2 serve"));
         assert!(help.contains("--json"));
         assert!(help.contains("--changes-only|--no-initial"));
+        assert!(help.contains("start|stop|restart|enable|disable"));
+        assert!(help.contains("having exports"));
+        assert!(help.contains("having dependencies"));
 
         let ov = render_response(&engine.execute_str("describe").unwrap());
         assert!(ov.contains("DOMAIN"));
@@ -1244,22 +1287,42 @@ mod tests {
         // Multi-row services query uses concise default summary columns.
         let multi = render_response(&engine.execute_str("this services").unwrap());
         assert!(multi.contains("SERVICES"));
+        assert!(multi.contains("working_set_mb"));
+        assert!(multi.contains("exposure"));
+        assert!(multi.contains("dependents_running"));
         assert!(multi.contains("description"));
-        assert!(multi.contains("rows: 3 (of 3 total)"));
+        assert!(multi.contains("rows: 4 (of 4 total)"));
         // Default summary hides verbose binary_path column.
         assert!(!multi.contains("binary_path"));
 
         // `details` includes all columns.
         let detailed = render_response(&engine.execute_str("this services details").unwrap());
         assert!(detailed.contains("binary_path"));
+        assert!(detailed.contains("exit_code_meaning"));
+        assert!(detailed.contains("recovery_action"));
 
         // Single-row point lookup renders as a vertical key-value card with every field untruncated.
-        let one = render_response(&engine.execute_str("this service EventLog").unwrap());
-        assert!(one.contains("id                 : EventLog"));
+        let one = render_response(&engine.execute_str("this service Spooler").unwrap());
+        assert!(one.contains("id                 : Spooler"));
         assert!(one.contains("description        :"));
+        assert!(one.contains("exit_code_meaning  : ERROR_PROCESS_ABORTED"));
+        assert!(one.contains("trigger_started    :"));
+        assert!(one.contains("recovery_action    : restart"));
+        assert!(one.contains("depends_on_count   : 1"));
+        assert!(one.contains("listening_ports    : 0"));
         assert!(one.contains("binary_path        :"));
-        assert!(one.contains("account            :"));
+        assert!(one.contains("account            : LocalSystem"));
         assert!(one.contains("rows: 1 (of 1 total)"));
+
+        // Single-row device point lookup shows full enriched hardware/driver metadata untruncated.
+        let dev_one = render_response(&engine.execute_str("this device gpu-0").unwrap());
+        assert!(dev_one.contains("link_detail        : PCIe Gen4 x16"));
+        assert!(dev_one.contains("problem_reason     : OK"));
+        assert!(dev_one.contains("driver_version     : 32.0.15.6636"));
+        assert!(dev_one.contains("driver_date        : 2025-12-03"));
+        assert!(dev_one.contains("export_target      : memory/vram-gpu-0"));
+        assert!(dev_one.contains("native_instance_id : PCI\\VEN_10DE&DEV_2684"));
+        assert!(dev_one.contains("rows: 1 (of 1 total)"));
     }
 
     #[test]
@@ -1268,7 +1331,7 @@ mod tests {
 
         let count_text =
             render_response(&engine.execute_str("this services where status=up count").unwrap());
-        assert_eq!(count_text, "COUNT (services): 2");
+        assert_eq!(count_text, "COUNT (services): 3");
 
         let exists_text = render_response(
             &engine
@@ -1284,8 +1347,18 @@ mod tests {
         );
         assert!(mut_text.contains("MUTATION RECEIPT: services/Spooler restart [DRY-RUN]"));
         assert!(mut_text.contains("planned_dry_run"));
+        assert!(!mut_text.contains("blast_radius  :"));
         assert!(mut_text.contains("native_action : sc.exe stop Spooler && sc.exe start Spooler"));
         assert!(mut_text.contains("inspect       : sc.exe qc Spooler"));
+
+        // Stopping RpcSs reports running dependent blast radius warning line.
+        let blast_text = render_response(
+            &engine
+                .execute_str("this service RpcSs stop --dry-run")
+                .unwrap(),
+        );
+        assert!(blast_text.contains("MUTATION RECEIPT: services/RpcSs stop [DRY-RUN]"));
+        assert!(blast_text.contains("blast_radius  : 1 running dependent service [Dhcp]"));
 
         let batch_text = render_response(&engine.execute_str("this memory also storage").unwrap());
         assert!(batch_text.contains("BATCH (concurrent, 2 steps)"));
@@ -1305,6 +1378,43 @@ mod tests {
         let engine = fixture_engine();
         let devs = render_response(&engine.execute_str("this devices").unwrap());
         assert!(devs.contains("port.connector"));
+        assert!(devs.contains("link_detail"));
         assert!(devs.contains("bus.bottlenecked"));
+        assert!(devs.contains("parent_id"));
+        assert!(devs.contains("export_target"));
+        assert!(devs.contains("driver_service"));
+        assert!(devs.contains("PCIe Gen4 x16"));
+        assert!(devs.contains("USB 2.0 (480 / 10000 Mbps)"));
+        assert!(devs.contains("1000 / 2500 Mbps"));
+        assert!(devs.contains("disk-ctrl-0"));
+        assert!(devs.contains("storage/c"));
+    }
+
+    #[test]
+    fn mutation_receipt_truncates_large_blast_radius_to_ten_with_remainder() {
+        let services: Vec<String> = (1..=81).map(|i| format!("Svc{i:02}")).collect();
+        let receipt = MutationReceipt {
+            domain: "services".into(),
+            entity_id: "RpcSs".into(),
+            verb: "stop".into(),
+            dry_run: true,
+            outcome: ReceiptOutcome::planned_dry_run,
+            converged: false,
+            backend: "win32/scm".into(),
+            elevation_required: true,
+            pre_status: "up".into(),
+            post_status: "up".into(),
+            expected_status: "down".into(),
+            elapsed_ms: 0,
+            blast_radius_count: 81,
+            blast_radius: services,
+            message: "Dry-run plan".into(),
+            native_action: "sc.exe stop RpcSs".into(),
+            inspect_native: "sc.exe qc RpcSs".into(),
+        };
+        let rendered = render_response(&S2Response::Mutation(receipt));
+        assert!(rendered.contains(
+            "blast_radius  : 81 running dependent services [Svc01, Svc02, Svc03, Svc04, Svc05, Svc06, Svc07, Svc08, Svc09, Svc10, ... (+71 more)]"
+        ));
     }
 }

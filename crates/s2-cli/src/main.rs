@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
         let parsed: Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(parsed["kind"], "scalar_count");
-        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["count"], 3);
 
         // Error emits JSON to stderr and exits non-zero
         let mut out = Vec::new();

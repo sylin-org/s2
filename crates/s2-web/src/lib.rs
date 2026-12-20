@@ -954,6 +954,10 @@ mod tests {
         assert!(html_res.body.contains("<!DOCTYPE html>"));
         assert!(html_res.body.contains("System Substrate Console"));
         assert!(html_res.body.contains("/api/watch/"));
+        assert!(html_res.body.contains("this devices where bus.bottlenecked"));
+        assert!(html_res.body.contains("this devices having exports where domain=storage"));
+        assert!(html_res.body.contains("this services where status=up and exposure=wildcard"));
+        assert!(html_res.body.contains("this services having dependencies where target=RpcSs"));
     }
 
     #[tokio::test]
@@ -982,7 +986,7 @@ mod tests {
         assert_eq!(svc_res.status, 200);
         let desc: Value = serde_json::from_str(&svc_res.body).unwrap();
         assert_eq!(desc["domain"], "services");
-        assert_eq!(desc["verbs"].as_array().unwrap().len(), 3);
+        assert_eq!(desc["verbs"].as_array().unwrap().len(), 5);
         assert!(desc["json_schema"].is_object());
 
         // GET /api/describe/nonexistent -> 404 JSON with available_domains
@@ -1030,7 +1034,7 @@ mod tests {
         let this_v: Value = serde_json::from_str(&this_res.body).unwrap();
         assert_eq!(this_v["kind"], "host_rollup");
         assert_eq!(this_v["hostname"], "node-zero");
-        assert_eq!(this_v["services_up"], 2);
+        assert_eq!(this_v["services_up"], 3);
 
         // GET /api/this/doctor
         let doc_res = http_request(srv.addr, "GET", "/api/this/doctor", &[], None).await;
@@ -1053,7 +1057,7 @@ mod tests {
         let q_v: Value = serde_json::from_str(&q_res.body).unwrap();
         assert_eq!(q_v["kind"], "query_result");
         assert_eq!(q_v["domain"], "services");
-        assert_eq!(q_v["count"], 2);
+        assert_eq!(q_v["count"], 3);
 
         // Individual ergonomic params: ?where=status=up&orderby=id%20asc&take=1&select=id,category
         let ind_res = http_request(
@@ -1131,8 +1135,53 @@ mod tests {
         let wire_v: Value = serde_json::from_str(&wire_res.body).unwrap();
         assert_eq!(wire_v["kind"], "query_result");
         assert_eq!(wire_v["domain"], "devices");
-        assert_eq!(wire_v["count"], 1);
+        assert_eq!(wire_v["count"], 2);
         assert_eq!(wire_v["rows"][0]["id"], "usb-ssd-1");
+        assert_eq!(wire_v["rows"][1]["id"], "net-0");
+
+        // Showcase relation & exposure queries via POST /api/exec
+        let storage_exp_body =
+            json!({"cmd": "this devices having exports where domain=storage"}).to_string();
+        let storage_exp_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&storage_exp_body),
+        )
+        .await;
+        assert_eq!(storage_exp_res.status, 200);
+        let storage_exp_v: Value = serde_json::from_str(&storage_exp_res.body).unwrap();
+        assert_eq!(storage_exp_v["count"], 2);
+
+        let dep_body =
+            json!({"cmd": "this services having dependencies where target=RpcSs"}).to_string();
+        let dep_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&dep_body),
+        )
+        .await;
+        assert_eq!(dep_res.status, 200);
+        let dep_v: Value = serde_json::from_str(&dep_res.body).unwrap();
+        assert_eq!(dep_v["count"], 2);
+
+        let wildcard_body =
+            json!({"cmd": "this services where status=up and exposure=wildcard"}).to_string();
+        let wildcard_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&wildcard_body),
+        )
+        .await;
+        assert_eq!(wildcard_res.status, 200);
+        let wildcard_v: Value = serde_json::from_str(&wildcard_res.body).unwrap();
+        assert_eq!(wildcard_v["count"], 1);
+        assert_eq!(wildcard_v["rows"][0]["id"], "RpcSs");
 
         // 3. Watch command on POST /api/exec -> 400 pointing cleanly to /api/watch/{domain}
         let watch_body = json!({"cmd": "this watch services take 2 within 3s"}).to_string();
@@ -1154,8 +1203,8 @@ mod tests {
                 .starts_with("/api/watch/services?")
         );
 
-        // 4. Dry-run service mutation & `also` concurrent batch via POST /api/exec
-        let dry_body = json!({"cmd": "this service Spooler restart --dry-run"}).to_string();
+        // 4. Dry-run service mutation (including blast radius) & `also` concurrent batch via POST /api/exec
+        let dry_body = json!({"cmd": "this service RpcSs stop --dry-run"}).to_string();
         let dry_res = http_request(
             srv.addr,
             "POST",
@@ -1168,6 +1217,8 @@ mod tests {
         let dry_v: Value = serde_json::from_str(&dry_res.body).unwrap();
         assert_eq!(dry_v["kind"], "mutation");
         assert_eq!(dry_v["dry_run"], true);
+        assert_eq!(dry_v["blast_radius_count"], 1);
+        assert_eq!(dry_v["blast_radius"], json!(["Dhcp"]));
 
         let also_body = json!({"cmd": "this memory also storage"}).to_string();
         let also_res = http_request(

@@ -93,6 +93,32 @@ pub fn collect_processes() -> Result<Vec<ProcessRecord>, S2Error> {
     Ok(out)
 }
 
+/// Fast single-PID working set lookup in MiB (O(1), used for point service lookups).
+pub(crate) fn pid_working_set_mb(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    let handle = match unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
+    } {
+        Ok(h) if !h.is_invalid() => OwnedHandle(h),
+        _ => match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) if !h.is_invalid() => OwnedHandle(h),
+            _ => return 0,
+        },
+    };
+
+    let mut mem = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetProcessMemoryInfo(handle.raw(), &mut mem, mem.cb) }.is_ok() {
+        bytes_to_mb(mem.WorkingSetSize as u64)
+    } else {
+        0
+    }
+}
+
 fn inspect_process_details(pid: u32, path_buf: &mut [u16]) -> (u64, u64, String) {
     let handle = match unsafe {
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)

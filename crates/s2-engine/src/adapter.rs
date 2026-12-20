@@ -2,9 +2,10 @@ use s2_spec::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, BusFamily, DeviceClass, DeviceExport,
     DeviceRecord, DoctorReport, ElevationLevel, MemoryMedium, MemoryPool, MetricSample,
     MutationReceipt, PortForm, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom,
-    RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome, ServiceRecord,
-    ServiceStartMode, ServiceStatus, ServiceVerb, ServiceKind, SocketBinding, SocketProto,
-    SocketState, StorageVolume, ThisRollup, round_ratio,
+    RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency,
+    ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
+    ServiceStatus, ServiceVerb, SocketBinding, SocketProto, SocketState, StorageVolume,
+    ThisRollup, round_ratio,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -56,6 +57,9 @@ pub trait PlatformAdapter: Send + Sync + 'static {
     fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error>;
     fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error>;
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error>;
+    fn service_dependencies(&self) -> Result<Vec<ServiceDependency>, S2Error> {
+        Ok(Vec::new())
+    }
     fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error>;
     fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error>;
     fn metrics(&self) -> Result<Vec<MetricSample>, S2Error>;
@@ -151,23 +155,30 @@ pub fn evaluate_doctor(
                         domain: "devices".into(),
                         entity_id: row.id.clone(),
                         summary: format!(
-                            "Device `{}` has degraded driver binding (Win32 problem_code={})",
-                            row.name, row.problem_code
+                            "Device `{}` has degraded driver binding (Win32 problem_code={}: {})",
+                            row.name, row.problem_code, row.problem_reason
                         ),
                         inspect_cmd: format!("s2 this devices where id={}", row.id),
                     });
                 } else if v.code == "DEVICE_LINK_FULL_SPEED" {
+                    let detail_suffix = row
+                        .link_detail
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|d| format!(" [{d}]"))
+                        .unwrap_or_default();
                     findings.push(AnomalyFinding {
                         code: v.code,
                         severity: AnomalySeverity::warning,
                         domain: "devices".into(),
                         entity_id: row.id.clone(),
                         summary: format!(
-                            "Device `{}` on {:?} negotiated {} Mbps below rated {} Mbps",
+                            "Device `{}` on {:?} negotiated {} Mbps below rated {} Mbps{}",
                             row.name,
                             row.port.connector,
                             row.bus.speed_mbps.unwrap_or(0),
-                            row.bus.max_mbps.unwrap_or(0)
+                            row.bus.max_mbps.unwrap_or(0),
+                            detail_suffix
                         ),
                         inspect_cmd: "s2 this devices where bus.bottlenecked".into(),
                     });
@@ -197,14 +208,19 @@ pub fn evaluate_doctor(
     if let Ok(svc_violations) = services.audit(&ServiceRecord::policy()).run() {
         for (row, violations) in svc_violations {
             for v in violations {
+                let meaning_suffix = if row.exit_code_meaning.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", row.exit_code_meaning)
+                };
                 findings.push(AnomalyFinding {
                     code: v.code,
                     severity: AnomalySeverity::warning,
                     domain: "services".into(),
                     entity_id: row.id.clone(),
                     summary: format!(
-                        "Autostart service `{}` ({}) is down with non-zero exit_code={}",
-                        row.id, row.display_name, row.exit_code
+                        "Autostart service `{}` ({}) is down with non-zero exit_code={}{}",
+                        row.id, row.display_name, row.exit_code, meaning_suffix
                     ),
                     inspect_cmd: format!("s2 this service {}", row.id),
                 });
@@ -398,6 +414,7 @@ impl PlatformAdapter for FixtureAdapter {
         let devs = vec![
             DeviceRecord::from_atom(RawDeviceAtom {
                 id: "gpu-0".into(),
+                parent_id: None,
                 name: "NVIDIA GeForce RTX 4090".into(),
                 class: DeviceClass::gpu,
                 vendor: "NVIDIA".into(),
@@ -407,13 +424,57 @@ impl PlatformAdapter for FixtureAdapter {
                 problem_code: 0,
                 speed_mbps: Some(32_000),
                 max_mbps: Some(32_000),
+                link_detail: Some("PCIe Gen4 x16".into()),
                 vram_mb: Some(24_576),
                 driver_service: Some("nvlddmkm".into()),
+                driver_version: Some("32.0.15.6636".into()),
+                driver_date: Some("2025-12-03".into()),
                 export_target: Some("memory/vram-gpu-0".into()),
                 native_instance_id: "PCI\\VEN_10DE&DEV_2684".into(),
             }),
             DeviceRecord::from_atom(RawDeviceAtom {
+                id: "disk-ctrl-0".into(),
+                parent_id: None,
+                name: "Standard NVM Express Controller".into(),
+                class: DeviceClass::storage,
+                vendor: "Samsung".into(),
+                bus_family: BusFamily::nvme,
+                port_form: PortForm::m2,
+                present_driver: true,
+                problem_code: 0,
+                speed_mbps: Some(64_000),
+                max_mbps: Some(64_000),
+                link_detail: Some("PCIe Gen4 x4".into()),
+                vram_mb: None,
+                driver_service: Some("stornvme".into()),
+                driver_version: Some("10.0.26100.1882".into()),
+                driver_date: Some("2024-06-21".into()),
+                export_target: None,
+                native_instance_id: "PCI\\VEN_144D&DEV_A80C".into(),
+            }),
+            DeviceRecord::from_atom(RawDeviceAtom {
+                id: "disk-1".into(),
+                parent_id: Some("disk-ctrl-0".into()),
+                name: "Samsung SSD 990 PRO 2TB".into(),
+                class: DeviceClass::storage,
+                vendor: "Samsung".into(),
+                bus_family: BusFamily::nvme,
+                port_form: PortForm::m2,
+                present_driver: true,
+                problem_code: 0,
+                speed_mbps: Some(64_000),
+                max_mbps: Some(64_000),
+                link_detail: Some("PCIe Gen4 x4".into()),
+                vram_mb: None,
+                driver_service: Some("disk".into()),
+                driver_version: Some("10.0.26100.1882".into()),
+                driver_date: Some("2024-06-21".into()),
+                export_target: Some("storage/c".into()),
+                native_instance_id: "SCSI\\DISK&VEN_NVME&PROD_SAMSUNG_SSD_990".into(),
+            }),
+            DeviceRecord::from_atom(RawDeviceAtom {
                 id: "usb-ssd-1".into(),
+                parent_id: None,
                 name: "Portable NVMe USB-C Enclosure".into(),
                 class: DeviceClass::storage,
                 vendor: "Realtek".into(),
@@ -423,10 +484,33 @@ impl PlatformAdapter for FixtureAdapter {
                 problem_code: 0,
                 speed_mbps: Some(480),
                 max_mbps: Some(10_000),
+                link_detail: Some("USB 2.0 (480 / 10000 Mbps)".into()),
                 vram_mb: None,
                 driver_service: Some("USBSTOR".into()),
+                driver_version: Some("10.0.26100.1882".into()),
+                driver_date: Some("2024-06-21".into()),
                 export_target: Some("storage/e".into()),
                 native_instance_id: "USB\\VID_0BDA&PID_9210".into(),
+            }),
+            DeviceRecord::from_atom(RawDeviceAtom {
+                id: "net-0".into(),
+                parent_id: None,
+                name: "Realtek PCIe 2.5GbE Family Controller".into(),
+                class: DeviceClass::net,
+                vendor: "Realtek".into(),
+                bus_family: BusFamily::pci,
+                port_form: PortForm::card_edge,
+                present_driver: true,
+                problem_code: 0,
+                speed_mbps: Some(1_000),
+                max_mbps: Some(2_500),
+                link_detail: Some("1000 / 2500 Mbps".into()),
+                vram_mb: None,
+                driver_service: Some("rt25cx21".into()),
+                driver_version: Some("1125.16.1123.2024".into()),
+                driver_date: Some("2024-11-23".into()),
+                export_target: None,
+                native_instance_id: "PCI\\VEN_10EC&DEV_8125".into(),
             }),
         ];
         let exports = vec![
@@ -438,6 +522,12 @@ impl PlatformAdapter for FixtureAdapter {
             },
             DeviceExport {
                 id: "exp-1".into(),
+                device_id: "disk-1".into(),
+                domain: "storage".into(),
+                target_id: "c".into(),
+            },
+            DeviceExport {
+                id: "exp-2".into(),
                 device_id: "usb-ssd-1".into(),
                 domain: "storage".into(),
                 target_id: "e".into(),
@@ -449,6 +539,28 @@ impl PlatformAdapter for FixtureAdapter {
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
         let all = vec![
             ServiceRecord::from_atom(RawServiceAtom {
+                id: "RpcSs".into(),
+                display_name: "Remote Procedure Call (RPC)".into(),
+                description: "The RPCSS service is the Service Control Manager for COM and DCOM servers.".into(),
+                status: ServiceStatus::up,
+                start_mode: ServiceStartMode::auto,
+                service_kind: ServiceKind::shared_process,
+                pid: Some(980),
+                can_stop: false,
+                exit_code: 0,
+                exit_code_meaning: String::new(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::reboot,
+                depends_on_count: 0,
+                dependents_running: 1,
+                working_set_mb: 28,
+                listening_ports: 1,
+                exposure: ServiceExposure::wildcard,
+                binary_path: "C:\\Windows\\System32\\svchost.exe -k rpcss -p".into(),
+                account: "NT AUTHORITY\\NetworkService".into(),
+                caller_elevated: false,
+            }),
+            ServiceRecord::from_atom(RawServiceAtom {
                 id: "EventLog".into(),
                 display_name: "Windows Event Log".into(),
                 description: "Manages system and structured operational event logs.".into(),
@@ -458,6 +570,14 @@ impl PlatformAdapter for FixtureAdapter {
                 pid: Some(1420),
                 can_stop: true,
                 exit_code: 0,
+                exit_code_meaning: String::new(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::restart,
+                depends_on_count: 0,
+                dependents_running: 0,
+                working_set_mb: 34,
+                listening_ports: 0,
+                exposure: ServiceExposure::none,
                 binary_path: "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted".into(),
                 account: "NT AUTHORITY\\LocalService".into(),
                 caller_elevated: false,
@@ -472,6 +592,14 @@ impl PlatformAdapter for FixtureAdapter {
                 pid: Some(1512),
                 can_stop: true,
                 exit_code: 0,
+                exit_code_meaning: String::new(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::restart,
+                depends_on_count: 1,
+                dependents_running: 0,
+                working_set_mb: 18,
+                listening_ports: 1,
+                exposure: ServiceExposure::lan,
                 binary_path: "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted".into(),
                 account: "NT AUTHORITY\\LocalService".into(),
                 caller_elevated: false,
@@ -486,6 +614,14 @@ impl PlatformAdapter for FixtureAdapter {
                 pid: None,
                 can_stop: false,
                 exit_code: 1067,
+                exit_code_meaning: "ERROR_PROCESS_ABORTED: The process terminated unexpectedly".into(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::restart,
+                depends_on_count: 1,
+                dependents_running: 0,
+                working_set_mb: 0,
+                listening_ports: 0,
+                exposure: ServiceExposure::none,
                 binary_path: "C:\\Windows\\System32\\spoolsv.exe".into(),
                 account: "LocalSystem".into(),
                 caller_elevated: false,
@@ -499,6 +635,21 @@ impl PlatformAdapter for FixtureAdapter {
         } else {
             Ok(all)
         }
+    }
+
+    fn service_dependencies(&self) -> Result<Vec<ServiceDependency>, S2Error> {
+        Ok(vec![
+            ServiceDependency {
+                id: "dep-0".into(),
+                service_id: "Dhcp".into(),
+                target_id: "RpcSs".into(),
+            },
+            ServiceDependency {
+                id: "dep-1".into(),
+                service_id: "Spooler".into(),
+                target_id: "RpcSs".into(),
+            },
+        ])
     }
 
     fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
@@ -572,13 +723,55 @@ impl PlatformAdapter for FixtureAdapter {
                 id: id.to_owned(),
             });
         };
-        let expected = format!("{:?}", verb.expected_post_status());
+        let expected = verb.expected_post_state_label().to_owned();
+        let pre_status = match verb {
+            ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
+            ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
+                format!("{:?}", svc.status)
+            }
+        };
         let native_action = match verb {
             ServiceVerb::start => format!("sc.exe start {}", svc.id),
             ServiceVerb::stop => format!("sc.exe stop {}", svc.id),
             ServiceVerb::restart => format!("sc.exe stop {} && sc.exe start {}", svc.id, svc.id),
+            ServiceVerb::enable => format!("sc.exe config {} start= auto", svc.id),
+            ServiceVerb::disable => format!("sc.exe config {} start= disabled", svc.id),
         };
         let inspect_native = format!("sc.exe qc {}", svc.id);
+
+        let blast_radius: Vec<String> = if matches!(
+            verb,
+            ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
+        ) {
+            let all_services = self.services(None)?;
+            let deps = self.service_dependencies()?;
+            let mut impacted: Vec<String> = deps
+                .into_iter()
+                .filter(|d| d.target_id.eq_ignore_ascii_case(&svc.id))
+                .filter(|d| {
+                    all_services.iter().any(|s| {
+                        s.id.eq_ignore_ascii_case(&d.service_id) && s.status == ServiceStatus::up
+                    })
+                })
+                .map(|d| d.service_id)
+                .collect();
+            impacted.sort();
+            impacted.dedup();
+            impacted
+        } else {
+            Vec::new()
+        };
+        let blast_radius_count = blast_radius.len();
+        let blast_suffix = if blast_radius_count > 0 {
+            format!(
+                "; blast radius: {} running dependent(s) [{}]",
+                blast_radius_count,
+                blast_radius.join(", ")
+            )
+        } else {
+            String::new()
+        };
+
         if dry_run {
             return Ok(MutationReceipt {
                 domain: "services".into(),
@@ -589,19 +782,22 @@ impl PlatformAdapter for FixtureAdapter {
                 converged: false,
                 backend: "fixture/win32-scm".into(),
                 elevation_required: svc.elevation_required,
-                pre_status: format!("{:?}", svc.status),
-                post_status: format!("{:?}", svc.status),
+                pre_status: pre_status.clone(),
+                post_status: pre_status,
                 expected_status: expected,
                 elapsed_ms: 0,
+                blast_radius_count,
+                blast_radius,
                 message: format!(
-                    "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({})",
+                    "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({}){}",
                     verb.as_str(),
                     svc.id,
                     if svc.elevation_required {
                         "requires administrator elevation"
                     } else {
                         "authorized under current token"
-                    }
+                    },
+                    blast_suffix
                 ),
                 native_action,
                 inspect_native,
@@ -616,11 +812,15 @@ impl PlatformAdapter for FixtureAdapter {
             converged: false,
             backend: "fixture/win32-scm".into(),
             elevation_required: true,
-            pre_status: format!("{:?}", svc.status),
-            post_status: format!("{:?}", svc.status),
+            pre_status: pre_status.clone(),
+            post_status: pre_status,
             expected_status: expected,
             elapsed_ms: 1,
-            message: "Caller is running with standard token; mutating Win32 SCM system services requires elevation.".into(),
+            blast_radius_count,
+            blast_radius,
+            message: format!(
+                "Caller is running with standard token; mutating Win32 SCM system services requires elevation.{blast_suffix}"
+            ),
             native_action,
             inspect_native,
         })

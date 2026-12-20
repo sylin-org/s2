@@ -102,18 +102,40 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         domain: "devices",
         requires_elevation: false,
-        intent: "Find degraded/faulting Device Manager drivers or physical link speed bottlenecks (e.g. USB-C on USB 2.0)",
-        cli: "s2 this devices where binding=degraded or bus.bottlenecked",
-        web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked",
+        intent: "Find PCIe, NIC (e.g. 2.5GbE at 1GbE), or USB-C physical link speed bottlenecks",
+        cli: "s2 this devices where bus.bottlenecked",
+        web: "GET /api/this/devices?q=where%20bus.bottlenecked",
         keywords: &[
-            "device", "devices", "usb", "usb-c", "usbc", "bottleneck", "bottlenecked", "slow",
-            "cable", "speed", "driver", "degraded", "fault", "problem", "error", "hardware",
+            "device", "devices", "pcie", "nic", "ethernet", "2.5gbe", "usb", "usb-c", "usbc",
+            "bottleneck", "bottlenecked", "slow", "cable", "speed", "link", "bandwidth", "gen4",
         ],
     },
     CatalogEntry {
         domain: "devices",
         requires_elevation: false,
-        intent: "Find hardware devices exporting cross-domain storage or memory pools",
+        intent: "Find degraded/faulting Device Manager drivers with decoded CM_PROB_* problem reasons",
+        cli: "s2 this devices where binding=degraded or bus.bottlenecked",
+        web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked",
+        keywords: &[
+            "device", "devices", "driver", "degraded", "fault", "problem", "error", "hardware",
+            "cm_prob", "code43", "uninstalled",
+        ],
+    },
+    CatalogEntry {
+        domain: "devices",
+        requires_elevation: false,
+        intent: "Trace hardware parent topology and storage devices exporting mounted volumes",
+        cli: "s2 this devices having exports where domain=storage",
+        web: "GET /api/this/devices?q=having%20exports%20where%20domain=storage",
+        keywords: &[
+            "exports", "cross-domain", "topology", "parent", "tree", "storage", "controller",
+            "bindings", "device", "having",
+        ],
+    },
+    CatalogEntry {
+        domain: "devices",
+        requires_elevation: false,
+        intent: "Find hardware devices exporting cross-domain memory pools (e.g. GPU VRAM)",
         cli: "s2 this devices having exports where domain=memory",
         web: "GET /api/this/devices?q=having%20exports%20where%20domain=memory",
         keywords: &["exports", "cross-domain", "topology", "bindings", "device", "having"],
@@ -149,6 +171,50 @@ const CATALOG: &[CatalogEntry] = &[
         keywords: &[
             "crashed", "crash", "failed", "down", "stopped", "dead", "autostart", "exit", "service",
             "services",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "Find service dependencies and downstream blast radius for a critical service (e.g. RpcSs)",
+        cli: "s2 this services having dependencies where target=RpcSs",
+        web: "GET /api/this/services?q=having%20dependencies%20where%20target=RpcSs",
+        keywords: &[
+            "dependencies", "dependency", "dependents", "depends", "blast", "blast-radius",
+            "radius", "impact", "rpcss", "having", "service", "services",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "Find running services exposed on wildcard/LAN ports sorted by memory usage",
+        cli: "s2 this services where status=up and exposure=wildcard orderby working_set_mb desc",
+        web: "GET /api/this/services?q=where%20status=up%20and%20exposure=wildcard%20orderby%20working_set_mb%20desc",
+        keywords: &[
+            "exposure", "wildcard", "lan", "listening", "ports", "working_set", "memory",
+            "exposed", "service", "services", "network",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: true,
+        intent: "Plan or execute enabling/disabling a service boot policy with blast-radius check",
+        cli: "s2 this service <id> disable --dry-run",
+        web: "POST /api/exec {\"cmd\":\"this service <id> disable --dry-run\"}",
+        keywords: &[
+            "enable", "disable", "disabled", "boot", "startup", "start_mode", "autostart",
+            "plan", "dry-run", "service", "mutate",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "Inspect a backing kernel driver service by its driver_service name (e.g. nvlddmkm, stornvme)",
+        cli: "s2 this service <driver_service>",
+        web: "GET /api/this/services/<driver_service>",
+        keywords: &[
+            "kernel", "driver", "driver_service", "kernel_driver", "sys", "nvlddmkm", "stornvme",
+            "lookup", "service",
         ],
     },
     CatalogEntry {
@@ -217,7 +283,14 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         "port" | "ports" | "netstat" | "listening" => &["sockets", "port", "listen", "exposure"],
         "svc" | "daemon" | "daemons" | "systemd" | "systemctl" => &["services", "service", "scm"],
         "ps" | "tasklist" | "top" | "htop" | "btop" => &["processes", "process", "metrics", "this"],
-        "slow" | "cable" | "usbc" => &["bottlenecked", "usb-c", "speed", "devices"],
+        "slow" | "cable" | "usbc" | "pcie" | "nic" | "ethernet" => {
+            &["bottlenecked", "pcie", "nic", "usb-c", "speed", "devices"]
+        }
+        "depend" | "depends" | "dependency" | "dependencies" | "blast" => {
+            &["dependencies", "blast-radius", "dependents", "services"]
+        }
+        "enable" | "disable" => &["enable", "disable", "start_mode", "service"],
+        "kernel" => &["kernel", "driver", "driver_service", "service"],
         "broken" | "error" | "errors" | "issue" | "issues" | "problem" => {
             &["doctor", "degraded", "crashed", "anomaly"]
         }

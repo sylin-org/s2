@@ -27,7 +27,7 @@ mod win32_util;
 use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 use s2_spec::{
     AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
-    ProcessRecord, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
 };
 use std::time::Duration;
 
@@ -69,6 +69,10 @@ impl PlatformAdapter for WindowsAdapter {
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
         let elevated = identity::is_process_token_elevated();
         services::collect_services(point_key, elevated)
+    }
+
+    fn service_dependencies(&self) -> Result<Vec<ServiceDependency>, S2Error> {
+        services::collect_service_dependencies()
     }
 
     fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
@@ -128,6 +132,10 @@ impl PlatformAdapter for WindowsAdapter {
     }
 
     fn services(&self, _point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+        Err(S2Error::Adapter("WindowsAdapter requires Windows".into()))
+    }
+
+    fn service_dependencies(&self) -> Result<Vec<ServiceDependency>, S2Error> {
         Err(S2Error::Adapter("WindowsAdapter requires Windows".into()))
     }
 
@@ -255,6 +263,104 @@ mod tests {
             assert!(gpu.export_target.is_some());
             assert!(exports.iter().any(|e| e.device_id == gpu.id && e.domain == "memory"));
         }
+
+        // Deep devices verification: storage exports, driver versions, link details, parent links
+        assert!(
+            exports.iter().any(|e| e.domain == "storage"),
+            "expected at least one physical disk -> storage volume export"
+        );
+        assert!(
+            devs.iter().any(|d| d.driver_version.is_some()),
+            "expected driver_version populated via SetupDiGetDevicePropertyW"
+        );
+        assert!(
+            devs.iter().any(|d| d.link_detail.is_some()),
+            "expected PCIe/NIC/USB link_detail populated"
+        );
+    }
+
+    #[test]
+    fn live_services_kernel_driver_resolution() {
+        let adapter = WindowsAdapter::new();
+        // `stornvme` or `BTHUSB` or `disk` are standard kernel drivers present on Windows hosts.
+        let mut resolved = None;
+        for candidate in ["stornvme", "BTHUSB", "disk", "Ntfs"] {
+            let rows = adapter.services(Some(candidate)).expect("driver lookup");
+            if let Some(drv) = rows.into_iter().next() {
+                resolved = Some(drv);
+                break;
+            }
+        }
+        let drv = resolved.expect("expected at least one kernel/fs driver to resolve in O(1)");
+        assert!(
+            matches!(
+                drv.service_kind,
+                s2_spec::ServiceKind::kernel_driver | s2_spec::ServiceKind::fs_driver
+            ),
+            "expected kernel_driver or fs_driver, got {:?}",
+            drv.service_kind
+        );
+    }
+
+    #[test]
+    fn live_service_dependencies_targets_rpcss() {
+        let adapter = WindowsAdapter::new();
+        let deps = adapter.service_dependencies().expect("service_dependencies");
+        assert!(!deps.is_empty(), "expected non-empty Windows SCM dependency graph");
+        assert!(
+            deps.iter().any(|d| d.target_id.eq_ignore_ascii_case("RpcSs")),
+            "expected real services depending on RpcSs"
+        );
+    }
+
+    #[test]
+    fn live_service_verb_rpcss_stop_reports_blast_radius() {
+        let adapter = WindowsAdapter::new();
+        let receipt = adapter
+            .service_verb("RpcSs", ServiceVerb::stop, true)
+            .expect("RpcSs stop dry-run");
+        assert!(receipt.dry_run);
+        assert_eq!(receipt.outcome, ReceiptOutcome::planned_dry_run);
+        assert!(
+            receipt.blast_radius_count > 0,
+            "expected RpcSs stop dry-run to report running dependents in blast_radius"
+        );
+        assert_eq!(receipt.blast_radius.len(), receipt.blast_radius_count);
+    }
+
+    #[test]
+    fn live_service_verb_spooler_disable_dry_run() {
+        let adapter = WindowsAdapter::new();
+        let receipt = adapter
+            .service_verb("Spooler", ServiceVerb::disable, true)
+            .expect("Spooler disable dry-run");
+        assert!(receipt.dry_run);
+        assert_eq!(receipt.outcome, ReceiptOutcome::planned_dry_run);
+        assert_eq!(receipt.verb, "disable");
+        assert_eq!(receipt.expected_status, "disabled");
+        assert_eq!(receipt.native_action, "sc.exe config Spooler start= disabled");
+    }
+
+    #[test]
+    fn unit_decode_win32_error_and_nic_rated_inference() {
+        assert!(services::decode_win32_error(0).is_empty());
+        let msg50 = services::decode_win32_error(50);
+        assert!(
+            !msg50.is_empty(),
+            "expected FormatMessageW to decode Win32 error 50"
+        );
+        assert_eq!(
+            devices::infer_nic_rated_mbps("Realtek Gaming 2.5GbE Family Controller"),
+            Some(2_500)
+        );
+        assert_eq!(
+            devices::infer_nic_rated_mbps("Intel(R) Ethernet Controller X550 10GbE"),
+            Some(10_000)
+        );
+        assert_eq!(
+            devices::infer_nic_rated_mbps("Intel(R) I211 Gigabit Network Connection"),
+            Some(1_000)
+        );
     }
 
     #[test]

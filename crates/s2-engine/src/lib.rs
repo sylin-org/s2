@@ -142,7 +142,7 @@ impl S2Engine {
                 "not".into(),
             ],
             verbs: vec![
-                "service <id> start|stop|restart [--dry-run]".into(),
+                "service <id> start|stop|restart|enable|disable [--dry-run]".into(),
                 "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
             ],
             combinators: vec![
@@ -420,7 +420,7 @@ impl S2Engine {
                 )
             }
             CanonicalDomain::Services => {
-                let rows = self.adapter.services(point_key)?;
+                let mut rows = self.adapter.services(point_key)?;
                 if let Some(k) = point_key
                     && rows.is_empty()
                 {
@@ -428,6 +428,27 @@ impl S2Engine {
                         domain: "services".into(),
                         id: k.to_owned(),
                     });
+                }
+                if let Some(h) = having
+                    && h.subcollection.eq_ignore_ascii_case("dependencies")
+                {
+                    let deps = self.adapter.service_dependencies()?;
+                    let mut dep_query = h.wire_query.clone();
+                    dep_query.select = Some(vec!["service_id".into()]);
+                    let matched_deps = dep_query
+                        .execute_sync(&deps, None, DEFAULT_WIRE_LIMITS)
+                        .map_err(|e| {
+                            map_wire_error(CanonicalDomain::Services, "services.dependencies", e)
+                        })?;
+                    let matching_ids: HashSet<String> = matched_deps
+                        .into_iter()
+                        .filter_map(|v| {
+                            v.get("service_id")
+                                .and_then(Value::as_str)
+                                .map(|s| s.to_ascii_lowercase())
+                        })
+                        .collect();
+                    rows.retain(|s| matching_ids.contains(&s.id.to_ascii_lowercase()));
                 }
                 finish_wire_query(
                     domain,
@@ -587,8 +608,9 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use s2_spec::{
-        DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord, RawServiceAtom,
-        ServiceKind, ServiceRecord, ServiceStartMode, ServiceStatus, ServiceVerb, SocketBinding,
+        BusFamily, DeviceClass, DeviceExport, DeviceRecord, MemoryPool, MetricSample, PortForm,
+        ProcessRecord, RawDeviceAtom, RawServiceAtom, ServiceExposure, ServiceKind, ServiceRecord,
+        ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SocketBinding,
         StorageVolume, StreamEventKind,
     };
     use serde_json::json;
@@ -643,7 +665,8 @@ mod tests {
             match resp {
                 S2Response::DescribeDomain(desc) => {
                     assert_eq!(desc.domain, "services");
-                    assert_eq!(desc.verbs.len(), 3);
+                    assert_eq!(desc.verbs.len(), 5);
+                    assert!(desc.sub_collections.iter().any(|s| s.name == "dependencies"));
                 }
                 other => panic!("expected DescribeDomain(services) for `{cmd}`, got {other:?}"),
             }
@@ -674,9 +697,9 @@ mod tests {
                 assert_eq!(r.hostname, "node-zero");
                 assert_eq!(r.dram_total_mb, 65_536);
                 assert_eq!(r.vram_total_mb, 24_576);
-                assert_eq!(r.services_up, 2);
-                assert_eq!(r.services_total, 3);
-                assert!(r.anomaly_count >= 3);
+                assert_eq!(r.services_up, 3);
+                assert_eq!(r.services_total, 4);
+                assert!(r.anomaly_count >= 4);
             }
             other => panic!("expected HostRollup, got {other:?}"),
         }
@@ -684,7 +707,7 @@ mod tests {
         match engine.execute_str("this doctor").unwrap() {
             S2Response::Doctor(report) => {
                 assert!(!report.healthy);
-                assert!(report.anomaly_count >= 3);
+                assert!(report.anomaly_count >= 4);
                 assert!(report.findings.iter().any(|f| f.code == "DEVICE_LINK_FULL_SPEED"));
                 assert!(report.findings.iter().any(|f| f.code == "SERVICE_NOT_CRASHED"));
                 assert!(report.findings.iter().any(|f| f.code == "SENSITIVE_PORT_EXPOSURE"));
@@ -765,9 +788,10 @@ mod tests {
                 domain, count, rows, ..
             } => {
                 assert_eq!(domain, "services");
-                assert_eq!(count, 2);
+                assert_eq!(count, 3);
                 assert_eq!(rows[0]["id"], "Dhcp");
                 assert_eq!(rows[1]["id"], "EventLog");
+                assert_eq!(rows[2]["id"], "RpcSs");
                 assert_eq!(rows[0].as_object().unwrap().len(), 3);
             }
             other => panic!("expected QueryResult, got {other:?}"),
@@ -797,7 +821,7 @@ mod tests {
         {
             S2Response::ScalarCount { domain, count } => {
                 assert_eq!(domain, "services");
-                assert_eq!(count, 2);
+                assert_eq!(count, 3);
             }
             other => panic!("expected ScalarCount, got {other:?}"),
         }
@@ -960,9 +984,10 @@ mod tests {
                 domain, count, rows, ..
             } => {
                 assert_eq!(domain, "services");
-                assert_eq!(count, 2);
-                assert_eq!(rows[0]["id"], "EventLog");
-                assert_eq!(rows[1]["id"], "Dhcp");
+                assert_eq!(count, 3);
+                assert_eq!(rows[0]["id"], "RpcSs");
+                assert_eq!(rows[1]["id"], "EventLog");
+                assert_eq!(rows[2]["id"], "Dhcp");
             }
             other => panic!("expected QueryResult, got {other:?}"),
         }
@@ -1054,6 +1079,14 @@ mod tests {
                 pid,
                 can_stop: status == ServiceStatus::up,
                 exit_code: 0,
+                exit_code_meaning: String::new(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::restart,
+                depends_on_count: 1,
+                dependents_running: 0,
+                working_set_mb: if status == ServiceStatus::up { 12 } else { 0 },
+                listening_ports: 0,
+                exposure: ServiceExposure::none,
                 binary_path: "spoolsv.exe".into(),
                 account: "LocalSystem".into(),
                 caller_elevated: true,
@@ -1091,13 +1124,17 @@ mod tests {
                 elevation_required: false,
                 pre_status: "down".into(),
                 post_status: "up".into(),
-                expected_status: "up".into(),
+                expected_status: verb.expected_post_state_label().into(),
                 elapsed_ms: 5,
+                blast_radius_count: 0,
+                blast_radius: Vec::new(),
                 message: "restarted".into(),
                 native_action: match verb {
                     ServiceVerb::start => format!("sc.exe start {id}"),
                     ServiceVerb::stop => format!("sc.exe stop {id}"),
                     ServiceVerb::restart => format!("sc.exe stop {id} && sc.exe start {id}"),
+                    ServiceVerb::enable => format!("sc.exe config {id} start= auto"),
+                    ServiceVerb::disable => format!("sc.exe config {id} start= disabled"),
                 },
                 inspect_native: format!("sc.exe qc {id}"),
             })
@@ -1250,5 +1287,176 @@ mod tests {
         assert!(!events[0].key.is_empty());
         assert!(events[0].row.get("id").is_none());
         assert!(events[0].row.get("status").is_some());
+    }
+
+    #[test]
+    fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor() {
+        let engine = fixture_engine();
+
+        // 1. `services having dependencies where target=RpcSs` matches Dhcp + Spooler
+        match engine
+            .execute_str("this services having dependencies where target=RpcSs orderby id asc")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "services");
+                assert_eq!(count, 2);
+                assert_eq!(rows[0]["id"], "Dhcp");
+                assert_eq!(rows[1]["id"], "Spooler");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 1b. Combining `having dependencies` with outer `where status=up` and `service` alias
+        match engine
+            .execute_str("this services having dependencies where target=RpcSs where status=up")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "Dhcp");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        match engine
+            .execute_str("this services having dependencies where service=Spooler")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "Spooler");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 2. `enable` and `disable` `--dry-run` in both word orders + `blast_radius` on RpcSs
+        match engine
+            .execute_str("this service RpcSs disable --dry-run")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.entity_id, "RpcSs");
+                assert_eq!(r.verb, "disable");
+                assert!(r.dry_run);
+                assert_eq!(r.pre_status, "auto");
+                assert_eq!(r.expected_status, "disabled");
+                assert_eq!(r.native_action, "sc.exe config RpcSs start= disabled");
+                assert_eq!(r.blast_radius_count, 1);
+                assert_eq!(r.blast_radius, vec!["Dhcp".to_owned()]);
+                assert!(r.message.contains("Dhcp"));
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+        match engine
+            .execute_str("this service enable Spooler --dry-run")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.entity_id, "Spooler");
+                assert_eq!(r.verb, "enable");
+                assert!(r.dry_run);
+                assert_eq!(r.expected_status, "auto");
+                assert_eq!(r.native_action, "sc.exe config Spooler start= auto");
+                assert_eq!(r.blast_radius_count, 0);
+                assert!(r.blast_radius.is_empty());
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+        match engine
+            .execute_str("this service RpcSs stop --dry-run")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.blast_radius_count, 1);
+                assert_eq!(r.blast_radius, vec!["Dhcp".to_owned()]);
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+
+        // 3. Devices topology parent_id + net-0 bottleneck + storage exports
+        match engine
+            .execute_str("this devices where parent_id=disk-ctrl-0")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "disk-1");
+                assert_eq!(rows[0]["link_detail"], "PCIe Gen4 x4");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        match engine
+            .execute_str("this devices where bus.bottlenecked orderby id asc")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 2);
+                assert_eq!(rows[0]["id"], "net-0");
+                assert_eq!(rows[0]["link_detail"], "1000 / 2500 Mbps");
+                assert_eq!(rows[1]["id"], "usb-ssd-1");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 4. Enriched `evaluate_doctor` includes problem_reason, link_detail, and exit_code_meaning
+        let degraded_dev = DeviceRecord::from_atom(RawDeviceAtom {
+            id: "bad-dev-0".into(),
+            parent_id: None,
+            name: "Faulty Thunderbolt Dock".into(),
+            class: DeviceClass::usb,
+            vendor: "Acme".into(),
+            bus_family: BusFamily::usb,
+            port_form: PortForm::type_c,
+            present_driver: false,
+            problem_code: 43,
+            speed_mbps: Some(480),
+            max_mbps: Some(10_000),
+            link_detail: Some("USB 2.0 (480 / 10000 Mbps)".into()),
+            vram_mb: None,
+            driver_service: None,
+            driver_version: None,
+            driver_date: None,
+            export_target: None,
+            native_instance_id: "USB\\VID_0000".into(),
+        });
+        let svcs = FixtureAdapter.services(None).unwrap();
+        let report = evaluate_doctor("node-zero", &[], &[], &[degraded_dev], &[], &svcs);
+
+        let driver_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "DEVICE_DRIVER_HEALTHY")
+            .expect("expected DEVICE_DRIVER_HEALTHY finding");
+        assert!(
+            driver_finding
+                .summary
+                .contains("CM_PROB_FAILED_POST_START: Device reported problems and was stopped"),
+            "unexpected summary: {}",
+            driver_finding.summary
+        );
+
+        let link_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "DEVICE_LINK_FULL_SPEED")
+            .expect("expected DEVICE_LINK_FULL_SPEED finding");
+        assert!(
+            link_finding.summary.contains("USB 2.0 (480 / 10000 Mbps)"),
+            "unexpected summary: {}",
+            link_finding.summary
+        );
+
+        let svc_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "SERVICE_NOT_CRASHED")
+            .expect("expected SERVICE_NOT_CRASHED finding");
+        assert!(
+            svc_finding.summary.contains("ERROR_PROCESS_ABORTED"),
+            "unexpected summary: {}",
+            svc_finding.summary
+        );
     }
 }

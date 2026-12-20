@@ -9,6 +9,8 @@ pub enum ServiceVerb {
     start,
     stop,
     restart,
+    enable,
+    disable,
 }
 
 impl ServiceVerb {
@@ -17,14 +19,26 @@ impl ServiceVerb {
             "start" => Some(Self::start),
             "stop" => Some(Self::stop),
             "restart" => Some(Self::restart),
+            "enable" => Some(Self::enable),
+            "disable" => Some(Self::disable),
             _ => None,
         }
     }
 
-    pub fn expected_post_status(self) -> ServiceStatus {
+    pub fn expected_post_status(self) -> Option<ServiceStatus> {
         match self {
-            Self::start | Self::restart => ServiceStatus::up,
-            Self::stop => ServiceStatus::down,
+            Self::start | Self::restart => Some(ServiceStatus::up),
+            Self::stop => Some(ServiceStatus::down),
+            Self::enable | Self::disable => None,
+        }
+    }
+
+    pub fn expected_post_state_label(&self) -> &'static str {
+        match self {
+            Self::start | Self::restart => "up",
+            Self::stop => "down",
+            Self::enable => "auto",
+            Self::disable => "disabled",
         }
     }
 
@@ -33,6 +47,8 @@ impl ServiceVerb {
             Self::start => "start",
             Self::stop => "stop",
             Self::restart => "restart",
+            Self::enable => "enable",
+            Self::disable => "disable",
         }
     }
 }
@@ -64,6 +80,10 @@ pub struct MutationReceipt {
     pub post_status: String,
     pub expected_status: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub blast_radius_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub blast_radius: Vec<String>,
     pub message: String,
     pub native_action: String,
     pub inspect_native: String,

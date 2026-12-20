@@ -4,7 +4,7 @@ use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr_wire::{WireFilter, WireOp, WireQuery, WireSort, WireSortDir, WireTerminal};
 use s2_spec::{
     CanonicalDomain, DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord,
-    ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -453,7 +453,7 @@ fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Erro
         }
     }
 
-    // Check if any positional token is a service verb (`start` | `stop` | `restart`)
+    // Check if any positional token is a service verb (`start` | `stop` | `restart` | `enable` | `disable`)
     if positional.len() == 1 && ServiceVerb::parse(positional[0]).is_some() {
         return Err(S2Error::Parse {
             message: format!("service verb `{}` requires a service id", positional[0]),
@@ -480,7 +480,8 @@ fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Erro
 
     if dry_run && positional.len() != 2 {
         return Err(S2Error::Parse {
-            message: "service mutation requires `<id>` and `<start|stop|restart>`".into(),
+            message: "service mutation requires `<id>` and `<start|stop|restart|enable|disable>`"
+                .into(),
             hint: "Try `s2 this service Spooler restart --dry-run`.".into(),
         });
     }
@@ -628,6 +629,7 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
                     hint: match domain {
                         CanonicalDomain::Memory => "Use `having pools where ...`.".into(),
                         CanonicalDomain::Devices => "Use `having exports where ...`.".into(),
+                        CanonicalDomain::Services => "Use `having dependencies where ...`.".into(),
                         _ => format!("Domain `{domain_name}` has no sub-collections."),
                     },
                 })?;
@@ -669,6 +671,27 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
                             wire_query: sub_query,
                         });
                     }
+                    (CanonicalDomain::Services, "dependencies" | "deps") => {
+                        let mut sub_query = WireQuery::default();
+                        if tokens
+                            .get(idx)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("where"))
+                        {
+                            idx += 1;
+                            let (f, next_idx) = parse_where_clause(
+                                tokens,
+                                idx,
+                                ServiceDependency::schema(),
+                                "services.dependencies",
+                            )?;
+                            sub_query.filter = Some(f);
+                            idx = next_idx;
+                        }
+                        having = Some(HavingClause {
+                            subcollection: "dependencies".into(),
+                            wire_query: sub_query,
+                        });
+                    }
                     (CanonicalDomain::Memory, other) => {
                         return Err(S2Error::Query {
                             domain: domain_name.to_owned(),
@@ -683,13 +706,20 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
                             hint: "Valid sub-collections for `devices`: exports.".into(),
                         });
                     }
+                    (CanonicalDomain::Services, other) => {
+                        return Err(S2Error::Query {
+                            domain: domain_name.to_owned(),
+                            message: format!("unknown sub-collection `{other}` on `services`"),
+                            hint: "Valid sub-collections for `services`: dependencies.".into(),
+                        });
+                    }
                     (_, other) => {
                         return Err(S2Error::Query {
                             domain: domain_name.to_owned(),
                             message: format!(
                                 "domain `{domain_name}` does not have sub-collection `{other}`"
                             ),
-                            hint: "Only `memory` (`having pools`) and `devices` (`having exports`) support `having`."
+                            hint: "Only `memory` (`having pools`), `devices` (`having exports`), and `services` (`having dependencies`) support `having`."
                                 .into(),
                         });
                     }
@@ -953,6 +983,10 @@ pub fn resolve_schema_column(
 
     let candidate = if domain == "processes" && trimmed.eq_ignore_ascii_case("pid") {
         "id"
+    } else if domain == "services.dependencies" && trimmed.eq_ignore_ascii_case("target") {
+        "target_id"
+    } else if domain == "services.dependencies" && trimmed.eq_ignore_ascii_case("service") {
+        "service_id"
     } else {
         trimmed
     };

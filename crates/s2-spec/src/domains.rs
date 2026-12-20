@@ -269,6 +269,7 @@ pub enum ConnectorType {
     usb_c,
     usb_a,
     sata,
+    display_out,
     wireless,
     internal,
     virtual_port,
@@ -283,10 +284,35 @@ pub enum PortForm {
     card_edge,
     m2,
     sata_bay,
+    display_port,
     radio,
     embedded,
     software,
     unknown,
+}
+
+/// Decodes standard Windows ConfigManager `CM_PROB_*` problem codes into human-readable reasons.
+pub fn decode_cm_problem(code: u32) -> &'static str {
+    match code {
+        0 => "OK",
+        1 => "CM_PROB_NOT_CONFIGURED",
+        10 => "CM_PROB_FAILED_START: This device cannot start",
+        12 => "CM_PROB_NORMAL_CONFLICT: Not enough free resources",
+        14 => "CM_PROB_NEED_RESTART: Restart required",
+        18 => "CM_PROB_REINSTALL: Reinstall drivers",
+        22 => "CM_PROB_DISABLED: Device is disabled",
+        24 => "CM_PROB_DEVICE_NOT_THERE",
+        28 => "CM_PROB_FAILED_INSTALL: Drivers not installed",
+        31 => "CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device",
+        32 => "CM_PROB_DISABLED_SERVICE",
+        37 => "CM_PROB_FAILED_DRIVER_ENTRY",
+        39 => "CM_PROB_DRIVER_FAILED_LOAD",
+        43 => "CM_PROB_FAILED_POST_START: Device reported problems and was stopped",
+        45 => "CM_PROB_PHANTOM: Hardware not currently connected",
+        48 => "CM_PROB_DRIVER_BLOCKED",
+        52 => "CM_PROB_UNSIGNED_DRIVER",
+        _ => "CM_PROB_UNKNOWN: Device Manager reported a driver/hardware fault",
+    }
 }
 
 #[allow(non_camel_case_types)]
@@ -315,6 +341,7 @@ pub struct DeviceBus {
 #[derive(Clone, Debug)]
 pub struct RawDeviceAtom {
     pub id: String,
+    pub parent_id: Option<String>,
     pub name: String,
     pub class: DeviceClass,
     pub vendor: String,
@@ -324,8 +351,11 @@ pub struct RawDeviceAtom {
     pub problem_code: u32,
     pub speed_mbps: Option<u64>,
     pub max_mbps: Option<u64>,
+    pub link_detail: Option<String>,
     pub vram_mb: Option<u64>,
     pub driver_service: Option<String>,
+    pub driver_version: Option<String>,
+    pub driver_date: Option<String>,
     pub export_target: Option<String>,
     pub native_instance_id: String,
 }
@@ -333,30 +363,40 @@ pub struct RawDeviceAtom {
 #[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub id: String,
+    pub parent_id: Option<String>,
     pub name: String,
     pub class: DeviceClass,
     pub vendor: String,
     pub binding: BindingState,
     pub problem_code: u32,
+    /// Synthetic Stage-2 human-readable explanation of `problem_code`.
+    pub problem_reason: String,
     pub port: DevicePort,
     pub bus: DeviceBus,
+    pub link_detail: Option<String>,
     pub vram_mb: Option<u64>,
     pub driver_service: Option<String>,
+    pub driver_version: Option<String>,
+    pub driver_date: Option<String>,
     pub export_target: Option<String>,
     pub native_instance_id: String,
 }
 
 impl DeviceRecord {
     pub fn from_atom(atom: RawDeviceAtom) -> Self {
-        let connector = match (atom.bus_family, atom.port_form) {
-            (BusFamily::usb, PortForm::type_c) => ConnectorType::usb_c,
-            (BusFamily::usb, PortForm::type_a) => ConnectorType::usb_a,
-            (BusFamily::nvme, _) | (_, PortForm::m2) => ConnectorType::m2_nvme,
-            (BusFamily::pci, _) | (_, PortForm::card_edge) => ConnectorType::pcie,
-            (BusFamily::sata, _) | (_, PortForm::sata_bay) => ConnectorType::sata,
-            (BusFamily::bluetooth, _) | (_, PortForm::radio) => ConnectorType::wireless,
-            (BusFamily::virtual_bus, _) | (_, PortForm::software) => ConnectorType::virtual_port,
-            (BusFamily::acpi, _) | (_, PortForm::embedded) => ConnectorType::internal,
+        let connector = match (atom.class, atom.bus_family, atom.port_form) {
+            (_, _, PortForm::display_port) => ConnectorType::display_out,
+            (DeviceClass::display, _, PortForm::unknown) => ConnectorType::display_out,
+            (_, BusFamily::sata, _) | (_, _, PortForm::sata_bay) => ConnectorType::sata,
+            (_, BusFamily::usb, PortForm::type_c) => ConnectorType::usb_c,
+            (_, BusFamily::usb, PortForm::type_a) => ConnectorType::usb_a,
+            (_, BusFamily::nvme, _) | (_, _, PortForm::m2) => ConnectorType::m2_nvme,
+            (_, BusFamily::pci, _) | (_, _, PortForm::card_edge) => ConnectorType::pcie,
+            (_, BusFamily::bluetooth, _) | (_, _, PortForm::radio) => ConnectorType::wireless,
+            (_, BusFamily::virtual_bus, _) | (_, _, PortForm::software) => {
+                ConnectorType::virtual_port
+            }
+            (_, BusFamily::acpi, _) | (_, _, PortForm::embedded) => ConnectorType::internal,
             _ => ConnectorType::unknown,
         };
         let binding = if atom.problem_code != 0 {
@@ -366,17 +406,20 @@ impl DeviceRecord {
         } else {
             BindingState::unbound
         };
+        let problem_reason = decode_cm_problem(atom.problem_code).to_owned();
         let bottlenecked = matches!(
             (atom.speed_mbps, atom.max_mbps),
             (Some(cur), Some(max)) if cur > 0 && cur < max
         );
         Self {
             id: atom.id,
+            parent_id: atom.parent_id,
             name: atom.name,
             class: atom.class,
             vendor: atom.vendor,
             binding,
             problem_code: atom.problem_code,
+            problem_reason,
             port: DevicePort { connector },
             bus: DeviceBus {
                 family: atom.bus_family,
@@ -384,8 +427,11 @@ impl DeviceRecord {
                 max_mbps: atom.max_mbps,
                 bottlenecked,
             },
+            link_detail: atom.link_detail,
             vram_mb: atom.vram_mb,
             driver_service: atom.driver_service,
+            driver_version: atom.driver_version,
+            driver_date: atom.driver_date,
             export_target: atom.export_target,
             native_instance_id: atom.native_instance_id,
         }
@@ -464,6 +510,35 @@ pub enum ServiceCategory {
     application,
 }
 
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceRecoveryAction {
+    none,
+    restart,
+    run_command,
+    reboot,
+    unknown,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceExposure {
+    none,
+    loopback,
+    lan,
+    wildcard,
+    public,
+}
+
+/// Companion relation rows powering `services having dependencies where ...`.
+/// Represents a directed SCM dependency edge: `service_id` depends on `target_id`.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDependency {
+    pub id: String,
+    pub service_id: String,
+    pub target_id: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct RawServiceAtom {
     pub id: String,
@@ -475,6 +550,14 @@ pub struct RawServiceAtom {
     pub pid: Option<u64>,
     pub can_stop: bool,
     pub exit_code: u32,
+    pub exit_code_meaning: String,
+    pub trigger_started: bool,
+    pub recovery_action: ServiceRecoveryAction,
+    pub depends_on_count: u32,
+    pub dependents_running: u32,
+    pub working_set_mb: u64,
+    pub listening_ports: u32,
+    pub exposure: ServiceExposure,
     pub binary_path: String,
     pub account: String,
     pub caller_elevated: bool,
@@ -496,12 +579,41 @@ pub struct ServiceRecord {
     pub pid: Option<u64>,
     pub can_stop: bool,
     pub exit_code: u32,
+    /// Empty if `exit_code == 0`, otherwise semantic Win32 error description.
+    pub exit_code_meaning: String,
     /// Synthetic Stage-2 true when an autostart service is down with a non-zero exit status.
     pub crashed: bool,
+    pub trigger_started: bool,
+    pub recovery_action: ServiceRecoveryAction,
+    pub depends_on_count: u32,
+    pub dependents_running: u32,
+    pub working_set_mb: u64,
+    pub listening_ports: u32,
+    pub exposure: ServiceExposure,
     pub binary_path: String,
     pub account: String,
     /// Synthetic Stage-2 true when mutating this service requires privilege elevation for the current caller.
     pub elevation_required: bool,
+}
+
+fn fallback_service_exit_meaning(code: u32) -> String {
+    match code {
+        0 => String::new(),
+        2 => "ERROR_FILE_NOT_FOUND: The system cannot find the file specified".into(),
+        3 => "ERROR_PATH_NOT_FOUND: The system cannot find the path specified".into(),
+        5 => "ERROR_ACCESS_DENIED: Access is denied".into(),
+        50 => "ERROR_NOT_SUPPORTED: The request is not supported".into(),
+        1053 => "ERROR_SERVICE_REQUEST_TIMEOUT: The service did not respond in a timely fashion".into(),
+        1056 => "ERROR_SERVICE_ALREADY_RUNNING".into(),
+        1058 => "ERROR_SERVICE_DISABLED: The service cannot be started because it is disabled".into(),
+        1060 => "ERROR_SERVICE_DOES_NOT_EXIST".into(),
+        1066 => "ERROR_SERVICE_SPECIFIC_ERROR: The service returned a service-specific error code".into(),
+        1067 => "ERROR_PROCESS_ABORTED: The process terminated unexpectedly".into(),
+        1068 => "ERROR_SERVICE_DEPENDENCY_FAIL: The dependency service or group failed to start".into(),
+        1069 => "ERROR_SERVICE_LOGON_FAILED: The service did not start due to a logon failure".into(),
+        1077 => "ERROR_SERVICE_NEVER_STARTED: No attempts to start the service have been made since last boot".into(),
+        other => format!("Win32 exit code {other}"),
+    }
 }
 
 impl ServiceRecord {
@@ -511,10 +623,18 @@ impl ServiceRecord {
             ServiceStartMode::auto | ServiceStartMode::delayed_auto
         );
         // Win32 ERROR_SERVICE_NEVER_STARTED is 1077 (0x435), which is benign on lazy/triggered autostart services.
+        // Non-zero, non-1077 exit codes on autostart services remain genuine failures even when trigger-started.
         let crashed = autostart
             && atom.status == ServiceStatus::down
             && atom.exit_code != 0
             && atom.exit_code != 1077;
+        let exit_code_meaning = if atom.exit_code == 0 {
+            String::new()
+        } else if !atom.exit_code_meaning.trim().is_empty() {
+            atom.exit_code_meaning
+        } else {
+            fallback_service_exit_meaning(atom.exit_code)
+        };
         let category = classify_service_category(
             &atom.id,
             &atom.display_name,
@@ -539,7 +659,15 @@ impl ServiceRecord {
             pid: atom.pid,
             can_stop: atom.can_stop,
             exit_code: atom.exit_code,
+            exit_code_meaning,
             crashed,
+            trigger_started: atom.trigger_started,
+            recovery_action: atom.recovery_action,
+            depends_on_count: atom.depends_on_count,
+            dependents_running: atom.dependents_running,
+            working_set_mb: atom.working_set_mb,
+            listening_ports: atom.listening_ports,
+            exposure: atom.exposure,
             binary_path: atom.binary_path,
             account: atom.account,
             elevation_required,

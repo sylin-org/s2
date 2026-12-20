@@ -424,17 +424,21 @@
     </div>
     <div class="card-body">
       <form class="row" id="exec-form">
-        <input class="grow mono" id="exec-input" type="text" value="this services where status=up orderby id asc select id,display_name,category,pid,description" placeholder="this services where status=up take 10  — or paste raw JSON {&quot;domain&quot;:&quot;devices&quot;,&quot;wire_query&quot;:{}}">
+        <input class="grow mono" id="exec-input" type="text" value="this services where status=up orderby id asc select id,category,pid,working_set_mb,exposure,dependents_running,description" placeholder="this services where status=up take 10  — or paste raw JSON {&quot;domain&quot;:&quot;devices&quot;,&quot;wire_query&quot;:{}}">
         <button class="btn primary" type="submit">Execute</button>
       </form>
       <div class="chips" id="exec-presets">
         <span class="chip" data-cmd="this memory having pools where medium=vram">GPU VRAM pools</span>
-        <span class="chip" data-cmd="this devices where binding=degraded or bus.bottlenecked">Degraded / Bottlenecked devices</span>
+        <span class="chip" data-cmd="this devices where bus.bottlenecked">Bottlenecked devices</span>
+        <span class="chip" data-cmd="this devices having exports where domain=storage">Devices exporting storage</span>
         <span class="chip" data-cmd="this devices having exports where domain=memory">Devices exporting memory</span>
-        <span class="chip" data-cmd="this services where status=up orderby id asc select id,display_name,category,pid">Running services</span>
+        <span class="chip" data-cmd="this services where status=up and exposure=wildcard">Wildcard-exposed services</span>
+        <span class="chip" data-cmd="this services having dependencies where target=RpcSs">Services depending on RpcSs</span>
+        <span class="chip" data-cmd="this services where status=up orderby id asc select id,category,pid,working_set_mb,exposure,dependents_running">Running services</span>
         <span class="chip" data-cmd="this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads">Top RAM processes</span>
         <span class="chip" data-cmd="this sockets where state=listen and exposure ne loopback orderby port asc">Exposed listening ports</span>
         <span class="chip" data-cmd="this metrics">Live saturation metrics</span>
+        <span class="chip" data-cmd="this service RpcSs stop --dry-run">Dry-run stop RpcSs (blast radius)</span>
         <span class="chip" data-cmd="this service Spooler restart --dry-run">Dry-run service restart</span>
       </div>
       <div id="exec-error" class="error-box" style="display:none"></div>
