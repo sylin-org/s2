@@ -106,7 +106,12 @@ def execute_shell(cmd: str, cwd: str, env: dict[str, str], timeout_s: int = 30) 
             combined = f"{out}\n[stderr]\n{err}" if out.strip() else f"[stderr]\n{err}"
         combined = combined.strip() or f"(exit code {proc.returncode}, no output)"
         if len(combined) > 10_000:
-            combined = combined[:10_000] + f"\n... [truncated {len(combined) - 10_000} chars]"
+            dropped = len(combined) - 10_000
+            combined = (
+                combined[:8_500]
+                + f"\n... [truncated {dropped} chars] ...\n"
+                + combined[-1_500:]
+            )
         return f"[exit {proc.returncode}]\n{combined}"
     except subprocess.TimeoutExpired:
         return f"[timeout after {timeout_s}s]"
