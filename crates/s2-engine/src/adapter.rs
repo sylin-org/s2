@@ -158,7 +158,7 @@ pub fn evaluate_doctor(
                             "Device `{}` has degraded driver binding (Win32 problem_code={}: {})",
                             row.name, row.problem_code, row.problem_reason
                         ),
-                        inspect_cmd: format!("s2 this devices where id={}", row.id),
+                        inspect_cmd: format!("s2 this device {}", row.id),
                     });
                 } else if v.code == "DEVICE_LINK_FULL_SPEED" {
                     let detail_suffix = row

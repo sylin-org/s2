@@ -458,8 +458,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 "crashed" => (true, "Synthesized true when an autostart service is down with a non-benign error exit code"),
                 "trigger_started" => (false, "True when configured with SCM start triggers (on-demand activation)"),
                 "recovery_action" => (false, "First-failure SCM recovery action (none | restart | run_command | reboot | unknown)"),
-                "depends_on_count" => (false, "Count of upstream services/drivers this service depends on"),
-                "dependents_running" => (false, "Count of currently running downstream services depending on this service (blast radius)"),
+                "depends_on_count" => (false, "Direct declared upstream service dependencies"),
+                "dependents_running" => (false, "Transitive count of active downstream services impacted if stopped/restarted — matches dry-run blast_radius_count"),
                 "working_set_mb" => (false, "Resident physical RAM working set in MiB for the hosting service process"),
                 "listening_ports" => (false, "Count of active listening TCP/UDP sockets owned by this service's PID"),
                 "exposure" => (true, "Broadest network exposure scope across sockets owned by this service (none | loopback | lan | wildcard | public)"),
@@ -488,7 +488,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 sub_collections: vec![SubCollectionDescriptor {
                     name: "dependencies".into(),
                     usage: "s2 this services having dependencies where target=RpcSs".into(),
-                    description: "Directed SCM dependency edges (`service_id` depends on `target_id`) powering blast-radius and startup ordering queries.".into(),
+                    description: "Direct declared service dependency edges (`service_id` depends on `target_id`); note `dependents_running` / `blast_radius_count` measures full transitive active impact".into(),
                     fields: dep_fields,
                 }],
                 verbs: vec![

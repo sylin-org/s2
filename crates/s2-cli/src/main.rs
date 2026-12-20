@@ -1,10 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod mcp;
 mod render;
 
 use futures_util::StreamExt;
-use s2_adapter_windows::WindowsAdapter;
-use s2_engine::{S2Engine, S2Response, WatchSpec};
+use s2_engine::{PlatformAdapter, S2Engine, S2Response, WatchSpec};
+
+fn native_adapter() -> Arc<dyn PlatformAdapter> {
+    #[cfg(windows)]
+    {
+        Arc::new(s2_adapter_windows::WindowsAdapter::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(s2_adapter_linux::LinuxAdapter::new())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Arc::new(s2_engine::FixtureAdapter)
+    }
+}
 use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
@@ -22,6 +37,8 @@ struct CliOptions {
 enum CliAction {
     Serve { addr: SocketAddr },
     ServeHelp,
+    Mcp,
+    McpHelp,
     Execute { tokens: Vec<String> },
 }
 
@@ -53,7 +70,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Serve { addr } => {
-            let engine = Arc::new(S2Engine::new(Arc::new(WindowsAdapter::new())));
+            let engine = Arc::new(S2Engine::new(native_adapter()));
             eprintln!("s2 web ingest listening on http://{addr}");
             eprintln!("  (GET / for console or JSON manifest, GET /api/watch/<domain> for SSE)");
             match s2_web::serve(engine, addr).await {
@@ -70,8 +87,33 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                 }
             }
         }
+        CliAction::McpHelp => {
+            let _ = writeln!(
+                io::stdout(),
+                "Usage: s2 mcp\n\n\
+                 Runs the 2-tool Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout\n\
+                 exposing `s2_discover` and `s2_exec`."
+            );
+            ExitCode::SUCCESS
+        }
+        CliAction::Mcp => {
+            let engine = S2Engine::new(native_adapter());
+            match mcp::run_mcp_stdio(&engine) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let formatted = render::render_cli_error(
+                        &format!("mcp stdio transport failed: {err}"),
+                        None,
+                        opts.json,
+                        opts.compact,
+                    );
+                    let _ = writeln!(io::stderr(), "{formatted}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliAction::Execute { tokens } => {
-            let engine = Arc::new(S2Engine::new(Arc::new(WindowsAdapter::new())));
+            let engine = Arc::new(S2Engine::new(native_adapter()));
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
             execute_and_emit(&engine, &tokens, opts, &mut stdout, &mut stderr).await
@@ -93,14 +135,31 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (Strin
         }
     }
 
-    if let Some(first) = tokens.first()
-        && first.eq_ignore_ascii_case("serve")
-    {
-        let action = parse_serve_args(&tokens[1..])?;
-        return Ok((opts, action));
+    if let Some(first) = tokens.first() {
+        if first.eq_ignore_ascii_case("serve") {
+            let action = parse_serve_args(&tokens[1..])?;
+            return Ok((opts, action));
+        }
+        if first.eq_ignore_ascii_case("mcp") {
+            let action = parse_mcp_args(&tokens[1..])?;
+            return Ok((opts, action));
+        }
     }
 
     Ok((opts, CliAction::Execute { tokens }))
+}
+
+fn parse_mcp_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
+    if args.is_empty() {
+        return Ok(CliAction::Mcp);
+    }
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        return Ok(CliAction::McpHelp);
+    }
+    Err((
+        format!("unexpected argument `{}` for `s2 mcp`", args[0]),
+        Some("Usage: `s2 mcp` (communicates via newline-delimited JSON-RPC 2.0 over stdin/stdout)".into()),
+    ))
 }
 
 fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
@@ -362,6 +421,17 @@ mod tests {
 
         assert!(parse_cli_args(&args(&["serve", "--port", "notanumber"])).is_err());
         assert!(parse_cli_args(&args(&["serve", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_mcp_subcommand() {
+        let (_, act) = parse_cli_args(&args(&["mcp"])).unwrap();
+        assert_eq!(act, CliAction::Mcp);
+
+        let (_, act_help) = parse_cli_args(&args(&["mcp", "--help"])).unwrap();
+        assert_eq!(act_help, CliAction::McpHelp);
+
+        assert!(parse_cli_args(&args(&["mcp", "--bogus"])).is_err());
     }
 
     #[tokio::test]

@@ -793,8 +793,9 @@ fn enumerate_pnp_devices(
             continue;
         }
 
-        // Limit identical generic entries (e.g., 10 identical "HID-compliant consumer control device" nodes).
-        if problem_code == 0 {
+        // Limit identical generic entries (e.g., 10 identical "HID-compliant consumer control device" nodes),
+        // while keeping all storage drives and controllers so parent-child topology links stay intact.
+        if problem_code == 0 && !is_storage_setup_class(&setup_class) {
             let dedup_key = (setup_class.to_ascii_lowercase(), name.to_ascii_lowercase());
             let count = seen_name_counts.entry(dedup_key).or_insert(0);
             *count += 1;
@@ -1174,6 +1175,13 @@ fn read_instance_id(dev_info: HDEVINFO, dev_data: &SP_DEVINFO_DATA) -> Option<St
     (!s.trim().is_empty()).then_some(s)
 }
 
+fn is_storage_setup_class(setup_class: &str) -> bool {
+    matches!(
+        setup_class.to_ascii_lowercase().as_str(),
+        "diskdrive" | "scsiadapter" | "hdc"
+    )
+}
+
 fn is_interesting_setup_class(setup_class: &str) -> bool {
     matches!(
         setup_class.to_ascii_lowercase().as_str(),
@@ -1186,6 +1194,7 @@ fn is_interesting_setup_class(setup_class: &str) -> bool {
             | "monitor"
             | "hidclass"
             | "scsiadapter"
+            | "hdc"
     )
 }
 
@@ -1215,7 +1224,7 @@ fn map_device_class(setup_class: &str, bus_family: BusFamily) -> DeviceClass {
     match setup_class.to_ascii_lowercase().as_str() {
         "display" if bus_family == BusFamily::usb => DeviceClass::display,
         "display" => DeviceClass::gpu,
-        "diskdrive" | "scsiadapter" => DeviceClass::storage,
+        "diskdrive" | "scsiadapter" | "hdc" => DeviceClass::storage,
         "net" => DeviceClass::net,
         "usb" => DeviceClass::usb,
         "monitor" => DeviceClass::display,
@@ -1298,7 +1307,10 @@ fn map_bus_and_port(
         "PCI" => {
             if name_l.contains("nvme") || name_l.contains("nvm express") {
                 (BusFamily::nvme, PortForm::m2)
-            } else if name_l.contains("sata") || name_l.contains("ahci") {
+            } else if name_l.contains("sata")
+                || name_l.contains("ahci")
+                || setup_class.eq_ignore_ascii_case("hdc")
+            {
                 (BusFamily::sata, PortForm::sata_bay)
             } else {
                 (BusFamily::pci, PortForm::card_edge)

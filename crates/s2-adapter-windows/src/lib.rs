@@ -456,6 +456,90 @@ mod tests {
     }
 
     #[test]
+    fn live_privileged_service_eventlog_and_sata_parent_linkage() {
+        let adapter = WindowsAdapter::new();
+
+        // 1. Non-admin NtQuerySystemInformation working set for privileged LocalService/LocalSystem processes.
+        let ev_rows = adapter
+            .services(Some("EventLog"))
+            .expect("services(Some(EventLog))");
+        assert_eq!(ev_rows.len(), 1);
+        let ev = &ev_rows[0];
+        assert!(
+            ev.pid.is_some(),
+            "expected EventLog to have an active hosting PID"
+        );
+        assert!(
+            ev.working_set_mb > 0,
+            "expected EventLog working_set_mb > 0 under standard token via NtQuerySystemInformation, got {}",
+            ev.working_set_mb
+        );
+
+        let procs = adapter.processes().expect("processes");
+        let ev_pid = ev.pid.expect("EventLog pid");
+        let ev_proc = procs
+            .iter()
+            .find(|p| p.id == ev_pid)
+            .expect("EventLog host process in NtQuerySystemInformation snapshot");
+        assert!(
+            ev_proc.working_set_mb > 0,
+            "expected EventLog host svchost.exe (pid {ev_pid}) working_set_mb > 0"
+        );
+        assert!(
+            ev_proc.private_mb > 0,
+            "expected EventLog host svchost.exe (pid {ev_pid}) private_mb > 0"
+        );
+
+        // 2. SATA/AHCI controller (`HDC` SetupAPI class) included & linked as parent of SATA disks.
+        let (devs, _) = adapter.devices().expect("devices");
+        let ahci_controllers: Vec<&DeviceRecord> = devs
+            .iter()
+            .filter(|d| {
+                d.class == DeviceClass::storage
+                    && (d.name.to_ascii_lowercase().contains("ahci")
+                        || d.name.to_ascii_lowercase().contains("sata"))
+                    && d.native_instance_id.to_ascii_uppercase().starts_with("PCI\\")
+            })
+            .collect();
+
+        if let Some(evo) = devs
+            .iter()
+            .find(|d| d.name.to_ascii_lowercase().contains("860 evo"))
+        {
+            assert!(
+                !ahci_controllers.is_empty(),
+                "expected at least one PCI SATA/AHCI controller in devices() for {}",
+                evo.name
+            );
+            let parent_id = evo.parent_id.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "expected {} ({}) to resolve parent_id to a SATA/AHCI controller",
+                    evo.id, evo.name
+                )
+            });
+            assert!(
+                devs.iter()
+                    .any(|d| d.id == parent_id && d.class == DeviceClass::storage),
+                "expected parent_id `{parent_id}` of {} to exist as a storage controller",
+                evo.id
+            );
+        } else if !ahci_controllers.is_empty() {
+            for sata_disk in devs.iter().filter(|d| {
+                d.class == DeviceClass::storage
+                    && d.bus.family == s2_spec::BusFamily::sata
+                    && !d.native_instance_id.to_ascii_uppercase().starts_with("PCI\\")
+            }) {
+                assert!(
+                    sata_disk.parent_id.is_some(),
+                    "expected SATA disk {} ({}) to link to its AHCI parent controller",
+                    sata_disk.id,
+                    sata_disk.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn live_assemble_this_rollup_end_to_end() {
         let adapter = WindowsAdapter::new();
         let rollup = s2_engine::assemble_this_rollup(&adapter).expect("assemble_this_rollup");

@@ -318,10 +318,12 @@
     padding: 9px 12px;
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: nowrap;
   }
+  .ask-item > div { min-width: 0; flex: 1; }
+  .ask-item > button { flex-shrink: 0; }
   .sse-log {
     background: var(--bg-input);
     border: 1px solid var(--border);
@@ -534,11 +536,12 @@
       const vramRatio = r.vram_total_mb ? (r.vram_total_mb - r.vram_available_mb) / r.vram_total_mb : 0;
       const storRatio = r.storage_total_gb ? (r.storage_total_gb - r.storage_available_gb) / r.storage_total_gb : 0;
 
+      const shortCpu = String(r.cpu_brand || '').replace(/\(R\)|\(TM\)/g, '').replace(/\s+/g, ' ').trim();
       $('triage-grid').innerHTML = `
         <div class="stat">
           <div class="stat-label">CPU</div>
           <div class="stat-val">${fmtPct(r.cpu_usage_ratio)}</div>
-          <div class="stat-sub" title="${esc(r.cpu_brand)}">${r.physical_cores}C / ${r.logical_cpus}T · ${esc(r.cpu_brand)}</div>
+          <div class="stat-sub" style="white-space:normal" title="${esc(r.cpu_brand)}">${r.physical_cores}C / ${r.logical_cpus}T · ${esc(shortCpu)}</div>
           <div class="bar"><span class="${barCls(r.cpu_usage_ratio)}" style="width:${Math.min(100, (r.cpu_usage_ratio||0)*100)}%"></span></div>
         </div>
         <div class="stat">
@@ -550,7 +553,7 @@
         <div class="stat">
           <div class="stat-label">GPU VRAM (${r.gpu_count})</div>
           <div class="stat-val">${r.vram_total_mb ? (r.vram_available_mb/1024).toFixed(1) + ' / ' + (r.vram_total_mb/1024).toFixed(1) + ' GiB' : 'N/A'}</div>
-          <div class="stat-sub" title="${esc(r.gpu_primary || '')}">${esc(r.gpu_primary || 'No discrete GPU')}</div>
+          <div class="stat-sub" title="${esc(r.gpu_primary || '')}">Available (${fmtPct(vramRatio)} used) · ${esc(r.gpu_primary || 'No discrete GPU')}</div>
           <div class="bar"><span class="${barCls(vramRatio)}" style="width:${Math.min(100, vramRatio*100)}%"></span></div>
         </div>
         <div class="stat">
@@ -805,11 +808,14 @@
       while (log.children.length > 80) log.removeChild(log.lastChild);
     };
 
-    for (const evName of ['snapshot', 'added', 'changed', 'removed', 'heartbeat', 'error']) {
-      es.addEventListener(evName, (ev) => appendFrame(evName, ev.data));
+    for (const evName of ['snapshot', 'added', 'changed', 'removed', 'heartbeat', 's2_error']) {
+      es.addEventListener(evName, (ev) => appendFrame(evName === 's2_error' ? 'error' : evName, ev.data));
     }
+    es.addEventListener('done', () => {
+      stopSse(`Stream completed (${url})`);
+    });
     es.onerror = () => {
-      stopSse(`Stream closed (${url})`);
+      if (sseSource) stopSse(`Stream closed (${url})`);
     };
   }
 

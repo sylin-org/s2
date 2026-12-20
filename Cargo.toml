@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/s2-spec",
     "crates/s2-adapter-windows",
+    "crates/s2-adapter-linux",
     "crates/s2-engine",
     "crates/s2-web",
     "crates/s2-cli",
@@ -17,6 +18,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 s2-spec = { path = "crates/s2-spec" }
 s2-adapter-windows = { path = "crates/s2-adapter-windows" }
+s2-adapter-linux = { path = "crates/s2-adapter-linux" }
 s2-engine = { path = "crates/s2-engine" }
 s2-web = { path = "crates/s2-web" }
 

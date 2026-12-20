@@ -196,6 +196,10 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
+        "  mcp       : s2 mcp  (2-tool stdio JSON-RPC 2.0 server: s2_discover, s2_exec)"
+    );
+    let _ = writeln!(
+        out,
         "  flags     : --json (deterministic JSON / NDJSON), --compact (single-line JSON)"
     );
 

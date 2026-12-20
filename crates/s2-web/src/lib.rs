@@ -757,20 +757,26 @@ async fn watch_handler(
     }
 
     let raw_stream = engine.watch(spec);
-    let sse_stream = raw_stream.map(|item| -> Result<Event, Infallible> {
-        match item {
-            Ok(ev) => {
-                let kind = stream_event_kind_str(ev.event);
-                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                Ok(Event::default().event(kind).id(ev.seq.to_string()).data(data))
+    let sse_stream = raw_stream
+        .map(|item| -> Result<Event, Infallible> {
+            match item {
+                Ok(ev) => {
+                    let kind = stream_event_kind_str(ev.event);
+                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                    Ok(Event::default().event(kind).id(ev.seq.to_string()).data(data))
+                }
+                Err(err) => {
+                    let api_err = ApiError::from_s2(err);
+                    let data = serde_json::to_string(&api_err.body).unwrap_or_else(|_| "{}".into());
+                    Ok(Event::default().event("s2_error").data(data))
+                }
             }
-            Err(err) => {
-                let api_err = ApiError::from_s2(err);
-                let data = serde_json::to_string(&api_err.body).unwrap_or_else(|_| "{}".into());
-                Ok(Event::default().event("error").data(data))
-            }
-        }
-    });
+        })
+        .chain(futures_util::stream::once(async {
+            Ok(Event::default()
+                .event("done")
+                .data(r#"{"reason":"complete"}"#))
+        }));
 
     Ok(Sse::new(sse_stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
@@ -1298,12 +1304,18 @@ mod tests {
             }
         }
 
-        assert_eq!(data_frames.len(), 2, "expected 2 SSE frames, body:\n{}", res.body);
-        assert_eq!(event_kinds[0], "snapshot");
+        assert_eq!(
+            data_frames.len(),
+            3,
+            "expected 2 SSE data frames + trailing done event, body:\n{}",
+            res.body
+        );
+        assert_eq!(event_kinds, vec!["snapshot", "snapshot", "done"]);
         assert_eq!(data_frames[0]["domain"], "services");
         assert_eq!(data_frames[0]["seq"], 1);
         assert_eq!(data_frames[1]["seq"], 2);
         assert_eq!(data_frames[0]["row"]["status"], "up");
+        assert_eq!(data_frames[2]["reason"], "complete");
 
         // `changes_only=true` suppresses initial snapshot rows
         let changes_res = http_request(
