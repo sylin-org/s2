@@ -1,10 +1,11 @@
+use crate::memory::{NvidiaGpuInfo, normalize_pci_bus_id, query_nvidia_smi_gpus};
 use crate::storage::{
-    MountEntry, base_block_device_name, infer_block_bus_from_sysfs_path, parse_proc_mounts,
-    volume_id_from_mount,
+    MountEntry, base_block_device_name, deduplicate_mounts, infer_block_bus_from_sysfs_path,
+    parse_proc_mounts, resolve_slave_block_device, volume_id_from_mount,
 };
 use s2_engine::S2Error;
 use s2_spec::{BusFamily, DeviceClass, DeviceExport, DeviceRecord, PortForm, RawDeviceAtom};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -107,41 +108,87 @@ fn parse_pcie_width(raw: Option<&str>) -> Option<u64> {
 
 /// Parses PCIe sysfs `current_link_speed`, `max_link_speed`, `current_link_width`, `max_link_width`
 /// into effective `speed_mbps`, `max_mbps`, and a human-readable link detail string.
-pub fn parse_pcie_link(
+///
+/// When `is_gpu` is `true`, PCIe Gen-only downclocking at full lane width (ASPM/idle power saving)
+/// is annotated as `(idle / max ...)` and NOT flagged as bottlenecked; narrower physical lane width
+/// (`cur_width < max_width`) is still flagged as a genuine PCIe slot bottleneck.
+pub fn parse_pcie_link_for_class(
     cur_speed: Option<&str>,
     max_speed: Option<&str>,
     cur_width: Option<&str>,
     max_width: Option<&str>,
+    is_gpu: bool,
 ) -> PcieLinkInfo {
     let cur_parsed = cur_speed.and_then(parse_pcie_speed_token);
     let max_parsed = max_speed.and_then(parse_pcie_speed_token);
     let cur_w = parse_pcie_width(cur_width);
     let max_w = parse_pcie_width(max_width).or(cur_w);
 
-    let speed_mbps = match (cur_parsed, cur_w) {
+    let raw_cur_mbps = match (cur_parsed, cur_w) {
         (Some((_, per_lane)), Some(w)) => Some(per_lane.saturating_mul(w)),
         _ => None,
     };
-    let max_mbps = match (max_parsed, max_w) {
-        (Some((_, per_lane)), Some(w)) => Some(per_lane.saturating_mul(w)),
-        _ => None,
-    };
-
-    let detail = match (cur_parsed, cur_w, max_parsed, max_w) {
-        (Some((c_gen, _)), Some(cw), Some((m_gen, _)), Some(mw))
-            if c_gen != m_gen || cw != mw =>
-        {
-            Some(format!("PCIe {c_gen} x{cw} (max {m_gen} x{mw})"))
+    let raw_max_mbps = match (max_parsed, max_w) {
+        (Some((_, per_lane)), Some(w)) => {
+            let max_val = per_lane.saturating_mul(w);
+            Some(raw_cur_mbps.map_or(max_val, |cur| max_val.max(cur)))
         }
-        (Some((c_gen, _)), Some(cw), _, _) => Some(format!("PCIe {c_gen} x{cw}")),
         _ => None,
     };
 
-    PcieLinkInfo {
-        speed_mbps,
-        max_mbps,
-        detail,
+    match (cur_parsed, cur_w, max_parsed, max_w) {
+        (Some((c_gen, c_lane)), Some(cw), Some((m_gen, m_lane)), Some(mw)) => {
+            if cw < mw {
+                // Physical lane width narrower than card capability -> genuine PCIe bottleneck.
+                PcieLinkInfo {
+                    speed_mbps: raw_cur_mbps,
+                    max_mbps: raw_max_mbps,
+                    detail: Some(format!("PCIe {c_gen} x{cw} (max {m_gen} x{mw})")),
+                }
+            } else if c_lane < m_lane {
+                if is_gpu {
+                    // GPUs dynamically downclock PCIe Gen at idle while keeping full lane width.
+                    PcieLinkInfo {
+                        speed_mbps: raw_max_mbps,
+                        max_mbps: raw_max_mbps,
+                        detail: Some(format!("PCIe {c_gen} x{cw} (idle / max {m_gen} x{mw})")),
+                    }
+                } else {
+                    PcieLinkInfo {
+                        speed_mbps: raw_cur_mbps,
+                        max_mbps: raw_max_mbps,
+                        detail: Some(format!("PCIe {c_gen} x{cw} (max {m_gen} x{mw})")),
+                    }
+                }
+            } else {
+                PcieLinkInfo {
+                    speed_mbps: raw_cur_mbps,
+                    max_mbps: raw_max_mbps,
+                    detail: Some(format!("PCIe {c_gen} x{cw}")),
+                }
+            }
+        }
+        (Some((c_gen, _)), Some(cw), _, _) => PcieLinkInfo {
+            speed_mbps: raw_cur_mbps,
+            max_mbps: raw_max_mbps,
+            detail: Some(format!("PCIe {c_gen} x{cw}")),
+        },
+        _ => PcieLinkInfo {
+            speed_mbps: raw_cur_mbps,
+            max_mbps: raw_max_mbps,
+            detail: None,
+        },
     }
+}
+
+/// Parses PCIe sysfs link speed & width for a non-GPU device.
+pub fn parse_pcie_link(
+    cur_speed: Option<&str>,
+    max_speed: Option<&str>,
+    cur_width: Option<&str>,
+    max_width: Option<&str>,
+) -> PcieLinkInfo {
+    parse_pcie_link_for_class(cur_speed, max_speed, cur_width, max_width, false)
 }
 
 /// Parses USB sysfs `speed` (Mbps) and `version` (`bcdUSB`, e.g. `" 3.20"`) and flags USB 3.x links
@@ -223,7 +270,7 @@ fn slug_id(prefix: &str, raw: &str) -> String {
 }
 
 /// Extracts the last PCI BDF address segment (e.g. `0000:01:00.0`) from a canonical sysfs path.
-fn extract_last_pci_addr(sysfs_path: &str) -> Option<String> {
+pub(crate) fn extract_last_pci_addr(sysfs_path: &str) -> Option<String> {
     let mut last = None;
     for seg in sysfs_path.split(['/', '\\']) {
         let bytes = seg.as_bytes();
@@ -233,6 +280,12 @@ fn extract_last_pci_addr(sysfs_path: &str) -> Option<String> {
         }
     }
     last
+}
+
+/// Extracts the PCI domain:bus:device slot prefix before the `.function` suffix
+/// (e.g. `0000:01:00.1` -> `Some("0000:01:00")`).
+fn pci_slot_prefix(addr: &str) -> Option<&str> {
+    addr.rsplit_once('.').map(|(slot, _func)| slot)
 }
 
 /// Extracts a USB device address segment (e.g. `1-2`, `2-1.3`) from a canonical sysfs path.
@@ -394,12 +447,26 @@ pub fn scan_sysfs_devices(
     sys_root: &Path,
     mounts: &[MountEntry],
 ) -> (Vec<DeviceRecord>, Vec<DeviceExport>) {
+    scan_sysfs_devices_with_nvidia(sys_root, mounts, &[])
+}
+
+/// Scans a sysfs root (`/sys` or test fixture) for PCI, USB, Net, and Block hardware topology,
+/// enriching matching proprietary NVIDIA PCI GPUs with `nvidia-smi` friendly names & VRAM exports.
+pub fn scan_sysfs_devices_with_nvidia(
+    sys_root: &Path,
+    mounts: &[MountEntry],
+    nvidia_gpus: &[NvidiaGpuInfo],
+) -> (Vec<DeviceRecord>, Vec<DeviceExport>) {
     let mut devices = Vec::new();
     let mut exports = Vec::new();
     let mut export_seq = 0usize;
 
     let net_by_pci = scan_net_interfaces_by_pci(sys_root);
     let drm_by_pci = scan_drm_cards_by_pci(sys_root);
+    let nvidia_by_pci: HashMap<String, &NvidiaGpuInfo> = nvidia_gpus
+        .iter()
+        .map(|g| (normalize_pci_bus_id(&g.pci_bus_id), g))
+        .collect();
 
     let mut pci_addr_to_id: HashMap<String, String> = HashMap::new();
     let mut usb_addr_to_id: HashMap<String, String> = HashMap::new();
@@ -413,6 +480,18 @@ pub fn scan_sysfs_devices(
             sorted.insert(addr, entry.path());
         }
 
+        // Pre-identify PCI slots hosting GPUs so companion GPU HDMI audio functions (`.1`)
+        // sharing the GPU's PCIe link aren't emitted as duplicate noisy bottlenecked audio entries.
+        let mut gpu_slots: HashSet<String> = HashSet::new();
+        for (addr, dev_dir) in &sorted {
+            let class_hex = read_trimmed(&dev_dir.join("class")).unwrap_or_default();
+            if classify_pci_class(&class_hex) == DeviceClass::gpu
+                && let Some(slot) = pci_slot_prefix(addr)
+            {
+                gpu_slots.insert(slot.to_owned());
+            }
+        }
+
         for (addr, dev_dir) in sorted {
             let class_hex = read_trimmed(&dev_dir.join("class")).unwrap_or_default();
             let has_drm = drm_by_pci.contains_key(&addr) || dev_dir.join("drm").exists();
@@ -423,18 +502,38 @@ pub fn scan_sysfs_devices(
             }
 
             let class = classify_pci_class(&class_hex);
+            // Skip companion GPU HDMI/DP audio function (e.g. `0000:01:00.1`) sharing a GPU slot.
+            if class == DeviceClass::audio
+                && addr.ends_with(".1")
+                && pci_slot_prefix(&addr).is_some_and(|slot| gpu_slots.contains(slot))
+            {
+                continue;
+            }
+
             let vendor_hex = read_trimmed(&dev_dir.join("vendor")).unwrap_or_default();
             let device_hex = read_trimmed(&dev_dir.join("device")).unwrap_or_default();
             let vendor = pci_vendor_name(&vendor_hex);
             let driver_service = read_driver_basename(&dev_dir);
             let present_driver = driver_service.is_some();
 
-            let pcie_link = parse_pcie_link(
+            let pcie_link = parse_pcie_link_for_class(
                 read_trimmed(&dev_dir.join("current_link_speed")).as_deref(),
                 read_trimmed(&dev_dir.join("max_link_speed")).as_deref(),
                 read_trimmed(&dev_dir.join("current_link_width")).as_deref(),
                 read_trimmed(&dev_dir.join("max_link_width")).as_deref(),
+                class == DeviceClass::gpu,
             );
+
+            let nv_gpu = nvidia_by_pci
+                .get(&normalize_pci_bus_id(&addr))
+                .or_else(|| {
+                    if !addr.contains(':') && addr.contains('_') {
+                        nvidia_by_pci.get(&normalize_pci_bus_id(&addr.replace('_', ":")))
+                    } else {
+                        None
+                    }
+                })
+                .copied();
 
             // Detect DRM card index & VRAM either from /sys/class/drm map or local `drm/card*` subdir.
             let drm_info = drm_by_pci.get(&addr).copied().or_else(|| {
@@ -495,6 +594,8 @@ pub fn scan_sysfs_devices(
 
             let id = if let Some((card_idx, _)) = drm_info {
                 format!("gpu-{card_idx}")
+            } else if let Some(nv) = nv_gpu {
+                format!("gpu-{}", nv.index)
             } else {
                 slug_id("pci", &addr)
             };
@@ -512,8 +613,21 @@ pub fn scan_sysfs_devices(
                     export_seq += 1;
                     (Some(mb), Some(format!("memory/{target}")))
                 }
-                Some((_, vram)) => (vram, None),
-                None => (None, None),
+                _ => match nv_gpu {
+                    Some(nv) if nv.total_mb > 0 => {
+                        let pool_idx = drm_info.map(|(card_idx, _)| card_idx).unwrap_or(nv.index);
+                        let target = format!("vram-gpu-{pool_idx}");
+                        exports.push(DeviceExport {
+                            id: format!("exp-{export_seq}"),
+                            device_id: id.clone(),
+                            domain: "memory".to_owned(),
+                            target_id: target.clone(),
+                        });
+                        export_seq += 1;
+                        (Some(nv.total_mb), Some(format!("memory/{target}")))
+                    }
+                    _ => (drm_info.and_then(|(_, v)| v), None),
+                },
             };
 
             let (speed_mbps, max_mbps, link_detail) = match (&net_info, class) {
@@ -535,7 +649,7 @@ pub fn scan_sysfs_devices(
             };
 
             let product_name = read_trimmed(&dev_dir.join("product_name"));
-            let name = match product_name {
+            let name = match nv_gpu.map(|g| g.name.clone()).or(product_name) {
                 Some(p) => p,
                 None => {
                     let role = match class {
@@ -674,9 +788,10 @@ pub fn scan_sysfs_devices(
             sorted.insert(name, entry.path());
         }
 
-        // Pre-index mounts by base block device name
+        // Pre-index deduplicated mounts by physical base block device name (resolving dm-*/md* slaves).
         let mut mounts_by_block: HashMap<String, Vec<String>> = HashMap::new();
-        for m in mounts {
+        for dedup in deduplicate_mounts(mounts.to_vec()) {
+            let m = dedup.entry;
             let resolved = if m.source.starts_with("/dev/") {
                 fs::canonicalize(&m.source)
                     .ok()
@@ -686,8 +801,9 @@ pub fn scan_sysfs_devices(
                 m.source.clone()
             };
             if let Some(base) = base_block_device_name(&resolved) {
+                let physical = resolve_slave_block_device(&block_root, &base);
                 let vol_id = volume_id_from_mount(&m.mount_point);
-                let list = mounts_by_block.entry(base).or_default();
+                let list = mounts_by_block.entry(physical).or_default();
                 if !list.contains(&vol_id) {
                     list.push(vol_id);
                 }
@@ -765,12 +881,19 @@ pub fn scan_sysfs_devices(
     (devices, exports)
 }
 
-/// Reads live Linux hardware topology from `/sys` correlated with `/proc/mounts`.
+/// Reads live Linux hardware topology from `/sys` correlated with `/proc/mounts`
+/// and cold-gated NVIDIA `nvidia-smi` enrichment.
 pub fn read_devices() -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
     let mounts = fs::read_to_string("/proc/mounts")
         .map(|s| parse_proc_mounts(&s))
         .unwrap_or_default();
-    Ok(scan_sysfs_devices(Path::new("/sys"), &mounts))
+    let sys_root = Path::new("/sys");
+    let nvidia_gpus = query_nvidia_smi_gpus(sys_root);
+    Ok(scan_sysfs_devices_with_nvidia(
+        sys_root,
+        &mounts,
+        &nvidia_gpus,
+    ))
 }
 
 #[cfg(test)]
@@ -913,7 +1036,12 @@ mod tests {
         assert_eq!(gpu.class, DeviceClass::gpu);
         assert_eq!(gpu.vendor, "AMD");
         assert_eq!(gpu.vram_mb, Some(16_384));
-        assert!(gpu.bus.bottlenecked);
+        // Gen3 x16 on a Gen4 x16 GPU is idle ASPM Gen-downclocking, NOT a slot bottleneck.
+        assert!(!gpu.bus.bottlenecked);
+        assert_eq!(
+            gpu.link_detail.as_deref(),
+            Some("PCIe Gen3 x16 (idle / max Gen4 x16)")
+        );
         assert_eq!(gpu.export_target.as_deref(), Some("memory/vram-gpu-0"));
 
         let usb = devs.iter().find(|d| d.id == "usb-1-4").expect("usb-1-4");
@@ -943,6 +1071,86 @@ mod tests {
             extract_usb_dev_addr("/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1.3/2-1.3:1.0/block/sdb")
                 .as_deref(),
             Some("2-1.3")
+        );
+    }
+
+    #[test]
+    fn enriches_nvidia_gpu_flags_width_bottleneck_and_skips_companion_hdmi_audio() {
+        let root = std::env::temp_dir().join(format!(
+            "s2-linux-nvidia-sysfs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // NVIDIA RTX 3050 at slot 01:00.0: proprietary driver has no mem_info_vram_total,
+        // and runs at Gen1 x8 on a Gen4 x16 card (genuine x8 vs x16 lane-width bottleneck).
+        let gpu_dir = root.join("bus/pci/devices/0000_01_00.0");
+        fs::create_dir_all(gpu_dir.join("drm/card0")).expect("mkdir nv gpu");
+        fs::write(gpu_dir.join("vendor"), "0x10de\n").expect("write");
+        fs::write(gpu_dir.join("device"), "0x2507\n").expect("write");
+        fs::write(gpu_dir.join("class"), "0x030000\n").expect("write");
+        fs::write(gpu_dir.join("current_link_speed"), "2.5 GT/s PCIe\n").expect("write");
+        fs::write(gpu_dir.join("max_link_speed"), "16.0 GT/s PCIe\n").expect("write");
+        fs::write(gpu_dir.join("current_link_width"), "8\n").expect("write");
+        fs::write(gpu_dir.join("max_link_width"), "16\n").expect("write");
+
+        // Companion GPU HDMI audio function 01:00.1 sharing the GPU slot -> should be skipped!
+        let hdmi_audio_dir = root.join("bus/pci/devices/0000_01_00.1");
+        fs::create_dir_all(&hdmi_audio_dir).expect("mkdir hdmi audio");
+        fs::write(hdmi_audio_dir.join("vendor"), "0x10de\n").expect("write");
+        fs::write(hdmi_audio_dir.join("device"), "0x228e\n").expect("write");
+        fs::write(hdmi_audio_dir.join("class"), "0x040300\n").expect("write");
+        fs::write(hdmi_audio_dir.join("current_link_speed"), "2.5 GT/s PCIe\n").expect("write");
+        fs::write(hdmi_audio_dir.join("max_link_speed"), "16.0 GT/s PCIe\n").expect("write");
+        fs::write(hdmi_audio_dir.join("current_link_width"), "8\n").expect("write");
+        fs::write(hdmi_audio_dir.join("max_link_width"), "16\n").expect("write");
+
+        // Standalone onboard Intel HDA audio at 00:1f.3 -> should be preserved!
+        let onboard_audio_dir = root.join("bus/pci/devices/0000_00_1f.3");
+        fs::create_dir_all(&onboard_audio_dir).expect("mkdir onboard audio");
+        fs::write(onboard_audio_dir.join("vendor"), "0x8086\n").expect("write");
+        fs::write(onboard_audio_dir.join("device"), "0x7ad0\n").expect("write");
+        fs::write(onboard_audio_dir.join("class"), "0x040300\n").expect("write");
+
+        let nv_gpus = crate::memory::parse_nvidia_smi_csv(
+            "NVIDIA GeForce RTX 3050, 8192, 4325, 3569, 00000000:01:00.0\n",
+        );
+        let (devs, exports) = scan_sysfs_devices_with_nvidia(&root, &[], &nv_gpus);
+        let _ = fs::remove_dir_all(&root);
+
+        let gpu = devs.iter().find(|d| d.id == "gpu-0").expect("gpu-0");
+        assert_eq!(gpu.name, "NVIDIA GeForce RTX 3050");
+        assert_eq!(gpu.vendor, "NVIDIA");
+        assert_eq!(gpu.vram_mb, Some(8_192));
+        assert_eq!(gpu.export_target.as_deref(), Some("memory/vram-gpu-0"));
+        // Real lane-width bottleneck (x8 < x16) IS flagged on gpu-0.
+        assert!(gpu.bus.bottlenecked);
+        assert_eq!(
+            gpu.link_detail.as_deref(),
+            Some("PCIe Gen1 x8 (max Gen4 x16)")
+        );
+        assert!(exports.iter().any(|e| {
+            e.device_id == "gpu-0" && e.domain == "memory" && e.target_id == "vram-gpu-0"
+        }));
+
+        // Companion GPU HDMI audio function 01:00.1 is suppressed (no duplicate bottleneck noise).
+        assert!(!devs.iter().any(|d| d.id.contains("01-00-1")));
+
+        // Standalone motherboard audio controller is still present.
+        assert!(devs.iter().any(|d| d.id == "pci-0000-00-1f-3"));
+
+        // Verify pure helper: GPU at idle Gen1 x16 (max Gen4 x16) is NOT bottlenecked.
+        let idle_gpu_link = parse_pcie_link_for_class(
+            Some("2.5 GT/s PCIe"),
+            Some("16.0 GT/s PCIe"),
+            Some("16"),
+            Some("16"),
+            true,
+        );
+        assert_eq!(idle_gpu_link.speed_mbps, idle_gpu_link.max_mbps);
+        assert_eq!(
+            idle_gpu_link.detail.as_deref(),
+            Some("PCIe Gen1 x16 (idle / max Gen4 x16)")
         );
     }
 }

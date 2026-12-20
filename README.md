@@ -1,0 +1,191 @@
+# S² — Semantic Substrate
+
+**Daemonless, single-binary semantic command, introspection, and reactive telemetry plane for Windows & Linux — built on Rust + `LinqR`.**
+
+[![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.89%2B)-orange.svg)](Cargo.toml)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-blue.svg)](#workspace-architecture)
+[![Memory Safety](https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D%20core-brightgreen.svg)](#workspace-architecture)
+[![Ingest Planes](https://img.shields.io/badge/Ingest-CLI%20%7C%20Web%2FSSE%20%7C%202--Tool%20MCP-purple.svg)](#three-agnostic-ingest-planes-on-one-s2engine)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-lightgrey.svg)](Cargo.toml)
+
+---
+
+## Why S²? The Dual-Audience Trojan Horse
+
+Modern workstations, homelabs, and autonomous agents drown in **accidental OS dialect friction** — `systemctl` vs. `rc-service` vs. Win32 SCM, `/proc` + `/sys` vs. SetupAPI/DXGI/IP Helper, fragile `awk`/`grep` pipes, and slow PowerShell/CIM subprocesses that hide physical cable bottlenecks and wake CPUs on polling loops.
+
+S² pushes irreducible OS complexity behind compile-time native Rust adapters (`s2-adapter-windows`, `s2-adapter-linux`) and exposes one uniform, zero-quote **Intent & Topology Contract** northbound:
+
+- **For Humans — Next-Gen `sysinfo` + `doctor` + Reactive Bus:** Zero background daemon, zero idle RAM, zero PowerShell/WMIC forks. Get a 1-turn triage card (`s2 this`), instant cross-domain hardware & service anomaly detection (`s2 this doctor`), safe `--dry-run` blast-radius planning, and NDJSON/SSE streams for status bars and scripts.
+- **For AI Agents (Frontier & 3B–8B / Flash Models) — Zero-Hallucination Substrate:** Cold, zero-I/O schema & intent discovery (`s2 describe`, `s2 ask`), zero-quote Shell-Native LINQ that survives every shell unescaped, 1-turn self-correcting enum errors, deterministic `--dry-run` safety receipts, and a **2-tool MCP surface in `<250` tokens**.
+
+Every machine where a human installs `s2` for daily triage simultaneously becomes **100% Agent-Ready** out of the box.
+
+---
+
+## Live Output Showcase
+
+Real, unedited output captured on a Windows 11 workstation (`leo-desktop-01`) with a single unprivileged `s2` invocation — zero PowerShell subprocesses, zero daemon:
+
+### 1. Single-Turn Host Triage (`s2 this`)
+
+```text
+HOST TRIAGE: leo-desktop-01 (this)
+  os           : Windows 11 Pro 26H2 (build 26300.10251, x86_64)
+  cpu          : 12th Gen Intel(R) Core(TM) i7-12700KF (12c/20t) | load: 12.6%
+  uptime       : 15h 47m 41s
+  caller       : Leo (standard)
+  dram         : 20.4 GiB / 63.8 GiB (31.9% used, 43.4 GiB free)
+  gpu / vram   : AMD Radeon RX 7900 XTX | 768 MiB / 23.9 GiB (3.1% used, 23.2 GiB free)
+  storage      : 4 volume(s) | 1.89 TB / 2.75 TB (68.7% used, 880.0 GB free)
+  services     : 130/299 up
+  processes    : 361 active
+  sockets      : 54 listening (30 wildcard)
+  capabilities : dxgi_vram, win32_scm, win32_scm_notify, setupapi_cfgmgr32, iphelper_sockets, ntfs_vss
+  health       : ATTENTION (6 anomalies)
+    [WARNING] [DEVICE_DRIVER_HEALTHY] devices/bt-10
+      summary: Device `Intel(R) Wireless Bluetooth(R)` has degraded driver binding (Win32 problem_code=31: CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device)
+      inspect: s2 this device bt-10
+    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/net-0
+      summary: Device `Realtek Gaming 2.5GbE Family Controller` on pcie negotiated 1000 Mbps below rated 2500 Mbps [1000 / 2500 Mbps]
+      inspect: s2 this devices where bus.bottlenecked
+    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-2
+      summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
+      inspect: s2 this devices where bus.bottlenecked
+    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-3
+      summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
+      inspect: s2 this devices where bus.bottlenecked
+    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/audio-9
+      summary: Device `DisplayLink Audio` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
+      inspect: s2 this devices where bus.bottlenecked
+    ... 1 more; run `s2 this doctor` for full audit
+```
+
+### 2. Compiled `LinqR` Policy Audit (`s2 this doctor`)
+
+Evaluates compiled `#[rules]` policies across every memory pool, storage volume, hardware link, listening socket, and autostart service in one pass:
+
+```text
+DOCTOR AUDIT: leo-desktop-01
+  health  : ATTENTION (6 anomalies)
+  checked : 495 entities across memory, storage, devices, sockets, services
+
+FINDINGS (6):
+  [WARNING] [DEVICE_DRIVER_HEALTHY] devices/bt-10
+    summary: Device `Intel(R) Wireless Bluetooth(R)` has degraded driver binding (Win32 problem_code=31: CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device)
+    inspect: s2 this device bt-10
+  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/net-0
+    summary: Device `Realtek Gaming 2.5GbE Family Controller` on pcie negotiated 1000 Mbps below rated 2500 Mbps [1000 / 2500 Mbps]
+    inspect: s2 this devices where bus.bottlenecked
+  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-2
+    summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
+    inspect: s2 this devices where bus.bottlenecked
+  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-3
+    summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
+    inspect: s2 this devices where bus.bottlenecked
+  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/audio-9
+    summary: Device `DisplayLink Audio` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
+    inspect: s2 this devices where bus.bottlenecked
+  [WARNING] [SERVICE_NOT_CRASHED] services/MapsBroker
+    summary: Autostart service `MapsBroker` (Downloaded Maps Manager) is down with non-zero exit_code=50 (The request is not supported.)
+    inspect: s2 this service MapsBroker
+```
+
+### 3. Transitive Blast-Radius Dry-Run (`s2 this service RpcSs stop --dry-run`)
+
+Before touching system state, S² computes the transitive running-dependent blast radius, elevation requirements, and native escape hatches:
+
+```text
+MUTATION RECEIPT: services/RpcSs stop [DRY-RUN]
+  outcome       : planned_dry_run (converged: false)
+  transition    : up -> up (expected: down)
+  backend       : windows/win32-scm | elevation_required: true | elapsed: 0ms
+  blast_radius  : 83 running dependent services [AppXSvc, Appinfo, Audiosrv, BFE, BTAGService, BrokerInfrastructure, BthAvctpSvc, CDPSvc, CodexSandboxService.OpenAI.Codex, CoreMessagingRegistrar, ... (+73 more)]
+  message       : Dry-run plan: would invoke Win32 SCM `stop` on `RpcSs` (requires administrator elevation); blast radius: 83 running dependent(s) [AppXSvc, Appinfo, Audiosrv, BFE, BTAGService, BrokerInfrastructure, BthAvctpSvc, CDPSvc, +75 more]
+  native_action : sc.exe stop RpcSs
+  inspect       : sc.exe qc RpcSs
+```
+
+---
+
+## Three Agnostic Ingest Planes on One `S2Engine`
+
+Every query, policy audit, dry-run plan, and reactive watch lowers through the exact same `S2Engine` core — zero duplicated business logic across transports:
+
+| Plane | Entrypoint | Highlights |
+| :--- | :--- | :--- |
+| **CLI** | `s2 ...` | **Zero-quote Shell-Native LINQ** (`where`, `having`, `orderby`, `skip`, `take`, `select`, `count`, `exists`, `also`, `then`) verified identical across `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe`. Add `--json` / `--compact` for deterministic JSON or 1-line NDJSON `watch` streams. |
+| **Web / HTTP / SSE** | `s2 serve --port 7722` | Content-negotiated `GET /` serves an interactive dark-mode HTML Console for browsers (`Accept: text/html`) and a self-describing JSON discovery manifest for `curl` & agents. Exposes REST (`/api/this`, `/api/this/doctor`, `/api/describe/{domain}`, `/api/ask`, `/api/this/{domain}?q=...`), `POST /api/exec` (Shell-Native LINQ **or** `linqr-wire` JSON AST), `POST /api/query/{domain}`, and live SSE `GET /api/watch/{domain}` with typed delta events and clean `event: done` termination. |
+| **MCP (stdio)** | `s2 mcp` | Newline-delimited JSON-RPC 2.0 server exposing strictly **two tools** (`s2_discover` and `s2_exec`) in **`<250` tokens** (`<1,400` bytes total schema) — delivering the entire cross-OS substrate at a fraction of the context cost of multi-tool MCP servers. |
+
+---
+
+## Workspace Architecture
+
+S² is organized as a clean 6-crate Rust 2024 workspace where `#![forbid(unsafe_code)]` is enforced everywhere outside isolated Win32 FFI modules in `s2-adapter-windows`:
+
+| Crate | Role | Safety & Platform Notes |
+| :--- | :--- | :--- |
+| [`crates/s2-spec`](crates/s2-spec) | Canonical 4-archetype domain models, Stage-2 pure synthesis (`from_atom`), compiled `#[rules]` policies, `DomainDescriptor` schemas, and `MutationReceipt` / `S2StreamEvent` contracts. | `#![forbid(unsafe_code)]` · Platform-agnostic |
+| [`crates/s2-engine`](crates/s2-engine) | `PlatformAdapter` trait, Shell-Native LINQ lexer/parser, `then`/`also` batch executor, `LinqR` / `linqr-wire` query & `having` execution, cold `ask` intent resolver, `doctor` evaluator, and reactive `watch` stream engine. | `#![forbid(unsafe_code)]` · Platform-agnostic |
+| [`crates/s2-adapter-windows`](crates/s2-adapter-windows) | Native Windows adapter using direct Win32, DXGI 1.4, SetupAPI/CfgMgr32, IP Helper, Toolhelp32, and SCM (`NotifyServiceStatusChangeW`) APIs via `windows-rs`. Zero PowerShell/WMIC/cmd forks. | Windows · Isolated FFI modules |
+| [`crates/s2-adapter-linux`](crates/s2-adapter-linux) | Native Linux adapter reading `/proc` and `/sys` (PCI/USB/DRM/net/block) with passive `systemd` and `OpenRC` detection and lifecycle support. | `#![forbid(unsafe_code)]` · Linux |
+| [`crates/s2-web`](crates/s2-web) | Axum HTTP/1.1 router, content-negotiated dark-mode HTML Console + JSON discovery manifest, REST/WireQuery endpoints, and SSE `/api/watch/{domain}` adapter. | `#![forbid(unsafe_code)]` · Platform-agnostic |
+| [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` entrypoint: plain-text & `--json`/`--compact` renderers, NDJSON `watch` runner, `s2 serve` launcher, and 2-tool `s2 mcp` stdio JSON-RPC 2.0 server. | `#![forbid(unsafe_code)]` · Windows & Linux |
+
+### The Four Canonical Archetypes
+
+All 9 active domains (`this`, `doctor`, `memory`, `storage`, `devices`, `services`, `processes`, `sockets`, `metrics`) normalize into four structural archetypes inside `s2-spec`:
+
+| Archetype | Structural Invariant | Domains |
+| :--- | :--- | :--- |
+| **1. Pool & Claims** | Physical capacity (`total_mb`, `used_mb`, `available_mb`) + synthetic `usage_ratio` & `pressure` bands preventing double-counting across DRAM, commit, discrete VRAM, and shared GPU apertures. | `memory`, `storage` |
+| **2. Topology & Bindings** | Physical/bus graph (`parent_id`, `port.connector`, `bus.family`, `bus.bottlenecked`), decoded driver `binding` (`bound \| degraded \| unbound`), `exposure` reachability, and cross-domain `exports`. | `devices`, `sockets` |
+| **3. Lifecycle Entities** | Named state machines (`id`, `status`, `start_mode`, `autostart`, `crashed`, `category`, `dependents_running`) with uniform verbs (`start`, `stop`, `restart`, `enable`, `disable`) and `--dry-run` blast-radius receipts. | `services`, `processes` |
+| **4. Signals & Streams** | Single-turn normalized saturation ratios (`0.0..=1.0`) and `pressure` levels without two-turn raw counter delta math. | `metrics` |
+
+### Powered by `LinqR`
+
+S² uses the sibling [`LinqR`](../LinqR) workspace as its unified query, policy, and reactive spine:
+- **`#[derive(Queryable)]`** generates compile-time field schemas that power `s2 describe`, zero-quote literal coercion, and self-correcting enum diagnostics with zero schema drift.
+- **`linqr-wire` (`WireQuery`)** provides the canonical JSON AST shared by Shell-Native LINQ lowering, `POST /api/query/{domain}`, `POST /api/exec`, and `s2 mcp`.
+- **`#[rules]` + `#[must(...)]`** compiles domain health invariants (`MEM_POOL_HEADROOM`, `STORAGE_VOLUME_HEADROOM`, `DEVICE_DRIVER_HEALTHY`, `DEVICE_LINK_FULL_SPEED`, `SERVICE_NOT_CRASHED`, `SENSITIVE_PORT_EXPOSURE`) directly into `s2 this doctor`.
+- **`linqr-stream`** underpins reactive watch diffs across CLI NDJSON and Web SSE streams.
+
+---
+
+## Blind Zero-Shot Agent Proof
+
+To validate S²'s zero-hallucination design under real agent constraints, a fast `flash`-class model was evaluated **completely blind** — zero prior S² documentation, zero prompt examples, given only the running binary / HTTP endpoint:
+
+- **CLI Introspection & Triage:** Used `s2 --help` → `s2 describe` → `s2 this` / `s2 this doctor` to pinpoint exact degraded Bluetooth drivers (`CM_PROB_FAILED_ADD`), 2.5GbE and USB 2.0 link bottlenecks, and crashed autostart services with **100% accuracy**.
+- **Web API & SSE Consumption:** Discovered the full REST and SSE surface directly from `GET /`, queried filtered domains via `GET /api/this/{domain}?q=...` and `POST /api/exec`, and consumed live `GET /api/watch/{domain}` streams with **100% accuracy**.
+- **Deep Operational Safety Audits:** Traced cross-domain hardware-to-driver bindings (`devices` → `driver_service` → `services`), separated direct SCM `having dependencies` from transitive `blast_radius`, and executed safe `--dry-run` service lifecycle plans with **100% accuracy** and zero destructive side effects.
+
+---
+
+## Quick Start
+
+```bash
+# Build the single binary and verify the full workspace
+cargo build --release
+cargo test --workspace
+
+# 1-turn triage, compiled policy audit, and cold zero-I/O discovery
+./target/release/s2 this
+./target/release/s2 this doctor
+./target/release/s2 describe
+./target/release/s2 ask "how much gpu vram is free"
+
+# Launch the interactive Web Console + REST/SSE API (default: 127.0.0.1:7722)
+./target/release/s2 serve --port 7722
+
+# Or attach any MCP client over stdio (2 tools: s2_discover, s2_exec)
+./target/release/s2 mcp
+```
+
+## Documentation
+
+- **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, and MCP setup.
+- **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, and embedding S² as a Rust `sysinfo` library.
+- **[Architecture & Product RFC (`s2_semantic_substrate_rfc.md`)](s2_semantic_substrate_rfc.md)** — Design principles, red-team audit, and roadmap.

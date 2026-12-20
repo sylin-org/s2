@@ -13,6 +13,12 @@ pub struct MountEntry {
     pub options: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeduplicatedMount {
+    pub entry: MountEntry,
+    pub mount_count: usize,
+}
+
 const REAL_FS_TYPES: &[&str] = &[
     "ext4",
     "ext3",
@@ -246,16 +252,113 @@ fn query_stat_f(mount_point: &str) -> Option<(u64, u64)> {
     parse_stat_f_output(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn resolve_block_info(source: &str, sys_block_root: &Path) -> (BusFamily, bool, String) {
-    // Resolve /dev/mapper/* or /dev/disk/by-uuid/* symlinks if possible.
-    let resolved_dev = if source.starts_with("/dev/") {
+/// Canonicalizes `/dev/*` mount source symlinks (e.g. `/dev/mapper/*` -> `/dev/dm-0`),
+/// falling back to the original source string if the path cannot be canonicalized.
+pub fn canonical_mount_source(source: &str) -> String {
+    if source.starts_with("/dev/") {
         fs::canonicalize(source)
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_else(|| source.to_owned())
     } else {
         source.to_owned()
+    }
+}
+
+/// Deduplicates mounts sharing the same canonical backing block device (e.g. Btrfs subvolumes or
+/// bind mounts on `/dev/sda2`), keeping `"/"` if present or otherwise the shortest mount path.
+pub fn deduplicate_mounts(mounts: Vec<MountEntry>) -> Vec<DeduplicatedMount> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<MountEntry>> = HashMap::new();
+
+    for entry in mounts {
+        let key = canonical_mount_source(&entry.source);
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(entry);
+    }
+
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(mut group) = groups.remove(&key) else {
+            continue;
+        };
+        let mount_count = group.len();
+        group.sort_by(|a, b| {
+            let a_root = a.mount_point == "/";
+            let b_root = b.mount_point == "/";
+            b_root
+                .cmp(&a_root)
+                .then_with(|| a.mount_point.len().cmp(&b.mount_point.len()))
+                .then_with(|| a.mount_point.cmp(&b.mount_point))
+        });
+        let primary = group.into_iter().next().expect("non-empty mount group");
+        out.push(DeduplicatedMount {
+            entry: primary,
+            mount_count,
+        });
+    }
+
+    out
+}
+
+/// Formats a storage volume label, preserving multi-subvolume / multi-mount context when
+/// multiple mounts share one backing device.
+pub fn format_volume_label(base_label: &str, fs_type: &str, mount_count: usize) -> String {
+    if mount_count <= 1 {
+        return base_label.to_owned();
+    }
+    let fs_lower = fs_type.to_ascii_lowercase();
+    let unit = if fs_lower == "btrfs" {
+        "subvols"
+    } else {
+        "mounts"
     };
+    format!("{base_label} ({fs_lower}: {mount_count} {unit})")
+}
+
+/// Recursively inspects `<sys_block_root>/<dev>/slaves/` (up to depth 4) when `dev_name` is a
+/// device-mapper (`dm-*`) or software RAID (`md*`) device to resolve the underlying physical base
+/// block device name (e.g. `dm-0` -> `nvme0n1p3` -> `nvme0n1`, `sda3` -> `sda`).
+pub fn resolve_slave_block_device(sys_block_root: &Path, dev_name: &str) -> String {
+    fn walk(sys_block_root: &Path, current: &str, depth: usize) -> String {
+        if depth == 0 || !(current.starts_with("dm-") || current.starts_with("md")) {
+            return current.to_owned();
+        }
+
+        let slaves_dir = sys_block_root.join(current).join("slaves");
+        let Ok(entries) = fs::read_dir(&slaves_dir) else {
+            return current.to_owned();
+        };
+
+        let mut slave_names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .collect();
+        slave_names.sort();
+
+        for raw_slave in slave_names {
+            let base = base_block_device_name(&format!("/dev/{raw_slave}")).unwrap_or(raw_slave);
+            if base == current {
+                continue;
+            }
+            let resolved = walk(sys_block_root, &base, depth - 1);
+            if !(resolved.starts_with("dm-") || resolved.starts_with("md")) {
+                return resolved;
+            }
+        }
+
+        current.to_owned()
+    }
+
+    walk(sys_block_root, dev_name, 4)
+}
+
+/// Resolves physical `(BusFamily, removable, label)` for a mount `source` against `sys_block_root`.
+pub fn resolve_block_info(source: &str, sys_block_root: &Path) -> (BusFamily, bool, String) {
+    let resolved_dev = canonical_mount_source(source);
 
     let Some(base) = base_block_device_name(&resolved_dev) else {
         let bus = if source == "overlay" {
@@ -266,11 +369,12 @@ fn resolve_block_info(source: &str, sys_block_root: &Path) -> (BusFamily, bool, 
         return (bus, false, source.to_owned());
     };
 
-    let sys_dev_path = sys_block_root.join(&base);
+    let physical = resolve_slave_block_device(sys_block_root, &base);
+    let sys_dev_path = sys_block_root.join(&physical);
     let canonical = fs::canonicalize(&sys_dev_path)
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned));
-    let bus = infer_block_bus_from_sysfs_path(&base, canonical.as_deref());
+    let bus = infer_block_bus_from_sysfs_path(&physical, canonical.as_deref());
     let removable = fs::read_to_string(sys_dev_path.join("removable"))
         .ok()
         .map(|s| s.trim() == "1")
@@ -279,7 +383,7 @@ fn resolve_block_info(source: &str, sys_block_root: &Path) -> (BusFamily, bool, 
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or(base);
+        .unwrap_or(physical);
 
     (bus, removable, label)
 }
@@ -288,21 +392,23 @@ fn resolve_block_info(source: &str, sys_block_root: &Path) -> (BusFamily, bool, 
 pub fn read_storage_volumes() -> Result<Vec<StorageVolume>, S2Error> {
     let mounts_raw = fs::read_to_string("/proc/mounts")
         .map_err(|e| S2Error::Adapter(format!("failed to read /proc/mounts: {e}")))?;
-    let mounts = parse_proc_mounts(&mounts_raw);
+    let mounts = deduplicate_mounts(parse_proc_mounts(&mounts_raw));
     let df_sizes = query_df_pk();
     let sys_block = Path::new("/sys/block");
 
     let mut volumes = Vec::with_capacity(mounts.len());
     let mut used_ids = HashSet::new();
 
-    for entry in mounts {
+    for dedup in mounts {
+        let entry = dedup.entry;
         let (total_mb, available_mb) = df_sizes
             .get(&entry.mount_point)
             .copied()
             .or_else(|| query_stat_f(&entry.mount_point))
             .unwrap_or((0, 0));
 
-        let (bus, removable, label) = resolve_block_info(&entry.source, sys_block);
+        let (bus, removable, base_label) = resolve_block_info(&entry.source, sys_block);
+        let label = format_volume_label(&base_label, &entry.fs_type, dedup.mount_count);
         let readonly = is_readonly_mount(&entry.options);
 
         let mut id = volume_id_from_mount(&entry.mount_point);
@@ -420,5 +526,111 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         assert_eq!(volume_id_from_mount("/"), "root");
         assert_eq!(volume_id_from_mount("/boot/efi"), "boot-efi");
         assert_eq!(volume_id_from_mount("/mnt/backup drive"), "mnt-backup-drive");
+    }
+
+    #[test]
+    fn deduplicates_btrfs_subvolumes_sharing_same_block_device() {
+        let mounts = "\
+/dev/sda2 / btrfs rw,noatime,compress=zstd:3,subvol=/@ 0 0
+/dev/sda2 /root btrfs rw,noatime,compress=zstd:3,subvol=/@root 0 0
+/dev/sda2 /home btrfs rw,noatime,compress=zstd:3,subvol=/@home 0 0
+/dev/sda2 /srv btrfs rw,noatime,compress=zstd:3,subvol=/@srv 0 0
+/dev/sda2 /var/cache btrfs rw,noatime,compress=zstd:3,subvol=/@cache 0 0
+/dev/sda2 /var/log btrfs rw,noatime,compress=zstd:3,subvol=/@log 0 0
+/dev/sda2 /var/tmp btrfs rw,noatime,compress=zstd:3,subvol=/@tmp 0 0
+/dev/sda1 /boot/efi vfat rw,relatime 0 0
+/dev/sdb1 /mnt/data/archive ext4 rw,relatime 0 0
+/dev/sdb1 /mnt/data ext4 rw,relatime 0 0
+";
+        let parsed = parse_proc_mounts(mounts);
+        assert_eq!(parsed.len(), 10);
+
+        let deduped = deduplicate_mounts(parsed);
+        assert_eq!(deduped.len(), 3);
+
+        // 7 Btrfs subvolumes on /dev/sda2 collapse to a single "/" volume without 7x inflation.
+        assert_eq!(deduped[0].entry.source, "/dev/sda2");
+        assert_eq!(deduped[0].entry.mount_point, "/");
+        assert_eq!(deduped[0].mount_count, 7);
+        assert_eq!(
+            format_volume_label(
+                "Samsung SSD 870 EVO",
+                &deduped[0].entry.fs_type,
+                deduped[0].mount_count
+            ),
+            "Samsung SSD 870 EVO (btrfs: 7 subvols)"
+        );
+
+        // Distinct partition /dev/sda1 remains unaffected.
+        assert_eq!(deduped[1].entry.source, "/dev/sda1");
+        assert_eq!(deduped[1].entry.mount_point, "/boot/efi");
+        assert_eq!(deduped[1].mount_count, 1);
+        assert_eq!(
+            format_volume_label(
+                "Samsung SSD 870 EVO",
+                &deduped[1].entry.fs_type,
+                deduped[1].mount_count
+            ),
+            "Samsung SSD 870 EVO"
+        );
+
+        // Bind-mounted ext4 without "/" keeps the shortest mount path.
+        assert_eq!(deduped[2].entry.source, "/dev/sdb1");
+        assert_eq!(deduped[2].entry.mount_point, "/mnt/data");
+        assert_eq!(deduped[2].mount_count, 2);
+        assert_eq!(
+            format_volume_label(
+                "WDC WD20EZBX",
+                &deduped[2].entry.fs_type,
+                deduped[2].mount_count
+            ),
+            "WDC WD20EZBX (ext4: 2 mounts)"
+        );
+    }
+
+    #[test]
+    fn resolves_lvm_dm_slaves_to_physical_nvme_and_sata_devices() {
+        let root = std::env::temp_dir().join(format!(
+            "s2-linux-lvm-slave-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // Single-hop LVM: dm-0 -> slaves/nvme0n1p3 -> nvme0n1 (CT500P5PSSD8)
+        fs::create_dir_all(root.join("dm-0/slaves/nvme0n1p3")).expect("mkdir dm-0");
+        fs::create_dir_all(root.join("nvme0n1/device")).expect("mkdir nvme0n1");
+        fs::write(root.join("nvme0n1/device/model"), "CT500P5PSSD8\n").expect("write model");
+        fs::write(root.join("nvme0n1/removable"), "0\n").expect("write removable");
+
+        // Multi-hop LUKS + LVM: dm-2 -> slaves/dm-1 -> slaves/sda3 -> sda (64GB SATA Flash)
+        fs::create_dir_all(root.join("dm-2/slaves/dm-1")).expect("mkdir dm-2");
+        fs::create_dir_all(root.join("dm-1/slaves/sda3")).expect("mkdir dm-1");
+        fs::create_dir_all(root.join("sda/device")).expect("mkdir sda");
+        fs::write(root.join("sda/device/model"), "64GB SATA Flash\n").expect("write model");
+        fs::write(root.join("sda/removable"), "0\n").expect("write removable");
+
+        // Depth-bounded cycle guard: dm-8 -> dm-9 -> dm-8
+        fs::create_dir_all(root.join("dm-8/slaves/dm-9")).expect("mkdir dm-8");
+        fs::create_dir_all(root.join("dm-9/slaves/dm-8")).expect("mkdir dm-9");
+
+        assert_eq!(resolve_slave_block_device(&root, "dm-0"), "nvme0n1");
+        let (nvme_bus, nvme_rem, nvme_label) = resolve_block_info("/dev/dm-0", &root);
+        assert_eq!(nvme_bus, BusFamily::nvme);
+        assert!(!nvme_rem);
+        assert_eq!(nvme_label, "CT500P5PSSD8");
+
+        assert_eq!(resolve_slave_block_device(&root, "dm-2"), "sda");
+        let (sata_bus, sata_rem, sata_label) = resolve_block_info("/dev/dm-2", &root);
+        assert_eq!(sata_bus, BusFamily::sata);
+        assert!(!sata_rem);
+        assert_eq!(sata_label, "64GB SATA Flash");
+
+        // Cycle terminates cleanly at depth bound without panicking.
+        assert_eq!(resolve_slave_block_device(&root, "dm-8"), "dm-8");
+
+        // Physical devices pass through untouched.
+        assert_eq!(resolve_slave_block_device(&root, "nvme0n1"), "nvme0n1");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

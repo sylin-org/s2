@@ -1,8 +1,10 @@
-use crate::devices::pci_vendor_name;
+use crate::devices::{extract_last_pci_addr, pci_vendor_name};
 use s2_engine::S2Error;
 use s2_spec::{MemoryMedium, MemoryPool, RawMemoryPoolAtom};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemInfoParsed {
@@ -25,6 +27,204 @@ pub struct DrmVramRaw {
     pub vram_used_bytes: Option<u64>,
     pub gtt_total_bytes: Option<u64>,
     pub gtt_used_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NvidiaGpuInfo {
+    pub index: usize,
+    pub name: String,
+    pub total_mb: u64,
+    pub used_mb: u64,
+    pub free_mb: u64,
+    pub pci_bus_id: String,
+}
+
+/// Normalizes a PCI bus ID (e.g. `nvidia-smi`'s `00000000:01:00.0`) into Linux sysfs's
+/// canonical 4-hex-digit lowercase domain format (`0000:01:00.0`).
+pub fn normalize_pci_bus_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 3 {
+        let domain = parts[0];
+        let norm_domain = if domain.len() > 4 {
+            &domain[domain.len() - 4..]
+        } else {
+            domain
+        };
+        return format!("{norm_domain:0>4}:{}:{}", parts[1], parts[2]);
+    }
+    trimmed
+}
+
+fn parse_mb_field(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u64)
+}
+
+/// Parses CSV lines from:
+/// `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,pci.bus_id --format=csv,noheader,nounits`
+pub fn parse_nvidia_smi_csv(output: &str) -> Vec<NvidiaGpuInfo> {
+    let mut gpus = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Split from the right so a GPU model name containing a comma still parses cleanly.
+        let mut rev_fields = trimmed.rsplitn(5, ',');
+        let (Some(pci_raw), Some(free_raw), Some(used_raw), Some(total_raw), Some(name_raw)) = (
+            rev_fields.next(),
+            rev_fields.next(),
+            rev_fields.next(),
+            rev_fields.next(),
+            rev_fields.next(),
+        ) else {
+            continue;
+        };
+
+        let name = name_raw.trim();
+        let Some(total_mb) = parse_mb_field(total_raw) else {
+            continue;
+        };
+        let used_mb = parse_mb_field(used_raw).unwrap_or(0);
+        let free_mb = parse_mb_field(free_raw).unwrap_or_else(|| total_mb.saturating_sub(used_mb));
+        let pci_bus_id = normalize_pci_bus_id(pci_raw);
+        if name.is_empty() || pci_bus_id.is_empty() {
+            continue;
+        }
+
+        let index = gpus.len();
+        gpus.push(NvidiaGpuInfo {
+            index,
+            name: name.to_owned(),
+            total_mb,
+            used_mb,
+            free_mb,
+            pci_bus_id,
+        });
+    }
+    gpus
+}
+
+/// Returns `true` only if `<sys_root>/bus/pci/devices/*` contains a PCI device with NVIDIA
+/// vendor ID `0x10de`, allowing non-NVIDIA hosts to skip spawning `nvidia-smi` completely.
+pub fn has_nvidia_pci_device(sys_root: &Path) -> bool {
+    let pci_root = sys_root.join("bus").join("pci").join("devices");
+    let Ok(entries) = fs::read_dir(&pci_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Some(vendor) = read_trimmed_file(&entry.path().join("vendor")) {
+            let norm = vendor.trim_start_matches("0x").trim_start_matches("0X");
+            if norm.eq_ignore_ascii_case("10de") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Queries proprietary NVIDIA GPUs via `nvidia-smi`, strictly gated on a `0x10de` PCI device
+/// existing under `sys_root` so non-NVIDIA hosts incur zero subprocess overhead.
+pub fn query_nvidia_smi_gpus(sys_root: &Path) -> Vec<NvidiaGpuInfo> {
+    if !has_nvidia_pci_device(sys_root) {
+        return Vec::new();
+    }
+    Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total,memory.used,memory.free,pci.bus_id",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_nvidia_smi_csv(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// Synthesizes `vram-gpu-*` `MemoryPool` rows from parsed `nvidia-smi` GPU telemetry.
+/// Keeps `used_mb + available_mb == total_mb` cleanly even when driver reservation causes
+/// `nvidia-smi`'s raw `used + free` to be slightly below `total`.
+pub fn memory_pools_from_nvidia(gpus: &[NvidiaGpuInfo]) -> Vec<MemoryPool> {
+    memory_pools_from_nvidia_with_context(gpus, &HashMap::new(), &HashSet::new())
+}
+
+fn memory_pools_from_nvidia_with_context(
+    gpus: &[NvidiaGpuInfo],
+    drm_card_by_pci: &HashMap<String, usize>,
+    existing_vram_ids: &HashSet<String>,
+) -> Vec<MemoryPool> {
+    let mut pools = Vec::new();
+    let mut emitted_ids = existing_vram_ids.clone();
+
+    for gpu in gpus {
+        if gpu.total_mb == 0 {
+            continue;
+        }
+        let idx = drm_card_by_pci
+            .get(&gpu.pci_bus_id)
+            .copied()
+            .unwrap_or(gpu.index);
+        let id = format!("vram-gpu-{idx}");
+        if !emitted_ids.insert(id.clone()) {
+            continue;
+        }
+
+        let used_mb = gpu.used_mb.min(gpu.total_mb);
+        let available_mb = gpu.total_mb.saturating_sub(used_mb);
+        pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
+            id,
+            name: format!("{} Dedicated VRAM", gpu.name),
+            medium: MemoryMedium::vram,
+            adapter: gpu.name.clone(),
+            total_mb: gpu.total_mb,
+            used_mb,
+            available_mb,
+        }));
+    }
+
+    pools
+}
+
+fn scan_drm_card_index_by_pci(sys_root: &Path) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    let drm_dir = sys_root.join("class").join("drm");
+    let Ok(entries) = fs::read_dir(&drm_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        let Some(idx_str) = name.strip_prefix("card") else {
+            continue;
+        };
+        if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(card_idx) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        let dev_path = entry.path().join("device");
+        let pci_addr = fs::canonicalize(&dev_path)
+            .ok()
+            .and_then(|p| p.to_str().and_then(extract_last_pci_addr))
+            .or_else(|| {
+                fs::read_link(&dev_path)
+                    .ok()
+                    .and_then(|p| p.to_str().and_then(extract_last_pci_addr))
+            });
+        if let Some(addr) = pci_addr {
+            map.insert(normalize_pci_bus_id(&addr), card_idx);
+        }
+    }
+    map
 }
 
 /// Parses `/proc/meminfo` into structured KiB counters.
@@ -261,15 +461,32 @@ pub fn read_total_dram_mb() -> u64 {
         .unwrap_or(0)
 }
 
-/// Reads all Linux memory pools (`/proc/meminfo` + `/sys/class/drm`).
+/// Reads all Linux memory pools (`/proc/meminfo`, `/sys/class/drm`, and gated `nvidia-smi`).
 pub fn read_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
     let meminfo_raw = fs::read_to_string("/proc/meminfo")
         .map_err(|e| S2Error::Adapter(format!("failed to read /proc/meminfo: {e}")))?;
     let parsed = parse_proc_meminfo(&meminfo_raw);
     let mut pools = memory_pools_from_meminfo(&parsed);
 
-    let drm_cards = scan_drm_vram_cards(Path::new("/sys/class/drm"));
-    pools.extend(memory_pools_from_drm(&drm_cards));
+    let sys_root = Path::new("/sys");
+    let drm_cards = scan_drm_vram_cards(&sys_root.join("class").join("drm"));
+    let drm_pools = memory_pools_from_drm(&drm_cards);
+    let existing_vram_ids: HashSet<String> = drm_pools
+        .iter()
+        .filter(|p| p.medium == MemoryMedium::vram)
+        .map(|p| p.id.clone())
+        .collect();
+    pools.extend(drm_pools);
+
+    let nvidia_gpus = query_nvidia_smi_gpus(sys_root);
+    if !nvidia_gpus.is_empty() {
+        let drm_card_by_pci = scan_drm_card_index_by_pci(sys_root);
+        pools.extend(memory_pools_from_nvidia_with_context(
+            &nvidia_gpus,
+            &drm_card_by_pci,
+            &existing_vram_ids,
+        ));
+    }
 
     Ok(pools)
 }
@@ -370,5 +587,62 @@ Committed_AS:   12582912 kB
         assert_eq!(gtt.total_mb, 16_384);
         assert_eq!(gtt.used_mb, 1_024);
         assert!(!gtt.dedicated);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_csv_and_synthesizes_consistent_vram_pool() {
+        let csv = "\
+NVIDIA GeForce RTX 3050, 8192, 4325, 3569, 00000000:01:00.0
+NVIDIA GeForce RTX 4090, 24576, 12000, 12576, 00000000:0A:00.0
+";
+        let gpus = parse_nvidia_smi_csv(csv);
+        assert_eq!(gpus.len(), 2);
+
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 3050");
+        assert_eq!(gpus[0].total_mb, 8_192);
+        assert_eq!(gpus[0].used_mb, 4_325);
+        assert_eq!(gpus[0].free_mb, 3_569);
+        assert_eq!(gpus[0].pci_bus_id, "0000:01:00.0");
+
+        assert_eq!(gpus[1].index, 1);
+        assert_eq!(gpus[1].pci_bus_id, "0000:0a:00.0");
+
+        let pools = memory_pools_from_nvidia(&gpus);
+        assert_eq!(pools.len(), 2);
+
+        let rtx3050 = &pools[0];
+        assert_eq!(rtx3050.id, "vram-gpu-0");
+        assert_eq!(rtx3050.medium, MemoryMedium::vram);
+        assert_eq!(rtx3050.adapter, "NVIDIA GeForce RTX 3050");
+        assert_eq!(rtx3050.total_mb, 8_192);
+        assert_eq!(rtx3050.used_mb, 4_325);
+        assert_eq!(rtx3050.available_mb, 3_867);
+        // Keep used_mb + available_mb == total_mb cleanly despite driver reservation.
+        assert_eq!(rtx3050.used_mb + rtx3050.available_mb, rtx3050.total_mb);
+        assert!(rtx3050.dedicated);
+    }
+
+    #[test]
+    fn gates_nvidia_smi_on_pci_vendor_10de() {
+        let base = std::env::temp_dir().join(format!(
+            "s2-linux-nvidia-gate-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // Intel-only host (like stone-obsidian-summit / stone-topaz-butte) -> false
+        let intel_dev = base.join("bus/pci/devices/0000_00_02.0");
+        fs::create_dir_all(&intel_dev).expect("mkdir");
+        fs::write(intel_dev.join("vendor"), "0x8086\n").expect("write");
+        assert!(!has_nvidia_pci_device(&base));
+
+        // Add NVIDIA GPU (0x10de) -> true
+        let nv_dev = base.join("bus/pci/devices/0000_01_00.0");
+        fs::create_dir_all(&nv_dev).expect("mkdir");
+        fs::write(nv_dev.join("vendor"), "0x10de\n").expect("write");
+        assert!(has_nvidia_pci_device(&base));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
