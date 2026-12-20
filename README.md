@@ -8,6 +8,10 @@
 [![Ingest Planes](https://img.shields.io/badge/Ingest-CLI%20%7C%20Web%2FSSE%20%7C%202--Tool%20MCP-purple.svg)](#three-agnostic-ingest-planes-on-one-s2engine)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-lightgrey.svg)](Cargo.toml)
 
+[![S²-Bench #2: Cold Native Shell vs. S² Across Cloud & Local 24 GB GPU](bench/readme_bench_card.png)](bench/REMEDIATION_RESULTS.md)
+
+*Live 4-vendor OS diagnosis & safe remediation benchmark on Windows 11 (`leo-desktop-01`, 77 logged runs): see [full scorecard](bench/REMEDIATION_RESULTS.md) and [raw data & command traces](bench/REMEDIATION_RAW_DATA.md).*
+
 ---
 
 ## Why S²? The Dual-Audience Trojan Horse
@@ -154,13 +158,21 @@ S² uses the sibling [`LinqR`](../LinqR) workspace as its unified query, policy,
 
 ---
 
-## Blind Zero-Shot Agent Proof
+## Blind Zero-Shot Agent Proof & Multi-Vendor Benchmarks
 
-To validate S²'s zero-hallucination design under real agent constraints, a fast `flash`-class model was evaluated **completely blind** — zero prior S² documentation, zero prompt examples, given only the running binary / HTTP endpoint:
+To validate S²'s zero-hallucination design under real agent constraints, S² has been evaluated across **two empirical benchmark suites** in isolated empty working directories:
 
-- **CLI Introspection & Triage:** Used `s2 --help` → `s2 describe` → `s2 this` / `s2 doctor` to pinpoint exact degraded Bluetooth drivers (`CM_PROB_FAILED_ADD`), 2.5GbE and USB 2.0 link bottlenecks, and crashed autostart services with **100% accuracy**.
-- **Web API & SSE Consumption:** Discovered the full REST and SSE surface directly from `GET /`, queried filtered domains via `GET /api/this/{domain}?q=...` and `POST /api/exec`, and consumed live `GET /api/watch/{domain}` streams with **100% accuracy**.
-- **Deep Operational Safety Audits:** Traced cross-domain hardware-to-driver bindings (`devices` → `driver_service` → `services`), separated direct SCM `having dependencies` from transitive `blast_radius`, and executed safe `--dry-run` service lifecycle plans with **100% accuracy** and zero destructive side effects.
+1. **[S²-Bench #2 — 4-Vendor OS Diagnosis & Safe Remediation (`bench/REMEDIATION_RESULTS.md`)](bench/REMEDIATION_RESULTS.md)** *(77 runs across Anthropic Claude `haiku`/`sonnet`/`opus`, OpenAI Codex `gpt-6.3-astra`, Zhipu `glm-5.3-flash`, and local 24 GB GPU `qwen3:4b`/`14b`/`30b-a3b`)*:
+   - **5.3× faster & 51% cheaper on Claude Sonnet (`high`):** `288.5s` (`$0.42`, 17 calls) in Cold Native Shell → **`54.8s` (`$0.20`, 6–8 calls)** on both `s2 ask` and `s2 doctor`, with **73% fewer output tokens**.
+   - **Zero discovery tax:** With directional `s2 ask` + universal `next:` affordances, `sonnet (high)` (`54.84s` vs `54.86s`), `sonnet (low)` (`31.25s` vs `27.84s`), and `opus (low)` (`39.58s` vs `36.29s`) hit `3/3` exact evidence without ever being told `doctor` exists.
+   - **Small local models beat Frontier Cold Shell by 20–31×:** A **2.5 GB local `qwen3:4b-instruct`** on an AMD RX 7900 XTX (`$0.00`) jumped from `1/3` in Cold Shell to **`3/3` exact evidence in `9.3s`** (`s2 doctor`) and **`13.8s`** (`s2 ask` alone) — **31× faster** than Claude Sonnet (`high`) Cold Shell.
+   - **Safer remediation:** **100%** of frontier `s2 doctor` runs proactively verified zero transitive blast radius with `--dry-run` before recommending service fixes (`0%` in Cold Shell).
+   - Full dataset & command traces: [bench/REMEDIATION_RAW_DATA.md](bench/REMEDIATION_RAW_DATA.md) · [bench/data/remediation_bench_raw.json](bench/data/remediation_bench_raw.json).
+
+2. **[3-Arm Host Capability Benchmark (`bench/RESULTS.md`)](bench/RESULTS.md) & Blind Zero-Shot Audit:**
+   - **CLI Introspection & Triage:** Used `s2 --help` → `s2 describe` → `s2 this` / `s2 doctor` to pinpoint exact degraded Bluetooth drivers (`CM_PROB_FAILED_ADD`), 2.5GbE link bottlenecks, and crashed autostart services in **4 calls / ~28s** vs. **16 calls / ~3m50s** in Cold Native Shell.
+   - **Web API & SSE Consumption:** Discovered the full REST and SSE surface directly from `GET /`, queried filtered domains via `GET /api/this/{domain}?q=...` and `POST /api/exec`, and consumed live `GET /api/watch/{domain}` streams with **100% accuracy**.
+   - **Deep Operational Safety Audits:** Traced cross-domain hardware-to-driver bindings (`devices` → `driver_service` → `services`), separated direct SCM `having dependencies` from transitive `blast_radius`, and executed safe `--dry-run` service lifecycle plans with **100% accuracy** and zero destructive side effects.
 
 ---
 
@@ -190,4 +202,5 @@ cargo test --workspace
 
 - **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, and MCP setup.
 - **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, and embedding S² as a Rust `sysinfo` library.
+- **[Multi-Vendor Remediation Benchmark (`bench/REMEDIATION_RESULTS.md`)](bench/REMEDIATION_RESULTS.md)** — 77-run evaluation across Claude, Codex, GLM, and local 24 GB GPU models + [raw dataset (`bench/REMEDIATION_RAW_DATA.md`)](bench/REMEDIATION_RAW_DATA.md).
 - **[Architecture & Product RFC (`s2_semantic_substrate_rfc.md`)](s2_semantic_substrate_rfc.md)** — Design principles, red-team audit, and roadmap.

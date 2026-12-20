@@ -457,7 +457,176 @@ def generate_svg(records: list[dict]) -> Path:
     return out_svg
 
 
-def rasterize_svg_to_png(svg_path: Path, png_path: Path) -> bool:
+def generate_readme_card_svg(records: list[dict]) -> Path:
+    """Render a compact 1200x430 Sylin Night Garden hero card tailored for README.md."""
+    r2 = {(r["model"], r["effort"], r["arm"]): r for r in records if r["round"] == "round2_universal_next"}
+
+    def get(model: str, effort: str, arm: str) -> dict:
+        return r2.get((model, effort, arm), {})
+
+    rows = [
+        ("Claude Sonnet", "high · cloud", "sonnet", "high"),
+        ("Codex gpt-6.3-astra", "low · cloud", "gpt-6.3-astra", "low"),
+        ("Claude Sonnet", "low · cloud", "sonnet", "low"),
+        ("Claude Opus", "low · cloud", "opus", "low"),
+        ("Local Qwen3-4B", "2.5 GB · $0", "qwen3:4b-instruct", "default"),
+    ]
+
+    W, H = 1200, 430
+    bg = "#0f0e12"
+    panel_bg = "#15141a"
+    line = "rgba(255,255,255,0.085)"
+    line_soft = "rgba(255,255,255,0.045)"
+    ink = "#f4f4f5"
+    ink2 = "#c9c9d1"
+    ink3 = "#a1a1aa"
+    ink4 = "#8a8a93"
+    copper = "#fb923c"
+    apricot = "#fdba74"
+    slate = "#4b4b57"
+    slate_miss = "#3a3440"
+    ok = "#4ade80"
+    amber = "#fbbf24"
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
+        "<defs>",
+        '  <linearGradient id="cGrad" x1="0%" y1="0%" x2="100%" y2="0%">',
+        '    <stop offset="0%" stop-color="#ea580c"/>',
+        '    <stop offset="100%" stop-color="#fb923c"/>',
+        "  </linearGradient>",
+        '  <linearGradient id="aGrad" x1="0%" y1="0%" x2="100%" y2="0%">',
+        '    <stop offset="0%" stop-color="#fb923c" stop-opacity="0.72"/>',
+        '    <stop offset="100%" stop-color="#fdba74" stop-opacity="0.95"/>',
+        "  </linearGradient>",
+        '  <radialGradient id="cardGlow" cx="16%" cy="0%" r="55%">',
+        '    <stop offset="0%" stop-color="#fb923c" stop-opacity="0.13"/>',
+        '    <stop offset="100%" stop-color="#0f0e12" stop-opacity="0"/>',
+        "  </radialGradient>",
+        "</defs>",
+        "<style>",
+        "  .sans { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }",
+        "  .mono { font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace; }",
+        "  .kicker { font-family: 'Segoe UI', system-ui, sans-serif; font-size: 10.5px; font-weight: 600; letter-spacing: 2px; fill: #8a8a93; }",
+        "</style>",
+        f'<rect width="{W}" height="{H}" rx="14" fill="{bg}"/>',
+        f'<rect width="{W}" height="210" rx="14" fill="url(#cardGlow)"/>',
+        f'<rect x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="14" fill="none" stroke="{line}"/>',
+        # Top copper accent hairline
+        f'<rect x="24" y="0" width="120" height="2.5" rx="1.25" fill="{copper}"/>',
+        # Header
+        '<circle cx="34" cy="34" r="4.5" fill="#fb923c"/>',
+        '<circle cx="34" cy="34" r="9.5" fill="#fb923c" fill-opacity="0.18"/>',
+        '<text x="52" y="38" class="kicker">S²-BENCH #2 · LIVE OS DIAGNOSIS &amp; REMEDIATION · 4 VENDORS</text>',
+        # Compact legend (top right)
+        '<g transform="translate(748, 28)">',
+        f'  <rect x="0" y="0" width="11" height="8" rx="2" fill="{slate}"/>',
+        f'  <text x="16" y="8" class="mono" font-size="10.5" fill="{ink3}">Cold Shell</text>',
+        '  <rect x="106" y="0" width="11" height="8" rx="2" fill="url(#aGrad)"/>',
+        f'  <text x="122" y="8" class="mono" font-size="10.5" fill="{apricot}">S² ask hint</text>',
+        '  <rect x="218" y="0" width="11" height="8" rx="2" fill="url(#cGrad)"/>',
+        f'  <text x="234" y="8" class="mono" font-size="10.5" fill="{ink}">S² doctor tip</text>',
+        "</g>",
+        f'<line x1="24" y1="54" x2="{W - 24}" y2="54" stroke="{line}"/>',
+    ]
+
+    # Left compact bar panel
+    lx, ly, lw, lh = 24, 68, 796, 326
+    svg.append(f'<rect x="{lx}" y="{ly}" width="{lw}" height="{lh}" rx="10" fill="{panel_bg}" stroke="{line}"/>')
+
+    chart_x0 = lx + 178
+    chart_w = 472
+    max_s = 300.0
+    grid_top = ly + 18
+    grid_bot = ly + lh - 30
+
+    for tick in [0, 100, 200, 300]:
+        tx = chart_x0 + (tick / max_s) * chart_w
+        svg.append(f'<line x1="{tx:.1f}" y1="{grid_top}" x2="{tx:.1f}" y2="{grid_bot}" stroke="{line_soft}" stroke-dasharray="3,4"/>')
+        svg.append(f'<text x="{tx:.1f}" y="{grid_bot + 16}" text-anchor="middle" class="mono" font-size="10" fill="{ink4}">{tick}s</text>')
+
+    row_h = (grid_bot - grid_top - 4) / len(rows)
+    bar_h = 10
+    bar_gap = 3.5
+
+    for idx, (label, sub, model, effort) in enumerate(rows):
+        ry = grid_top + 4 + idx * row_h
+        if idx > 0:
+            svg.append(f'<line x1="{lx + 16}" y1="{ry - 4:.1f}" x2="{lx + lw - 16}" y2="{ry - 4:.1f}" stroke="{line_soft}"/>')
+
+        is_local = label.startswith("Local")
+        lbl_col = apricot if is_local else ink
+        svg.append(f'<text x="{chart_x0 - 14}" y="{ry + 18:.1f}" text-anchor="end" class="sans" font-size="12.5" font-weight="500" fill="{lbl_col}">{esc(label)}</text>')
+        svg.append(f'<text x="{chart_x0 - 14}" y="{ry + 32:.1f}" text-anchor="end" class="mono" font-size="10" fill="{ink4}">{esc(sub)}</text>')
+
+        cold = get(model, effort, "cold")
+        ask = get(model, effort, "s2_ask")
+        doc = get(model, effort, "s2_doctor")
+
+        for a_idx, (arm_name, rec, fill_col, txt_col) in enumerate([
+            ("cold", cold, slate, ink3),
+            ("s2_ask", ask, "url(#aGrad)", apricot),
+            ("s2_doctor", doc, "url(#cGrad)", copper),
+        ]):
+            by = ry + 3 + a_idx * (bar_h + bar_gap)
+            sec = float(rec.get("wall_seconds") or 0.0)
+            recall = int((rec.get("score") or {}).get("recall") or 0)
+            bw = max(4.0, min(chart_w, (sec / max_s) * chart_w))
+            if arm_name == "cold" and recall < 3:
+                svg.append(f'<rect x="{chart_x0}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="2.5" fill="{slate_miss}" stroke="{amber}" stroke-opacity="0.6" stroke-width="1"/>')
+            else:
+                svg.append(f'<rect x="{chart_x0}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="2.5" fill="{fill_col}"/>')
+
+            vx = chart_x0 + bw + 7
+            svg.append(f'<text x="{vx:.1f}" y="{by + 8.5:.1f}" class="mono" font-size="9.5" fill="{txt_col}">{sec:.1f}s</text>')
+            if recall < 3:
+                tx = vx + (40 if sec >= 100 else 34)
+                svg.append(f'<text x="{tx:.1f}" y="{by + 8.5:.1f}" class="mono" font-size="9.5" fill="{amber}">[{recall}/3]</text>')
+
+        c_sec = float(cold.get("wall_seconds") or 0.0)
+        d_sec = float(doc.get("wall_seconds") or 0.0)
+        c_rec = int((cold.get("score") or {}).get("recall") or 0)
+        bx = lx + lw - 16
+        if is_local:
+            btxt, bcol = "1/3 → 3/3", ok
+        elif c_rec < 3:
+            btxt, bcol = f"{c_sec/d_sec:.1f}× · 2→3/3", ok
+        else:
+            btxt, bcol = f"{c_sec/d_sec:.1f}× faster", copper
+        svg.append(f'<text x="{bx}" y="{ry + 25:.1f}" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="{bcol}">{esc(btxt)}</text>')
+
+    # Right 3 stacked KPI tiles
+    kx, kw = 836, 340
+    kpis = [
+        ("5.3× faster · -51% cost", "CLAUDE SONNET HIGH", "288.5s ($0.42) cold → 54.8s ($0.20) with S²", copper),
+        ("9.3s · $0 local 4B", "2.5 GB ON RX 7900 XTX", "3/3 exact (13.8s via s2 ask alone) · 31× vs cold", ok),
+        ("100% --dry-run safety", "FRONTIER REMEDIATION", "Every frontier S² run checked blast radius (0% cold)", apricot),
+    ]
+    tile_h = 100
+    tile_gap = 13
+    for i, (big, kicker, desc, col) in enumerate(kpis):
+        ty = 68 + i * (tile_h + tile_gap)
+        svg.append(f'<rect x="{kx}" y="{ty}" width="{kw}" height="{tile_h}" rx="10" fill="{panel_bg}" stroke="{line}"/>')
+        svg.append(f'<rect x="{kx}" y="{ty + 14}" width="3" height="{tile_h - 28}" rx="1.5" fill="{col}"/>')
+        svg.append(f'<text x="{kx + 18}" y="{ty + 25}" class="kicker">{esc(kicker)}</text>')
+        svg.append(f'<text x="{kx + 18}" y="{ty + 56}" class="mono" font-size="19" font-weight="600" fill="{col}">{esc(big)}</text>')
+        svg.append(f'<text x="{kx + 18}" y="{ty + 80}" class="sans" font-size="11.5" fill="{ink3}">{esc(desc)}</text>')
+
+    # Footer
+    svg.append(
+        f'<text x="24" y="{H - 14}" class="mono" font-size="10" fill="{ink4}">3 real faults (Bluetooth CM_PROB 31 · 2.5GbE at 1000 Mbps · MapsBroker exit 50) · 77 logged runs · bench/REMEDIATION_RESULTS.md</text>'
+    )
+    svg.append(
+        f'<text x="{W - 24}" y="{H - 14}" text-anchor="end" class="mono" font-size="10" fill="{ink4}">"Understand your machines."</text>'
+    )
+    svg.append("</svg>")
+
+    out_svg = REPO_ROOT / "bench" / "readme_bench_card.svg"
+    out_svg.write_text("\n".join(svg), encoding="utf-8")
+    return out_svg
+
+
+def rasterize_svg_to_png(svg_path: Path, png_path: Path, width: int = 1480, height: int = 880) -> bool:
     edge = shutil.which("msedge") or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
     if not Path(edge).exists():
         chrome = shutil.which("chrome") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -465,8 +634,8 @@ def rasterize_svg_to_png(svg_path: Path, png_path: Path) -> bool:
     if not edge:
         return False
 
-    # Wrap SVG in a minimal zero-margin HTML page so Edge captures exact 1480x880 at 2x DPI
-    tmp_html = SCRATCH / "_chart_render.html"
+    # Wrap SVG in a minimal zero-margin HTML page so Edge captures exact WxH at 2x DPI
+    tmp_html = SCRATCH / f"_render_{svg_path.stem}.html"
     svg_text = svg_path.read_text(encoding="utf-8")
     tmp_html.write_text(
         f"<!doctype html><html><body style='margin:0;padding:0;background:#0f0e12;overflow:hidden'>{svg_text}</body></html>",
@@ -478,7 +647,7 @@ def rasterize_svg_to_png(svg_path: Path, png_path: Path) -> bool:
         "--disable-gpu",
         "--hide-scrollbars",
         "--force-device-scale-factor=2",
-        "--window-size=1480,880",
+        f"--window-size={width},{height}",
         f"--screenshot={png_path}",
         tmp_html.as_uri(),
     ]
@@ -493,18 +662,25 @@ def main() -> int:
     raw_md = write_raw_markdown(records)
     svg_path = generate_svg(records)
     png_path = REPO_ROOT / "bench" / "remediation_bench_chart.png"
-    ok_png = rasterize_svg_to_png(svg_path, png_path)
+    ok_png = rasterize_svg_to_png(svg_path, png_path, 1480, 880)
 
-    # Also copy PNG to artifact directory so we can embed it cleanly in artifacts/previews
-    art_png = SCRATCH.parent / "remediation_bench_chart.png"
+    card_svg = generate_readme_card_svg(records)
+    card_png = REPO_ROOT / "bench" / "readme_bench_card.png"
+    ok_card = rasterize_svg_to_png(card_svg, card_png, 1200, 430)
+
+    # Also copy PNGs to artifact directory so we can embed them cleanly in previews
     if ok_png:
-        shutil.copy2(png_path, art_png)
+        shutil.copy2(png_path, SCRATCH.parent / "remediation_bench_chart.png")
+    if ok_card:
+        shutil.copy2(card_png, SCRATCH.parent / "readme_bench_card.png")
 
     print(f"Exported {len(records)} runs:")
-    print(f"  JSON : {raw_json} ({raw_json.stat().st_size:,} bytes)")
-    print(f"  MD   : {raw_md} ({raw_md.stat().st_size:,} bytes)")
-    print(f"  SVG  : {svg_path} ({svg_path.stat().st_size:,} bytes)")
-    print(f"  PNG  : {png_path} (ok={ok_png}, {png_path.stat().st_size if ok_png else 0:,} bytes)")
+    print(f"  JSON     : {raw_json} ({raw_json.stat().st_size:,} bytes)")
+    print(f"  MD       : {raw_md} ({raw_md.stat().st_size:,} bytes)")
+    print(f"  SVG      : {svg_path} ({svg_path.stat().st_size:,} bytes)")
+    print(f"  PNG      : {png_path} (ok={ok_png}, {png_path.stat().st_size if ok_png else 0:,} bytes)")
+    print(f"  CARD SVG : {card_svg} ({card_svg.stat().st_size:,} bytes)")
+    print(f"  CARD PNG : {card_png} (ok={ok_card}, {card_png.stat().st_size if ok_card else 0:,} bytes)")
     return 0
 
 
