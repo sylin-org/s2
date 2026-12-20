@@ -1,0 +1,611 @@
+use crate::domains::{
+    AdapterInfo, Archetype, DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord,
+    ServiceRecord, SocketBinding, StorageVolume,
+};
+use linqr::entity::{ColType, ColumnDef, Queryable};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldDescriptor {
+    pub name: String,
+    pub ty: String,
+    pub nullable: bool,
+    pub is_key: bool,
+    pub synthetic: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub variants: Vec<String>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubCollectionDescriptor {
+    pub name: String,
+    pub usage: String,
+    pub description: String,
+    pub fields: Vec<FieldDescriptor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerbDescriptor {
+    pub verb: String,
+    pub supports_dry_run: bool,
+    pub convergence_watch: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExampleDescriptor {
+    pub intent: String,
+    pub cli: String,
+    pub web: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DomainDescriptor {
+    pub domain: String,
+    pub aliases: Vec<String>,
+    pub archetype: String,
+    pub summary: String,
+    pub adapter: String,
+    pub elevation_state: String,
+    pub active_capabilities: Vec<String>,
+    pub supports_point_lookup: bool,
+    pub supports_watch: bool,
+    pub fields: Vec<FieldDescriptor>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub sub_collections: Vec<SubCollectionDescriptor>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub verbs: Vec<VerbDescriptor>,
+    pub examples: Vec<ExampleDescriptor>,
+    pub json_schema: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainOverviewItem {
+    pub domain: String,
+    pub aliases: Vec<String>,
+    pub archetype: String,
+    pub queryable_fields: usize,
+    pub supports_watch: bool,
+    pub verbs: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubstrateOverview {
+    pub target: String,
+    pub adapter: String,
+    pub os_family: String,
+    pub caller_user: String,
+    pub elevation: String,
+    pub capabilities: Vec<String>,
+    pub grammar_hint: String,
+    pub domains: Vec<DomainOverviewItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanonicalDomain {
+    This,
+    Doctor,
+    Memory,
+    Storage,
+    Devices,
+    Services,
+    Processes,
+    Sockets,
+    Metrics,
+}
+
+impl CanonicalDomain {
+    pub const ALL: &'static [Self] = &[
+        Self::This,
+        Self::Doctor,
+        Self::Memory,
+        Self::Storage,
+        Self::Devices,
+        Self::Services,
+        Self::Processes,
+        Self::Sockets,
+        Self::Metrics,
+    ];
+
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "this" | "host" | "system" | "sysinfo" => Some(Self::This),
+            "doctor" | "anomalies" | "health" | "audit" | "wtf" => Some(Self::Doctor),
+            "memory" | "mem" | "ram" | "vram" | "pools" | "memory_pools" => Some(Self::Memory),
+            "storage" | "disk" | "disks" | "volume" | "volumes" | "fs" => Some(Self::Storage),
+            "devices" | "device" | "dev" | "hardware" | "hw" | "pci" | "usb" | "gpu" | "gpus" => {
+                Some(Self::Devices)
+            }
+            "services" | "service" | "svc" | "daemon" | "daemons" | "scm" => Some(Self::Services),
+            "processes" | "process" | "proc" | "procs" | "ps" | "tasks" => Some(Self::Processes),
+            "sockets" | "socket" | "ports" | "port" | "net" | "network" | "listeners" => {
+                Some(Self::Sockets)
+            }
+            "metrics" | "metric" | "signals" | "telemetry" | "cpu" | "load" => Some(Self::Metrics),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::This => "this",
+            Self::Doctor => "doctor",
+            Self::Memory => "memory",
+            Self::Storage => "storage",
+            Self::Devices => "devices",
+            Self::Services => "services",
+            Self::Processes => "processes",
+            Self::Sockets => "sockets",
+            Self::Metrics => "metrics",
+        }
+    }
+
+    pub fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::This => &["host", "sysinfo"],
+            Self::Doctor => &["health", "anomalies", "audit"],
+            Self::Memory => &["mem", "ram", "vram", "pools"],
+            Self::Storage => &["volume", "volumes", "disk", "disks"],
+            Self::Devices => &["device", "hardware", "hw", "gpu"],
+            Self::Services => &["service", "svc", "scm"],
+            Self::Processes => &["process", "proc", "ps"],
+            Self::Sockets => &["socket", "port", "ports", "net"],
+            Self::Metrics => &["metric", "signals", "cpu"],
+        }
+    }
+}
+
+fn format_col_type(col: &ColumnDef) -> String {
+    let base = match col.ty {
+        ColType::I64 => "i64",
+        ColType::U64 => "u64",
+        ColType::F64 => "f64",
+        ColType::Bool => "bool",
+        ColType::Text => "str",
+        ColType::Sym => "enum",
+        ColType::Bytes => "bytes",
+        ColType::Date => "date",
+        ColType::Timestamp => "timestamp",
+        ColType::Uuid => "uuid",
+        ColType::Decimal => "decimal",
+        _ => "scalar",
+    };
+    if col.nullable {
+        format!("{base}?")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn build_fields<T: Queryable>(
+    meta_fn: impl Fn(&str) -> (bool, &'static str),
+) -> Vec<FieldDescriptor> {
+    T::schema()
+        .columns
+        .iter()
+        .map(|col| {
+            let name = col.path.join(".");
+            let (synthetic, desc) = meta_fn(&name);
+            let variants = col
+                .variants
+                .unwrap_or(&[])
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect();
+            FieldDescriptor {
+                is_key: name == "id",
+                ty: format_col_type(col),
+                nullable: col.nullable,
+                synthetic,
+                variants,
+                description: desc.to_owned(),
+                name,
+            }
+        })
+        .collect()
+}
+
+pub fn describe_overview(adapter: &AdapterInfo) -> SubstrateOverview {
+    let domains = CanonicalDomain::ALL
+        .iter()
+        .copied()
+        .map(|d| {
+            let desc = describe_domain(d, adapter);
+            DomainOverviewItem {
+                domain: desc.domain,
+                aliases: desc.aliases,
+                archetype: desc.archetype,
+                queryable_fields: desc.fields.len(),
+                supports_watch: desc.supports_watch,
+                verbs: desc.verbs.into_iter().map(|v| v.verb).collect(),
+                summary: desc.summary,
+            }
+        })
+        .collect();
+    SubstrateOverview {
+        target: "this".into(),
+        adapter: adapter.adapter_id.clone(),
+        os_family: adapter.os_family.clone(),
+        caller_user: adapter.caller_user.clone(),
+        elevation: format!("{:?}", adapter.elevation),
+        capabilities: adapter.capabilities.clone(),
+        grammar_hint: "s2 this <domain> [key] [having <subcol>] [where <field> <op> <val> [and|or ...]] [orderby <field> [asc|desc]] [take <n>] [select <f1,f2>]".into(),
+        domains,
+    }
+}
+
+pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> DomainDescriptor {
+    let elev = format!("{:?}", adapter.elevation);
+    match domain {
+        CanonicalDomain::This => DomainDescriptor {
+            domain: "this".into(),
+            aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+            archetype: "Host Triage Rollup".into(),
+            summary: "Single-turn host orientation rollup: OS build, CPU topology, physical DRAM, DXGI GPU dedicated VRAM, storage capacity, service counts, socket exposure, caller privileges, and active synthetic anomalies.".into(),
+            adapter: adapter.adapter_id.clone(),
+            elevation_state: elev,
+            active_capabilities: adapter.capabilities.clone(),
+            supports_point_lookup: false,
+            supports_watch: false,
+            fields: Vec::new(),
+            sub_collections: Vec::new(),
+            verbs: Vec::new(),
+            examples: vec![
+                ExampleDescriptor {
+                    intent: "Instant 1-turn host orientation & anomaly summary".into(),
+                    cli: "s2 this".into(),
+                    web: "GET /api/this".into(),
+                },
+                ExampleDescriptor {
+                    intent: "Scatter-gather memory, storage, and live metrics in one turn".into(),
+                    cli: "s2 this memory also storage also metrics".into(),
+                    web: "POST /api/exec {\"cmd\":\"this memory also storage also metrics\"}".into(),
+                },
+            ],
+            json_schema: serde_json::json!({"type": "object", "title": "ThisRollup"}),
+        },
+        CanonicalDomain::Doctor => DomainDescriptor {
+            domain: "doctor".into(),
+            aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+            archetype: "LinqR Policy & Anomaly Audit".into(),
+            summary: "Evaluates compiled LinqR #[rules] policies across memory pools, storage volumes, device bindings/links, wildcard sensitive sockets, and crashed autostart services.".into(),
+            adapter: adapter.adapter_id.clone(),
+            elevation_state: elev,
+            active_capabilities: adapter.capabilities.clone(),
+            supports_point_lookup: false,
+            supports_watch: false,
+            fields: Vec::new(),
+            sub_collections: Vec::new(),
+            verbs: Vec::new(),
+            examples: vec![ExampleDescriptor {
+                intent: "Run cross-domain synthetic anomaly & bottleneck audit".into(),
+                cli: "s2 this doctor".into(),
+                web: "GET /api/this/doctor".into(),
+            }],
+            json_schema: serde_json::json!({"type": "object", "title": "DoctorReport"}),
+        },
+        CanonicalDomain::Memory => {
+            let fields = build_fields::<MemoryPool>(|name| match name {
+                "id" => (false, "Stable pool key (dram-system, commit-system, vram-gpu-0, shared-gpu-0)"),
+                "name" => (false, "Human-readable memory pool & hardware adapter label"),
+                "medium" => (false, "Physical/logical backing class: dram, vram (dedicated GPU), shared_gpu, or commit"),
+                "adapter" => (false, "Backing controller ('system' or DXGI GPU name)"),
+                "total_mb" => (false, "Total pool capacity or OS budget in MiB"),
+                "used_mb" => (false, "Currently allocated/resident memory in MiB"),
+                "available_mb" => (false, "Immediately allocatable headroom in MiB without double-counting"),
+                "usage_ratio" => (true, "Synthesized utilization ratio (0.0..=1.0)"),
+                "pressure" => (true, "Synthesized pressure band (ok | elevated | high | critical)"),
+                "dedicated" => (true, "Synthesized true for physical DRAM and discrete GPU VRAM"),
+                _ => (false, "Memory pool attribute"),
+            });
+            DomainDescriptor {
+                domain: "memory".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::pool_and_claims.as_str().into(),
+                summary: "Double-count-free physical DRAM, OS commit pool, and live DXGI GPU dedicated VRAM & shared GPU aperture pools.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                sub_collections: vec![SubCollectionDescriptor {
+                    name: "pools".into(),
+                    usage: "s2 this memory having pools where medium=vram and available_mb ge 4096".into(),
+                    description: "Memory pool collection supporting scoped multi-field element predicates.".into(),
+                    fields: fields.clone(),
+                }],
+                fields,
+                verbs: Vec::new(),
+                examples: vec![
+                    ExampleDescriptor {
+                        intent: "Inspect all DRAM, commit, and GPU VRAM pools".into(),
+                        cli: "s2 this memory".into(),
+                        web: "GET /api/this/memory".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Find dedicated GPU VRAM pools with >= 4 GiB free".into(),
+                        cli: "s2 this memory having pools where medium=vram and available_mb ge 4096".into(),
+                        web: "GET /api/this/memory?q=where%20medium=vram%20and%20available_mb%20ge%204096".into(),
+                    },
+                ],
+                json_schema: linqr_wire::entity_json_schema::<MemoryPool>(None),
+            }
+        }
+        CanonicalDomain::Storage => {
+            let fields = build_fields::<StorageVolume>(|name| match name {
+                "id" => (false, "Normalized volume identifier (e.g. 'c', 'e')"),
+                "mount" => (false, "Root mount path (e.g. 'C:\\')"),
+                "label" => (false, "Filesystem volume label"),
+                "filesystem" => (false, "Filesystem type (NTFS, ReFS, FAT32, exFAT)"),
+                "bus" => (false, "Physical storage bus (nvme, sata, usb, raid, virtual_bus)"),
+                "removable" => (false, "True for hot-pluggable / removable media"),
+                "readonly" => (false, "True when mounted read-only or write-protected"),
+                "vss_capable" => (true, "Synthesized capability facet: supports Windows Volume Shadow Copy"),
+                "total_mb" => (false, "Total volume capacity in MiB"),
+                "used_mb" => (true, "Synthesized used capacity in MiB"),
+                "available_mb" => (false, "Caller-allocatable free space in MiB"),
+                "usage_ratio" => (true, "Synthesized capacity ratio (0.0..=1.0)"),
+                "pressure" => (true, "Synthesized capacity pressure (ok | elevated | high | critical)"),
+                _ => (false, "Storage volume attribute"),
+            });
+            DomainDescriptor {
+                domain: "storage".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::pool_and_claims.as_str().into(),
+                summary: "Mounted storage volumes correlated with physical transport bus (NVMe/SATA/USB), VSS snapshot capability, and synthesized space pressure.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: Vec::new(),
+                examples: vec![ExampleDescriptor {
+                    intent: "List NVMe or USB volumes with > 100 GiB free".into(),
+                    cli: "s2 this storage where available_mb ge 102400 orderby available_mb desc".into(),
+                    web: "GET /api/this/storage?q=where%20available_mb%20ge%20102400".into(),
+                }],
+                json_schema: linqr_wire::entity_json_schema::<StorageVolume>(None),
+            }
+        }
+        CanonicalDomain::Devices => {
+            let fields = build_fields::<DeviceRecord>(|name| match name {
+                "id" => (false, "Compact stable device identifier"),
+                "name" => (false, "Friendly hardware device name from SetupAPI / DXGI"),
+                "class" => (false, "Normalized hardware class (gpu, storage, net, usb, display, audio, input, bluetooth, system)"),
+                "vendor" => (false, "Hardware manufacturer / vendor"),
+                "binding" => (true, "Synthesized driver state (bound | degraded | unbound) from Win32 ConfigManager"),
+                "problem_code" => (false, "Win32 CM_PROB_* code (0 = healthy; non-zero = Device Manager fault)"),
+                "port.connector" => (true, "Synthesized physical geometry (pcie | m2_nvme | usb_c | usb_a | sata | wireless | internal)"),
+                "bus.family" => (false, "Underlying transport bus family"),
+                "bus.speed_mbps" => (false, "Current negotiated link speed in Mbps (when observable)"),
+                "bus.max_mbps" => (false, "Maximum rated device/link speed in Mbps (when observable)"),
+                "bus.bottlenecked" => (true, "Synthesized true when negotiated speed_mbps < rated max_mbps"),
+                "vram_mb" => (false, "Dedicated GPU VRAM in MiB (correlated from DXGI for class=gpu)"),
+                "driver_service" => (false, "Backing kernel/user service id in `services` domain"),
+                "export_target" => (false, "Cross-domain exported resource handle (e.g. memory/vram-gpu-0, storage/c)"),
+                "native_instance_id" => (false, "Native Windows PnP Device Instance Path for `inspect --native`"),
+                _ => (false, "Device topology attribute"),
+            });
+            let export_fields = build_fields::<DeviceExport>(|name| match name {
+                "id" => (false, "Export edge identifier"),
+                "device_id" => (false, "Parent device id"),
+                "domain" => (false, "Exported target S² domain (memory, storage, sockets)"),
+                "target_id" => (false, "Target entity id in the exported domain"),
+                _ => (false, "Export relation field"),
+            });
+            DomainDescriptor {
+                domain: "devices".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::topology_and_bindings.as_str().into(),
+                summary: "Unified hardware topology across SetupAPI/CfgMgr32, DXGI GPUs, NIC link speeds, driver health bindings, and cross-domain exports.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                fields,
+                sub_collections: vec![SubCollectionDescriptor {
+                    name: "exports".into(),
+                    usage: "s2 this devices having exports where domain=memory".into(),
+                    description: "Cross-domain resources exported by hardware devices (e.g. GPUs exporting VRAM pools, disks exporting storage volumes).".into(),
+                    fields: export_fields,
+                }],
+                verbs: Vec::new(),
+                examples: vec![
+                    ExampleDescriptor {
+                        intent: "Inspect GPUs and their VRAM & driver bindings".into(),
+                        cli: "s2 this devices where class=gpu select id,name,vendor,vram_mb,binding,driver_service".into(),
+                        web: "GET /api/this/devices?q=where%20class=gpu".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Detect degraded driver bindings or bottlenecked physical links".into(),
+                        cli: "s2 this devices where binding=degraded or bus.bottlenecked".into(),
+                        web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked".into(),
+                    },
+                ],
+                json_schema: linqr_wire::entity_json_schema::<DeviceRecord>(None),
+            }
+        }
+        CanonicalDomain::Services => {
+            let fields = build_fields::<ServiceRecord>(|name| match name {
+                "id" => (false, "Short Win32 SCM service key (O(1) point lookup, e.g. EventLog, Dhcp, Spooler)"),
+                "display_name" => (false, "Human display title of the service"),
+                "description" => (false, "Semantic explanation of what the service manages (from SCM + fallback synthesis)"),
+                "category" => (true, "Synthesized functional subsystem (network | security | storage | graphics_audio | desktop_shell | virtualization_containers | telemetry_update | hardware_driver | core_os | application)"),
+                "status" => (false, "Normalized runtime state (up | down | starting | stopping | paused)"),
+                "start_mode" => (false, "Configured boot policy (auto | delayed_auto | manual | disabled)"),
+                "autostart" => (true, "Synthesized true when start_mode is auto or delayed_auto"),
+                "service_kind" => (false, "Execution isolation model (own_process | shared_process | user_service | kernel_driver | fs_driver)"),
+                "pid" => (false, "Hosting OS process ID when running (links to `processes` id)"),
+                "can_stop" => (false, "True when the running service currently accepts stop/restart control codes"),
+                "exit_code" => (false, "Last Win32 exit status code (0 = clean)"),
+                "crashed" => (true, "Synthesized true when an autostart service is down with a non-benign error exit code"),
+                "binary_path" => (false, "Backing executable command line or driver image path"),
+                "account" => (false, "Security principal / logon account under which the service runs"),
+                "elevation_required" => (true, "Synthesized true when mutating this service requires admin elevation for current caller"),
+                _ => (false, "Service lifecycle attribute"),
+            });
+            DomainDescriptor {
+                domain: "services".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::lifecycle_entities.as_str().into(),
+                summary: "Win32 Service Control Manager (SCM) services enriched with semantic descriptions, functional categories, crash detection, transactional verbs, and reactive watch streams.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: vec![
+                    VerbDescriptor {
+                        verb: "start".into(),
+                        supports_dry_run: true,
+                        convergence_watch: "then watch service <id> where status=up within 5s".into(),
+                        description: "Starts a stopped service and optionally awaits `status=up` convergence.".into(),
+                    },
+                    VerbDescriptor {
+                        verb: "stop".into(),
+                        supports_dry_run: true,
+                        convergence_watch: "then watch service <id> where status=down within 5s".into(),
+                        description: "Stops an active service cleanly and emits a post-condition receipt.".into(),
+                    },
+                    VerbDescriptor {
+                        verb: "restart".into(),
+                        supports_dry_run: true,
+                        convergence_watch: "then watch service <id> where status=up within 5s".into(),
+                        description: "Stops then starts a service with race-free state convergence verification.".into(),
+                    },
+                ],
+                examples: vec![
+                    ExampleDescriptor {
+                        intent: "Point-lookup one service with its full semantic description".into(),
+                        cli: "s2 this service EventLog".into(),
+                        web: "GET /api/this/services/EventLog".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Query running network or security services".into(),
+                        cli: "s2 this services where status=up and category=network select id,display_name,pid,description".into(),
+                        web: "GET /api/this/services?q=where%20status=up%20and%20category=network".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Dry-run plan a service restart showing native backend and privilege check".into(),
+                        cli: "s2 this service Spooler restart --dry-run".into(),
+                        web: "POST /api/exec {\"cmd\":\"this service Spooler restart --dry-run\"}".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Stream live service lifecycle state changes".into(),
+                        cli: "s2 this watch services where status=up take 5".into(),
+                        web: "GET /api/watch/services?q=where%20status=up&take=5".into(),
+                    },
+                ],
+                json_schema: linqr_wire::entity_json_schema::<ServiceRecord>(None),
+            }
+        }
+        CanonicalDomain::Processes => {
+            let fields = build_fields::<ProcessRecord>(|name| match name {
+                "id" => (false, "OS Process ID (PID, O(1) key)"),
+                "parent_pid" => (false, "Parent Process ID (PPID)"),
+                "name" => (false, "Executable image basename"),
+                "status" => (false, "Execution status (running | system_idle)"),
+                "working_set_mb" => (false, "Resident physical RAM working set in MiB"),
+                "private_mb" => (false, "Committed private memory bytes in MiB"),
+                "threads" => (false, "Active OS thread count"),
+                "memory_share" => (true, "Synthesized fraction of total host DRAM held by this process (0.0..=1.0)"),
+                "exe_path" => (false, "Full filesystem path to executable image (when permitted by caller token)"),
+                _ => (false, "Process attribute"),
+            });
+            DomainDescriptor {
+                domain: "processes".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::lifecycle_entities.as_str().into(),
+                summary: "Active OS processes with resident working-set memory, private commit, thread counts, synthesized DRAM share, and live spawn/exit watch streams.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: Vec::new(),
+                examples: vec![ExampleDescriptor {
+                    intent: "Top 10 memory-consuming processes".into(),
+                    cli: "s2 this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads".into(),
+                    web: "GET /api/this/processes?q=orderby%20working_set_mb%20desc%20take%2010".into(),
+                }],
+                json_schema: linqr_wire::entity_json_schema::<ProcessRecord>(None),
+            }
+        }
+        CanonicalDomain::Sockets => {
+            let fields = build_fields::<SocketBinding>(|name| match name {
+                "id" => (false, "Composite socket endpoint key"),
+                "protocol" => (false, "Transport protocol (tcp | udp)"),
+                "local_addr" => (false, "Bound local IPv4 or IPv6 address"),
+                "port" => (false, "Local TCP/UDP port number"),
+                "state" => (false, "Socket state (listen | established | bound | other)"),
+                "pid" => (false, "Owning OS process ID"),
+                "process_name" => (false, "Correlated executable name owning the socket"),
+                "exposure" => (true, "Synthesized network reachability (loopback | lan | wildcard | public)"),
+                _ => (false, "Socket binding attribute"),
+            });
+            DomainDescriptor {
+                domain: "sockets".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::topology_and_bindings.as_str().into(),
+                summary: "Active TCP/UDP listening and bound sockets correlated to owning PIDs and synthesized network exposure scope (loopback vs LAN vs wildcard).".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: false,
+                supports_watch: true,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: Vec::new(),
+                examples: vec![ExampleDescriptor {
+                    intent: "Find TCP ports exposed beyond localhost (wildcard or LAN)".into(),
+                    cli: "s2 this sockets where state=listen and exposure ne loopback orderby port asc".into(),
+                    web: "GET /api/this/sockets?q=where%20state=listen%20and%20exposure%20ne%20loopback".into(),
+                }],
+                json_schema: linqr_wire::entity_json_schema::<SocketBinding>(None),
+            }
+        }
+        CanonicalDomain::Metrics => {
+            let fields = build_fields::<MetricSample>(|name| match name {
+                "id" => (false, "Signal identifier (cpu.total, memory.dram, memory.commit, gpu.vram, storage.peak)"),
+                "subsystem" => (false, "Subsystem category (compute, memory, gpu, storage)"),
+                "utilization_ratio" => (true, "Normalized instantaneous utilization/saturation (0.0..=1.0)"),
+                "pressure" => (true, "Synthesized saturation band (ok | elevated | high | critical)"),
+                "current_value" => (false, "Current measured usage value"),
+                "capacity_value" => (false, "Total subsystem capacity"),
+                "unit" => (false, "Measurement unit (ratio, MiB, GiB, count)"),
+                "detail" => (false, "Human-readable telemetry summary"),
+                _ => (false, "Signal attribute"),
+            });
+            DomainDescriptor {
+                domain: "metrics".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::signals_and_streams.as_str().into(),
+                summary: "Single-turn normalized saturation ratios (0.0..=1.0) across CPU compute, DRAM, commit, GPU VRAM, and storage without raw counter delta math.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: Vec::new(),
+                examples: vec![ExampleDescriptor {
+                    intent: "Check live CPU, RAM, and GPU saturation signals".into(),
+                    cli: "s2 this metrics".into(),
+                    web: "GET /api/this/metrics".into(),
+                }],
+                json_schema: linqr_wire::entity_json_schema::<MetricSample>(None),
+            }
+        }
+    }
+}

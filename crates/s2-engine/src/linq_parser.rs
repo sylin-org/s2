@@ -1,0 +1,1484 @@
+use crate::adapter::S2Error;
+use crate::watch::{WatchSpec, default_watch_interval, serde_domain};
+use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
+use linqr_wire::{WireFilter, WireOp, WireQuery, WireSort, WireSortDir, WireTerminal};
+use s2_spec::{
+    CanonicalDomain, DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord,
+    ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMode {
+    Sequential,
+    Concurrent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HavingClause {
+    pub subcollection: String,
+    pub wire_query: WireQuery,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DomainQuery {
+    #[serde(with = "serde_domain")]
+    pub domain: CanonicalDomain,
+    pub details: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub point_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub having: Option<HavingClause>,
+    pub wire_query: WireQuery,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum S2Command {
+    Help,
+    DescribeOverview,
+    DescribeDomain(#[serde(with = "serde_domain")] CanonicalDomain),
+    Ask(String),
+    Batch {
+        mode: BatchMode,
+        clauses: Vec<S2Command>,
+    },
+    HostRollup,
+    Doctor,
+    ServiceAction {
+        id: String,
+        verb: ServiceVerb,
+        dry_run: bool,
+    },
+    Watch(WatchSpec),
+    Query(DomainQuery),
+}
+
+/// Returns the LinqR entity schema for queryable canonical domains.
+pub fn schema_for_domain(domain: CanonicalDomain) -> Option<&'static Schema> {
+    match domain {
+        CanonicalDomain::Memory => Some(MemoryPool::schema()),
+        CanonicalDomain::Storage => Some(StorageVolume::schema()),
+        CanonicalDomain::Devices => Some(DeviceRecord::schema()),
+        CanonicalDomain::Services => Some(ServiceRecord::schema()),
+        CanonicalDomain::Processes => Some(ProcessRecord::schema()),
+        CanonicalDomain::Sockets => Some(SocketBinding::schema()),
+        CanonicalDomain::Metrics => Some(MetricSample::schema()),
+        CanonicalDomain::This | CanonicalDomain::Doctor => None,
+    }
+}
+
+/// Formats valid field names for a schema into a compact error hint.
+pub fn valid_fields_hint(schema: &'static Schema) -> String {
+    schema
+        .columns
+        .iter()
+        .map(|c| c.path.join("."))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parses a human-friendly duration literal (`500ms`, `2s`, `5s`, `1m`, `1h`).
+pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(S2Error::Parse {
+            message: "empty duration value".into(),
+            hint: "Use durations like `500ms`, `2s`, `5s`, or `1m`.".into(),
+        });
+    }
+
+    let (num_str, multiplier_ms): (&str, f64) = if let Some(v) = s.strip_suffix("ms") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1_000.0)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60_000.0)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600_000.0)
+    } else {
+        return Err(S2Error::Parse {
+            message: format!("invalid duration `{raw}`"),
+            hint: "Specify a unit suffix: `ms`, `s`, `m`, or `h` (e.g. `500ms`, `5s`, `1m`).".into(),
+        });
+    };
+
+    let amount: f64 = num_str.trim().parse().map_err(|_| S2Error::Parse {
+        message: format!("invalid numeric duration `{raw}`"),
+        hint: "Use positive durations like `500ms`, `2s`, `5s`, or `1m`.".into(),
+    })?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return Err(S2Error::Parse {
+            message: format!("duration `{raw}` must be strictly positive"),
+            hint: "Use positive durations like `500ms`, `2s`, `5s`, or `1m`.".into(),
+        });
+    }
+    let ms = (amount * multiplier_ms).round();
+    if !ms.is_finite() || ms < 1.0 || ms > (u64::MAX as f64) {
+        return Err(S2Error::Parse {
+            message: format!("duration `{raw}` is out of supported range"),
+            hint: "Use positive durations like `500ms`, `2s`, `5s`, or `1m`.".into(),
+        });
+    }
+    Ok(Duration::from_millis(ms as u64))
+}
+
+/// Shell-aware tokenizer supporting single quotes, double quotes, and unquoted grouping parens
+/// while preserving Windows backslashes in unquoted paths.
+pub fn tokenize_command_str(input: &str) -> Result<Vec<String>, S2Error> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if q == '"' && c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(c);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '(' | ')' => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                    tokens.push(c.to_string());
+                }
+                _ => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if let Some(q) = quote {
+        return Err(S2Error::Parse {
+            message: format!("unterminated `{q}` quote in command"),
+            hint: "Close all matching single or double quotes.".into(),
+        });
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+/// Parses a full S² command string into a typed [`S2Command`].
+pub fn parse_command_str(input: &str) -> Result<S2Command, S2Error> {
+    let tokens = tokenize_command_str(input)?;
+    parse_tokens(&tokens)
+}
+
+/// Parses a domain-relative Shell-Native LINQ query string (e.g. from Web `?q=...`).
+pub fn parse_domain_query_str(
+    domain: CanonicalDomain,
+    query_str: &str,
+) -> Result<DomainQuery, S2Error> {
+    let mut tokens = vec![domain.name().to_owned()];
+    tokens.extend(tokenize_command_str(query_str)?);
+    match parse_single_clause(&tokens)? {
+        S2Command::Query(q) => Ok(q),
+        other => Err(S2Error::Parse {
+            message: format!("expected query for `{}` but parsed `{other:?}`", domain.name()),
+            hint: "Use `[having <subcol>] [where <expr>] [orderby <field> [asc|desc]] [take <n>] [select <f1,f2>]`."
+                .into(),
+        }),
+    }
+}
+
+/// Parses a domain-relative watch query string (e.g. from Web `/api/watch/<domain>?q=...`).
+pub fn parse_watch_query_str(
+    domain: CanonicalDomain,
+    query_str: &str,
+) -> Result<WatchSpec, S2Error> {
+    let rest = tokenize_command_str(query_str)?;
+    parse_watch_clauses(domain, &rest)
+}
+
+/// Parses CLI/Web argument tokens into a typed [`S2Command`].
+pub fn parse_tokens(tokens: &[String]) -> Result<S2Command, S2Error> {
+    if tokens.is_empty() {
+        return Ok(S2Command::Help);
+    }
+
+    // Check `ask` BEFORE top-level `then` / `also` splitting so natural-language queries
+    // containing the words "then" or "also" are never split as batch combinators.
+    if let Some(ask_cmd) = try_parse_ask(tokens) {
+        return Ok(ask_cmd);
+    }
+
+    // Split on top-level `then` (Sequential) first, then `also` (Concurrent) within each clause.
+    if has_top_level_keyword(tokens, "then") {
+        let raw_clauses = split_top_level(tokens, "then")?;
+        let mut clauses = Vec::with_capacity(raw_clauses.len());
+        for slice in raw_clauses {
+            clauses.push(parse_concurrent_or_single(slice)?);
+        }
+        return Ok(S2Command::Batch {
+            mode: BatchMode::Sequential,
+            clauses,
+        });
+    }
+
+    parse_concurrent_or_single(tokens)
+}
+
+fn try_parse_ask(tokens: &[String]) -> Option<S2Command> {
+    let first = tokens.first()?.to_ascii_lowercase();
+    if first == "ask" {
+        return Some(S2Command::Ask(tokens[1..].join(" ").trim().to_owned()));
+    }
+    if first == "this" && tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("ask")) {
+        return Some(S2Command::Ask(tokens[2..].join(" ").trim().to_owned()));
+    }
+    None
+}
+
+fn has_top_level_keyword(tokens: &[String], kw: &str) -> bool {
+    let mut depth = 0usize;
+    for tok in tokens {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && tok.eq_ignore_ascii_case(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_top_level<'a>(tokens: &'a [String], kw: &str) -> Result<Vec<&'a [String]>, S2Error> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && tok.eq_ignore_ascii_case(kw) {
+            if idx == start {
+                return Err(S2Error::Parse {
+                    message: format!("empty clause before `{kw}`"),
+                    hint: format!("Provide a command on both sides of `{kw}`."),
+                });
+            }
+            parts.push(&tokens[start..idx]);
+            start = idx + 1;
+        }
+    }
+
+    if start >= tokens.len() {
+        return Err(S2Error::Parse {
+            message: format!("empty clause after `{kw}`"),
+            hint: format!("Provide a command on both sides of `{kw}`."),
+        });
+    }
+    parts.push(&tokens[start..]);
+    Ok(parts)
+}
+
+fn parse_concurrent_or_single(tokens: &[String]) -> Result<S2Command, S2Error> {
+    if has_top_level_keyword(tokens, "also") {
+        let raw_clauses = split_top_level(tokens, "also")?;
+        let mut clauses = Vec::with_capacity(raw_clauses.len());
+        for slice in raw_clauses {
+            clauses.push(parse_single_clause(slice)?);
+        }
+        return Ok(S2Command::Batch {
+            mode: BatchMode::Concurrent,
+            clauses,
+        });
+    }
+    parse_single_clause(tokens)
+}
+
+fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
+    if tokens.is_empty() {
+        return Ok(S2Command::Help);
+    }
+
+    let first_low = tokens[0].to_ascii_lowercase();
+    if matches!(first_low.as_str(), "help" | "--help" | "-h") {
+        return Ok(S2Command::Help);
+    }
+
+    // Optional leading target scope `this`
+    let slice = if first_low == "this" {
+        if tokens.len() == 1 {
+            return Ok(S2Command::HostRollup);
+        }
+        &tokens[1..]
+    } else {
+        tokens
+    };
+
+    let head = slice[0].to_ascii_lowercase();
+    let tail = &slice[1..];
+
+    // Help after `this`
+    if matches!(head.as_str(), "help" | "--help" | "-h") {
+        return Ok(S2Command::Help);
+    }
+
+    // Cold discovery: `describe [domain]`
+    if matches!(head.as_str(), "describe" | "schema") {
+        if tail.is_empty() {
+            return Ok(S2Command::DescribeOverview);
+        }
+        let target = &tail[0];
+        let domain = CanonicalDomain::parse(target).ok_or_else(|| S2Error::UnknownDomain {
+            requested: target.clone(),
+        })?;
+        return Ok(S2Command::DescribeDomain(domain));
+    }
+
+    // Cold intent resolution: `ask ...`
+    if head == "ask" {
+        return Ok(S2Command::Ask(tail.join(" ").trim().to_owned()));
+    }
+
+    // Reactive watch: `[this] watch <domain> ...`
+    if head == "watch" {
+        let Some(dom_tok) = tail.first() else {
+            return Err(S2Error::Parse {
+                message: "`watch` requires a target domain".into(),
+                hint: "Try `s2 this watch services take 5 within 10s` (watchable: services, processes, sockets, memory, storage, devices, metrics).".into(),
+            });
+        };
+        let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
+            requested: dom_tok.clone(),
+        })?;
+        return parse_watch_clauses(domain, &tail[1..]).map(S2Command::Watch);
+    }
+
+    // Resolve domain
+    let domain = CanonicalDomain::parse(&head).ok_or_else(|| S2Error::UnknownDomain {
+        requested: slice[0].clone(),
+    })?;
+
+    // Suffix `<domain> describe`
+    if tail.len() == 1 && matches!(tail[0].to_ascii_lowercase().as_str(), "describe" | "schema") {
+        return Ok(S2Command::DescribeDomain(domain));
+    }
+
+    // Suffix `<domain> watch ...` or `<domain> <key> watch ...`
+    if tail.first().is_some_and(|t| t.eq_ignore_ascii_case("watch")) {
+        return parse_watch_clauses(domain, &tail[1..]).map(S2Command::Watch);
+    }
+    if tail.get(1).is_some_and(|t| t.eq_ignore_ascii_case("watch"))
+        && !is_query_clause_keyword(&tail[0])
+    {
+        let mut combined = Vec::with_capacity(tail.len() - 1);
+        combined.push(tail[0].clone());
+        combined.extend_from_slice(&tail[2..]);
+        return parse_watch_clauses(domain, &combined).map(S2Command::Watch);
+    }
+
+    match domain {
+        CanonicalDomain::This => {
+            if tail.is_empty() {
+                Ok(S2Command::HostRollup)
+            } else {
+                parse_single_clause(tail)
+            }
+        }
+        CanonicalDomain::Doctor => Ok(S2Command::Doctor),
+        CanonicalDomain::Services => {
+            if let Some(action) = try_parse_service_action(tail)? {
+                return Ok(action);
+            }
+            parse_domain_query(domain, tail).map(S2Command::Query)
+        }
+        _ => parse_domain_query(domain, tail).map(S2Command::Query),
+    }
+}
+
+fn is_dry_run_flag(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "--dry-run" | "dry-run" | "dry_run" | "--plan" | "plan"
+    )
+}
+
+/// Supports both `[this] service <id> <verb> [--dry-run|plan]` and `[this] service <verb> <id> [--dry-run|plan]`.
+fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Error> {
+    if tail.is_empty() {
+        return Ok(None);
+    }
+    // Never treat query clauses as a service verb action.
+    if is_query_clause_keyword(&tail[0]) {
+        return Ok(None);
+    }
+
+    let mut dry_run = false;
+    let mut positional = Vec::new();
+    for tok in tail {
+        if is_dry_run_flag(tok) {
+            dry_run = true;
+        } else {
+            positional.push(tok.as_str());
+        }
+    }
+
+    // Check if any positional token is a service verb (`start` | `stop` | `restart`)
+    if positional.len() == 1 && ServiceVerb::parse(positional[0]).is_some() {
+        return Err(S2Error::Parse {
+            message: format!("service verb `{}` requires a service id", positional[0]),
+            hint: format!("Try `s2 this service <id> {} --dry-run`.", positional[0]),
+        });
+    }
+
+    if positional.len() == 2 {
+        if let Some(verb) = ServiceVerb::parse(positional[0]) {
+            return Ok(Some(S2Command::ServiceAction {
+                id: positional[1].to_owned(),
+                verb,
+                dry_run,
+            }));
+        }
+        if let Some(verb) = ServiceVerb::parse(positional[1]) {
+            return Ok(Some(S2Command::ServiceAction {
+                id: positional[0].to_owned(),
+                verb,
+                dry_run,
+            }));
+        }
+    }
+
+    if dry_run && positional.len() != 2 {
+        return Err(S2Error::Parse {
+            message: "service mutation requires `<id>` and `<start|stop|restart>`".into(),
+            hint: "Try `s2 this service Spooler restart --dry-run`.".into(),
+        });
+    }
+
+    Ok(None)
+}
+
+fn ensure_watchable_domain(domain: CanonicalDomain) -> Result<&'static Schema, S2Error> {
+    schema_for_domain(domain).ok_or_else(|| S2Error::Query {
+        domain: domain.name().to_owned(),
+        message: format!("domain `{}` does not support `watch` streams", domain.name()),
+        hint: "Watchable domains: services, processes, sockets, memory, storage, devices, metrics."
+            .into(),
+    })
+}
+
+fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<WatchSpec, S2Error> {
+    let schema = ensure_watchable_domain(domain)?;
+    let domain_name = domain.name();
+
+    let mut spec = WatchSpec {
+        domain,
+        point_key: None,
+        wire_query: WireQuery::default(),
+        take: None,
+        within: None,
+        interval: default_watch_interval(),
+        no_initial: false,
+    };
+
+    let mut idx = 0usize;
+    if let Some(first) = tokens.get(idx)
+        && !is_watch_clause_keyword(first)
+    {
+        spec.point_key = Some(first.clone());
+        idx += 1;
+    }
+
+    let mut filters: Vec<WireFilter> = Vec::new();
+
+    while idx < tokens.len() {
+        let kw = tokens[idx].to_ascii_lowercase();
+        match kw.as_str() {
+            "where" => {
+                idx += 1;
+                let (filter, next_idx) = parse_where_clause(tokens, idx, schema, domain_name)?;
+                filters.push(filter);
+                idx = next_idx;
+            }
+            "select" | "fields" => {
+                idx += 1;
+                let (fields, next_idx) = parse_select_fields(tokens, idx, schema, domain_name)?;
+                spec.wire_query.select = Some(fields);
+                idx = next_idx;
+            }
+            "take" | "limit" | "top" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &kw)?;
+                spec.take = Some(n);
+                idx += 1;
+            }
+            "within" | "timeout" | "for" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{kw}` requires a duration argument"),
+                    hint: "Example: `within 5s` or `within 500ms`.".into(),
+                })?;
+                spec.within = Some(parse_duration(raw)?);
+                idx += 1;
+            }
+            "every" | "interval" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{kw}` requires a duration argument"),
+                    hint: "Example: `every 500ms` or `every 2s`.".into(),
+                })?;
+                spec.interval = parse_duration(raw)?;
+                idx += 1;
+            }
+            "--no-initial" | "no-initial" | "no_initial" | "--changes-only" | "changes-only"
+            | "changes_only" => {
+                spec.no_initial = true;
+                idx += 1;
+            }
+            other => {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{other}` in `watch {domain_name}`"),
+                    hint: "Supported watch clauses: `[key] [where <expr>] [select <f1,f2>] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]`."
+                        .into(),
+                });
+            }
+        }
+    }
+
+    spec.wire_query.filter = combine_and(filters);
+    Ok(spec)
+}
+
+fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<DomainQuery, S2Error> {
+    let schema = schema_for_domain(domain).ok_or_else(|| S2Error::Query {
+        domain: domain.name().to_owned(),
+        message: format!("domain `{}` does not accept row queries", domain.name()),
+        hint: "Use `s2 this` or `s2 this doctor` directly.".into(),
+    })?;
+    let domain_name = domain.name();
+
+    let mut details = false;
+    let mut point_key: Option<String> = None;
+    let mut having: Option<HavingClause> = None;
+    let mut filters: Vec<WireFilter> = Vec::new();
+    let mut order_by: Vec<WireSort> = Vec::new();
+    let mut select: Option<Vec<String>> = None;
+    let mut skip: Option<usize> = None;
+    let mut take: Option<usize> = None;
+    let mut terminal: Option<WireTerminal> = None;
+
+    let mut idx = 0usize;
+
+    // Optional leading `[details]` and `[<point_key>]` in either order before clauses.
+    while idx < tokens.len() {
+        let low = tokens[idx].to_ascii_lowercase();
+        if matches!(low.as_str(), "details" | "--details") {
+            details = true;
+            idx += 1;
+        } else if point_key.is_none() && !is_query_clause_keyword(&tokens[idx]) {
+            point_key = Some(tokens[idx].clone());
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    while idx < tokens.len() {
+        let kw = tokens[idx].to_ascii_lowercase();
+        match kw.as_str() {
+            "details" | "--details" => {
+                details = true;
+                idx += 1;
+            }
+            "having" => {
+                idx += 1;
+                let subcol = tokens.get(idx).ok_or_else(|| S2Error::Query {
+                    domain: domain_name.to_owned(),
+                    message: "`having` requires a sub-collection name".into(),
+                    hint: match domain {
+                        CanonicalDomain::Memory => "Use `having pools where ...`.".into(),
+                        CanonicalDomain::Devices => "Use `having exports where ...`.".into(),
+                        _ => format!("Domain `{domain_name}` has no sub-collections."),
+                    },
+                })?;
+                let sub_low = subcol.to_ascii_lowercase();
+                idx += 1;
+
+                match (domain, sub_low.as_str()) {
+                    (CanonicalDomain::Memory, "pools") => {
+                        // On `memory`, `having pools` scopes directly onto `MemoryPool`.
+                        if tokens
+                            .get(idx)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("where"))
+                        {
+                            idx += 1;
+                            let (f, next_idx) =
+                                parse_where_clause(tokens, idx, MemoryPool::schema(), "memory")?;
+                            filters.push(f);
+                            idx = next_idx;
+                        }
+                    }
+                    (CanonicalDomain::Devices, "exports") => {
+                        let mut sub_query = WireQuery::default();
+                        if tokens
+                            .get(idx)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("where"))
+                        {
+                            idx += 1;
+                            let (f, next_idx) = parse_where_clause(
+                                tokens,
+                                idx,
+                                DeviceExport::schema(),
+                                "devices.exports",
+                            )?;
+                            sub_query.filter = Some(f);
+                            idx = next_idx;
+                        }
+                        having = Some(HavingClause {
+                            subcollection: "exports".into(),
+                            wire_query: sub_query,
+                        });
+                    }
+                    (CanonicalDomain::Memory, other) => {
+                        return Err(S2Error::Query {
+                            domain: domain_name.to_owned(),
+                            message: format!("unknown sub-collection `{other}` on `memory`"),
+                            hint: "Valid sub-collections for `memory`: pools.".into(),
+                        });
+                    }
+                    (CanonicalDomain::Devices, other) => {
+                        return Err(S2Error::Query {
+                            domain: domain_name.to_owned(),
+                            message: format!("unknown sub-collection `{other}` on `devices`"),
+                            hint: "Valid sub-collections for `devices`: exports.".into(),
+                        });
+                    }
+                    (_, other) => {
+                        return Err(S2Error::Query {
+                            domain: domain_name.to_owned(),
+                            message: format!(
+                                "domain `{domain_name}` does not have sub-collection `{other}`"
+                            ),
+                            hint: "Only `memory` (`having pools`) and `devices` (`having exports`) support `having`."
+                                .into(),
+                        });
+                    }
+                }
+            }
+            "where" => {
+                idx += 1;
+                let (f, next_idx) = parse_where_clause(tokens, idx, schema, domain_name)?;
+                filters.push(f);
+                idx = next_idx;
+            }
+            "orderby" | "order_by" | "sortby" | "sort_by" => {
+                idx += 1;
+                let (sorts, next_idx) = parse_orderby_clause(tokens, idx, schema, domain_name)?;
+                order_by.extend(sorts);
+                idx = next_idx;
+            }
+            "skip" | "offset" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &kw)?;
+                skip = Some(n);
+                idx += 1;
+            }
+            "take" | "limit" | "top" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &kw)?;
+                take = Some(n);
+                idx += 1;
+            }
+            "select" | "fields" => {
+                idx += 1;
+                let (fields, next_idx) = parse_select_fields(tokens, idx, schema, domain_name)?;
+                select = Some(fields);
+                idx = next_idx;
+            }
+            "count" => {
+                terminal = Some(WireTerminal::Count);
+                idx += 1;
+            }
+            "exists" => {
+                terminal = Some(WireTerminal::Exists);
+                idx += 1;
+            }
+            other => {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{other}` in `{domain_name}` query"),
+                    hint: "Supported clauses: `[having <subcol>] [where <expr>] [orderby <field> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]`."
+                        .into(),
+                });
+            }
+        }
+    }
+
+    Ok(DomainQuery {
+        domain,
+        details,
+        point_key,
+        having,
+        wire_query: WireQuery {
+            filter: combine_and(filters),
+            order_by,
+            select,
+            skip,
+            take,
+            terminal,
+            ..WireQuery::default()
+        },
+    })
+}
+
+fn combine_and(mut filters: Vec<WireFilter>) -> Option<WireFilter> {
+    match filters.len() {
+        0 => None,
+        1 => filters.pop(),
+        _ => Some(WireFilter::And { and: filters }),
+    }
+}
+
+fn is_query_clause_keyword(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "where"
+            | "having"
+            | "orderby"
+            | "order_by"
+            | "sortby"
+            | "sort_by"
+            | "skip"
+            | "offset"
+            | "take"
+            | "limit"
+            | "top"
+            | "select"
+            | "fields"
+            | "count"
+            | "exists"
+            | "details"
+            | "--details"
+            | "within"
+            | "every"
+            | "interval"
+            | "--no-initial"
+            | "no-initial"
+            | "no_initial"
+            | "--changes-only"
+            | "changes-only"
+            | "changes_only"
+    )
+}
+
+fn is_watch_clause_keyword(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "where"
+            | "select"
+            | "fields"
+            | "take"
+            | "limit"
+            | "top"
+            | "within"
+            | "timeout"
+            | "for"
+            | "every"
+            | "interval"
+            | "--no-initial"
+            | "no-initial"
+            | "no_initial"
+            | "--changes-only"
+            | "changes-only"
+            | "changes_only"
+    )
+}
+
+fn parse_usize_arg(tokens: &[String], idx: usize, kw: &str) -> Result<usize, S2Error> {
+    let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+        message: format!("`{kw}` requires a non-negative integer argument"),
+        hint: format!("Example: `{kw} 10`."),
+    })?;
+    raw.parse::<usize>().map_err(|_| S2Error::Parse {
+        message: format!("invalid integer `{raw}` for `{kw}`"),
+        hint: format!("Provide a non-negative integer after `{kw}` (e.g. `{kw} 10`)."),
+    })
+}
+
+fn parse_orderby_clause(
+    tokens: &[String],
+    mut idx: usize,
+    schema: &'static Schema,
+    domain: &str,
+) -> Result<(Vec<WireSort>, usize), S2Error> {
+    let mut sorts = Vec::new();
+    while idx < tokens.len() {
+        if is_query_clause_keyword(&tokens[idx]) {
+            break;
+        }
+        let raw_field = tokens[idx].trim_end_matches(',');
+        if raw_field.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let had_trailing_comma = tokens[idx].ends_with(',');
+        let (canonical, _) = resolve_schema_column(schema, domain, raw_field)?;
+        idx += 1;
+
+        let mut dir = WireSortDir::Asc;
+        let mut dir_had_comma = false;
+        if !had_trailing_comma
+            && let Some(next) = tokens.get(idx)
+        {
+            let clean = next.trim_end_matches(',').to_ascii_lowercase();
+            match clean.as_str() {
+                "asc" | "ascending" => {
+                    dir = WireSortDir::Asc;
+                    dir_had_comma = next.ends_with(',');
+                    idx += 1;
+                }
+                "desc" | "descending" => {
+                    dir = WireSortDir::Desc;
+                    dir_had_comma = next.ends_with(',');
+                    idx += 1;
+                }
+                _ => {}
+            }
+        }
+        sorts.push(WireSort {
+            field: canonical,
+            dir,
+        });
+
+        if !had_trailing_comma && !dir_had_comma {
+            break;
+        }
+    }
+
+    if sorts.is_empty() {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: "`orderby` requires at least one field name".into(),
+            hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
+        });
+    }
+    Ok((sorts, idx))
+}
+
+fn parse_select_fields(
+    tokens: &[String],
+    mut idx: usize,
+    schema: &'static Schema,
+    domain: &str,
+) -> Result<(Vec<String>, usize), S2Error> {
+    let mut fields = Vec::new();
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if is_query_clause_keyword(tok) {
+            break;
+        }
+        for part in tok.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (canonical, _) = resolve_schema_column(schema, domain, trimmed)?;
+            if !fields.contains(&canonical) {
+                fields.push(canonical);
+            }
+        }
+        idx += 1;
+    }
+
+    if fields.is_empty() {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: "`select` requires at least one field name".into(),
+            hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
+        });
+    }
+    Ok((fields, idx))
+}
+
+// ============================================================================
+// Schema Resolution & Literal Coercion
+// ============================================================================
+
+/// Resolves a user field name against `schema`:
+/// 1. `pid` -> `id` on `processes`
+/// 2. Exact case-insensitive dot-path match (e.g. `port.connector`)
+/// 3. Unambiguous leaf suffix match (e.g. `connector` -> `port.connector`, `bottlenecked` -> `bus.bottlenecked`)
+pub fn resolve_schema_column(
+    schema: &'static Schema,
+    domain: &str,
+    raw_field: &str,
+) -> Result<(String, &'static ColumnDef), S2Error> {
+    let trimmed = raw_field.trim();
+    if trimmed.is_empty() {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: "empty field name".into(),
+            hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
+        });
+    }
+
+    let candidate = if domain == "processes" && trimmed.eq_ignore_ascii_case("pid") {
+        "id"
+    } else {
+        trimmed
+    };
+
+    // 1. Exact path match
+    for col in &schema.columns {
+        let full = col.path.join(".");
+        if full.eq_ignore_ascii_case(candidate) {
+            return Ok((full, col));
+        }
+    }
+
+    // 2. Unambiguous leaf suffix match
+    let mut leaf_matches: Vec<(String, &'static ColumnDef)> = Vec::new();
+    for col in &schema.columns {
+        if col
+            .path
+            .last()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case(candidate))
+        {
+            leaf_matches.push((col.path.join("."), col));
+        }
+    }
+
+    match leaf_matches.len() {
+        1 => Ok(leaf_matches.pop().unwrap()),
+        n if n > 1 => {
+            let options = leaf_matches
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(S2Error::Query {
+                domain: domain.to_owned(),
+                message: format!("ambiguous field `{trimmed}`"),
+                hint: format!("Use a full path: {options}"),
+            })
+        }
+        _ => Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: format!("unknown field `{trimmed}`"),
+            hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
+        }),
+    }
+}
+
+fn coerce_literal(
+    domain: &str,
+    field: &str,
+    col: &ColumnDef,
+    raw: &str,
+) -> Result<Value, S2Error> {
+    if raw.eq_ignore_ascii_case("null") {
+        if col.nullable {
+            return Ok(Value::Null);
+        }
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: format!("field `{field}` is not nullable"),
+            hint: "Provide a non-null comparison value.".into(),
+        });
+    }
+
+    match col.ty {
+        ColType::U64 => raw.parse::<u64>().map(Value::from).map_err(|_| S2Error::Query {
+            domain: domain.to_owned(),
+            message: format!("invalid unsigned integer `{raw}` for `{field}`"),
+            hint: format!("Provide a non-negative integer for `{field}` (e.g. `4096`)."),
+        }),
+        ColType::I64 => raw.parse::<i64>().map(Value::from).map_err(|_| S2Error::Query {
+            domain: domain.to_owned(),
+            message: format!("invalid integer `{raw}` for `{field}`"),
+            hint: format!("Provide an integer value for `{field}`."),
+        }),
+        ColType::F64 => {
+            let parsed: f64 = raw.parse().map_err(|_| S2Error::Query {
+                domain: domain.to_owned(),
+                message: format!("invalid number `{raw}` for `{field}`"),
+                hint: format!("Provide a finite number for `{field}` (e.g. `0.85`)."),
+            })?;
+            serde_json::Number::from_f64(parsed)
+                .map(Value::Number)
+                .ok_or_else(|| S2Error::Query {
+                    domain: domain.to_owned(),
+                    message: format!("non-finite number `{raw}` for `{field}`"),
+                    hint: format!("Provide a finite number for `{field}`."),
+                })
+        }
+        ColType::Bool => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" => Ok(Value::Bool(false)),
+            _ => Err(S2Error::Query {
+                domain: domain.to_owned(),
+                message: format!("invalid boolean `{raw}` for `{field}`"),
+                hint: "Use `true` or `false` (or bare field name for `true`).".into(),
+            }),
+        },
+        ColType::Sym => {
+            let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+            let variants = col.variants.unwrap_or(&[]);
+            if let Some(&matched) = variants.iter().find(|&&v| v.eq_ignore_ascii_case(&norm)) {
+                Ok(Value::String(matched.to_owned()))
+            } else {
+                Err(S2Error::Query {
+                    domain: domain.to_owned(),
+                    message: format!("invalid value `{raw}` for enum field `{field}`"),
+                    hint: format!("valid values for `{field}`: {}", variants.join(" | ")),
+                })
+            }
+        }
+        _ => Ok(Value::String(raw.to_owned())),
+    }
+}
+
+// ============================================================================
+// Recursive-Descent `where` Expression Parser (or < and < not + parens)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum WordOp {
+    Binary(WireOp),
+    Unary(WireOp),
+    InList,
+}
+
+fn parse_word_op(tok: &str) -> Option<WordOp> {
+    match tok.to_ascii_lowercase().as_str() {
+        "=" | "==" | "eq" | "-eq" | "is" => Some(WordOp::Binary(WireOp::Eq)),
+        "!=" | "ne" | "-ne" | "isnot" => Some(WordOp::Binary(WireOp::Ne)),
+        ">" | "gt" | "-gt" => Some(WordOp::Binary(WireOp::Gt)),
+        ">=" | "ge" | "gte" | "-ge" => Some(WordOp::Binary(WireOp::Ge)),
+        "<" | "lt" | "-lt" => Some(WordOp::Binary(WireOp::Lt)),
+        "<=" | "le" | "lte" | "-le" => Some(WordOp::Binary(WireOp::Le)),
+        "contains" | "has" | "like" | "icontains" => Some(WordOp::Binary(WireOp::Icontains)),
+        "startswith" | "starts_with" | "istartswith" | "istarts_with" => {
+            Some(WordOp::Binary(WireOp::IstartsWith))
+        }
+        "endswith" | "ends_with" | "iendswith" | "iends_with" => {
+            Some(WordOp::Binary(WireOp::IendsWith))
+        }
+        "ieq" => Some(WordOp::Binary(WireOp::Ieq)),
+        "in" => Some(WordOp::InList),
+        "isnull" | "is_null" => Some(WordOp::Unary(WireOp::IsNull)),
+        "isnotnull" | "is_not_null" => Some(WordOp::Unary(WireOp::IsNotNull)),
+        _ => None,
+    }
+}
+
+/// Finds the leftmost inline comparison operator (`==`, `!=`, `>=`, `<=`, `=`, `>`, `<`)
+/// inside a single token like `port.connector=usb-c` or `available_mb>=6144`.
+fn split_inline_op(tok: &str) -> Option<(&str, WireOp, &str)> {
+    let bytes = tok.as_bytes();
+    for i in 0..bytes.len() {
+        let two = bytes.get(i..i + 2);
+        let (op, len) = match two {
+            Some(b"==") => (WireOp::Eq, 2),
+            Some(b"!=") => (WireOp::Ne, 2),
+            Some(b">=") => (WireOp::Ge, 2),
+            Some(b"<=") => (WireOp::Le, 2),
+            _ => match bytes[i] {
+                b'=' => (WireOp::Eq, 1),
+                b'>' => (WireOp::Gt, 1),
+                b'<' => (WireOp::Lt, 1),
+                _ => continue,
+            },
+        };
+        let lhs = &tok[..i];
+        let rhs = &tok[i + len..];
+        if !lhs.is_empty() {
+            return Some((lhs, op, rhs));
+        }
+    }
+    None
+}
+
+struct WhereParser<'a> {
+    tokens: Vec<String>,
+    pos: usize,
+    paren_depth: usize,
+    schema: &'static Schema,
+    domain: &'a str,
+}
+
+fn parse_where_clause(
+    all_tokens: &[String],
+    start: usize,
+    schema: &'static Schema,
+    domain: &str,
+) -> Result<(WireFilter, usize), S2Error> {
+    // Collect tokens belonging to this `where` clause up to the next top-level clause keyword.
+    let mut end = start;
+    let mut depth = 0usize;
+    while end < all_tokens.len() {
+        let tok = &all_tokens[end];
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && is_query_clause_keyword(tok) {
+            break;
+        }
+        end += 1;
+    }
+
+    if end == start {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: "`where` requires a filter predicate".into(),
+            hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
+        });
+    }
+
+    // Expand quoted sub-expressions like `"(status=up or status=down)"` and outer parens.
+    let mut expanded = Vec::with_capacity(end - start);
+    for raw in &all_tokens[start..end] {
+        if (raw.starts_with('(') || raw.ends_with(')'))
+            && raw.contains(char::is_whitespace)
+            && !raw.contains('\\')
+            && let Ok(sub) = tokenize_command_str(raw)
+        {
+            expanded.extend(sub);
+            continue;
+        }
+        expanded.push(raw.clone());
+    }
+
+    let mut parser = WhereParser {
+        tokens: expanded,
+        pos: 0,
+        paren_depth: 0,
+        schema,
+        domain,
+    };
+
+    let filter = parser.parse_or()?;
+    if parser.pos < parser.tokens.len() {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: format!("unexpected token `{}` in `where` clause", parser.tokens[parser.pos]),
+            hint: "Combine predicates with `and` or `or` (e.g. `where status=up and autostart`)."
+                .into(),
+        });
+    }
+    Ok((filter, end))
+}
+
+impl<'a> WhereParser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.pos).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Option<String> {
+        if self.pos < self.tokens.len() {
+            let tok = self.tokens[self.pos].clone();
+            self.pos += 1;
+            Some(tok)
+        } else {
+            None
+        }
+    }
+
+    /// If the current token starts with `(` (e.g. `"(status=up"`), split out the leading `(`.
+    fn peel_leading_open_paren(&mut self) -> bool {
+        let Some(tok) = self.tokens.get(self.pos) else {
+            return false;
+        };
+        if tok == "(" {
+            self.pos += 1;
+            return true;
+        }
+        if let Some(rest) = tok.strip_prefix('(')
+            && !rest.is_empty()
+        {
+            self.tokens[self.pos] = rest.to_owned();
+            return true;
+        }
+        false
+    }
+
+    /// Strips unmatched trailing `)` characters from a value/field token when inside open parens,
+    /// inserting synthetic `)` tokens right after `self.pos`.
+    fn peel_trailing_close_parens(&mut self, mut tok: String) -> String {
+        if self.paren_depth == 0 {
+            return tok;
+        }
+        let mut extra_closes = 0usize;
+        while extra_closes < self.paren_depth && tok.ends_with(')') && tok.len() > 1 {
+            // Only peel if this ')' is unmatched within `tok` itself.
+            let opens = tok.chars().filter(|&c| c == '(').count();
+            let closes = tok.chars().filter(|&c| c == ')').count();
+            if closes > opens {
+                tok.pop();
+                extra_closes += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..extra_closes {
+            self.tokens.insert(self.pos, ")".to_owned());
+        }
+        tok
+    }
+
+    fn parse_or(&mut self) -> Result<WireFilter, S2Error> {
+        let mut items = vec![self.parse_and()?];
+        while self
+            .peek()
+            .is_some_and(|t| t.eq_ignore_ascii_case("or") || t == "||")
+        {
+            self.pos += 1;
+            items.push(self.parse_and()?);
+        }
+        if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(WireFilter::Or { or: items })
+        }
+    }
+
+    fn parse_and(&mut self) -> Result<WireFilter, S2Error> {
+        let mut items = vec![self.parse_not()?];
+        while self
+            .peek()
+            .is_some_and(|t| t.eq_ignore_ascii_case("and") || t == "&&")
+        {
+            self.pos += 1;
+            items.push(self.parse_not()?);
+        }
+        if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(WireFilter::And { and: items })
+        }
+    }
+
+    fn parse_not(&mut self) -> Result<WireFilter, S2Error> {
+        if self
+            .peek()
+            .is_some_and(|t| t.eq_ignore_ascii_case("not") || t == "!")
+        {
+            self.pos += 1;
+            let inner = self.parse_not()?;
+            return Ok(WireFilter::Not {
+                not: Box::new(inner),
+            });
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<WireFilter, S2Error> {
+        if self.peel_leading_open_paren() {
+            self.paren_depth += 1;
+            let inner = self.parse_or()?;
+            if self.peek() == Some(")") {
+                self.pos += 1;
+                self.paren_depth -= 1;
+                return Ok(inner);
+            }
+            return Err(S2Error::Query {
+                domain: self.domain.to_owned(),
+                message: "unclosed `(` in `where` expression".into(),
+                hint: "Add a matching `)` to close the parenthesized predicate.".into(),
+            });
+        }
+
+        let Some(raw_tok) = self.next() else {
+            return Err(S2Error::Query {
+                domain: self.domain.to_owned(),
+                message: "unexpected end of `where` expression".into(),
+                hint: format!(
+                    "Expected a predicate on `{}` (fields: {}).",
+                    self.domain,
+                    valid_fields_hint(self.schema)
+                ),
+            });
+        };
+
+        // Case 1: Separated operator (`field <op> [value]`)
+        if let Some(word_op) = self.peek().and_then(parse_word_op) {
+            self.pos += 1; // consume operator
+            return self.build_word_predicate(&raw_tok, word_op);
+        }
+
+        // Case 2: Inline symbolic operator (`field=val`, `field>=val`, `field!=val`, etc.)
+        let tok = self.peel_trailing_close_parens(raw_tok);
+        if let Some((lhs, op, rhs)) = split_inline_op(&tok) {
+            let rhs_val = if rhs.is_empty() {
+                let next_val = self.next().ok_or_else(|| S2Error::Query {
+                    domain: self.domain.to_owned(),
+                    message: format!("missing value after `{lhs}` operator"),
+                    hint: "Provide a comparison value (e.g. `status=up`).".into(),
+                })?;
+                self.peel_trailing_close_parens(next_val)
+            } else {
+                rhs.to_owned()
+            };
+            return self.build_binary_predicate(lhs, op, &rhs_val);
+        }
+
+        // Case 3: Bare boolean field (`bus.bottlenecked`, `autostart`, `crashed`, etc.)
+        let (canonical, col) = resolve_schema_column(self.schema, self.domain, &tok)?;
+        if col.ty == ColType::Bool {
+            return Ok(WireFilter::Predicate {
+                field: canonical,
+                op: WireOp::Eq,
+                value: Some(Value::Bool(true)),
+            });
+        }
+
+        Err(S2Error::Query {
+            domain: self.domain.to_owned(),
+            message: format!("field `{canonical}` is not boolean and requires an operator"),
+            hint: format!("Example: `{canonical}=<value>` or `{canonical} eq <value>`."),
+        })
+    }
+
+    fn build_word_predicate(&mut self, raw_field: &str, op: WordOp) -> Result<WireFilter, S2Error> {
+        match op {
+            WordOp::Unary(wire_op) => {
+                let (canonical, _) = resolve_schema_column(self.schema, self.domain, raw_field)?;
+                Ok(WireFilter::Predicate {
+                    field: canonical,
+                    op: wire_op,
+                    value: None,
+                })
+            }
+            WordOp::Binary(wire_op) => {
+                let raw_val = self.next().ok_or_else(|| S2Error::Query {
+                    domain: self.domain.to_owned(),
+                    message: format!("missing value for `{raw_field}` predicate"),
+                    hint: "Provide a value after the comparison operator.".into(),
+                })?;
+                let val = self.peel_trailing_close_parens(raw_val);
+                self.build_binary_predicate(raw_field, wire_op, &val)
+            }
+            WordOp::InList => {
+                let (canonical, col) = resolve_schema_column(self.schema, self.domain, raw_field)?;
+                let mut combined = self.next().ok_or_else(|| S2Error::Query {
+                    domain: self.domain.to_owned(),
+                    message: format!("missing comma-separated list after `{canonical} in`"),
+                    hint: format!("Example: `{canonical} in val1,val2`."),
+                })?;
+                combined = self.peel_trailing_close_parens(combined);
+                while combined.ends_with(',') {
+                    if let Some(next_part) = self.next() {
+                        combined.push_str(&self.peel_trailing_close_parens(next_part));
+                    } else {
+                        break;
+                    }
+                }
+                let trimmed = combined
+                    .trim()
+                    .trim_start_matches(['[', '('])
+                    .trim_end_matches([']', ')']);
+                let mut values = Vec::new();
+                for item in trimmed.split(',') {
+                    let s = item.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    values.push(coerce_literal(self.domain, &canonical, col, s)?);
+                }
+                if values.is_empty() {
+                    return Err(S2Error::Query {
+                        domain: self.domain.to_owned(),
+                        message: format!("empty value list for `{canonical} in`"),
+                        hint: format!("Example: `{canonical} in val1,val2`."),
+                    });
+                }
+                Ok(WireFilter::Predicate {
+                    field: canonical,
+                    op: WireOp::In,
+                    value: Some(Value::Array(values)),
+                })
+            }
+        }
+    }
+
+    fn build_binary_predicate(
+        &self,
+        raw_field: &str,
+        op: WireOp,
+        raw_val: &str,
+    ) -> Result<WireFilter, S2Error> {
+        let (canonical, col) = resolve_schema_column(self.schema, self.domain, raw_field)?;
+
+        // Normalize `ieq` on enum columns to `eq` after enum variant resolution.
+        let effective_op = if op == WireOp::Ieq && col.ty == ColType::Sym {
+            WireOp::Eq
+        } else {
+            op
+        };
+
+        // String pattern operators require a text column in LinqR Wire.
+        if matches!(
+            effective_op,
+            WireOp::Contains
+                | WireOp::StartsWith
+                | WireOp::EndsWith
+                | WireOp::Icontains
+                | WireOp::IstartsWith
+                | WireOp::IendsWith
+                | WireOp::Ieq
+        ) {
+            if col.ty != ColType::Text {
+                return Err(S2Error::Query {
+                    domain: self.domain.to_owned(),
+                    message: format!(
+                        "text operator `{effective_op:?}` cannot be used on non-text field `{canonical}`"
+                    ),
+                    hint: "Use `=`, `eq`, `ne`, `in`, or ordering comparisons (`gt`, `ge`, `lt`, `le`)."
+                        .into(),
+                });
+            }
+            return Ok(WireFilter::Predicate {
+                field: canonical,
+                op: effective_op,
+                value: Some(Value::String(raw_val.to_owned())),
+            });
+        }
+
+        let coerced = coerce_literal(self.domain, &canonical, col, raw_val)?;
+        Ok(WireFilter::Predicate {
+            field: canonical,
+            op: effective_op,
+            value: Some(coerced),
+        })
+    }
+}

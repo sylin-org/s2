@@ -1,0 +1,1279 @@
+#![forbid(unsafe_code)]
+
+use axum::Json;
+use axum::extract::{Path, Query, State, rejection::JsonRejection};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::StreamExt;
+use linqr_wire::WireQuery;
+use s2_engine::{
+    S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_domain_query_str, parse_duration,
+    parse_watch_query_str,
+};
+use s2_spec::{CanonicalDomain, StreamEventKind};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+const CONSOLE_HTML: &str = include_str!("console.html");
+
+/// Builds the Axum router serving the self-describing Web Console, REST API, and SSE Watch streams.
+pub fn build_router(engine: Arc<S2Engine>) -> axum::Router {
+    axum::Router::new()
+        .route("/", get(root_handler))
+        .route("/api", get(help_handler))
+        .route("/api/help", get(help_handler))
+        .route("/api/describe", get(describe_overview_handler))
+        .route("/api/describe/{domain}", get(describe_domain_handler))
+        .route("/api/ask", get(ask_get_handler).post(ask_post_handler))
+        .route("/api/this", get(this_handler))
+        .route("/api/this/doctor", get(doctor_handler))
+        .route("/api/this/{domain}", get(domain_query_handler))
+        .route("/api/this/{domain}/{key}", get(domain_point_lookup_handler))
+        .route("/api/exec", post(exec_handler))
+        .route("/api/query/{domain}", post(wire_query_handler))
+        .route("/api/watch/{domain}", get(watch_handler))
+        .with_state(engine)
+}
+
+/// Binds a TCP listener on `addr` and serves the S² Web Ingest Adapter.
+pub async fn serve(engine: Arc<S2Engine>, addr: SocketAddr) -> Result<(), std::io::Error> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let info = engine.adapter_info();
+
+    eprintln!(
+        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/watch/services",
+        env!("CARGO_PKG_VERSION"),
+        info.adapter_id,
+        info.elevation,
+    );
+
+    axum::serve(listener, build_router(engine)).await
+}
+
+// ============================================================================
+// Structured Error & Response Helpers
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    error: String,
+    kind: &'static str,
+    hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_domains: Option<Vec<&'static str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watch_url: Option<String>,
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    body: ErrorBody,
+}
+
+impl ApiError {
+    fn from_s2(err: S2Error) -> Self {
+        match err {
+            S2Error::Parse { message, hint } => Self {
+                status: StatusCode::BAD_REQUEST,
+                body: ErrorBody {
+                    error: message,
+                    kind: "parse",
+                    hint,
+                    available_domains: None,
+                    watch_url: None,
+                },
+            },
+            S2Error::Query {
+                domain,
+                message,
+                hint,
+            } => Self {
+                status: StatusCode::BAD_REQUEST,
+                body: ErrorBody {
+                    error: format!("query error on `{domain}`: {message}"),
+                    kind: "query",
+                    hint,
+                    available_domains: None,
+                    watch_url: None,
+                },
+            },
+            S2Error::UnknownDomain { requested } => Self {
+                status: StatusCode::NOT_FOUND,
+                body: ErrorBody {
+                    error: format!("unknown domain `{requested}`"),
+                    kind: "unknown_domain",
+                    hint: "Inspect GET /api/describe for all available domains and aliases.".into(),
+                    available_domains: Some(all_canonical_domain_names()),
+                    watch_url: None,
+                },
+            },
+            S2Error::NotFound { domain, id } => Self {
+                status: StatusCode::NOT_FOUND,
+                body: ErrorBody {
+                    error: format!("entity `{id}` not found in domain `{domain}`"),
+                    kind: "not_found",
+                    hint: format!(
+                        "List entities via GET /api/this/{domain} or inspect schema via GET /api/describe/{domain}."
+                    ),
+                    available_domains: None,
+                    watch_url: None,
+                },
+            },
+            S2Error::Adapter(msg) => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                body: ErrorBody {
+                    error: msg,
+                    kind: "adapter",
+                    hint: "Check host adapter availability or caller elevation via GET /api/this."
+                        .into(),
+                    available_domains: None,
+                    watch_url: None,
+                },
+            },
+        }
+    }
+
+    fn bad_request(kind: &'static str, error: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            body: ErrorBody {
+                error: error.into(),
+                kind,
+                hint: hint.into(),
+                available_domains: None,
+                watch_url: None,
+            },
+        }
+    }
+
+    fn watch_required(spec: &WatchSpec) -> Self {
+        let url = build_watch_url(spec);
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            body: ErrorBody {
+                error: format!(
+                    "watch commands for `{}` require a streaming Server-Sent Events (SSE) endpoint",
+                    spec.domain.name()
+                ),
+                kind: "watch_required",
+                hint: format!("Open an SSE stream at GET {url}"),
+                available_domains: None,
+                watch_url: Some(url),
+            },
+        }
+    }
+
+    fn from_json_rejection(rej: JsonRejection, hint: impl Into<String>) -> Self {
+        Self::bad_request("parse", rej.body_text(), hint)
+    }
+}
+
+impl From<S2Error> for ApiError {
+    fn from(value: S2Error) -> Self {
+        Self::from_s2(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+fn all_canonical_domain_names() -> Vec<&'static str> {
+    CanonicalDomain::ALL.iter().map(|d| d.name()).collect()
+}
+
+fn parse_domain_or_404(raw: &str) -> Result<CanonicalDomain, ApiError> {
+    CanonicalDomain::parse(raw).ok_or_else(|| {
+        ApiError::from_s2(S2Error::UnknownDomain {
+            requested: raw.to_owned(),
+        })
+    })
+}
+
+fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([
+        (
+            "GET /",
+            "Content-negotiated root: JSON discovery manifest (default) or interactive dark-mode HTML Console (Accept: text/html)",
+        ),
+        (
+            "GET /api",
+            "Self-describing S² micro-manual and REST endpoint directory",
+        ),
+        (
+            "GET /api/help",
+            "Alias for GET /api — returns HelpGuide + REST endpoints",
+        ),
+        (
+            "GET /api/describe",
+            "Cold zero-I/O overview of all S² domains, aliases, capabilities, and elevation",
+        ),
+        (
+            "GET /api/describe/{domain}",
+            "Cold typed schema, enum variants, verbs, examples, and JSON Schema for one domain",
+        ),
+        (
+            "GET /api/ask?q=<intent>",
+            "Cold natural-language intent resolver mapping goals to exact CLI and Web invocations",
+        ),
+        (
+            "POST /api/ask",
+            "Cold natural-language intent resolver accepting JSON {\"q\": \"...\"}",
+        ),
+        (
+            "GET /api/this",
+            "Single-turn host triage rollup (OS, CPU, DRAM, GPU VRAM, storage, services, sockets, anomalies)",
+        ),
+        (
+            "GET /api/this/doctor",
+            "Compiled LinqR #[rules] anomaly & policy audit across all host domains",
+        ),
+        (
+            "GET /api/this/{domain}",
+            "Query domain via ?q=<shell-native-linq> OR individual ?where=&having=&orderby=&skip=&take=&select=",
+        ),
+        (
+            "GET /api/this/{domain}/{key}",
+            "O(1) point lookup for a single entity by canonical key",
+        ),
+        (
+            "POST /api/exec",
+            "Agnostic executor accepting {\"cmd\": \"...\"} (incl. then/also/--dry-run) OR {\"domain\": \"...\", \"wire_query\": {...}}",
+        ),
+        (
+            "POST /api/query/{domain}",
+            "Direct linqr-wire WireQuery JSON AST execution against a domain",
+        ),
+        (
+            "GET /api/watch/{domain}",
+            "Live Server-Sent Events (text/event-stream) reactive watch stream (?q=&where=&select=&take=&within=&every=&changes_only=&no_initial=); initial matching `snapshot` rows count toward `take` unless `changes_only=true` / `no_initial=true` is passed",
+        ),
+    ])
+}
+
+fn build_watch_url(spec: &WatchSpec) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref key) = spec.point_key {
+        parts.push(format!("key={}", percent_encode_query_component(key)));
+    }
+    if let Some(take) = spec.take {
+        parts.push(format!("take={take}"));
+    }
+    if let Some(within) = spec.within {
+        parts.push(format!("within={}ms", within.as_millis()));
+    }
+    if spec.interval != s2_engine::default_watch_interval() {
+        parts.push(format!("every={}ms", spec.interval.as_millis()));
+    }
+    if spec.no_initial {
+        parts.push("no_initial=true".into());
+    }
+    if parts.is_empty() {
+        format!("/api/watch/{}", spec.domain.name())
+    } else {
+        format!("/api/watch/{}?{}", spec.domain.name(), parts.join("&"))
+    }
+}
+
+fn percent_encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Returns `true` only when the client explicitly negotiates `text/html` (e.g. a browser)
+/// with non-zero quality and at least as high priority as `application/json`.
+fn wants_html(accept_header: Option<&str>) -> bool {
+    let Some(raw) = accept_header else {
+        return false;
+    };
+
+    let mut html_q: Option<f32> = None;
+    let mut json_q: Option<f32> = None;
+
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let media = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0f32;
+        for param in segments {
+            let p = param.trim();
+            if let Some(val) = p
+                .strip_prefix("q=")
+                .or_else(|| p.strip_prefix("Q="))
+                && let Ok(parsed) = val.trim().parse::<f32>()
+            {
+                q = parsed;
+            }
+        }
+        if media == "text/html" {
+            html_q = Some(html_q.map_or(q, |cur| cur.max(q)));
+        } else if media == "application/json" {
+            json_q = Some(json_q.map_or(q, |cur| cur.max(q)));
+        }
+    }
+
+    match (html_q, json_q) {
+        (Some(hq), Some(jq)) => hq > 0.0 && hq >= jq,
+        (Some(hq), None) => hq > 0.0,
+        _ => false,
+    }
+}
+
+async fn run_engine_blocking<F, T>(engine: Arc<S2Engine>, f: F) -> Result<T, ApiError>
+where
+    F: FnOnce(&S2Engine) -> Result<T, S2Error> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(engine.as_ref()))
+        .await
+        .map_err(|e| ApiError::from_s2(S2Error::Adapter(format!("worker task failed: {e}"))))?
+        .map_err(ApiError::from_s2)
+}
+
+// ============================================================================
+// Handlers
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct DiscoveryManifest {
+    service: &'static str,
+    version: &'static str,
+    target: &'static str,
+    adapter: String,
+    os_family: String,
+    caller_user: String,
+    elevation: String,
+    capabilities: Vec<String>,
+    linq_grammar: String,
+    domains: Vec<&'static str>,
+    endpoints: BTreeMap<&'static str, &'static str>,
+    examples: Vec<&'static str>,
+    next_step: &'static str,
+}
+
+async fn root_handler(State(engine): State<Arc<S2Engine>>, headers: HeaderMap) -> Response {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    if wants_html(accept) {
+        return Html(CONSOLE_HTML).into_response();
+    }
+
+    let info = engine.adapter_info();
+    let guide = engine.help();
+    let manifest = DiscoveryManifest {
+        service: "s2-semantic-substrate",
+        version: env!("CARGO_PKG_VERSION"),
+        target: "this",
+        adapter: info.adapter_id,
+        os_family: info.os_family,
+        caller_user: info.caller_user,
+        elevation: format!("{:?}", info.elevation),
+        capabilities: info.capabilities,
+        linq_grammar: guide.grammar,
+        domains: all_canonical_domain_names(),
+        endpoints: endpoint_map(),
+        examples: vec![
+            "GET /api/this",
+            "GET /api/this/doctor",
+            "GET /api/describe/services",
+            "GET /api/ask?q=gpu+vram",
+            "GET /api/this/services?q=where%20status=up%20take%2010",
+            "GET /api/this/services/EventLog",
+            "POST /api/exec {\"cmd\":\"this devices where bus.bottlenecked\"}",
+            "GET /api/watch/services?take=5&within=10s",
+        ],
+        next_step: "Inspect /api/help, /api/describe, or /api/ask?q=<intent> (cold, zero I/O); triage host via /api/this and /api/this/doctor; stream live deltas via /api/watch/{domain}.",
+    };
+
+    Json(manifest).into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct ApiHelpResponse {
+    #[serde(flatten)]
+    help: S2Response,
+    endpoints: BTreeMap<&'static str, &'static str>,
+}
+
+async fn help_handler(State(engine): State<Arc<S2Engine>>) -> impl IntoResponse {
+    let resp = ApiHelpResponse {
+        help: S2Response::Help(engine.help()),
+        endpoints: endpoint_map(),
+    };
+    Json(resp)
+}
+
+async fn describe_overview_handler(State(engine): State<Arc<S2Engine>>) -> impl IntoResponse {
+    Json(engine.describe_overview())
+}
+
+async fn describe_domain_handler(
+    State(engine): State<Arc<S2Engine>>,
+    Path(domain): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let canonical = parse_domain_or_404(&domain)?;
+    Ok(Json(engine.describe_domain(canonical)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AskQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn ask_get_handler(
+    State(engine): State<Arc<S2Engine>>,
+    Query(params): Query<AskQuery>,
+) -> impl IntoResponse {
+    Json(engine.ask(&params.q))
+}
+
+async fn ask_post_handler(
+    State(engine): State<Arc<S2Engine>>,
+    payload: Result<Json<AskQuery>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(body) = payload.map_err(|rej| {
+        ApiError::from_json_rejection(
+            rej,
+            "Send JSON body {\"q\": \"gpu vram\"} or use GET /api/ask?q=gpu+vram.",
+        )
+    })?;
+    Ok(Json(engine.ask(&body.q)))
+}
+
+async fn this_handler(State(engine): State<Arc<S2Engine>>) -> Result<impl IntoResponse, ApiError> {
+    let resp = run_engine_blocking(engine, |eng| eng.execute_str("this")).await?;
+    Ok(Json(resp))
+}
+
+async fn doctor_handler(State(engine): State<Arc<S2Engine>>) -> Result<impl IntoResponse, ApiError> {
+    let resp = run_engine_blocking(engine, |eng| eng.execute_str("this doctor")).await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DomainQueryParams {
+    q: Option<String>,
+    #[serde(rename = "where")]
+    where_clause: Option<String>,
+    having: Option<String>,
+    orderby: Option<String>,
+    skip: Option<usize>,
+    take: Option<usize>,
+    select: Option<String>,
+    count: Option<bool>,
+    exists: Option<bool>,
+    details: Option<bool>,
+}
+
+impl DomainQueryParams {
+    fn to_linq_string(&self) -> String {
+        if let Some(ref q) = self.q {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if self.details == Some(true) {
+            parts.push("details".into());
+        }
+        if let Some(ref h) = self.having
+            && !h.trim().is_empty()
+        {
+            parts.push(format!("having {}", h.trim()));
+        }
+        if let Some(ref w) = self.where_clause
+            && !w.trim().is_empty()
+        {
+            parts.push(format!("where {}", w.trim()));
+        }
+        if let Some(ref o) = self.orderby
+            && !o.trim().is_empty()
+        {
+            parts.push(format!("orderby {}", o.trim()));
+        }
+        if let Some(skip) = self.skip {
+            parts.push(format!("skip {skip}"));
+        }
+        if let Some(take) = self.take {
+            parts.push(format!("take {take}"));
+        }
+        if let Some(ref sel) = self.select
+            && !sel.trim().is_empty()
+        {
+            parts.push(format!("select {}", sel.trim()));
+        }
+        if self.count == Some(true) {
+            parts.push("count".into());
+        } else if self.exists == Some(true) {
+            parts.push("exists".into());
+        }
+
+        parts.join(" ")
+    }
+}
+
+async fn domain_query_handler(
+    State(engine): State<Arc<S2Engine>>,
+    Path(domain): Path<String>,
+    Query(params): Query<DomainQueryParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let canonical = parse_domain_or_404(&domain)?;
+
+    match canonical {
+        CanonicalDomain::This => {
+            let resp =
+                run_engine_blocking(engine, |eng| eng.execute_command(S2Command::HostRollup))
+                    .await?;
+            Ok(Json(resp))
+        }
+        CanonicalDomain::Doctor => {
+            let resp =
+                run_engine_blocking(engine, |eng| eng.execute_command(S2Command::Doctor)).await?;
+            Ok(Json(resp))
+        }
+        other => {
+            let linq = params.to_linq_string();
+            let dq = parse_domain_query_str(other, &linq)?;
+            let resp =
+                run_engine_blocking(engine, move |eng| eng.execute_command(S2Command::Query(dq)))
+                    .await?;
+            Ok(Json(resp))
+        }
+    }
+}
+
+async fn domain_point_lookup_handler(
+    State(engine): State<Arc<S2Engine>>,
+    Path((domain, key)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let canonical = parse_domain_or_404(&domain)?;
+    if matches!(canonical, CanonicalDomain::This | CanonicalDomain::Doctor) {
+        return Err(ApiError::from_s2(S2Error::Query {
+            domain: canonical.name().to_owned(),
+            message: format!(
+                "domain `{}` does not support entity point lookups",
+                canonical.name()
+            ),
+            hint: format!("Query GET /api/this/{} directly.", canonical.name()),
+        }));
+    }
+
+    let resp = run_engine_blocking(engine, move |eng| {
+        eng.execute_wire_query(canonical, WireQuery::default(), Some(&key))
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct WireExecPayload {
+    domain: String,
+    #[serde(default)]
+    point_key: Option<String>,
+    #[serde(default)]
+    wire_query: WireQuery,
+}
+
+async fn exec_handler(
+    State(engine): State<Arc<S2Engine>>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(val) = payload.map_err(|rej| {
+        ApiError::from_json_rejection(
+            rej,
+            "Send {\"cmd\": \"this services where status=up take 5\"} OR {\"domain\": \"services\", \"wire_query\": {...}}.",
+        )
+    })?;
+
+    let Some(obj) = val.as_object() else {
+        return Err(ApiError::bad_request(
+            "parse",
+            "POST /api/exec expects a JSON object",
+            "Send {\"cmd\": \"...\"} or {\"domain\": \"...\", \"wire_query\": {...}}.",
+        ));
+    };
+
+    if let Some(cmd_val) = obj.get("cmd") {
+        let Some(cmd_str) = cmd_val.as_str() else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`cmd` field must be a string",
+                "Example: {\"cmd\": \"this services where status=up take 5\"}.",
+            ));
+        };
+        let cmd_owned = cmd_str.to_owned();
+        let resp = run_engine_blocking(engine, move |eng| eng.execute_str(&cmd_owned)).await?;
+        if let S2Response::WatchRequired(spec) = resp {
+            return Err(ApiError::watch_required(&spec));
+        }
+        return Ok(Json(resp));
+    }
+
+    if obj.contains_key("domain") {
+        let wire_req: WireExecPayload = serde_json::from_value(val).map_err(|e| {
+            ApiError::bad_request(
+                "parse",
+                format!("invalid wire query payload: {e}"),
+                "Expected {\"domain\": \"services\", \"point_key\": null, \"wire_query\": {...}}.",
+            )
+        })?;
+        let canonical = parse_domain_or_404(&wire_req.domain)?;
+        let resp = run_engine_blocking(engine, move |eng| {
+            eng.execute_wire_query(canonical, wire_req.wire_query, wire_req.point_key.as_deref())
+        })
+        .await?;
+        return Ok(Json(resp));
+    }
+
+    Err(ApiError::bad_request(
+        "parse",
+        "missing `cmd` or `domain` field in POST /api/exec body",
+        "Send {\"cmd\": \"this services where status=up\"} OR {\"domain\": \"devices\", \"wire_query\": {...}}.",
+    ))
+}
+
+async fn wire_query_handler(
+    State(engine): State<Arc<S2Engine>>,
+    Path(domain): Path<String>,
+    payload: Result<Json<WireQuery>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let canonical = parse_domain_or_404(&domain)?;
+    let Json(wire_query) = payload.map_err(|rej| {
+        ApiError::from_json_rejection(
+            rej,
+            "Send a valid linqr-wire WireQuery JSON object (e.g. {\"take\": 10}).",
+        )
+    })?;
+    let resp = run_engine_blocking(engine, move |eng| {
+        eng.execute_wire_query(canonical, wire_query, None)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WatchQueryParams {
+    q: Option<String>,
+    key: Option<String>,
+    #[serde(rename = "where")]
+    where_clause: Option<String>,
+    select: Option<String>,
+    take: Option<usize>,
+    within: Option<String>,
+    every: Option<String>,
+    no_initial: Option<bool>,
+    changes_only: Option<bool>,
+}
+
+impl WatchQueryParams {
+    fn base_watch_query(&self) -> String {
+        if let Some(ref q) = self.q {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref k) = self.key
+            && !k.trim().is_empty()
+        {
+            parts.push(k.trim().to_owned());
+        }
+        if let Some(ref w) = self.where_clause
+            && !w.trim().is_empty()
+        {
+            parts.push(format!("where {}", w.trim()));
+        }
+        if let Some(ref s) = self.select
+            && !s.trim().is_empty()
+        {
+            parts.push(format!("select {}", s.trim()));
+        }
+        parts.join(" ")
+    }
+}
+
+fn stream_event_kind_str(kind: StreamEventKind) -> &'static str {
+    match kind {
+        StreamEventKind::snapshot => "snapshot",
+        StreamEventKind::added => "added",
+        StreamEventKind::changed => "changed",
+        StreamEventKind::removed => "removed",
+        StreamEventKind::heartbeat => "heartbeat",
+    }
+}
+
+async fn watch_handler(
+    State(engine): State<Arc<S2Engine>>,
+    Path(domain): Path<String>,
+    Query(params): Query<WatchQueryParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let canonical = parse_domain_or_404(&domain)?;
+    let base_q = params.base_watch_query();
+    let mut spec = parse_watch_query_str(canonical, &base_q)?;
+
+    if let Some(ref k) = params.key
+        && !k.trim().is_empty()
+    {
+        spec.point_key = Some(k.trim().to_owned());
+    }
+    if let Some(take) = params.take {
+        spec.take = Some(take);
+    }
+    if let Some(ref within) = params.within
+        && !within.trim().is_empty()
+    {
+        spec.within = Some(parse_duration(within)?);
+    }
+    if let Some(ref every) = params.every
+        && !every.trim().is_empty()
+    {
+        spec.interval = parse_duration(every)?;
+    }
+    if params.no_initial.is_some() || params.changes_only.is_some() {
+        spec.no_initial =
+            params.no_initial.unwrap_or(false) || params.changes_only.unwrap_or(false);
+    }
+
+    let raw_stream = engine.watch(spec);
+    let sse_stream = raw_stream.map(|item| -> Result<Event, Infallible> {
+        match item {
+            Ok(ev) => {
+                let kind = stream_event_kind_str(ev.event);
+                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                Ok(Event::default().event(kind).id(ev.seq.to_string()).data(data))
+            }
+            Err(err) => {
+                let api_err = ApiError::from_s2(err);
+                let data = serde_json::to_string(&api_err.body).unwrap_or_else(|_| "{}".into());
+                Ok(Event::default().event("error").data(data))
+            }
+        }
+    });
+
+    Ok(Sse::new(sse_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+// ============================================================================
+// Integration Tests (Real HTTP/1.1 over 127.0.0.1:0 with FixtureAdapter)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s2_engine::FixtureAdapter;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct TestServer {
+        addr: SocketAddr,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_fixture_server() -> TestServer {
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        TestServer { addr, handle }
+    }
+
+    struct HttpResponse {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        body: String,
+    }
+
+    fn decode_chunked(raw: &str) -> String {
+        let mut out = String::new();
+        let mut rest = raw;
+        while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+            let hex_len = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(len) = usize::from_str_radix(hex_len, 16) else {
+                break;
+            };
+            if len == 0 {
+                break;
+            }
+            if after_size.len() < len {
+                out.push_str(after_size);
+                break;
+            }
+            out.push_str(&after_size[..len]);
+            rest = after_size[len..].strip_prefix("\r\n").unwrap_or(&after_size[len..]);
+        }
+        out
+    }
+
+    async fn http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> HttpResponse {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        if let Some(b) = body {
+            req.push_str(b);
+        }
+
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf);
+
+        let (head, raw_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .unwrap();
+
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+
+        let decoded_body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            decode_chunked(raw_body)
+        } else {
+            raw_body.to_owned()
+        };
+
+        HttpResponse {
+            status,
+            headers,
+            body: decoded_body,
+        }
+    }
+
+    #[tokio::test]
+    async fn root_content_negotiation_json_manifest_and_html_console() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. Accept: application/json -> Discovery Manifest
+        let json_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(json_res.status, 200);
+        assert!(
+            json_res
+                .headers
+                .get("content-type")
+                .is_some_and(|v| v.contains("application/json"))
+        );
+        let manifest: Value = serde_json::from_str(&json_res.body).unwrap();
+        assert_eq!(manifest["service"], "s2-semantic-substrate");
+        assert_eq!(manifest["target"], "this");
+        assert_eq!(manifest["adapter"], "fixture/windows-sim");
+        assert!(manifest["endpoints"].is_object());
+        assert!(
+            manifest["endpoints"]["GET /api/watch/{domain}"]
+                .as_str()
+                .unwrap()
+                .contains("changes_only=true")
+        );
+        assert!(manifest["linq_grammar"].as_str().unwrap().contains("where"));
+        assert!(manifest["next_step"].as_str().unwrap().contains("/api/watch/{domain}"));
+
+        // 2. Default curl `Accept: */*` -> also Discovery Manifest JSON
+        let curl_res = http_request(srv.addr, "GET", "/", &[("Accept", "*/*")], None).await;
+        assert_eq!(curl_res.status, 200);
+        let curl_manifest: Value = serde_json::from_str(&curl_res.body).unwrap();
+        assert_eq!(curl_manifest["service"], "s2-semantic-substrate");
+
+        // 3. Browser `Accept: text/html,...` -> Dark-mode HTML Console
+        let html_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
+            None,
+        )
+        .await;
+        assert_eq!(html_res.status, 200);
+        assert!(
+            html_res
+                .headers
+                .get("content-type")
+                .is_some_and(|v| v.contains("text/html"))
+        );
+        assert!(html_res.body.contains("<!DOCTYPE html>"));
+        assert!(html_res.body.contains("System Substrate Console"));
+        assert!(html_res.body.contains("/api/watch/"));
+    }
+
+    #[tokio::test]
+    async fn help_describe_and_ask_cold_discovery_routes() {
+        let srv = spawn_fixture_server().await;
+
+        // GET /api and /api/help
+        for path in ["/api", "/api/help"] {
+            let res = http_request(srv.addr, "GET", path, &[], None).await;
+            assert_eq!(res.status, 200);
+            let v: Value = serde_json::from_str(&res.body).unwrap();
+            assert_eq!(v["kind"], "help");
+            assert_eq!(v["name"], "s2");
+            assert!(v["endpoints"].is_object());
+        }
+
+        // GET /api/describe
+        let ov_res = http_request(srv.addr, "GET", "/api/describe", &[], None).await;
+        assert_eq!(ov_res.status, 200);
+        let ov: Value = serde_json::from_str(&ov_res.body).unwrap();
+        assert_eq!(ov["adapter"], "fixture/windows-sim");
+        assert!(ov["domains"].as_array().unwrap().len() >= 9);
+
+        // GET /api/describe/services
+        let svc_res = http_request(srv.addr, "GET", "/api/describe/services", &[], None).await;
+        assert_eq!(svc_res.status, 200);
+        let desc: Value = serde_json::from_str(&svc_res.body).unwrap();
+        assert_eq!(desc["domain"], "services");
+        assert_eq!(desc["verbs"].as_array().unwrap().len(), 3);
+        assert!(desc["json_schema"].is_object());
+
+        // GET /api/describe/nonexistent -> 404 JSON with available_domains
+        let missing = http_request(srv.addr, "GET", "/api/describe/nonexistent", &[], None).await;
+        assert_eq!(missing.status, 404);
+        let err: Value = serde_json::from_str(&missing.body).unwrap();
+        assert_eq!(err["kind"], "unknown_domain");
+        assert!(
+            err["available_domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == "services")
+        );
+
+        // GET /api/ask?q=gpu+vram
+        let ask_get = http_request(srv.addr, "GET", "/api/ask?q=gpu+vram", &[], None).await;
+        assert_eq!(ask_get.status, 200);
+        let ask_v: Value = serde_json::from_str(&ask_get.body).unwrap();
+        assert_eq!(ask_v["cold_inert"], true);
+        assert!(!ask_v["matches"].as_array().unwrap().is_empty());
+
+        // POST /api/ask
+        let ask_post = http_request(
+            srv.addr,
+            "POST",
+            "/api/ask",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"q":"gpu vram"}"#),
+        )
+        .await;
+        assert_eq!(ask_post.status, 200);
+        let ask_pv: Value = serde_json::from_str(&ask_post.body).unwrap();
+        assert_eq!(ask_pv["cold_inert"], true);
+        assert!(!ask_pv["matches"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn this_rollup_doctor_domain_queries_and_point_lookups() {
+        let srv = spawn_fixture_server().await;
+
+        // GET /api/this
+        let this_res = http_request(srv.addr, "GET", "/api/this", &[], None).await;
+        assert_eq!(this_res.status, 200);
+        let this_v: Value = serde_json::from_str(&this_res.body).unwrap();
+        assert_eq!(this_v["kind"], "host_rollup");
+        assert_eq!(this_v["hostname"], "node-zero");
+        assert_eq!(this_v["services_up"], 2);
+
+        // GET /api/this/doctor
+        let doc_res = http_request(srv.addr, "GET", "/api/this/doctor", &[], None).await;
+        assert_eq!(doc_res.status, 200);
+        let doc_v: Value = serde_json::from_str(&doc_res.body).unwrap();
+        assert_eq!(doc_v["kind"], "doctor");
+        assert_eq!(doc_v["healthy"], false);
+        assert!(doc_v["anomaly_count"].as_u64().unwrap() >= 3);
+
+        // GET /api/this/services?q=where%20status=up
+        let q_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/services?q=where%20status=up",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(q_res.status, 200);
+        let q_v: Value = serde_json::from_str(&q_res.body).unwrap();
+        assert_eq!(q_v["kind"], "query_result");
+        assert_eq!(q_v["domain"], "services");
+        assert_eq!(q_v["count"], 2);
+
+        // Individual ergonomic params: ?where=status=up&orderby=id%20asc&take=1&select=id,category
+        let ind_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/services?where=status=up&orderby=id%20asc&take=1&select=id,category",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(ind_res.status, 200);
+        let ind_v: Value = serde_json::from_str(&ind_res.body).unwrap();
+        assert_eq!(ind_v["count"], 1);
+        assert_eq!(ind_v["rows"][0]["id"], "Dhcp");
+        assert_eq!(ind_v["rows"][0].as_object().unwrap().len(), 2);
+
+        // O(1) point lookup: GET /api/this/services/EventLog
+        let pt_res = http_request(srv.addr, "GET", "/api/this/services/EventLog", &[], None).await;
+        assert_eq!(pt_res.status, 200);
+        let pt_v: Value = serde_json::from_str(&pt_res.body).unwrap();
+        assert_eq!(pt_v["kind"], "query_result");
+        assert_eq!(pt_v["domain"], "services");
+        assert_eq!(pt_v["count"], 1);
+        assert_eq!(pt_v["details"], true);
+        assert_eq!(pt_v["rows"][0]["id"], "EventLog");
+
+        // Missing point lookup -> 404 JSON
+        let nf_res =
+            http_request(srv.addr, "GET", "/api/this/services/NoSuchService", &[], None).await;
+        assert_eq!(nf_res.status, 404);
+        let nf_v: Value = serde_json::from_str(&nf_res.body).unwrap();
+        assert_eq!(nf_v["kind"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. Shell-Native LINQ `cmd` string
+        let cmd_body = json!({"cmd": "this services where status=up orderby id asc take 1"}).to_string();
+        let cmd_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&cmd_body),
+        )
+        .await;
+        assert_eq!(cmd_res.status, 200);
+        let cmd_v: Value = serde_json::from_str(&cmd_res.body).unwrap();
+        assert_eq!(cmd_v["kind"], "query_result");
+        assert_eq!(cmd_v["domain"], "services");
+        assert_eq!(cmd_v["count"], 1);
+        assert_eq!(cmd_v["rows"][0]["id"], "Dhcp");
+
+        // 2. Direct `linqr_wire::WireQuery` JSON AST
+        let wire_body = json!({
+            "domain": "devices",
+            "point_key": null,
+            "wire_query": {
+                "filter": { "field": "bus.bottlenecked", "op": "eq", "value": true },
+                "select": ["id", "name", "port.connector"]
+            }
+        })
+        .to_string();
+        let wire_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&wire_body),
+        )
+        .await;
+        assert_eq!(wire_res.status, 200);
+        let wire_v: Value = serde_json::from_str(&wire_res.body).unwrap();
+        assert_eq!(wire_v["kind"], "query_result");
+        assert_eq!(wire_v["domain"], "devices");
+        assert_eq!(wire_v["count"], 1);
+        assert_eq!(wire_v["rows"][0]["id"], "usb-ssd-1");
+
+        // 3. Watch command on POST /api/exec -> 400 pointing cleanly to /api/watch/{domain}
+        let watch_body = json!({"cmd": "this watch services take 2 within 3s"}).to_string();
+        let watch_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&watch_body),
+        )
+        .await;
+        assert_eq!(watch_res.status, 400);
+        let watch_v: Value = serde_json::from_str(&watch_res.body).unwrap();
+        assert_eq!(watch_v["kind"], "watch_required");
+        assert!(
+            watch_v["watch_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/watch/services?")
+        );
+
+        // 4. Dry-run service mutation & `also` concurrent batch via POST /api/exec
+        let dry_body = json!({"cmd": "this service Spooler restart --dry-run"}).to_string();
+        let dry_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&dry_body),
+        )
+        .await;
+        assert_eq!(dry_res.status, 200);
+        let dry_v: Value = serde_json::from_str(&dry_res.body).unwrap();
+        assert_eq!(dry_v["kind"], "mutation");
+        assert_eq!(dry_v["dry_run"], true);
+
+        let also_body = json!({"cmd": "this memory also storage"}).to_string();
+        let also_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&also_body),
+        )
+        .await;
+        assert_eq!(also_res.status, 200);
+        let also_v: Value = serde_json::from_str(&also_res.body).unwrap();
+        assert_eq!(also_v["kind"], "batch");
+        assert_eq!(also_v["mode"], "concurrent");
+        assert_eq!(also_v["results"].as_array().unwrap().len(), 2);
+
+        // 5. Direct POST /api/query/{domain} with WireQuery JSON
+        let q_body = json!({"take": 1, "select": ["id"]}).to_string();
+        let pq_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/query/memory",
+            &[("Content-Type", "application/json")],
+            Some(&q_body),
+        )
+        .await;
+        assert_eq!(pq_res.status, 200);
+        let pq_v: Value = serde_json::from_str(&pq_res.body).unwrap();
+        assert_eq!(pq_v["kind"], "query_result");
+        assert_eq!(pq_v["domain"], "memory");
+        assert_eq!(pq_v["count"], 1);
+
+        // 6. Malformed JSON returns structured 400 JSON error (not plain text)
+        let bad_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some("{not-json"),
+        )
+        .await;
+        assert_eq!(bad_res.status, 400);
+        let bad_v: Value = serde_json::from_str(&bad_res.body).unwrap();
+        assert_eq!(bad_v["kind"], "parse");
+        assert!(bad_v["hint"].is_string());
+    }
+
+    #[tokio::test]
+    async fn sse_watch_streams_valid_json_frames() {
+        let srv = spawn_fixture_server().await;
+
+        let res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/services?q=where%20status=up&take=2&within=3s&every=100ms",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+
+        assert_eq!(res.status, 200);
+        assert!(
+            res.headers
+                .get("content-type")
+                .is_some_and(|v| v.contains("text/event-stream"))
+        );
+
+        let mut data_frames: Vec<Value> = Vec::new();
+        let mut event_kinds: Vec<String> = Vec::new();
+        for line in res.body.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_kinds.push(ev.trim().to_owned());
+            } else if let Some(payload) = line.strip_prefix("data:") {
+                let parsed: Value = serde_json::from_str(payload.trim())
+                    .expect("SSE data line must be valid JSON");
+                data_frames.push(parsed);
+            }
+        }
+
+        assert_eq!(data_frames.len(), 2, "expected 2 SSE frames, body:\n{}", res.body);
+        assert_eq!(event_kinds[0], "snapshot");
+        assert_eq!(data_frames[0]["domain"], "services");
+        assert_eq!(data_frames[0]["seq"], 1);
+        assert_eq!(data_frames[1]["seq"], 2);
+        assert_eq!(data_frames[0]["row"]["status"], "up");
+
+        // `changes_only=true` suppresses initial snapshot rows
+        let changes_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/services?changes_only=true&within=80ms&every=25ms",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(changes_res.status, 200);
+        assert!(
+            !changes_res.body.contains("event: snapshot"),
+            "expected no snapshot events with changes_only=true, got:\n{}",
+            changes_res.body
+        );
+
+        // Non-watchable domain (`this`) returns structured 400 JSON error
+        let bad_watch = http_request(srv.addr, "GET", "/api/watch/this", &[], None).await;
+        assert_eq!(bad_watch.status, 400);
+        let bw_v: Value = serde_json::from_str(&bad_watch.body).unwrap();
+        assert_eq!(bw_v["kind"], "query");
+    }
+}

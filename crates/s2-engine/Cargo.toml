@@ -1,0 +1,19 @@
+[package]
+name = "s2-engine"
+description = "Ingest-agnostic execution engine, Shell-Native LINQ to LinqR compiler, cold discovery (help/describe/ask), and reactive stream coordinator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+s2-spec.workspace = true
+linqr.workspace = true
+linqr-wire.workspace = true
+linqr-stream.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/s2-spec",
+    "crates/s2-adapter-windows",
+    "crates/s2-engine",
+    "crates/s2-web",
+    "crates/s2-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+s2-spec = { path = "crates/s2-spec" }
+s2-adapter-windows = { path = "crates/s2-adapter-windows" }
+s2-engine = { path = "crates/s2-engine" }
+s2-web = { path = "crates/s2-web" }
+
+# Sibling LinqR query, policy, wire AST, and reactive stream spine
+linqr = { path = "../LinqR/core/linqr", features = ["policy", "guard", "router"] }
+linqr-wire = { path = "../LinqR/adapters/linqr-wire" }
+linqr-stream = { path = "../LinqR/adapters/linqr-stream" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
+futures-core = "0.3"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

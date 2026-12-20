@@ -1,0 +1,21 @@
+[package]
+name = "s2-cli"
+description = "Single-binary CLI and Web server operational plane for S² (Semantic Substrate)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "s2"
+path = "src/main.rs"
+
+[dependencies]
+s2-spec.workspace = true
+s2-engine.workspace = true
+s2-adapter-windows.workspace = true
+s2-web.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true

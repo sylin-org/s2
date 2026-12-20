@@ -1,0 +1,1310 @@
+use s2_engine::{AskResponse, BatchMode, HelpGuide, S2Error, S2Response, WatchSpec, schema_for_domain};
+use s2_spec::{
+    AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor,
+    MutationReceipt, ReceiptOutcome, S2StreamEvent, SubstrateOverview, ThisRollup,
+};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// Renders any [`S2Response`] into a clean, token-dense plain-text view (zero ANSI escapes).
+pub fn render_response(resp: &S2Response) -> String {
+    match resp {
+        S2Response::Help(guide) => render_help(guide),
+        S2Response::DescribeOverview(ov) => render_describe_overview(ov),
+        S2Response::DescribeDomain(desc) => render_describe_domain(desc),
+        S2Response::Ask(ask) => render_ask(ask),
+        S2Response::HostRollup(rollup) => render_host_rollup(rollup),
+        S2Response::Doctor(report) => render_doctor(report),
+        S2Response::QueryResult {
+            domain,
+            archetype,
+            count,
+            total_unfiltered,
+            rows,
+            details,
+            applied_wire_query,
+        } => render_query_result(
+            domain,
+            archetype,
+            *count,
+            *total_unfiltered,
+            rows,
+            *details,
+            applied_wire_query.select.as_deref(),
+        ),
+        S2Response::ScalarCount { domain, count } => format!("COUNT ({domain}): {count}"),
+        S2Response::ScalarExists { domain, exists } => format!("EXISTS ({domain}): {exists}"),
+        S2Response::Mutation(receipt) => render_mutation(receipt),
+        S2Response::Batch { mode, results } => render_batch(*mode, results),
+        S2Response::WatchRequired(spec) => render_watch_summary(spec),
+    }
+}
+
+/// Serializes any [`S2Response`] to deterministic pretty or compact JSON.
+pub fn render_json(resp: &S2Response, compact: bool) -> String {
+    if compact {
+        serde_json::to_string(resp).unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
+    } else {
+        serde_json::to_string_pretty(resp)
+            .unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
+    }
+}
+
+/// Serializes a single [`S2StreamEvent`] as 1-line NDJSON.
+pub fn render_stream_event_ndjson(event: &S2StreamEvent) -> String {
+    serde_json::to_string(event).unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
+}
+
+/// Formats an [`S2Error`] for stderr output (either plain text or structured JSON).
+pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
+    if as_json {
+        let payload = match err {
+            S2Error::Parse { message, hint } => json!({
+                "error": message,
+                "kind": "parse",
+                "hint": hint,
+            }),
+            S2Error::Query {
+                domain,
+                message,
+                hint,
+            } => json!({
+                "error": format!("query error on `{domain}`: {message}"),
+                "kind": "query",
+                "domain": domain,
+                "hint": hint,
+            }),
+            S2Error::UnknownDomain { requested } => json!({
+                "error": format!("unknown domain `{requested}`"),
+                "kind": "unknown_domain",
+                "requested": requested,
+                "hint": "Run `s2 describe` to list all domains and aliases.",
+            }),
+            S2Error::NotFound { domain, id } => json!({
+                "error": format!("entity `{id}` not found in domain `{domain}`"),
+                "kind": "not_found",
+                "domain": domain,
+                "id": id,
+                "hint": format!("List entities with `s2 this {domain}` or inspect schema with `s2 describe {domain}`."),
+            }),
+            S2Error::Adapter(msg) => json!({
+                "error": msg,
+                "kind": "adapter",
+            }),
+        };
+        if compact {
+            payload.to_string()
+        } else {
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        }
+    } else {
+        match err {
+            S2Error::Parse { message, hint } => format!("error: {message}\nhint : {hint}"),
+            S2Error::Query {
+                domain,
+                message,
+                hint,
+            } => format!("error: query on `{domain}`: {message}\nhint : {hint}"),
+            S2Error::UnknownDomain { requested } => format!(
+                "error: unknown domain `{requested}`\nhint : run `s2 describe` to see available domains and aliases"
+            ),
+            S2Error::NotFound { domain, id } => format!(
+                "error: entity `{id}` not found in domain `{domain}`\nhint : run `s2 this {domain}` to list available entities"
+            ),
+            S2Error::Adapter(msg) => format!("error: {msg}"),
+        }
+    }
+}
+
+/// Formats a CLI-level argument or server startup error for stderr.
+pub fn render_cli_error(message: &str, hint: Option<&str>, as_json: bool, compact: bool) -> String {
+    if as_json {
+        let payload = match hint {
+            Some(h) => json!({ "error": message, "kind": "cli", "hint": h }),
+            None => json!({ "error": message, "kind": "cli" }),
+        };
+        if compact {
+            payload.to_string()
+        } else {
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        }
+    } else {
+        match hint {
+            Some(h) => format!("error: {message}\nhint : {h}"),
+            None => format!("error: {message}"),
+        }
+    }
+}
+
+// ============================================================================
+// Discovery & Orientation Renderers
+// ============================================================================
+
+fn render_help(guide: &HelpGuide) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{} -- {}", guide.name, guide.summary);
+    out.push('\n');
+
+    let _ = writeln!(out, "DISCOVERY (cold, zero hardware I/O):");
+    let _ = writeln!(out, "  s2 this                        1-turn host triage card (OS, CPU, RAM, VRAM, anomalies)");
+    let _ = writeln!(out, "  s2 this doctor                 Cross-domain policy & bottleneck anomaly audit");
+    let _ = writeln!(out, "  s2 describe                    List all domains, archetypes, capabilities & verbs");
+    let _ = writeln!(out, "  s2 describe <domain>           Typed fields, enum variants, verbs & examples");
+    let _ = writeln!(out, "  s2 ask \"<intent>\"              Resolve natural-language goal to CLI & Web commands");
+    out.push('\n');
+
+    let _ = writeln!(out, "QUERY GRAMMAR:");
+    let _ = writeln!(
+        out,
+        "  s2 this <domain> [key] [having <subcol>] [where <field> <op> <val> [and|or ...]]"
+    );
+    let _ = writeln!(
+        out,
+        "          [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists] [details]"
+    );
+    let _ = writeln!(out, "  domains   : {}", guide.domains.join(", "));
+    let _ = writeln!(
+        out,
+        "  operators : eq/=  ne  gt  ge  lt  le  in  contains  startswith  endswith  ieq  isnull  isnotnull  and  or  not"
+    );
+    out.push('\n');
+
+    let _ = writeln!(out, "BATCHING, MUTATIONS & WATCH:");
+    let _ = writeln!(
+        out,
+        "  batch     : then (sequential / mutate-then-watch) | also (concurrent scatter-gather)"
+    );
+    let _ = writeln!(
+        out,
+        "  mutate    : s2 this service <id> start|stop|restart [--dry-run]"
+    );
+    let _ = writeln!(
+        out,
+        "  watch     : s2 this watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]"
+    );
+    out.push('\n');
+
+    let _ = writeln!(out, "WEB SERVER & OUTPUT FLAGS:");
+    let _ = writeln!(
+        out,
+        "  web       : s2 serve [--bind 127.0.0.1:7722] [--port <port>]"
+    );
+    let _ = writeln!(
+        out,
+        "  flags     : --json (deterministic JSON / NDJSON), --compact (single-line JSON)"
+    );
+
+    if !guide.examples.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "EXAMPLES:");
+        for ex in &guide.examples {
+            let _ = writeln!(out, "  {ex}");
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
+fn render_describe_overview(ov: &SubstrateOverview) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "S2 SUBSTRATE OVERVIEW");
+    let _ = writeln!(out, "  target       : {}", ov.target);
+    let _ = writeln!(out, "  adapter      : {} ({})", ov.adapter, ov.os_family);
+    let _ = writeln!(out, "  caller       : {} ({})", ov.caller_user, ov.elevation);
+    let _ = writeln!(
+        out,
+        "  capabilities : {}",
+        if ov.capabilities.is_empty() {
+            "-".to_owned()
+        } else {
+            ov.capabilities.join(", ")
+        }
+    );
+    out.push('\n');
+
+    let headers = ["DOMAIN", "ARCHETYPE", "FIELDS", "WATCH", "VERBS", "SUMMARY"];
+    let right_align = [false, false, true, false, false, false];
+    let table_rows: Vec<Vec<String>> = ov
+        .domains
+        .iter()
+        .map(|d| {
+            let verbs = if d.verbs.is_empty() {
+                "-".to_owned()
+            } else {
+                d.verbs.join(",")
+            };
+            vec![
+                d.domain.clone(),
+                d.archetype.clone(),
+                d.queryable_fields.to_string(),
+                if d.supports_watch { "yes" } else { "-" }.to_owned(),
+                verbs,
+                truncate_cell(&d.summary, 76),
+            ]
+        })
+        .collect();
+
+    out.push_str(&render_table(&headers, &table_rows, &right_align));
+    out.push('\n');
+    out.push('\n');
+    let _ = writeln!(out, "grammar: {}", ov.grammar_hint);
+    let _ = write!(
+        out,
+        "next   : s2 describe <domain> | s2 ask \"<intent>\" | s2 this"
+    );
+
+    out
+}
+
+fn render_describe_domain(desc: &DomainDescriptor) -> String {
+    let mut out = String::new();
+    let aliases = if desc.aliases.is_empty() {
+        String::new()
+    } else {
+        format!(" (aliases: {})", desc.aliases.join(", "))
+    };
+    let _ = writeln!(out, "DOMAIN: {}{aliases}", desc.domain);
+    let _ = writeln!(out, "  archetype    : {}", desc.archetype);
+    let _ = writeln!(out, "  summary      : {}", desc.summary);
+    let _ = writeln!(
+        out,
+        "  adapter      : {} | elevation: {}",
+        desc.adapter, desc.elevation_state
+    );
+    let _ = writeln!(
+        out,
+        "  capabilities : {}",
+        if desc.active_capabilities.is_empty() {
+            "-".to_owned()
+        } else {
+            desc.active_capabilities.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  features     : point_lookup={} | watch={}",
+        yes_no(desc.supports_point_lookup),
+        yes_no(desc.supports_watch)
+    );
+
+    if !desc.fields.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "FIELDS ({}):", desc.fields.len());
+        let headers = ["FIELD", "TYPE", "TAGS", "VARIANTS / DESCRIPTION"];
+        let right_align = [false, false, false, false];
+        let rows: Vec<Vec<String>> = desc
+            .fields
+            .iter()
+            .map(|f| {
+                let mut tags = Vec::new();
+                if f.is_key {
+                    tags.push("[key]");
+                }
+                if f.synthetic {
+                    tags.push("[synthetic]");
+                }
+                let tag_str = if tags.is_empty() {
+                    "-".to_owned()
+                } else {
+                    tags.join(" ")
+                };
+                let desc_col = if f.variants.is_empty() {
+                    clean_single_line(&f.description)
+                } else {
+                    format!(
+                        "{} -- {}",
+                        f.variants.join("|"),
+                        clean_single_line(&f.description)
+                    )
+                };
+                vec![f.name.clone(), f.ty.clone(), tag_str, desc_col]
+            })
+            .collect();
+        out.push_str(&render_table(&headers, &rows, &right_align));
+        out.push('\n');
+    }
+
+    if !desc.sub_collections.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "SUB-COLLECTIONS (having):");
+        for sub in &desc.sub_collections {
+            let field_names: Vec<&str> = sub.fields.iter().map(|f| f.name.as_str()).collect();
+            let _ = writeln!(out, "  {} -- {}", sub.name, sub.description);
+            let _ = writeln!(out, "    usage : {}", sub.usage);
+            if !field_names.is_empty() {
+                let _ = writeln!(out, "    fields: {}", field_names.join(", "));
+            }
+        }
+    }
+
+    if !desc.verbs.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "VERBS:");
+        for v in &desc.verbs {
+            let dry = if v.supports_dry_run { " [--dry-run]" } else { "" };
+            let _ = writeln!(out, "  {}{dry} -- {}", v.verb, v.description);
+            let _ = writeln!(out, "    converge: {}", v.convergence_watch);
+        }
+    }
+
+    if !desc.examples.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "EXAMPLES:");
+        for ex in &desc.examples {
+            let _ = writeln!(out, "  - {}", ex.intent);
+            let _ = writeln!(out, "    cli: {}", ex.cli);
+            let _ = writeln!(out, "    web: {}", ex.web);
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
+fn render_ask(ask: &AskResponse) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "ASK: \"{}\" (target: {}, cold/inert: {})",
+        ask.query, ask.target, ask.cold_inert
+    );
+
+    if ask.matches.is_empty() {
+        let _ = writeln!(out, "  (no matches)");
+    } else {
+        for m in &ask.matches {
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "#{} [{:.2}] {} | auth: {}",
+                m.rank, m.score, m.domain, m.auth_status
+            );
+            let _ = writeln!(out, "  intent : {}", m.intent);
+            let _ = writeln!(out, "  cli    : {}", m.cli);
+            let _ = writeln!(out, "  web    : {}", m.web);
+            let _ = writeln!(out, "  schema : {}", m.schema_cmd);
+        }
+    }
+
+    if !ask.tip.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "tip: {}", ask.tip);
+    }
+
+    trim_trailing_newline(out)
+}
+
+// ============================================================================
+// Host Rollup (`s2 this`) & Doctor Audit Renderers
+// ============================================================================
+
+fn render_host_rollup(r: &ThisRollup) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "HOST TRIAGE: {} ({})", r.hostname, r.target);
+    let os_label = if r
+        .os_version
+        .to_ascii_lowercase()
+        .contains(&r.os_family.to_ascii_lowercase())
+    {
+        r.os_version.clone()
+    } else {
+        format!("{} {}", r.os_version, r.os_family)
+    };
+    let _ = writeln!(
+        out,
+        "  os           : {} (build {}, {})",
+        os_label, r.kernel_build, r.arch
+    );
+    let _ = writeln!(
+        out,
+        "  cpu          : {} ({}c/{}t) | load: {:.1}%",
+        r.cpu_brand,
+        r.physical_cores,
+        r.logical_cpus,
+        r.cpu_usage_ratio * 100.0
+    );
+    let _ = writeln!(out, "  uptime       : {}", format_uptime(r.uptime_secs));
+    let _ = writeln!(
+        out,
+        "  caller       : {} ({:?})",
+        r.caller_user, r.elevation
+    );
+
+    let dram_used_mb = r.dram_total_mb.saturating_sub(r.dram_available_mb);
+    let _ = writeln!(
+        out,
+        "  dram         : {} / {} ({:.1}% used, {} free)",
+        format_mib(dram_used_mb),
+        format_mib(r.dram_total_mb),
+        r.dram_usage_ratio * 100.0,
+        format_mib(r.dram_available_mb),
+    );
+
+    if r.gpu_count > 0 || r.vram_total_mb > 0 {
+        let gpu_label = match (&r.gpu_primary, r.gpu_count) {
+            (Some(name), n) if n > 1 => format!("{name} (+{} more)", n - 1),
+            (Some(name), _) => name.clone(),
+            (None, n) if n > 0 => format!("{n} GPU(s)"),
+            (None, _) => "GPU".to_owned(),
+        };
+        if r.vram_total_mb > 0 {
+            let vram_used_mb = r.vram_total_mb.saturating_sub(r.vram_available_mb);
+            let vram_pct = (vram_used_mb as f64 / r.vram_total_mb as f64) * 100.0;
+            let _ = writeln!(
+                out,
+                "  gpu / vram   : {} | {} / {} ({:.1}% used, {} free)",
+                gpu_label,
+                format_mib(vram_used_mb),
+                format_mib(r.vram_total_mb),
+                vram_pct,
+                format_mib(r.vram_available_mb),
+            );
+        } else {
+            let _ = writeln!(out, "  gpu / vram   : {} | 0 MiB dedicated VRAM", gpu_label);
+        }
+    } else {
+        let _ = writeln!(out, "  gpu / vram   : none detected");
+    }
+
+    let storage_used_gb = (r.storage_total_gb - r.storage_available_gb).max(0.0);
+    let storage_pct = if r.storage_total_gb > 0.0 {
+        (storage_used_gb / r.storage_total_gb) * 100.0
+    } else {
+        0.0
+    };
+    let _ = writeln!(
+        out,
+        "  storage      : {} volume(s) | {} / {} ({:.1}% used, {} free)",
+        r.storage_volumes,
+        format_gb(storage_used_gb),
+        format_gb(r.storage_total_gb),
+        storage_pct,
+        format_gb(r.storage_available_gb),
+    );
+
+    let _ = writeln!(
+        out,
+        "  services     : {}/{} up",
+        r.services_up, r.services_total
+    );
+    let _ = writeln!(out, "  processes    : {} active", r.processes_total);
+    let _ = writeln!(
+        out,
+        "  sockets      : {} listening ({} wildcard)",
+        r.listening_sockets, r.wildcard_sockets
+    );
+    let _ = writeln!(
+        out,
+        "  capabilities : {}",
+        if r.capabilities.is_empty() {
+            "-".to_owned()
+        } else {
+            r.capabilities.join(", ")
+        }
+    );
+
+    if r.anomaly_count == 0 {
+        let _ = writeln!(out, "  health       : OK (0 anomalies)");
+    } else {
+        let noun = if r.anomaly_count == 1 {
+            "anomaly"
+        } else {
+            "anomalies"
+        };
+        let _ = writeln!(
+            out,
+            "  health       : ATTENTION ({} {noun})",
+            r.anomaly_count
+        );
+        for f in &r.top_anomalies {
+            write_anomaly_line(&mut out, f, "    ");
+        }
+        if r.anomaly_count > r.top_anomalies.len() {
+            let _ = writeln!(
+                out,
+                "    ... {} more; run `s2 this doctor` for full audit",
+                r.anomaly_count - r.top_anomalies.len()
+            );
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
+fn render_doctor(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "DOCTOR AUDIT: {}", report.hostname);
+    let status = if report.healthy {
+        "OK (0 anomalies)".to_owned()
+    } else {
+        let noun = if report.anomaly_count == 1 {
+            "anomaly"
+        } else {
+            "anomalies"
+        };
+        format!("ATTENTION ({} {noun})", report.anomaly_count)
+    };
+    let _ = writeln!(out, "  health  : {status}");
+    let _ = writeln!(
+        out,
+        "  checked : {} entities across memory, storage, devices, sockets, services",
+        report.total_checks_evaluated
+    );
+
+    if report.findings.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "  No policy violations or synthetic anomalies detected.");
+    } else {
+        out.push('\n');
+        let _ = writeln!(out, "FINDINGS ({}):", report.findings.len());
+        for f in &report.findings {
+            write_anomaly_line(&mut out, f, "  ");
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
+fn write_anomaly_line(out: &mut String, f: &AnomalyFinding, indent: &str) {
+    let sev = match f.severity {
+        AnomalySeverity::advisory => "ADVISORY",
+        AnomalySeverity::warning => "WARNING",
+        AnomalySeverity::critical => "CRITICAL",
+    };
+    let _ = writeln!(
+        out,
+        "{indent}[{sev}] [{}] {}/{}",
+        f.code, f.domain, f.entity_id
+    );
+    let _ = writeln!(out, "{indent}  summary: {}", f.summary);
+    let _ = writeln!(out, "{indent}  inspect: {}", f.inspect_cmd);
+}
+
+// ============================================================================
+// QueryResult, Scalars, Mutations & Batch Renderers
+// ============================================================================
+
+fn render_query_result(
+    domain: &str,
+    archetype: &str,
+    count: usize,
+    total_unfiltered: usize,
+    rows: &[Value],
+    details: bool,
+    explicit_select: Option<&[String]>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{} ({archetype})", domain.to_ascii_uppercase());
+
+    if rows.is_empty() {
+        let _ = writeln!(out, "  (no matching rows)");
+        let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
+        return out;
+    }
+
+    // Single-row vertical key-value card: show EVERY field untruncated!
+    if rows.len() == 1 && rows[0].is_object() {
+        let flat = flatten_object_ordered(&rows[0], domain, explicit_select);
+        let key_width = flat
+            .iter()
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (k, v) in flat {
+            let formatted = format_card_value(&k, &v);
+            let _ = writeln!(out, "  {k:<key_width$} : {formatted}");
+        }
+        let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
+        return out;
+    }
+
+    // Multi-row aligned table view.
+    let flattened_rows: Vec<HashMap<String, Value>> = rows
+        .iter()
+        .map(|row| {
+            let mut map = HashMap::new();
+            collect_flat_map(row, None, &mut map);
+            map
+        })
+        .collect();
+
+    let columns = choose_table_columns(domain, &flattened_rows, details, explicit_select);
+    if columns.is_empty() {
+        for r in rows {
+            let _ = writeln!(out, "  {}", format_scalar_value(r));
+        }
+        let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
+        return out;
+    }
+
+    let headers: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let right_align: Vec<bool> = columns
+        .iter()
+        .map(|col| is_numeric_column(col, &flattened_rows))
+        .collect();
+
+    let truncate_long = !details && explicit_select.is_none();
+    let table_rows: Vec<Vec<String>> = flattened_rows
+        .iter()
+        .map(|row_map| {
+            columns
+                .iter()
+                .map(|col| {
+                    let val = row_map.get(col).unwrap_or(&Value::Null);
+                    format_table_cell(col, val, truncate_long)
+                })
+                .collect()
+        })
+        .collect();
+
+    out.push_str(&render_table(&headers, &table_rows, &right_align));
+    out.push('\n');
+    let _ = write!(out, "rows: {count} (of {total_unfiltered} total)");
+    out
+}
+
+fn render_mutation(r: &MutationReceipt) -> String {
+    let mut out = String::new();
+    let mode_tag = if r.dry_run { "DRY-RUN" } else { "LIVE" };
+    let _ = writeln!(
+        out,
+        "MUTATION RECEIPT: {}/{} {} [{mode_tag}]",
+        r.domain, r.entity_id, r.verb
+    );
+    let _ = writeln!(
+        out,
+        "  outcome       : {} (converged: {})",
+        format_receipt_outcome(r.outcome),
+        r.converged
+    );
+    let _ = writeln!(
+        out,
+        "  transition    : {} -> {} (expected: {})",
+        r.pre_status, r.post_status, r.expected_status
+    );
+    let _ = writeln!(
+        out,
+        "  backend       : {} | elevation_required: {} | elapsed: {}ms",
+        r.backend, r.elevation_required, r.elapsed_ms
+    );
+    let _ = writeln!(out, "  message       : {}", r.message);
+    if !r.native_action.is_empty() {
+        let _ = writeln!(out, "  native_action : {}", r.native_action);
+    }
+    if !r.inspect_native.is_empty() {
+        let _ = writeln!(out, "  inspect       : {}", r.inspect_native);
+    }
+    trim_trailing_newline(out)
+}
+
+fn render_batch(mode: BatchMode, results: &[S2Response]) -> String {
+    let mode_label = match mode {
+        BatchMode::Sequential => "sequential",
+        BatchMode::Concurrent => "concurrent",
+    };
+    let mut out = String::new();
+    let total = results.len();
+    let _ = writeln!(out, "BATCH ({mode_label}, {total} steps)");
+    for (idx, step) in results.iter().enumerate() {
+        let _ = writeln!(out, "--- step {}/{total} ---", idx + 1);
+        out.push_str(&render_response(step));
+        out.push('\n');
+    }
+    trim_trailing_newline(out)
+}
+
+fn render_watch_summary(spec: &WatchSpec) -> String {
+    let mut parts = vec![format!("interval: {}ms", spec.interval.as_millis())];
+    if let Some(take) = spec.take {
+        parts.push(format!("take: {take}"));
+    }
+    if let Some(within) = spec.within {
+        parts.push(format!("within: {}ms", within.as_millis()));
+    }
+    if spec.no_initial {
+        parts.push("no_initial: true".to_owned());
+    }
+    let target = match &spec.point_key {
+        Some(k) => format!("{}/{k}", spec.domain.name()),
+        None => spec.domain.name().to_owned(),
+    };
+    format!("WATCH: {target} ({})", parts.join(", "))
+}
+
+// ============================================================================
+// Column Selection, Flattening & Table Alignment Helpers
+// ============================================================================
+
+fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
+    match domain {
+        "memory" => Some(&[
+            "id",
+            "medium",
+            "adapter",
+            "used_mb",
+            "available_mb",
+            "total_mb",
+            "usage_ratio",
+            "pressure",
+        ]),
+        "storage" => Some(&[
+            "id",
+            "mount",
+            "label",
+            "filesystem",
+            "bus",
+            "available_mb",
+            "total_mb",
+            "usage_ratio",
+            "pressure",
+            "vss_capable",
+        ]),
+        "devices" => Some(&[
+            "id",
+            "class",
+            "name",
+            "vendor",
+            "binding",
+            "port.connector",
+            "bus.bottlenecked",
+            "vram_mb",
+            "driver_service",
+        ]),
+        "services" => Some(&[
+            "id",
+            "status",
+            "start_mode",
+            "category",
+            "pid",
+            "crashed",
+            "description",
+        ]),
+        "processes" => Some(&[
+            "id",
+            "name",
+            "working_set_mb",
+            "private_mb",
+            "threads",
+            "memory_share",
+            "parent_pid",
+        ]),
+        "sockets" => Some(&[
+            "protocol",
+            "local_addr",
+            "port",
+            "state",
+            "exposure",
+            "pid",
+            "process_name",
+        ]),
+        "metrics" => Some(&[
+            "id",
+            "subsystem",
+            "utilization_ratio",
+            "pressure",
+            "current_value",
+            "capacity_value",
+            "unit",
+            "detail",
+        ]),
+        _ => None,
+    }
+}
+
+fn schema_column_order(domain: &str) -> Vec<String> {
+    CanonicalDomain::parse(domain)
+        .and_then(schema_for_domain)
+        .map(|s| s.columns.iter().map(|c| c.path.join(".")).collect())
+        .unwrap_or_default()
+}
+
+fn choose_table_columns(
+    domain: &str,
+    rows: &[HashMap<String, Value>],
+    details: bool,
+    explicit_select: Option<&[String]>,
+) -> Vec<String> {
+    // 1. Caller explicitly passed `select f1,f2,...`: honor exact order.
+    if let Some(sel) = explicit_select
+        && !sel.is_empty()
+    {
+        return sel.to_vec();
+    }
+
+    // Collect every key actually present across rows.
+    let mut present: HashSet<String> = HashSet::new();
+    for row in rows {
+        for k in row.keys() {
+            present.insert(k.clone());
+        }
+    }
+
+    // 2. Default concise summary columns when `!details`.
+    if !details
+        && let Some(defaults) = default_columns_for_domain(domain)
+    {
+        let matched: Vec<String> = defaults
+            .iter()
+            .filter(|col| present.contains(**col))
+            .map(|col| (*col).to_owned())
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+
+    // 3. Full columns (`details`, unknown domain, or aggregate/group rows): schema order + sorted extras.
+    let mut cols = Vec::new();
+    let mut seen = HashSet::new();
+    for col in schema_column_order(domain) {
+        if present.contains(&col) && seen.insert(col.clone()) {
+            cols.push(col);
+        }
+    }
+    let mut extras: Vec<String> = present
+        .into_iter()
+        .filter(|k| !seen.contains(k))
+        .collect();
+    extras.sort();
+    cols.extend(extras);
+    cols
+}
+
+fn flatten_object_ordered(
+    row: &Value,
+    domain: &str,
+    explicit_select: Option<&[String]>,
+) -> Vec<(String, Value)> {
+    let mut map = HashMap::new();
+    collect_flat_map(row, None, &mut map);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(sel) = explicit_select
+        && !sel.is_empty()
+    {
+        for col in sel {
+            if let Some(v) = map.get(col)
+                && seen.insert(col.clone())
+            {
+                out.push((col.clone(), v.clone()));
+            }
+        }
+    }
+
+    for col in schema_column_order(domain) {
+        if let Some(v) = map.get(&col)
+            && seen.insert(col.clone())
+        {
+            out.push((col, v.clone()));
+        }
+    }
+
+    let mut extras: Vec<String> = map
+        .keys()
+        .filter(|k| !seen.contains(*k))
+        .cloned()
+        .collect();
+    extras.sort();
+    for k in extras {
+        if let Some(v) = map.get(&k) {
+            out.push((k, v.clone()));
+        }
+    }
+
+    out
+}
+
+fn collect_flat_map(val: &Value, prefix: Option<&str>, out: &mut HashMap<String, Value>) {
+    match val {
+        Value::Object(map) => {
+            if map.is_empty() {
+                if let Some(p) = prefix {
+                    out.insert(p.to_owned(), Value::Object(serde_json::Map::new()));
+                }
+                return;
+            }
+            for (k, v) in map {
+                let next_key = match prefix {
+                    Some(p) => format!("{p}.{k}"),
+                    None => k.clone(),
+                };
+                if v.is_object() {
+                    collect_flat_map(v, Some(&next_key), out);
+                } else {
+                    out.insert(next_key, v.clone());
+                }
+            }
+        }
+        other => {
+            if let Some(p) = prefix {
+                out.insert(p.to_owned(), other.clone());
+            }
+        }
+    }
+}
+
+fn is_ratio_column(col: &str) -> bool {
+    matches!(
+        col,
+        "usage_ratio" | "memory_share" | "utilization_ratio"
+    )
+}
+
+fn is_numeric_column(col: &str, rows: &[HashMap<String, Value>]) -> bool {
+    if is_ratio_column(col) {
+        return true;
+    }
+    let mut saw_non_null = false;
+    for r in rows {
+        if let Some(v) = r.get(col) {
+            match v {
+                Value::Null => {}
+                Value::Number(_) => saw_non_null = true,
+                _ => return false,
+            }
+        }
+    }
+    saw_non_null
+}
+
+fn format_card_value(col: &str, val: &Value) -> String {
+    if is_ratio_column(col)
+        && let Some(f) = val.as_f64()
+    {
+        return format!("{:.1}% ({:.4})", f * 100.0, f);
+    }
+    match val {
+        Value::Null => "-".to_owned(),
+        Value::String(s) if s.trim().is_empty() => "-".to_owned(),
+        Value::String(s) => clean_single_line(s),
+        other => format_scalar_value(other),
+    }
+}
+
+fn format_table_cell(col: &str, val: &Value, truncate_long: bool) -> String {
+    if is_ratio_column(col)
+        && let Some(f) = val.as_f64()
+    {
+        return format!("{:.1}%", f * 100.0);
+    }
+    let raw = match val {
+        Value::Null => "-".to_owned(),
+        Value::String(s) if s.trim().is_empty() => "-".to_owned(),
+        Value::String(s) => clean_single_line(s),
+        other => format_scalar_value(other),
+    };
+    if !truncate_long {
+        return raw;
+    }
+    let max_len = match col {
+        "description" => Some(56),
+        "name" | "detail" => Some(44),
+        "adapter" | "display_name" => Some(36),
+        "binary_path" | "exe_path" | "native_instance_id" => Some(48),
+        _ => None,
+    };
+    match max_len {
+        Some(limit) => truncate_cell(&raw, limit),
+        None => raw,
+    }
+}
+
+fn format_scalar_value(val: &Value) -> String {
+    match val {
+        Value::Null => "-".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(f) = n.as_f64() {
+                format!("{f:.2}")
+            } else {
+                n.to_string()
+            }
+        }
+        Value::String(s) => clean_single_line(s),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(format_scalar_value).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(_) => val.to_string(),
+    }
+}
+
+fn render_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
+    let col_count = headers.len();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate().take(col_count) {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+
+    let mut out = String::new();
+    // Header line
+    write_table_line(&mut out, headers, &widths, right_align);
+    out.push('\n');
+    // Separator line
+    let seps: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    let sep_refs: Vec<&str> = seps.iter().map(String::as_str).collect();
+    write_table_line(&mut out, &sep_refs, &widths, &vec![false; col_count]);
+
+    for row in rows {
+        out.push('\n');
+        let cell_refs: Vec<&str> = (0..col_count)
+            .map(|i| row.get(i).map(String::as_str).unwrap_or("-"))
+            .collect();
+        write_table_line(&mut out, &cell_refs, &widths, right_align);
+    }
+
+    out
+}
+
+fn write_table_line(out: &mut String, cells: &[&str], widths: &[usize], right_align: &[bool]) {
+    let last_idx = cells.len().saturating_sub(1);
+    for (i, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
+        if i > 0 {
+            out.push_str("  ");
+        }
+        let align_right = right_align.get(i).copied().unwrap_or(false);
+        let len = cell.chars().count();
+        let pad = width.saturating_sub(len);
+        if align_right {
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            out.push_str(cell);
+        } else {
+            out.push_str(cell);
+            // Avoid trailing whitespace on the last column.
+            if i < last_idx {
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Formatting Utilities
+// ============================================================================
+
+fn format_receipt_outcome(outcome: ReceiptOutcome) -> &'static str {
+    match outcome {
+        ReceiptOutcome::planned_dry_run => "planned_dry_run",
+        ReceiptOutcome::converged => "converged",
+        ReceiptOutcome::already_satisfied => "already_satisfied",
+        ReceiptOutcome::elevation_required => "elevation_required",
+        ReceiptOutcome::timeout_unconverged => "timeout_unconverged",
+        ReceiptOutcome::unsupported_backend => "unsupported_backend",
+        ReceiptOutcome::failed => "failed",
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem = secs % 60;
+
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+fn format_mib(mb: u64) -> String {
+    if mb >= 1_048_576 {
+        format!("{:.2} TiB", (mb as f64) / 1_048_576.0)
+    } else if mb >= 1024 {
+        format!("{:.1} GiB", (mb as f64) / 1024.0)
+    } else {
+        format!("{mb} MiB")
+    }
+}
+
+fn format_gb(gb: f64) -> String {
+    if gb >= 1024.0 {
+        format!("{:.2} TB", gb / 1024.0)
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn clean_single_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_cell(s: &str, max_chars: usize) -> String {
+    let clean = clean_single_line(s);
+    let count = clean.chars().count();
+    if count <= max_chars {
+        return clean;
+    }
+    if max_chars <= 3 {
+        return clean.chars().take(max_chars).collect();
+    }
+    let mut truncated: String = clean.chars().take(max_chars - 3).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn trim_trailing_newline(mut s: String) -> String {
+    while s.ends_with('\n') {
+        s.pop();
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s2_engine::{FixtureAdapter, S2Engine};
+    use std::sync::Arc;
+
+    fn fixture_engine() -> Arc<S2Engine> {
+        Arc::new(S2Engine::new(Arc::new(FixtureAdapter)))
+    }
+
+    #[test]
+    fn renders_all_cold_discovery_responses_without_ansi() {
+        let engine = fixture_engine();
+
+        for cmd in ["help", "describe", "describe devices", "describe services", r#"ask "gpu vram""#] {
+            let resp = engine.execute_str(cmd).expect(cmd);
+            let text = render_response(&resp);
+            assert!(!text.is_empty(), "empty render for `{cmd}`");
+            assert!(
+                !text.contains('\x1b'),
+                "ANSI escape found in render for `{cmd}`"
+            );
+        }
+
+        let help = render_response(&engine.execute_str("help").unwrap());
+        assert!(help.contains("s2 this doctor"));
+        assert!(help.contains("s2 serve"));
+        assert!(help.contains("--json"));
+        assert!(help.contains("--changes-only|--no-initial"));
+
+        let ov = render_response(&engine.execute_str("describe").unwrap());
+        assert!(ov.contains("DOMAIN"));
+        assert!(ov.contains("ARCHETYPE"));
+        assert!(ov.contains("services"));
+
+        let dev = render_response(&engine.execute_str("describe devices").unwrap());
+        assert!(dev.contains("[synthetic]"));
+        assert!(dev.contains("port.connector"));
+        assert!(dev.contains("SUB-COLLECTIONS (having):"));
+
+        let ask = render_response(&engine.execute_str(r#"ask "gpu vram""#).unwrap());
+        assert!(ask.contains("#1 ["));
+        assert!(ask.contains("cli    :"));
+        assert!(ask.contains("web    :"));
+    }
+
+    #[test]
+    fn renders_host_rollup_and_doctor_cards() {
+        let engine = fixture_engine();
+
+        let rollup = render_response(&engine.execute_str("this").unwrap());
+        assert!(rollup.contains("HOST TRIAGE: node-zero"));
+        assert!(rollup.contains("dram"));
+        assert!(rollup.contains("gpu / vram"));
+        assert!(rollup.contains("services"));
+        assert!(rollup.contains("sockets"));
+        assert!(rollup.contains("ATTENTION"));
+        assert!(!rollup.contains('\x1b'));
+
+        let doctor = render_response(&engine.execute_str("this doctor").unwrap());
+        assert!(doctor.contains("DOCTOR AUDIT: node-zero"));
+        assert!(doctor.contains("DEVICE_LINK_FULL_SPEED"));
+        assert!(doctor.contains("SERVICE_NOT_CRASHED"));
+        assert!(doctor.contains("SENSITIVE_PORT_EXPOSURE"));
+        assert!(doctor.contains("inspect:"));
+    }
+
+    #[test]
+    fn renders_query_table_and_single_row_vertical_card() {
+        let engine = fixture_engine();
+
+        // Multi-row services query uses concise default summary columns.
+        let multi = render_response(&engine.execute_str("this services").unwrap());
+        assert!(multi.contains("SERVICES"));
+        assert!(multi.contains("description"));
+        assert!(multi.contains("rows: 3 (of 3 total)"));
+        // Default summary hides verbose binary_path column.
+        assert!(!multi.contains("binary_path"));
+
+        // `details` includes all columns.
+        let detailed = render_response(&engine.execute_str("this services details").unwrap());
+        assert!(detailed.contains("binary_path"));
+
+        // Single-row point lookup renders as a vertical key-value card with every field untruncated.
+        let one = render_response(&engine.execute_str("this service EventLog").unwrap());
+        assert!(one.contains("id                 : EventLog"));
+        assert!(one.contains("description        :"));
+        assert!(one.contains("binary_path        :"));
+        assert!(one.contains("account            :"));
+        assert!(one.contains("rows: 1 (of 1 total)"));
+    }
+
+    #[test]
+    fn renders_scalars_mutations_batches_and_json_errors() {
+        let engine = fixture_engine();
+
+        let count_text =
+            render_response(&engine.execute_str("this services where status=up count").unwrap());
+        assert_eq!(count_text, "COUNT (services): 2");
+
+        let exists_text = render_response(
+            &engine
+                .execute_str("this devices where bus.bottlenecked exists")
+                .unwrap(),
+        );
+        assert_eq!(exists_text, "EXISTS (devices): true");
+
+        let mut_text = render_response(
+            &engine
+                .execute_str("this service Spooler restart --dry-run")
+                .unwrap(),
+        );
+        assert!(mut_text.contains("MUTATION RECEIPT: services/Spooler restart [DRY-RUN]"));
+        assert!(mut_text.contains("planned_dry_run"));
+        assert!(mut_text.contains("native_action : sc.exe stop Spooler && sc.exe start Spooler"));
+        assert!(mut_text.contains("inspect       : sc.exe qc Spooler"));
+
+        let batch_text = render_response(&engine.execute_str("this memory also storage").unwrap());
+        assert!(batch_text.contains("BATCH (concurrent, 2 steps)"));
+        assert!(batch_text.contains("--- step 1/2 ---"));
+        assert!(batch_text.contains("--- step 2/2 ---"));
+
+        // JSON error serialization
+        let err = engine.execute_str("this bogusdomain").unwrap_err();
+        let json_err = render_error(&err, true, true);
+        let parsed: Value = serde_json::from_str(&json_err).unwrap();
+        assert!(parsed["error"].as_str().unwrap().contains("bogusdomain"));
+        assert_eq!(parsed["kind"], "unknown_domain");
+    }
+
+    #[test]
+    fn table_headers_use_exact_field_names_for_agent_copy_paste() {
+        let engine = fixture_engine();
+        let devs = render_response(&engine.execute_str("this devices").unwrap());
+        assert!(devs.contains("port.connector"));
+        assert!(devs.contains("bus.bottlenecked"));
+    }
+}

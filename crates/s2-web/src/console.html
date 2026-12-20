@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S² — System Substrate Console</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #111622;
+    --bg-card: #151b29;
+    --bg-input: #0d111a;
+    --border: #232c40;
+    --border-bright: #344260;
+    --text: #e6edf7;
+    --text-muted: #8b9bb8;
+    --text-dim: #5d6c87;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.15);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.14);
+    --radius: 10px;
+    --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, Menlo, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  code, pre, .mono { font-family: var(--mono); }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(11, 14, 20, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #0ea5e9, #6366f1);
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    font-size: 15px;
+    color: #fff;
+    letter-spacing: -0.5px;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.25);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+  }
+  .brand .sub {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-muted);
+  }
+  .pill.ok { background: var(--green-soft); color: var(--green); border-color: rgba(52,211,153,0.35); }
+  .pill.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(251,191,36,0.35); }
+  .pill.crit { background: var(--red-soft); color: var(--red); border-color: rgba(248,113,113,0.35); }
+  .pill.info { background: var(--accent-soft); color: var(--accent); border-color: rgba(56,189,248,0.35); }
+  .pill.purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(167,139,250,0.35); }
+  .pill.clickable { cursor: pointer; transition: transform 0.1s, border-color 0.15s; }
+  .pill.clickable:hover { border-color: var(--accent); transform: translateY(-1px); }
+
+  main {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 18px 20px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.25fr 0.75fr;
+    gap: 16px;
+  }
+  @media (max-width: 1040px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .card-head {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .card-title {
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-body {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border-bright);
+    background: var(--bg-elev);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn:hover { background: #1d2538; border-color: var(--accent); }
+  .btn.primary {
+    background: #0284c7;
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  .btn.primary:hover { background: #0369a1; }
+  .btn.danger {
+    background: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: var(--red);
+  }
+  .btn.sm { padding: 4px 8px; font-size: 11px; }
+
+  input[type="text"], input[type="number"], select, textarea {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 8px 11px;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1 1 200px; min-width: 0; }
+
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+  }
+  .stat {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .stat-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); }
+  .stat-val { font-size: 17px; font-weight: 700; margin-top: 3px; font-family: var(--mono); }
+  .stat-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 5px; background: #1c2436; border-radius: 99px; margin-top: 7px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.25s; }
+  .bar > span.warn { background: var(--amber); }
+  .bar > span.crit { background: var(--red); }
+  .bar > span.ok { background: var(--green); }
+
+  .finding {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--amber);
+    border-radius: 7px;
+    padding: 9px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .finding.critical { border-left-color: var(--red); }
+  .finding.advisory { border-left-color: var(--accent); }
+  .finding-code { font-family: var(--mono); font-size: 12px; font-weight: 700; }
+  .finding-summary { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab {
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .tab.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 700; }
+
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--text); }
+
+  .table-wrap {
+    overflow: auto;
+    max-height: 380px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-input);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td {
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-elev);
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    white-space: nowrap;
+  }
+  tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  pre.json {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+    overflow: auto;
+    max-height: 380px;
+    color: #cbd5e1;
+  }
+  .error-box {
+    background: var(--red-soft);
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+  }
+  .ask-item {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .sse-log {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    max-height: 300px;
+    overflow: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .sse-frame {
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+  }
+  .sse-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+  .muted { color: var(--text-muted); }
+  .dim { color: var(--text-dim); }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-dim);
+    display: inline-block;
+  }
+  .dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">S²</div>
+    <div>
+      <h1>System Substrate Console</h1>
+      <div class="sub" id="hdr-sub">Loading host orientation…</div>
+    </div>
+  </div>
+  <div class="header-right">
+    <span class="pill info" id="hdr-adapter">adapter: …</span>
+    <span class="pill" id="hdr-elev">elevation: …</span>
+    <span class="pill clickable" id="hdr-doctor" title="Click to inspect doctor findings">doctor: …</span>
+    <button class="btn sm" id="btn-refresh">↻ Refresh</button>
+  </div>
+</header>
+
+<main>
+  <!-- Top row: Live Host Triage Card + Doctor Anomalies -->
+  <div class="grid-2">
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">Live Host Triage <span class="muted mono" id="triage-host"></span></div>
+        <span class="muted mono" style="font-size:11px">GET /api/this</span>
+      </div>
+      <div class="card-body">
+        <div class="metrics-grid" id="triage-grid">
+          <div class="stat"><div class="stat-label">Status</div><div class="stat-val">Loading…</div></div>
+        </div>
+        <div class="row" id="triage-caps"></div>
+      </div>
+    </section>
+
+    <section class="card" id="doctor-card">
+      <div class="card-head">
+        <div class="card-title">Doctor Policy Audit <span class="pill" id="doctor-badge">…</span></div>
+        <span class="muted mono" style="font-size:11px">GET /api/this/doctor</span>
+      </div>
+      <div class="card-body" id="doctor-list">
+        <div class="muted">Evaluating compiled LinqR #[rules]…</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Natural-Language `ask` bar -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">Cold Intent Resolver (<span class="mono">ask</span>) <span class="pill ok">0-I/O inert</span></div>
+      <span class="muted mono" style="font-size:11px">GET /api/ask?q=…</span>
+    </div>
+    <div class="card-body">
+      <form class="row" id="ask-form">
+        <input class="grow" id="ask-input" type="text" placeholder="Describe what you want to know… e.g. 'gpu vram', 'slow usb-c cable', 'exposed ports', 'restart service'">
+        <button class="btn primary" type="submit">Resolve Intent</button>
+      </form>
+      <div id="ask-results"></div>
+    </div>
+  </section>
+
+  <!-- Shell-Native LINQ Query Runner -->
+  <section class="card" id="runner-card">
+    <div class="card-head">
+      <div class="card-title">Shell-Native LINQ &amp; WireQuery Runner</div>
+      <div class="row">
+        <span class="muted mono" id="exec-meta" style="font-size:11px">POST /api/exec</span>
+        <button class="btn sm" id="btn-toggle-json">Raw JSON</button>
+      </div>
+    </div>
+    <div class="card-body">
+      <form class="row" id="exec-form">
+        <input class="grow mono" id="exec-input" type="text" value="this services where status=up orderby id asc select id,display_name,category,pid,description" placeholder="this services where status=up take 10  — or paste raw JSON {&quot;domain&quot;:&quot;devices&quot;,&quot;wire_query&quot;:{}}">
+        <button class="btn primary" type="submit">Execute</button>
+      </form>
+      <div class="chips" id="exec-presets">
+        <span class="chip" data-cmd="this memory having pools where medium=vram">GPU VRAM pools</span>
+        <span class="chip" data-cmd="this devices where binding=degraded or bus.bottlenecked">Degraded / Bottlenecked devices</span>
+        <span class="chip" data-cmd="this devices having exports where domain=memory">Devices exporting memory</span>
+        <span class="chip" data-cmd="this services where status=up orderby id asc select id,display_name,category,pid">Running services</span>
+        <span class="chip" data-cmd="this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads">Top RAM processes</span>
+        <span class="chip" data-cmd="this sockets where state=listen and exposure ne loopback orderby port asc">Exposed listening ports</span>
+        <span class="chip" data-cmd="this metrics">Live saturation metrics</span>
+        <span class="chip" data-cmd="this service Spooler restart --dry-run">Dry-run service restart</span>
+      </div>
+      <div id="exec-error" class="error-box" style="display:none"></div>
+      <div id="exec-output"></div>
+    </div>
+  </section>
+
+  <!-- Domain Schema Explorer + Live SSE Watch Stream -->
+  <div class="grid-2">
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">Domain Schema Explorer (<span class="mono">describe</span>)</div>
+        <span class="muted mono" style="font-size:11px">GET /api/describe/{domain}</span>
+      </div>
+      <div class="card-body">
+        <div class="tabs" id="domain-tabs"></div>
+        <div id="domain-detail" class="muted">Select a domain to inspect its typed fields, enum variants, verbs, and examples.</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title"><span class="dot" id="sse-dot"></span> Live SSE Watch Stream</div>
+        <span class="muted mono" style="font-size:11px">GET /api/watch/{domain}</span>
+      </div>
+      <div class="card-body">
+        <form class="row" id="sse-form">
+          <select id="sse-domain">
+            <option value="services">services</option>
+            <option value="processes">processes</option>
+            <option value="sockets">sockets</option>
+            <option value="memory">memory</option>
+            <option value="storage">storage</option>
+            <option value="devices">devices</option>
+            <option value="metrics">metrics</option>
+          </select>
+          <input class="grow mono" id="sse-q" type="text" placeholder="optional: where status=up select id,status">
+          <input style="width:74px" id="sse-take" type="number" min="1" value="10" title="Max frames (take)">
+          <input style="width:78px" id="sse-within" type="text" value="15s" title="Max duration (within)">
+          <input style="width:78px" id="sse-every" type="text" value="1s" title="Poll interval (every)">
+          <button class="btn primary" type="submit" id="sse-start">Watch</button>
+          <button class="btn danger" type="button" id="sse-stop" disabled>Stop</button>
+        </form>
+        <div class="muted mono" style="font-size:11px" id="sse-status">Idle — click Watch to open a live text/event-stream connection.</div>
+        <div class="sse-log" id="sse-log"></div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmtPct = (r) => (Number(r || 0) * 100).toFixed(1) + '%';
+  const fmtUptime = (s) => {
+    s = Number(s || 0);
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+    return (d ? d + 'd ' : '') + h + 'h ' + m + 'm';
+  };
+  const barCls = (r) => r >= 0.9 ? 'crit' : r >= 0.75 ? 'warn' : 'ok';
+
+  let lastExecData = null;
+  let showRawJson = false;
+  let sseSource = null;
+
+  async function apiJson(url, opts) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({ error: 'Invalid JSON response', kind: 'client' }));
+    if (!res.ok) throw data;
+    return data;
+  }
+
+  async function loadTriage() {
+    try {
+      const [overview, thisResp, docResp] = await Promise.all([
+        apiJson('/api/describe'),
+        apiJson('/api/this'),
+        apiJson('/api/this/doctor')
+      ]);
+
+      $('hdr-adapter').textContent = 'adapter: ' + overview.adapter;
+      const elevEl = $('hdr-elev');
+      elevEl.textContent = 'elevation: ' + overview.elevation;
+      elevEl.className = 'pill ' + (String(overview.elevation).toLowerCase() === 'elevated' ? 'ok' : 'warn');
+
+      renderDomainTabs(overview.domains || []);
+
+      const r = thisResp;
+      $('hdr-sub').textContent = `${r.hostname} · ${r.os_version} (${r.arch}) · up ${fmtUptime(r.uptime_secs)} · user ${r.caller_user}`;
+      $('triage-host').textContent = r.hostname;
+
+      const vramRatio = r.vram_total_mb ? (r.vram_total_mb - r.vram_available_mb) / r.vram_total_mb : 0;
+      const storRatio = r.storage_total_gb ? (r.storage_total_gb - r.storage_available_gb) / r.storage_total_gb : 0;
+
+      $('triage-grid').innerHTML = `
+        <div class="stat">
+          <div class="stat-label">CPU</div>
+          <div class="stat-val">${fmtPct(r.cpu_usage_ratio)}</div>
+          <div class="stat-sub" title="${esc(r.cpu_brand)}">${r.physical_cores}C / ${r.logical_cpus}T · ${esc(r.cpu_brand)}</div>
+          <div class="bar"><span class="${barCls(r.cpu_usage_ratio)}" style="width:${Math.min(100, (r.cpu_usage_ratio||0)*100)}%"></span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Physical DRAM</div>
+          <div class="stat-val">${(r.dram_available_mb/1024).toFixed(1)} / ${(r.dram_total_mb/1024).toFixed(1)} GiB</div>
+          <div class="stat-sub">Available (${fmtPct(r.dram_usage_ratio)} used)</div>
+          <div class="bar"><span class="${barCls(r.dram_usage_ratio)}" style="width:${Math.min(100, (r.dram_usage_ratio||0)*100)}%"></span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">GPU VRAM (${r.gpu_count})</div>
+          <div class="stat-val">${r.vram_total_mb ? (r.vram_available_mb/1024).toFixed(1) + ' / ' + (r.vram_total_mb/1024).toFixed(1) + ' GiB' : 'N/A'}</div>
+          <div class="stat-sub" title="${esc(r.gpu_primary || '')}">${esc(r.gpu_primary || 'No discrete GPU')}</div>
+          <div class="bar"><span class="${barCls(vramRatio)}" style="width:${Math.min(100, vramRatio*100)}%"></span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Storage (${r.storage_volumes} vol)</div>
+          <div class="stat-val">${Number(r.storage_available_gb).toFixed(0)} / ${Number(r.storage_total_gb).toFixed(0)} GB</div>
+          <div class="stat-sub">Free across mounted volumes</div>
+          <div class="bar"><span class="${barCls(storRatio)}" style="width:${Math.min(100, storRatio*100)}%"></span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Services</div>
+          <div class="stat-val">${r.services_up} / ${r.services_total}</div>
+          <div class="stat-sub">Running / total SCM services</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Processes &amp; Sockets</div>
+          <div class="stat-val">${r.processes_total} · ${r.listening_sockets}</div>
+          <div class="stat-sub">${r.wildcard_sockets} wildcard listeners</div>
+        </div>
+      `;
+
+      $('triage-caps').innerHTML = (r.capabilities || []).map(c => `<span class="pill purple">${esc(c)}</span>`).join('');
+
+      // Doctor panel
+      const count = docResp.anomaly_count || 0;
+      const hDoc = $('hdr-doctor');
+      const dBadge = $('doctor-badge');
+      if (count === 0) {
+        hDoc.textContent = 'doctor: healthy';
+        hDoc.className = 'pill ok clickable';
+        dBadge.textContent = `healthy · ${docResp.total_checks_evaluated} checks`;
+        dBadge.className = 'pill ok';
+        $('doctor-list').innerHTML = `<div class="muted">Zero anomalies across ${docResp.total_checks_evaluated} audited entities.</div>`;
+      } else {
+        const hasCrit = (docResp.findings || []).some(f => f.severity === 'critical');
+        const cls = hasCrit ? 'crit' : 'warn';
+        hDoc.textContent = `doctor: ${count} anomal${count === 1 ? 'y' : 'ies'}`;
+        hDoc.className = `pill ${cls} clickable`;
+        dBadge.textContent = `${count} findings · ${docResp.total_checks_evaluated} checks`;
+        dBadge.className = `pill ${cls}`;
+        $('doctor-list').innerHTML = (docResp.findings || []).map(f => `
+          <div class="finding ${esc(f.severity)}">
+            <div>
+              <div class="finding-code">[${esc(f.severity)}] ${esc(f.code)} <span class="muted">(${esc(f.domain)}/${esc(f.entity_id)})</span></div>
+              <div class="finding-summary">${esc(f.summary)}</div>
+            </div>
+            <button class="btn sm" data-inspect="${esc(f.inspect_cmd)}">Inspect</button>
+          </div>
+        `).join('');
+        $('doctor-list').querySelectorAll('[data-inspect]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const cmd = btn.getAttribute('data-inspect').replace(/^s2\s+/i, '');
+            runExec(cmd);
+          });
+        });
+      }
+    } catch (e) {
+      $('triage-grid').innerHTML = `<div class="error-box">${esc(e.error || e.message || JSON.stringify(e))}</div>`;
+    }
+  }
+
+  let tabsRendered = false;
+  function renderDomainTabs(domains) {
+    if (tabsRendered) return;
+    tabsRendered = true;
+    const container = $('domain-tabs');
+    container.innerHTML = domains.map(d => `<button class="tab" data-domain="${esc(d.domain)}">${esc(d.domain)}</button>`).join('');
+    container.querySelectorAll('.tab').forEach(btn => {
+      btn.addEventListener('click', () => selectDomain(btn.getAttribute('data-domain')));
+    });
+    if (domains.length) selectDomain('services');
+  }
+
+  async function selectDomain(name) {
+    $('domain-tabs').querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.getAttribute('data-domain') === name));
+    $('domain-detail').innerHTML = '<div class="muted">Loading schema…</div>';
+    try {
+      const desc = await apiJson('/api/describe/' + encodeURIComponent(name));
+      let html = `
+        <div class="row" style="justify-content:space-between">
+          <div><strong>${esc(desc.domain)}</strong> <span class="pill info">${esc(desc.archetype)}</span></div>
+          <div class="muted mono" style="font-size:11px">aliases: ${esc((desc.aliases || []).join(', '))}</div>
+        </div>
+        <div class="muted" style="font-size:12px">${esc(desc.summary)}</div>
+      `;
+      if (desc.verbs && desc.verbs.length) {
+        html += `<div class="row">${desc.verbs.map(v => `<span class="pill warn">verb: ${esc(v.verb)}${v.supports_dry_run ? ' (--dry-run)' : ''}</span>`).join('')}</div>`;
+      }
+      if (desc.fields && desc.fields.length) {
+        html += `<div class="table-wrap" style="max-height:240px"><table><thead><tr><th>Field</th><th>Type</th><th>Variants / Description</th></tr></thead><tbody>`;
+        for (const f of desc.fields) {
+          const badges = [
+            f.is_key ? '<span class="pill info">key</span>' : '',
+            f.synthetic ? '<span class="pill purple">synth</span>' : ''
+          ].filter(Boolean).join(' ');
+          const vars = (f.variants && f.variants.length) ? `<div class="mono dim" style="font-size:11px">[${esc(f.variants.join(' | '))}]</div>` : '';
+          html += `<tr><td class="mono">${esc(f.name)} ${badges}</td><td class="mono muted">${esc(f.ty)}</td><td>${esc(f.description)}${vars}</td></tr>`;
+        }
+        html += `</tbody></table></div>`;
+      }
+      if (desc.examples && desc.examples.length) {
+        html += `<div class="chips">${desc.examples.map(ex => `<span class="chip" data-run="${esc(ex.cli.replace(/^s2\s+/i, ''))}" title="${esc(ex.intent)}">▶ ${esc(ex.cli)}</span>`).join('')}</div>`;
+      }
+      $('domain-detail').innerHTML = html;
+      $('domain-detail').querySelectorAll('[data-run]').forEach(el => {
+        el.addEventListener('click', () => runExec(el.getAttribute('data-run')));
+      });
+    } catch (e) {
+      $('domain-detail').innerHTML = `<div class="error-box">${esc(e.error || JSON.stringify(e))}</div>`;
+    }
+  }
+
+  async function runAsk(query) {
+    if (!query.trim()) { $('ask-results').innerHTML = ''; return; }
+    try {
+      const resp = await apiJson('/api/ask?q=' + encodeURIComponent(query));
+      if (!resp.matches || !resp.matches.length) {
+        $('ask-results').innerHTML = `<div class="muted">No direct matches. ${esc(resp.tip || '')}</div>`;
+        return;
+      }
+      $('ask-results').innerHTML = resp.matches.map(m => `
+        <div class="ask-item">
+          <div>
+            <div><strong>${esc(m.intent)}</strong> <span class="pill info">${esc(m.domain)}</span> <span class="pill">${esc(m.auth_status)}</span></div>
+            <div class="mono muted" style="font-size:12px;margin-top:3px">${esc(m.cli)} &nbsp;·&nbsp; <span class="dim">${esc(m.web)}</span></div>
+          </div>
+          <button class="btn sm primary" data-run="${esc(m.cli.replace(/^s2\s+/i, ''))}">Run</button>
+        </div>
+      `).join('');
+      $('ask-results').querySelectorAll('[data-run]').forEach(b => {
+        b.addEventListener('click', () => runExec(b.getAttribute('data-run')));
+      });
+    } catch (e) {
+      $('ask-results').innerHTML = `<div class="error-box">${esc(e.error || JSON.stringify(e))}</div>`;
+    }
+  }
+
+  async function runExec(rawInput) {
+    const text = rawInput.trim();
+    $('exec-input').value = text;
+    $('exec-error').style.display = 'none';
+    const t0 = performance.now();
+    try {
+      let body;
+      if (text.startsWith('{')) {
+        body = JSON.parse(text);
+      } else {
+        body = { cmd: text.replace(/^s2\s+/i, '') };
+      }
+      const data = await apiJson('/api/exec', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const ms = (performance.now() - t0).toFixed(1);
+      lastExecData = data;
+      const summary = data.kind === 'query_result'
+        ? `${data.domain} · ${data.count}/${data.total_unfiltered} rows · ${ms} ms`
+        : `${data.kind} · ${ms} ms`;
+      $('exec-meta').textContent = summary;
+      renderExecOutput();
+    } catch (e) {
+      lastExecData = null;
+      $('exec-output').innerHTML = '';
+      $('exec-error').style.display = 'block';
+      $('exec-error').innerHTML = `<strong>${esc(e.kind || 'error')}:</strong> ${esc(e.error || e.message || JSON.stringify(e))}`
+        + (e.hint ? `<div class="muted" style="margin-top:4px">Hint: ${esc(e.hint)}</div>` : '');
+    }
+  }
+
+  function renderExecOutput() {
+    if (!lastExecData) return;
+    if (showRawJson || lastExecData.kind !== 'query_result' || !Array.isArray(lastExecData.rows)) {
+      $('exec-output').innerHTML = `<pre class="json">${esc(JSON.stringify(lastExecData, null, 2))}</pre>`;
+      return;
+    }
+    const rows = lastExecData.rows;
+    if (!rows.length) {
+      $('exec-output').innerHTML = `<div class="muted">0 matching rows (of ${lastExecData.total_unfiltered} total in ${esc(lastExecData.domain)}).</div>`;
+      return;
+    }
+    const cols = [];
+    const seen = new Set();
+    for (const row of rows) {
+      if (row && typeof row === 'object' && !Array.isArray(row)) {
+        for (const k of Object.keys(row)) {
+          if (!seen.has(k)) { seen.add(k); cols.push(k); }
+        }
+      }
+    }
+    let html = `<div class="table-wrap"><table><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`;
+    for (const row of rows) {
+      html += '<tr>' + cols.map(c => {
+        const v = row[c];
+        const s = (v && typeof v === 'object') ? JSON.stringify(v) : (v ?? '');
+        return `<td class="mono">${esc(s)}</td>`;
+      }).join('') + '</tr>';
+    }
+    html += '</tbody></table></div>';
+    $('exec-output').innerHTML = html;
+  }
+
+  function stopSse(reason) {
+    if (sseSource) {
+      sseSource.close();
+      sseSource = null;
+    }
+    $('sse-dot').classList.remove('live');
+    $('sse-start').disabled = false;
+    $('sse-stop').disabled = true;
+    if (reason) $('sse-status').textContent = reason;
+  }
+
+  function startSse() {
+    stopSse();
+    const domain = $('sse-domain').value;
+    const params = new URLSearchParams();
+    if ($('sse-q').value.trim()) params.set('q', $('sse-q').value.trim());
+    if ($('sse-take').value.trim()) params.set('take', $('sse-take').value.trim());
+    if ($('sse-within').value.trim()) params.set('within', $('sse-within').value.trim());
+    if ($('sse-every').value.trim()) params.set('every', $('sse-every').value.trim());
+    const url = `/api/watch/${encodeURIComponent(domain)}?${params.toString()}`;
+
+    $('sse-log').innerHTML = '';
+    $('sse-status').textContent = `Streaming ${url} …`;
+    $('sse-dot').classList.add('live');
+    $('sse-start').disabled = true;
+    $('sse-stop').disabled = false;
+
+    const es = new EventSource(url);
+    sseSource = es;
+
+    const appendFrame = (kind, raw) => {
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch (_) {}
+      const badgeCls = kind === 'added' ? 'ok' : kind === 'changed' ? 'warn' : kind === 'removed' || kind === 'error' ? 'crit' : 'info';
+      const el = document.createElement('div');
+      el.className = 'sse-frame';
+      const seq = parsed && parsed.seq != null ? `#${parsed.seq}` : '';
+      const key = parsed && parsed.key ? parsed.key : '';
+      const ch = parsed && parsed.changed_fields && parsed.changed_fields.length ? `changed: [${parsed.changed_fields.join(', ')}]` : '';
+      el.innerHTML = `
+        <div class="sse-meta">
+          <span class="pill ${badgeCls}">${esc(kind)}</span>
+          <span class="muted">${esc(seq)}</span>
+          <strong>${esc(key)}</strong>
+          <span class="muted">${esc(ch)}</span>
+        </div>
+        <div class="dim" style="word-break:break-all">${esc(parsed && parsed.row ? JSON.stringify(parsed.row) : raw)}</div>
+      `;
+      const log = $('sse-log');
+      log.prepend(el);
+      while (log.children.length > 80) log.removeChild(log.lastChild);
+    };
+
+    for (const evName of ['snapshot', 'added', 'changed', 'removed', 'heartbeat', 'error']) {
+      es.addEventListener(evName, (ev) => appendFrame(evName, ev.data));
+    }
+    es.onerror = () => {
+      stopSse(`Stream closed (${url})`);
+    };
+  }
+
+  $('btn-refresh').addEventListener('click', loadTriage);
+  $('hdr-doctor').addEventListener('click', () => $('doctor-card').scrollIntoView({ behavior: 'smooth' }));
+  $('ask-form').addEventListener('submit', (e) => { e.preventDefault(); runAsk($('ask-input').value); });
+  $('exec-form').addEventListener('submit', (e) => { e.preventDefault(); runExec($('exec-input').value); });
+  $('btn-toggle-json').addEventListener('click', () => {
+    showRawJson = !showRawJson;
+    $('btn-toggle-json').textContent = showRawJson ? 'Table View' : 'Raw JSON';
+    renderExecOutput();
+  });
+  $('exec-presets').querySelectorAll('.chip').forEach(ch => {
+    ch.addEventListener('click', () => runExec(ch.getAttribute('data-cmd')));
+  });
+  $('sse-form').addEventListener('submit', (e) => { e.preventDefault(); startSse(); });
+  $('sse-stop').addEventListener('click', () => stopSse('Stopped by user.'));
+
+  loadTriage();
+  runExec($('exec-input').value);
+})();
+</script>
+</body>
+</html>

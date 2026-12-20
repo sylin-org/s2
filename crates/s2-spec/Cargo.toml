@@ -1,0 +1,13 @@
+[package]
+name = "s2-spec"
+description = "Canonical domain archetypes, Stage-2 domain physics synthesis, LinqR policies, and semantic descriptors for S²."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+linqr.workspace = true
+linqr-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true

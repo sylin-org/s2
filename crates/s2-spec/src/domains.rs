@@ -1,0 +1,973 @@
+use linqr::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// The four canonical structural archetypes of S².
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Archetype {
+    pool_and_claims,
+    topology_and_bindings,
+    lifecycle_entities,
+    signals_and_streams,
+}
+
+impl Archetype {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::pool_and_claims => "Pool & Claims",
+            Self::topology_and_bindings => "Topology & Bindings",
+            Self::lifecycle_entities => "Lifecycle Entities",
+            Self::signals_and_streams => "Signals & Streams",
+        }
+    }
+}
+
+/// Caller OS token privilege / integrity level.
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ElevationLevel {
+    standard,
+    elevated,
+    system,
+}
+
+impl ElevationLevel {
+    pub fn is_privileged(self) -> bool {
+        matches!(self, Self::elevated | Self::system)
+    }
+}
+
+/// Cold, zero-I/O adapter identity and active host capability facets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterInfo {
+    pub adapter_id: String,
+    pub os_family: String,
+    pub arch: String,
+    pub caller_user: String,
+    pub elevation: ElevationLevel,
+    pub capabilities: Vec<String>,
+}
+
+/// Resource pressure bands synthesized consistently across memory and storage pools.
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PressureLevel {
+    ok,
+    elevated,
+    high,
+    critical,
+}
+
+impl PressureLevel {
+    pub fn from_ratio(ratio: f64) -> Self {
+        if ratio >= 0.94 {
+            Self::critical
+        } else if ratio >= 0.85 {
+            Self::high
+        } else if ratio >= 0.72 {
+            Self::elevated
+        } else {
+            Self::ok
+        }
+    }
+}
+
+pub fn round_ratio(used: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        let raw = (used as f64) / (total as f64);
+        (raw * 10_000.0).round() / 10_000.0
+    }
+}
+
+// ============================================================================
+// 1. MEMORY POOLS (Archetype: Pool & Claims — DRAM + Commit + DXGI GPU VRAM)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryMedium {
+    dram,
+    vram,
+    shared_gpu,
+    commit,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawMemoryPoolAtom {
+    pub id: String,
+    pub name: String,
+    pub medium: MemoryMedium,
+    pub adapter: String,
+    pub total_mb: u64,
+    pub used_mb: u64,
+    pub available_mb: u64,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemoryPool {
+    pub id: String,
+    pub name: String,
+    pub medium: MemoryMedium,
+    pub adapter: String,
+    pub total_mb: u64,
+    pub used_mb: u64,
+    pub available_mb: u64,
+    /// Synthetic Stage-2 utilization ratio (`0.0..=1.0`).
+    pub usage_ratio: f64,
+    /// Synthetic Stage-2 pressure classification.
+    pub pressure: PressureLevel,
+    /// Synthetic Stage-2 true when backed by dedicated physical chips (DRAM or discrete VRAM).
+    pub dedicated: bool,
+}
+
+impl MemoryPool {
+    pub fn from_atom(atom: RawMemoryPoolAtom) -> Self {
+        let usage_ratio = round_ratio(atom.used_mb, atom.total_mb);
+        let pressure = PressureLevel::from_ratio(usage_ratio);
+        let dedicated = matches!(atom.medium, MemoryMedium::dram | MemoryMedium::vram);
+        Self {
+            id: atom.id,
+            name: atom.name,
+            medium: atom.medium,
+            adapter: atom.adapter,
+            total_mb: atom.total_mb,
+            used_mb: atom.used_mb,
+            available_mb: atom.available_mb,
+            usage_ratio,
+            pressure,
+            dedicated,
+        }
+    }
+}
+
+#[rules]
+impl MemoryPool {
+    /// Memory and VRAM pools should keep at least 10% headroom to avoid paging or PCIe thrash.
+    #[must("MEM_POOL_HEADROOM")]
+    pub fn healthy_headroom(&self) -> bool {
+        self.total_mb == 0 || self.usage_ratio < 0.90
+    }
+}
+
+// ============================================================================
+// 2. STORAGE VOLUMES (Archetype: Pool & Claims)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BusFamily {
+    pci,
+    nvme,
+    sata,
+    usb,
+    raid,
+    bluetooth,
+    acpi,
+    virtual_bus,
+    unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawStorageVolumeAtom {
+    pub id: String,
+    pub mount: String,
+    pub label: String,
+    pub filesystem: String,
+    pub bus: BusFamily,
+    pub removable: bool,
+    pub readonly: bool,
+    pub total_mb: u64,
+    pub available_mb: u64,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StorageVolume {
+    pub id: String,
+    pub mount: String,
+    pub label: String,
+    pub filesystem: String,
+    pub bus: BusFamily,
+    pub removable: bool,
+    pub readonly: bool,
+    /// Synthetic capability facet: true when volume supports Windows Volume Shadow Copy (NTFS/ReFS fixed).
+    pub vss_capable: bool,
+    pub total_mb: u64,
+    pub used_mb: u64,
+    pub available_mb: u64,
+    /// Synthetic Stage-2 usage ratio (`0.0..=1.0`).
+    pub usage_ratio: f64,
+    /// Synthetic Stage-2 pressure classification.
+    pub pressure: PressureLevel,
+}
+
+impl StorageVolume {
+    pub fn from_atom(atom: RawStorageVolumeAtom) -> Self {
+        let used_mb = atom.total_mb.saturating_sub(atom.available_mb);
+        let usage_ratio = round_ratio(used_mb, atom.total_mb);
+        let pressure = if atom.readonly {
+            PressureLevel::ok
+        } else {
+            PressureLevel::from_ratio(usage_ratio)
+        };
+        let fs_upper = atom.filesystem.to_ascii_uppercase();
+        let vss_capable = !atom.removable
+            && !atom.readonly
+            && (fs_upper == "NTFS" || fs_upper == "REFS");
+        Self {
+            id: atom.id,
+            mount: atom.mount,
+            label: atom.label,
+            filesystem: atom.filesystem,
+            bus: atom.bus,
+            removable: atom.removable,
+            readonly: atom.readonly,
+            vss_capable,
+            total_mb: atom.total_mb,
+            used_mb,
+            available_mb: atom.available_mb,
+            usage_ratio,
+            pressure,
+        }
+    }
+}
+
+#[rules]
+impl StorageVolume {
+    /// Writable filesystems degrade and risk allocation failures above 92% utilization.
+    #[must("STORAGE_VOLUME_HEADROOM")]
+    pub fn healthy_headroom(&self) -> bool {
+        self.readonly || self.total_mb == 0 || self.usage_ratio < 0.92
+    }
+}
+
+// ============================================================================
+// 3. DEVICES & TOPOLOGY (Archetype: Topology & Bindings)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceClass {
+    gpu,
+    storage,
+    net,
+    usb,
+    display,
+    audio,
+    input,
+    bluetooth,
+    system,
+    other,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectorType {
+    pcie,
+    m2_nvme,
+    usb_c,
+    usb_a,
+    sata,
+    wireless,
+    internal,
+    virtual_port,
+    unknown,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PortForm {
+    type_c,
+    type_a,
+    card_edge,
+    m2,
+    sata_bay,
+    radio,
+    embedded,
+    software,
+    unknown,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BindingState {
+    bound,
+    degraded,
+    unbound,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DevicePort {
+    /// Synthetic physical geometry (`usb_c`, `pcie`, `m2_nvme`, etc.) distinct from negotiated protocol speed.
+    pub connector: ConnectorType,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceBus {
+    pub family: BusFamily,
+    pub speed_mbps: Option<u64>,
+    pub max_mbps: Option<u64>,
+    /// Synthetic Stage-2 true when negotiated link speed is strictly below rated capability.
+    pub bottlenecked: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawDeviceAtom {
+    pub id: String,
+    pub name: String,
+    pub class: DeviceClass,
+    pub vendor: String,
+    pub bus_family: BusFamily,
+    pub port_form: PortForm,
+    pub present_driver: bool,
+    pub problem_code: u32,
+    pub speed_mbps: Option<u64>,
+    pub max_mbps: Option<u64>,
+    pub vram_mb: Option<u64>,
+    pub driver_service: Option<String>,
+    pub export_target: Option<String>,
+    pub native_instance_id: String,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub id: String,
+    pub name: String,
+    pub class: DeviceClass,
+    pub vendor: String,
+    pub binding: BindingState,
+    pub problem_code: u32,
+    pub port: DevicePort,
+    pub bus: DeviceBus,
+    pub vram_mb: Option<u64>,
+    pub driver_service: Option<String>,
+    pub export_target: Option<String>,
+    pub native_instance_id: String,
+}
+
+impl DeviceRecord {
+    pub fn from_atom(atom: RawDeviceAtom) -> Self {
+        let connector = match (atom.bus_family, atom.port_form) {
+            (BusFamily::usb, PortForm::type_c) => ConnectorType::usb_c,
+            (BusFamily::usb, PortForm::type_a) => ConnectorType::usb_a,
+            (BusFamily::nvme, _) | (_, PortForm::m2) => ConnectorType::m2_nvme,
+            (BusFamily::pci, _) | (_, PortForm::card_edge) => ConnectorType::pcie,
+            (BusFamily::sata, _) | (_, PortForm::sata_bay) => ConnectorType::sata,
+            (BusFamily::bluetooth, _) | (_, PortForm::radio) => ConnectorType::wireless,
+            (BusFamily::virtual_bus, _) | (_, PortForm::software) => ConnectorType::virtual_port,
+            (BusFamily::acpi, _) | (_, PortForm::embedded) => ConnectorType::internal,
+            _ => ConnectorType::unknown,
+        };
+        let binding = if atom.problem_code != 0 {
+            BindingState::degraded
+        } else if atom.present_driver {
+            BindingState::bound
+        } else {
+            BindingState::unbound
+        };
+        let bottlenecked = matches!(
+            (atom.speed_mbps, atom.max_mbps),
+            (Some(cur), Some(max)) if cur > 0 && cur < max
+        );
+        Self {
+            id: atom.id,
+            name: atom.name,
+            class: atom.class,
+            vendor: atom.vendor,
+            binding,
+            problem_code: atom.problem_code,
+            port: DevicePort { connector },
+            bus: DeviceBus {
+                family: atom.bus_family,
+                speed_mbps: atom.speed_mbps,
+                max_mbps: atom.max_mbps,
+                bottlenecked,
+            },
+            vram_mb: atom.vram_mb,
+            driver_service: atom.driver_service,
+            export_target: atom.export_target,
+            native_instance_id: atom.native_instance_id,
+        }
+    }
+}
+
+#[rules]
+impl DeviceRecord {
+    /// Hardware devices should bind cleanly without Windows ConfigManager problem codes.
+    #[must("DEVICE_DRIVER_HEALTHY")]
+    pub fn healthy_binding(&self) -> bool {
+        self.binding != BindingState::degraded
+    }
+
+    /// Physical links (USB-C, PCIe, Ethernet) should negotiate at full rated bandwidth.
+    #[must("DEVICE_LINK_FULL_SPEED")]
+    pub fn unbottlenecked_link(&self) -> bool {
+        !self.bus.bottlenecked
+    }
+}
+
+/// Companion cross-domain relation rows powering `devices having exports where ...`.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceExport {
+    pub id: String,
+    pub device_id: String,
+    pub domain: String,
+    pub target_id: String,
+}
+
+// ============================================================================
+// 4. SERVICES (Archetype: Lifecycle Entities — Semantic Descriptions & Categories)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceStatus {
+    up,
+    down,
+    starting,
+    stopping,
+    paused,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceStartMode {
+    auto,
+    delayed_auto,
+    manual,
+    disabled,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceKind {
+    own_process,
+    shared_process,
+    user_service,
+    kernel_driver,
+    fs_driver,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceCategory {
+    network,
+    security,
+    storage,
+    graphics_audio,
+    desktop_shell,
+    virtualization_containers,
+    telemetry_update,
+    hardware_driver,
+    core_os,
+    application,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawServiceAtom {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub status: ServiceStatus,
+    pub start_mode: ServiceStartMode,
+    pub service_kind: ServiceKind,
+    pub pid: Option<u64>,
+    pub can_stop: bool,
+    pub exit_code: u32,
+    pub binary_path: String,
+    pub account: String,
+    pub caller_elevated: bool,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRecord {
+    pub id: String,
+    pub display_name: String,
+    /// Human- and agent-readable semantic explanation of what this service manages.
+    pub description: String,
+    /// Synthetic Stage-2 functional subsystem classification.
+    pub category: ServiceCategory,
+    pub status: ServiceStatus,
+    pub start_mode: ServiceStartMode,
+    /// Synthetic Stage-2 true when `start_mode` is `auto` or `delayed_auto`.
+    pub autostart: bool,
+    pub service_kind: ServiceKind,
+    pub pid: Option<u64>,
+    pub can_stop: bool,
+    pub exit_code: u32,
+    /// Synthetic Stage-2 true when an autostart service is down with a non-zero exit status.
+    pub crashed: bool,
+    pub binary_path: String,
+    pub account: String,
+    /// Synthetic Stage-2 true when mutating this service requires privilege elevation for the current caller.
+    pub elevation_required: bool,
+}
+
+impl ServiceRecord {
+    pub fn from_atom(atom: RawServiceAtom) -> Self {
+        let autostart = matches!(
+            atom.start_mode,
+            ServiceStartMode::auto | ServiceStartMode::delayed_auto
+        );
+        // Win32 ERROR_SERVICE_NEVER_STARTED is 1077 (0x435), which is benign on lazy/triggered autostart services.
+        let crashed = autostart
+            && atom.status == ServiceStatus::down
+            && atom.exit_code != 0
+            && atom.exit_code != 1077;
+        let category = classify_service_category(
+            &atom.id,
+            &atom.display_name,
+            &atom.description,
+            atom.service_kind,
+        );
+        let semantic_desc = if atom.description.trim().is_empty() {
+            synthesize_service_description(&atom.id, &atom.display_name, category)
+        } else {
+            atom.description
+        };
+        let elevation_required = !atom.caller_elevated;
+        Self {
+            id: atom.id,
+            display_name: atom.display_name,
+            description: semantic_desc,
+            category,
+            status: atom.status,
+            start_mode: atom.start_mode,
+            autostart,
+            service_kind: atom.service_kind,
+            pid: atom.pid,
+            can_stop: atom.can_stop,
+            exit_code: atom.exit_code,
+            crashed,
+            binary_path: atom.binary_path,
+            account: atom.account,
+            elevation_required,
+        }
+    }
+}
+
+#[rules]
+impl ServiceRecord {
+    /// Autostart services should not terminate unexpectedly with a non-zero exit code.
+    #[must("SERVICE_NOT_CRASHED")]
+    pub fn not_crashed(&self) -> bool {
+        !self.crashed
+    }
+}
+
+fn classify_service_category(
+    id: &str,
+    display_name: &str,
+    description: &str,
+    kind: ServiceKind,
+) -> ServiceCategory {
+    if matches!(kind, ServiceKind::kernel_driver | ServiceKind::fs_driver) {
+        return ServiceCategory::hardware_driver;
+    }
+    let hay = format!(
+        "{} {} {}",
+        id.to_ascii_lowercase(),
+        display_name.to_ascii_lowercase(),
+        description.to_ascii_lowercase()
+    );
+    if hay.contains("docker")
+        || hay.contains("hyper-v")
+        || hay.contains("vmcompute")
+        || hay.contains("wsl")
+        || hay.contains("container")
+        || hay.contains("virtual")
+    {
+        ServiceCategory::virtualization_containers
+    } else if hay.contains("defender")
+        || hay.contains("firewall")
+        || hay.contains("mpssvc")
+        || hay.contains("security")
+        || hay.contains("crypt")
+        || hay.contains("vault")
+        || hay.contains("keyiso")
+        || hay.contains("samss")
+        || hay.contains("bitlocker")
+        || hay.contains("auth")
+    {
+        ServiceCategory::security
+    } else if hay.contains("dhcp")
+        || hay.contains("dns")
+        || hay.contains("dnscache")
+        || hay.contains("netman")
+        || hay.contains("nlasvc")
+        || hay.contains("wlan")
+        || hay.contains("lanman")
+        || hay.contains("tcpip")
+        || hay.contains("winhttp")
+        || hay.contains("ssh")
+        || hay.contains("socket")
+        || hay.contains("network")
+    {
+        ServiceCategory::network
+    } else if hay.contains("vss")
+        || hay.contains("volume")
+        || hay.contains("storage")
+        || hay.contains("disk")
+        || hay.contains("defrag")
+        || hay.contains("ntfs")
+    {
+        ServiceCategory::storage
+    } else if hay.contains("audio")
+        || hay.contains("nvidia")
+        || hay.contains("amd")
+        || hay.contains("display")
+        || hay.contains("graphics")
+        || hay.contains("directx")
+    {
+        ServiceCategory::graphics_audio
+    } else if hay.contains("update")
+        || hay.contains("wuauserv")
+        || hay.contains("diagtrack")
+        || hay.contains("telemetry")
+        || hay.contains("wer")
+        || hay.contains("eventlog")
+    {
+        ServiceCategory::telemetry_update
+    } else if hay.contains("themes")
+        || hay.contains("uxsms")
+        || hay.contains("shell")
+        || hay.contains("clipboard")
+        || hay.contains("user")
+        || hay.contains("fontcache")
+        || hay.contains("spooler")
+    {
+        ServiceCategory::desktop_shell
+    } else if hay.contains("rpc")
+        || hay.contains("dcom")
+        || hay.contains("winmgmt")
+        || hay.contains("plugplay")
+        || hay.contains("power")
+        || hay.contains("schedule")
+        || hay.contains("lsm")
+        || hay.contains("windows")
+    {
+        ServiceCategory::core_os
+    } else {
+        ServiceCategory::application
+    }
+}
+
+fn synthesize_service_description(
+    id: &str,
+    display_name: &str,
+    category: ServiceCategory,
+) -> String {
+    let cat_label = match category {
+        ServiceCategory::network => "network connectivity and transport",
+        ServiceCategory::security => "host security, cryptography, or access control",
+        ServiceCategory::storage => "disk, volume, or filesystem management",
+        ServiceCategory::graphics_audio => "display, GPU, or audio subsystem",
+        ServiceCategory::desktop_shell => "interactive user session and desktop environment",
+        ServiceCategory::virtualization_containers => "virtualization, hypervisor, or container runtime",
+        ServiceCategory::telemetry_update => "diagnostics, event logging, or software updates",
+        ServiceCategory::hardware_driver => "kernel-mode hardware or filesystem driver",
+        ServiceCategory::core_os => "core operating system runtime infrastructure",
+        ServiceCategory::application => "installed third-party or userland application service",
+    };
+    format!("{display_name} ({id}) — {cat_label}.")
+}
+
+// ============================================================================
+// 5. PROCESSES (Archetype: Lifecycle Entities)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessStatus {
+    running,
+    system_idle,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawProcessAtom {
+    pub pid: u64,
+    pub parent_pid: u64,
+    pub name: String,
+    pub working_set_mb: u64,
+    pub private_mb: u64,
+    pub threads: u32,
+    pub exe_path: String,
+    pub host_total_dram_mb: u64,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcessRecord {
+    pub id: u64,
+    pub parent_pid: u64,
+    pub name: String,
+    pub status: ProcessStatus,
+    pub working_set_mb: u64,
+    pub private_mb: u64,
+    pub threads: u32,
+    /// Synthetic Stage-2 fraction of total physical DRAM held by this process (`0.0..=1.0`).
+    pub memory_share: f64,
+    pub exe_path: String,
+}
+
+impl ProcessRecord {
+    pub fn from_atom(atom: RawProcessAtom) -> Self {
+        let status = if atom.pid == 0 {
+            ProcessStatus::system_idle
+        } else {
+            ProcessStatus::running
+        };
+        let memory_share = round_ratio(atom.working_set_mb, atom.host_total_dram_mb);
+        Self {
+            id: atom.pid,
+            parent_pid: atom.parent_pid,
+            name: atom.name,
+            status,
+            working_set_mb: atom.working_set_mb,
+            private_mb: atom.private_mb,
+            threads: atom.threads,
+            memory_share,
+            exe_path: atom.exe_path,
+        }
+    }
+}
+
+// ============================================================================
+// 6. LISTENING & ACTIVE SOCKETS (Archetype: Topology & Bindings — `.exposure`)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocketProto {
+    tcp,
+    udp,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocketState {
+    listen,
+    established,
+    bound,
+    other,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExposureScope {
+    loopback,
+    lan,
+    wildcard,
+    public,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawSocketAtom {
+    pub protocol: SocketProto,
+    pub local_addr: String,
+    pub port: u64,
+    pub state: SocketState,
+    pub pid: u64,
+    pub process_name: String,
+}
+
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketBinding {
+    pub id: String,
+    pub protocol: SocketProto,
+    pub local_addr: String,
+    pub port: u64,
+    pub state: SocketState,
+    pub pid: u64,
+    pub process_name: String,
+    /// Synthetic Stage-2 network reachability classification (`loopback`, `lan`, `wildcard`, `public`).
+    pub exposure: ExposureScope,
+}
+
+impl SocketBinding {
+    pub fn from_atom(atom: RawSocketAtom) -> Self {
+        let exposure = classify_ip_exposure(&atom.local_addr);
+        let id = format!(
+            "{:?}-{}:{}-{}",
+            atom.protocol, atom.local_addr, atom.port, atom.pid
+        );
+        Self {
+            id,
+            protocol: atom.protocol,
+            local_addr: atom.local_addr,
+            port: atom.port,
+            state: atom.state,
+            pid: atom.pid,
+            process_name: atom.process_name,
+            exposure,
+        }
+    }
+}
+
+#[rules]
+impl SocketBinding {
+    /// Sensitive database, management, and RPC ports should not bind wildcard (`0.0.0.0` / `::`) unintentionally.
+    #[must("SENSITIVE_PORT_EXPOSURE")]
+    pub fn safe_sensitive_exposure(&self) -> bool {
+        let sensitive = matches!(
+            self.port,
+            2375 | 3306 | 3389 | 5432 | 5900 | 6379 | 9200 | 11211 | 27017
+        );
+        !(sensitive
+            && matches!(
+                self.exposure,
+                ExposureScope::wildcard | ExposureScope::public
+            ))
+    }
+}
+
+pub fn classify_ip_exposure(addr: &str) -> ExposureScope {
+    let trimmed = addr.trim().trim_matches(['[', ']']);
+    if trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "*" {
+        return ExposureScope::wildcard;
+    }
+    if trimmed == "127.0.0.1"
+        || trimmed == "::1"
+        || trimmed.starts_with("127.")
+        || trimmed.eq_ignore_ascii_case("localhost")
+    {
+        return ExposureScope::loopback;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_unspecified() {
+                    ExposureScope::wildcard
+                } else if v4.is_loopback() {
+                    ExposureScope::loopback
+                } else if v4.is_private() || v4.is_link_local() {
+                    ExposureScope::lan
+                } else {
+                    ExposureScope::public
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_unspecified() {
+                    ExposureScope::wildcard
+                } else if v6.is_loopback() {
+                    ExposureScope::loopback
+                } else if (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                {
+                    ExposureScope::lan
+                } else {
+                    ExposureScope::public
+                }
+            }
+        };
+    }
+    ExposureScope::lan
+}
+
+// ============================================================================
+// 7. SIGNALS & METRICS (Archetype: Signals & Streams)
+// ============================================================================
+
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetricSample {
+    pub id: String,
+    pub subsystem: String,
+    /// Normalized saturation/utilization ratio (`0.0..=1.0`) — no two-turn counter math required.
+    pub utilization_ratio: f64,
+    pub pressure: PressureLevel,
+    pub current_value: f64,
+    pub capacity_value: f64,
+    pub unit: String,
+    pub detail: String,
+}
+
+impl MetricSample {
+    pub fn new(
+        id: impl Into<String>,
+        subsystem: impl Into<String>,
+        utilization_ratio: f64,
+        current_value: f64,
+        capacity_value: f64,
+        unit: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        let clamped = utilization_ratio.clamp(0.0, 1.0);
+        let rounded = (clamped * 10_000.0).round() / 10_000.0;
+        Self {
+            id: id.into(),
+            subsystem: subsystem.into(),
+            utilization_ratio: rounded,
+            pressure: PressureLevel::from_ratio(rounded),
+            current_value,
+            capacity_value,
+            unit: unit.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+// ============================================================================
+// 8. HOST ROLLUP (`this`) & DOCTOR ANOMALIES (`this doctor`)
+// ============================================================================
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnomalySeverity {
+    advisory,
+    warning,
+    critical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnomalyFinding {
+    pub code: String,
+    pub severity: AnomalySeverity,
+    pub domain: String,
+    pub entity_id: String,
+    pub summary: String,
+    pub inspect_cmd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub hostname: String,
+    pub healthy: bool,
+    pub total_checks_evaluated: usize,
+    pub anomaly_count: usize,
+    pub findings: Vec<AnomalyFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThisRollup {
+    pub target: String,
+    pub hostname: String,
+    pub os_family: String,
+    pub os_version: String,
+    pub kernel_build: String,
+    pub arch: String,
+    pub cpu_brand: String,
+    pub physical_cores: u32,
+    pub logical_cpus: u32,
+    pub cpu_usage_ratio: f64,
+    pub uptime_secs: u64,
+    pub caller_user: String,
+    pub elevation: ElevationLevel,
+    pub capabilities: Vec<String>,
+    pub dram_total_mb: u64,
+    pub dram_available_mb: u64,
+    pub dram_usage_ratio: f64,
+    pub gpu_count: usize,
+    pub gpu_primary: Option<String>,
+    pub vram_total_mb: u64,
+    pub vram_available_mb: u64,
+    pub storage_volumes: usize,
+    pub storage_total_gb: f64,
+    pub storage_available_gb: f64,
+    pub services_up: usize,
+    pub services_total: usize,
+    pub processes_total: usize,
+    pub listening_sockets: usize,
+    pub wildcard_sockets: usize,
+    pub anomaly_count: usize,
+    pub top_anomalies: Vec<AnomalyFinding>,
+}

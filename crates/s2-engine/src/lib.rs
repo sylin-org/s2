@@ -1,0 +1,1254 @@
+#![forbid(unsafe_code)]
+
+pub mod adapter;
+pub mod ask;
+pub mod linq_parser;
+pub mod watch;
+
+pub use adapter::{
+    FixtureAdapter, HostFacts, PlatformAdapter, S2Error, assemble_this_rollup, evaluate_doctor,
+};
+pub use ask::{AskMatch, AskResponse, resolve_ask};
+pub use linq_parser::{
+    BatchMode, DomainQuery, HavingClause, S2Command, parse_command_str, parse_domain_query_str,
+    parse_duration, parse_tokens, parse_watch_query_str, resolve_schema_column, schema_for_domain,
+    tokenize_command_str, valid_fields_hint,
+};
+pub use watch::{WatchSpec, default_watch_interval, stream_watch};
+
+use futures_core::Stream;
+use linqr::entity::Queryable;
+use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
+use s2_spec::{
+    AdapterInfo, Archetype, CanonicalDomain, DoctorReport, DomainDescriptor, MutationReceipt,
+    ReceiptOutcome, S2StreamEvent, SubstrateOverview, ThisRollup, describe_domain,
+    describe_overview,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// Generous default limits so unfiltered collection queries (`s2 this services`, `s2 this processes`)
+/// do not silently truncate unless the caller explicitly specifies `take`.
+pub const DEFAULT_WIRE_LIMITS: WireLimits = WireLimits {
+    default_take: 1_000,
+    max_take: 5_000,
+};
+
+/// Concise, self-teaching micro-manual (<150 tokens) for agents and humans.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelpGuide {
+    pub name: String,
+    pub summary: String,
+    pub grammar: String,
+    pub domains: Vec<String>,
+    pub operators: Vec<String>,
+    pub verbs: Vec<String>,
+    pub combinators: Vec<String>,
+    pub examples: Vec<String>,
+    pub web_api: Vec<String>,
+}
+
+/// Unified typed response returned by [`S2Engine`] for both CLI and Web adapters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum S2Response {
+    Help(HelpGuide),
+    DescribeOverview(SubstrateOverview),
+    DescribeDomain(DomainDescriptor),
+    Ask(AskResponse),
+    HostRollup(ThisRollup),
+    Doctor(DoctorReport),
+    QueryResult {
+        domain: String,
+        archetype: String,
+        count: usize,
+        total_unfiltered: usize,
+        rows: Vec<Value>,
+        details: bool,
+        applied_wire_query: WireQuery,
+    },
+    ScalarCount {
+        domain: String,
+        count: u64,
+    },
+    ScalarExists {
+        domain: String,
+        exists: bool,
+    },
+    Mutation(MutationReceipt),
+    Batch {
+        mode: BatchMode,
+        results: Vec<S2Response>,
+    },
+    WatchRequired(WatchSpec),
+}
+
+/// Ingest-agnostic S² execution engine shared by CLI and Web/HTTP/SSE adapters.
+pub struct S2Engine {
+    adapter: Arc<dyn PlatformAdapter>,
+}
+
+impl S2Engine {
+    pub fn new(adapter: Arc<dyn PlatformAdapter>) -> Self {
+        Self { adapter }
+    }
+
+    pub fn adapter(&self) -> &Arc<dyn PlatformAdapter> {
+        &self.adapter
+    }
+
+    /// Cold, zero-hardware-I/O adapter identity and caller privilege level.
+    pub fn adapter_info(&self) -> AdapterInfo {
+        self.adapter.info()
+    }
+
+    /// Cold, concise micro-manual teaching grammar, domains, operators, verbs, and Web API.
+    pub fn help(&self) -> HelpGuide {
+        HelpGuide {
+            name: "s2".into(),
+            summary: "System Substrate — query, audit, mutate & watch host resources via Shell-Native LINQ.".into(),
+            grammar: "s2 [this] <domain> [key] [having <subcol>] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
+            domains: vec![
+                "this".into(),
+                "doctor".into(),
+                "memory".into(),
+                "storage".into(),
+                "devices".into(),
+                "services".into(),
+                "processes".into(),
+                "sockets".into(),
+                "metrics".into(),
+            ],
+            operators: vec![
+                "=".into(),
+                "eq".into(),
+                "ne".into(),
+                "gt".into(),
+                "ge".into(),
+                "lt".into(),
+                "le".into(),
+                "contains".into(),
+                "startswith".into(),
+                "endswith".into(),
+                "ieq".into(),
+                "in".into(),
+                "isnull".into(),
+                "isnotnull".into(),
+                "and".into(),
+                "or".into(),
+                "not".into(),
+            ],
+            verbs: vec![
+                "service <id> start|stop|restart [--dry-run]".into(),
+                "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
+            ],
+            combinators: vec![
+                "then (sequential / mutate-then-watch)".into(),
+                "also (concurrent scatter-gather)".into(),
+            ],
+            examples: vec![
+                "s2 this".into(),
+                "s2 describe devices".into(),
+                "s2 ask \"gpu vram\"".into(),
+                "s2 this memory having pools where medium=vram and available_mb ge 4096".into(),
+                "s2 this services where status=up select id,category,description take 10".into(),
+            ],
+            web_api: vec![
+                "GET /api/this | /api/describe/<domain> | /api/this/<domain>?q=...".into(),
+                "POST /api/exec {\"cmd\":\"...\"} | POST /api/query/<domain> <WireQuery>".into(),
+                "GET /api/watch/<domain>?q=... (SSE)".into(),
+            ],
+        }
+    }
+
+    /// Cold discovery overview of all S² domains and host capabilities.
+    pub fn describe_overview(&self) -> SubstrateOverview {
+        let info = self.adapter.info();
+        describe_overview(&info)
+    }
+
+    /// Cold schema, enum variants, verbs, and JSON Schema for a single canonical domain.
+    pub fn describe_domain(&self, domain: CanonicalDomain) -> DomainDescriptor {
+        let info = self.adapter.info();
+        describe_domain(domain, &info)
+    }
+
+    /// Cold natural-language intent resolver mapping goals to exact CLI and Web invocations.
+    pub fn ask(&self, query: &str) -> AskResponse {
+        let info = self.adapter.info();
+        resolve_ask(query, &info)
+    }
+
+    /// Parses and executes a raw command string.
+    pub fn execute_str(&self, cmd: &str) -> Result<S2Response, S2Error> {
+        let parsed = parse_command_str(cmd)?;
+        self.execute_command(parsed)
+    }
+
+    /// Parses and executes pre-tokenized CLI arguments.
+    pub fn execute_tokens(&self, tokens: &[String]) -> Result<S2Response, S2Error> {
+        let parsed = parse_tokens(tokens)?;
+        self.execute_command(parsed)
+    }
+
+    /// Executes a pre-parsed [`S2Command`].
+    pub fn execute_command(&self, cmd: S2Command) -> Result<S2Response, S2Error> {
+        match cmd {
+            S2Command::Help => Ok(S2Response::Help(self.help())),
+            S2Command::DescribeOverview => Ok(S2Response::DescribeOverview(self.describe_overview())),
+            S2Command::DescribeDomain(d) => Ok(S2Response::DescribeDomain(self.describe_domain(d))),
+            S2Command::Ask(q) => Ok(S2Response::Ask(self.ask(&q))),
+            S2Command::HostRollup => {
+                let rollup = assemble_this_rollup(self.adapter.as_ref())?;
+                Ok(S2Response::HostRollup(rollup))
+            }
+            S2Command::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            S2Command::ServiceAction { id, verb, dry_run } => {
+                let receipt = self.adapter.service_verb(&id, verb, dry_run)?;
+                Ok(S2Response::Mutation(receipt))
+            }
+            S2Command::Watch(spec) => Ok(S2Response::WatchRequired(spec)),
+            S2Command::Query(dq) => self.execute_domain_query(dq),
+            S2Command::Batch { mode, clauses } => self.execute_batch(mode, clauses),
+        }
+    }
+
+    /// Executes a [`WireQuery`] JSON AST directly against `domain` (used by Web/MCP clients).
+    pub fn execute_wire_query(
+        &self,
+        domain: CanonicalDomain,
+        query: WireQuery,
+        point_key: Option<&str>,
+    ) -> Result<S2Response, S2Error> {
+        self.execute_wire_query_inner(domain, query, point_key, None, point_key.is_some())
+    }
+
+    /// Starts a reactive watch stream over `spec`.
+    pub fn watch(
+        self: &Arc<Self>,
+        spec: WatchSpec,
+    ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+        stream_watch(Arc::clone(self), spec)
+    }
+
+    fn execute_batch(
+        &self,
+        mode: BatchMode,
+        clauses: Vec<S2Command>,
+    ) -> Result<S2Response, S2Error> {
+        match mode {
+            BatchMode::Sequential => {
+                let mut results = Vec::with_capacity(clauses.len());
+                let mut last_mutation: Option<MutationReceipt> = None;
+
+                for clause in clauses {
+                    if let S2Command::Watch(mut spec) = clause {
+                        if let Some(ref receipt) = last_mutation {
+                            // If a preceding service mutation was a dry-run, blocked on elevation,
+                            // or failed, skip attaching the convergence watch.
+                            if receipt.dry_run
+                                || matches!(
+                                    receipt.outcome,
+                                    ReceiptOutcome::elevation_required
+                                        | ReceiptOutcome::failed
+                                        | ReceiptOutcome::unsupported_backend
+                                )
+                            {
+                                last_mutation = None;
+                                continue;
+                            }
+                            if spec.take.is_none() && spec.wire_query.filter.is_some() {
+                                spec.take = Some(1);
+                            }
+                        }
+                        results.push(S2Response::WatchRequired(spec));
+                        last_mutation = None;
+                        continue;
+                    }
+
+                    let resp = self.execute_command(clause)?;
+                    last_mutation = match &resp {
+                        S2Response::Mutation(r) => Some(r.clone()),
+                        _ => None,
+                    };
+                    results.push(resp);
+                }
+
+                Ok(S2Response::Batch { mode, results })
+            }
+            BatchMode::Concurrent => {
+                let results = std::thread::scope(|s| -> Result<Vec<S2Response>, S2Error> {
+                    let handles: Vec<_> = clauses
+                        .into_iter()
+                        .map(|clause| s.spawn(move || self.execute_command(clause)))
+                        .collect();
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let res = h
+                            .join()
+                            .map_err(|_| S2Error::Adapter("concurrent batch worker panicked".into()))??;
+                        out.push(res);
+                    }
+                    Ok(out)
+                })?;
+                Ok(S2Response::Batch { mode, results })
+            }
+        }
+    }
+
+    fn run_doctor(&self) -> Result<DoctorReport, S2Error> {
+        let facts = self.adapter.host_facts()?;
+        let memory = self.adapter.memory_pools()?;
+        let storage = self.adapter.storage_volumes()?;
+        let (devices, _) = self.adapter.devices()?;
+        let sockets = self.adapter.sockets()?;
+        let services = self.adapter.services(None)?;
+        Ok(evaluate_doctor(
+            &facts.hostname,
+            &memory,
+            &storage,
+            &devices,
+            &sockets,
+            &services,
+        ))
+    }
+
+    fn execute_domain_query(&self, dq: DomainQuery) -> Result<S2Response, S2Error> {
+        let details = dq.details || dq.point_key.is_some();
+        self.execute_wire_query_inner(
+            dq.domain,
+            dq.wire_query,
+            dq.point_key.as_deref(),
+            dq.having.as_ref(),
+            details,
+        )
+    }
+
+    fn execute_wire_query_inner(
+        &self,
+        domain: CanonicalDomain,
+        query: WireQuery,
+        point_key: Option<&str>,
+        having: Option<&HavingClause>,
+        details: bool,
+    ) -> Result<S2Response, S2Error> {
+        match domain {
+            CanonicalDomain::This => {
+                let rollup = assemble_this_rollup(self.adapter.as_ref())?;
+                Ok(S2Response::HostRollup(rollup))
+            }
+            CanonicalDomain::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            CanonicalDomain::Memory => {
+                let mut rows = self.adapter.memory_pools()?;
+                if let Some(k) = point_key {
+                    rows.retain(|r| r.id.eq_ignore_ascii_case(k));
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "memory".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::pool_and_claims,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+            CanonicalDomain::Storage => {
+                let mut rows = self.adapter.storage_volumes()?;
+                if let Some(k) = point_key {
+                    let norm = k.trim_end_matches(['\\', ':']);
+                    rows.retain(|r| {
+                        r.id.eq_ignore_ascii_case(norm) || r.id.eq_ignore_ascii_case(k)
+                    });
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "storage".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::pool_and_claims,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+            CanonicalDomain::Devices => {
+                let (mut rows, exports) = self.adapter.devices()?;
+                if let Some(k) = point_key {
+                    rows.retain(|r| r.id.eq_ignore_ascii_case(k));
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "devices".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                if let Some(h) = having
+                    && h.subcollection.eq_ignore_ascii_case("exports")
+                {
+                    let mut exp_query = h.wire_query.clone();
+                    exp_query.select = Some(vec!["device_id".into()]);
+                    let matched_exports = exp_query
+                        .execute_sync(&exports, None, DEFAULT_WIRE_LIMITS)
+                        .map_err(|e| map_wire_error(CanonicalDomain::Devices, "devices.exports", e))?;
+                    let matching_ids: HashSet<String> = matched_exports
+                        .into_iter()
+                        .filter_map(|v| {
+                            v.get("device_id")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .collect();
+                    rows.retain(|d| matching_ids.contains(&d.id));
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::topology_and_bindings,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+            CanonicalDomain::Services => {
+                let rows = self.adapter.services(point_key)?;
+                if let Some(k) = point_key
+                    && rows.is_empty()
+                {
+                    return Err(S2Error::NotFound {
+                        domain: "services".into(),
+                        id: k.to_owned(),
+                    });
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::lifecycle_entities,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+            CanonicalDomain::Processes => {
+                let mut rows = self.adapter.processes()?;
+                if let Some(k) = point_key {
+                    let pid = k.parse::<u64>().ok();
+                    rows.retain(|r| pid.is_some_and(|p| r.id == p));
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "processes".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::lifecycle_entities,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+            CanonicalDomain::Sockets => {
+                let mut rows = self.adapter.sockets()?;
+                if let Some(k) = point_key {
+                    rows.retain(|r| r.id.eq_ignore_ascii_case(k));
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "sockets".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::topology_and_bindings,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+            CanonicalDomain::Metrics => {
+                let mut rows = self.adapter.metrics()?;
+                if let Some(k) = point_key {
+                    rows.retain(|r| r.id.eq_ignore_ascii_case(k));
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "metrics".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::signals_and_streams,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
+        }
+    }
+}
+
+fn finish_wire_query<T: Queryable>(
+    domain: CanonicalDomain,
+    archetype: Archetype,
+    rows: &[T],
+    query: WireQuery,
+    details: bool,
+) -> Result<S2Response, S2Error> {
+    let domain_name = domain.name();
+    let total_unfiltered = rows.len();
+    let wire_resp = query
+        .answer_sync(rows, None, DEFAULT_WIRE_LIMITS)
+        .map_err(|e| map_wire_error(domain, domain_name, e))?;
+
+    match wire_resp {
+        WireResponse::Rows(out_rows) => Ok(S2Response::QueryResult {
+            domain: domain_name.to_owned(),
+            archetype: archetype.as_str().to_owned(),
+            count: out_rows.len(),
+            total_unfiltered,
+            rows: out_rows,
+            details,
+            applied_wire_query: query,
+        }),
+        WireResponse::Count(count) => Ok(S2Response::ScalarCount {
+            domain: domain_name.to_owned(),
+            count,
+        }),
+        WireResponse::Exists(exists) => Ok(S2Response::ScalarExists {
+            domain: domain_name.to_owned(),
+            exists,
+        }),
+        WireResponse::Summary(map) => Ok(S2Response::QueryResult {
+            domain: domain_name.to_owned(),
+            archetype: archetype.as_str().to_owned(),
+            count: 1,
+            total_unfiltered,
+            rows: vec![Value::Object(map)],
+            details,
+            applied_wire_query: query,
+        }),
+        WireResponse::Groups(out_rows) => Ok(S2Response::QueryResult {
+            domain: domain_name.to_owned(),
+            archetype: archetype.as_str().to_owned(),
+            count: out_rows.len(),
+            total_unfiltered,
+            rows: out_rows,
+            details,
+            applied_wire_query: query,
+        }),
+    }
+}
+
+fn map_wire_error<E: std::fmt::Display>(
+    domain: CanonicalDomain,
+    domain_label: &str,
+    err: WireExecError<E>,
+) -> S2Error {
+    match err {
+        WireExecError::Wire(we) => {
+            let hint = match &we {
+                WireError::UnknownField(_) => {
+                    if let Some(schema) = schema_for_domain(domain) {
+                        format!("Valid fields for `{domain_label}`: {}", valid_fields_hint(schema))
+                    } else {
+                        format!("Run `s2 describe {}` for valid fields.", domain.name())
+                    }
+                }
+                _ => format!("Run `s2 describe {}` to inspect field types and enum values.", domain.name()),
+            };
+            S2Error::Query {
+                domain: domain_label.to_owned(),
+                message: we.to_string(),
+                hint,
+            }
+        }
+        WireExecError::Source(se) => S2Error::Query {
+            domain: domain_label.to_owned(),
+            message: se.to_string(),
+            hint: format!("Run `s2 describe {}` for supported query syntax.", domain.name()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use s2_spec::{
+        DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord, RawServiceAtom,
+        ServiceKind, ServiceRecord, ServiceStartMode, ServiceStatus, ServiceVerb, SocketBinding,
+        StorageVolume, StreamEventKind,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn fixture_engine() -> Arc<S2Engine> {
+        Arc::new(S2Engine::new(Arc::new(FixtureAdapter)))
+    }
+
+    #[test]
+    fn cold_discovery_help_describe_and_ask() {
+        let engine = fixture_engine();
+
+        // help (empty, help, --help, -h)
+        for cmd in ["", "help", "--help", "-h"] {
+            let resp = engine.execute_str(cmd).unwrap();
+            match resp {
+                S2Response::Help(guide) => {
+                    assert_eq!(guide.name, "s2");
+                    assert!(guide.domains.contains(&"services".to_owned()));
+                    assert!(guide.operators.contains(&"ge".to_owned()));
+                }
+                other => panic!("expected Help for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // describe overview
+        let resp = engine.execute_str("describe").unwrap();
+        match resp {
+            S2Response::DescribeOverview(ov) => {
+                assert_eq!(ov.adapter, "fixture/windows-sim");
+                assert!(ov.domains.len() >= 9);
+            }
+            other => panic!("expected DescribeOverview, got {other:?}"),
+        }
+
+        // describe devices
+        let resp = engine.execute_str("describe devices").unwrap();
+        match resp {
+            S2Response::DescribeDomain(desc) => {
+                assert_eq!(desc.domain, "devices");
+                assert!(desc.fields.iter().any(|f| f.name == "port.connector"));
+                assert!(desc.fields.iter().any(|f| f.name == "bus.bottlenecked"));
+            }
+            other => panic!("expected DescribeDomain(devices), got {other:?}"),
+        }
+
+        // singular alias `describe service` and suffix `service describe`
+        for cmd in ["describe service", "this describe service", "service describe"] {
+            let resp = engine.execute_str(cmd).unwrap();
+            match resp {
+                S2Response::DescribeDomain(desc) => {
+                    assert_eq!(desc.domain, "services");
+                    assert_eq!(desc.verbs.len(), 3);
+                }
+                other => panic!("expected DescribeDomain(services) for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // ask "gpu vram"
+        let resp = engine.execute_str(r#"ask "gpu vram""#).unwrap();
+        match resp {
+            S2Response::Ask(ask) => {
+                assert!(ask.cold_inert);
+                assert!(!ask.matches.is_empty());
+                assert_eq!(ask.matches[0].cli, "s2 this memory where medium=vram");
+                assert_eq!(
+                    ask.matches[0].web,
+                    "GET /api/this/memory?q=where%20medium=vram"
+                );
+            }
+            other => panic!("expected Ask response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_rollup_and_doctor_anomalies() {
+        let engine = fixture_engine();
+
+        match engine.execute_str("this").unwrap() {
+            S2Response::HostRollup(r) => {
+                assert_eq!(r.hostname, "node-zero");
+                assert_eq!(r.dram_total_mb, 65_536);
+                assert_eq!(r.vram_total_mb, 24_576);
+                assert_eq!(r.services_up, 2);
+                assert_eq!(r.services_total, 3);
+                assert!(r.anomaly_count >= 3);
+            }
+            other => panic!("expected HostRollup, got {other:?}"),
+        }
+
+        match engine.execute_str("this doctor").unwrap() {
+            S2Response::Doctor(report) => {
+                assert!(!report.healthy);
+                assert!(report.anomaly_count >= 3);
+                assert!(report.findings.iter().any(|f| f.code == "DEVICE_LINK_FULL_SPEED"));
+                assert!(report.findings.iter().any(|f| f.code == "SERVICE_NOT_CRASHED"));
+                assert!(report.findings.iter().any(|f| f.code == "SENSITIVE_PORT_EXPOSURE"));
+            }
+            other => panic!("expected Doctor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_native_linq_queries_across_domains() {
+        let engine = fixture_engine();
+
+        // 1. Memory having pools + enum + ge operator
+        match engine
+            .execute_str("this memory having pools where medium=vram and available_mb ge 6144")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "memory");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "vram-gpu-0");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 2. Devices nested path + hyphenated enum coercion (`usb-c` -> `usb_c`) + bare boolean field
+        match engine
+            .execute_str("this devices where port.connector=usb-c and bus.bottlenecked")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "devices");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "usb-ssd-1");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 2b. Leaf suffix field resolution (`connector=USB_C` and `bottlenecked`)
+        match engine
+            .execute_str("this devices where connector=USB_C and bottlenecked")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "usb-ssd-1");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 3. Devices cross-domain `having exports where domain=memory`
+        match engine
+            .execute_str("this devices having exports where domain=memory")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "devices");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "gpu-0");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 4. Services filter + orderby + select
+        match engine
+            .execute_str(
+                "this services where status=up orderby id asc select id,category,description",
+            )
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "services");
+                assert_eq!(count, 2);
+                assert_eq!(rows[0]["id"], "Dhcp");
+                assert_eq!(rows[1]["id"], "EventLog");
+                assert_eq!(rows[0].as_object().unwrap().len(), 3);
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 5. O(1) point lookup on service
+        match engine.execute_str("this service EventLog").unwrap() {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                details,
+                ..
+            } => {
+                assert_eq!(domain, "services");
+                assert_eq!(count, 1);
+                assert!(details);
+                assert_eq!(rows[0]["id"], "EventLog");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 6. Scalar count & exists
+        match engine
+            .execute_str("this services where status=up count")
+            .unwrap()
+        {
+            S2Response::ScalarCount { domain, count } => {
+                assert_eq!(domain, "services");
+                assert_eq!(count, 2);
+            }
+            other => panic!("expected ScalarCount, got {other:?}"),
+        }
+
+        match engine
+            .execute_str("this devices where bus.bottlenecked exists")
+            .unwrap()
+        {
+            S2Response::ScalarExists { domain, exists } => {
+                assert_eq!(domain, "devices");
+                assert!(exists);
+            }
+            other => panic!("expected ScalarExists, got {other:?}"),
+        }
+
+        // 7. Process `pid` alias -> `id`
+        match engine
+            .execute_str("this processes where pid=4242 select pid,name")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["name"], "s2.exe");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_mutation_dry_run_both_word_orders_and_then_watch_gating() {
+        let engine = fixture_engine();
+
+        // `<id> <verb> --dry-run`
+        match engine
+            .execute_str("this service Spooler restart --dry-run")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.entity_id, "Spooler");
+                assert_eq!(r.verb, "restart");
+                assert!(r.dry_run);
+                assert_eq!(r.outcome, ReceiptOutcome::planned_dry_run);
+                assert_eq!(
+                    r.native_action,
+                    "sc.exe stop Spooler && sc.exe start Spooler"
+                );
+                assert_eq!(r.inspect_native, "sc.exe qc Spooler");
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+
+        // `start` and `stop` native_action formatting
+        match engine
+            .execute_str("this service Spooler start --dry-run")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.native_action, "sc.exe start Spooler");
+                assert_eq!(r.inspect_native, "sc.exe qc Spooler");
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+        match engine
+            .execute_str("this service Spooler stop --dry-run")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.native_action, "sc.exe stop Spooler");
+                assert_eq!(r.inspect_native, "sc.exe qc Spooler");
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+
+        // `<verb> <id> plan`
+        match engine
+            .execute_str("this service restart Spooler plan")
+            .unwrap()
+        {
+            S2Response::Mutation(r) => {
+                assert_eq!(r.entity_id, "Spooler");
+                assert_eq!(r.verb, "restart");
+                assert!(r.dry_run);
+                assert_eq!(r.outcome, ReceiptOutcome::planned_dry_run);
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+
+        // `service <id> <verb> --dry-run then watch ...` skips WatchRequired when dry_run
+        match engine
+            .execute_str(
+                "this service Spooler restart --dry-run then watch service Spooler where status=up within 5s",
+            )
+            .unwrap()
+        {
+            S2Response::Batch { mode, results } => {
+                assert_eq!(mode, BatchMode::Sequential);
+                assert_eq!(results.len(), 1);
+                assert!(matches!(results[0], S2Response::Mutation(_)));
+            }
+            other => panic!("expected sequential Batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn helpful_enum_and_unknown_field_errors() {
+        let engine = fixture_engine();
+
+        let err = engine
+            .execute_str("this services where status=running")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("up | down"),
+            "expected enum variants in error, got: {msg}"
+        );
+
+        let err2 = engine
+            .execute_str("this services where nonexistent_col=1")
+            .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("display_name") && msg2.contains("category"),
+            "expected valid fields in error, got: {msg2}"
+        );
+    }
+
+    #[test]
+    fn concurrent_also_batch_and_direct_wire_query() {
+        let engine = fixture_engine();
+
+        match engine.execute_str("this memory also storage").unwrap() {
+            S2Response::Batch { mode, results } => {
+                assert_eq!(mode, BatchMode::Concurrent);
+                assert_eq!(results.len(), 2);
+                assert!(matches!(
+                    &results[0],
+                    S2Response::QueryResult { domain, .. } if domain == "memory"
+                ));
+                assert!(matches!(
+                    &results[1],
+                    S2Response::QueryResult { domain, .. } if domain == "storage"
+                ));
+            }
+            other => panic!("expected concurrent Batch, got {other:?}"),
+        }
+
+        // Direct JSON WireQuery execution
+        let wq = WireQuery::from_json_value(json!({
+            "filter": { "field": "status", "op": "eq", "value": "up" },
+            "order_by": [{ "field": "id", "dir": "desc" }],
+            "select": ["id", "status"]
+        }))
+        .unwrap();
+
+        match engine
+            .execute_wire_query(CanonicalDomain::Services, wq, None)
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "services");
+                assert_eq!(count, 2);
+                assert_eq!(rows[0]["id"], "EventLog");
+                assert_eq!(rows[1]["id"], "Dhcp");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_stream_emits_bounded_snapshots_and_honors_within() {
+        let engine = fixture_engine();
+
+        let cmd = parse_command_str(
+            "this watch services where status=up take 2 within 2s every 50ms",
+        )
+        .unwrap();
+        let spec = match cmd {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch command, got {other:?}"),
+        };
+
+        let events: Vec<_> = engine
+            .watch(spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.event == StreamEventKind::snapshot));
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[1].seq, 2);
+
+        // `within` terminates cleanly even when `take` exceeds matching rows
+        let spec_short = WatchSpec {
+            domain: CanonicalDomain::Memory,
+            point_key: None,
+            wire_query: WireQuery::default(),
+            take: Some(10),
+            within: Some(Duration::from_millis(80)),
+            interval: Duration::from_millis(25),
+            no_initial: false,
+        };
+        let mem_events: Vec<_> = engine
+            .watch(spec_short)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(mem_events.len(), 3);
+        assert!(mem_events.iter().all(|e| e.event == StreamEventKind::snapshot));
+    }
+
+    /// Stateful mock adapter verifying live `changed` delta detection & `changed_fields`.
+    struct FlappingServiceAdapter {
+        polls: AtomicUsize,
+    }
+
+    impl PlatformAdapter for FlappingServiceAdapter {
+        fn info(&self) -> AdapterInfo {
+            FixtureAdapter.info()
+        }
+        fn host_facts(&self) -> Result<HostFacts, S2Error> {
+            FixtureAdapter.host_facts()
+        }
+        fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+            FixtureAdapter.memory_pools()
+        }
+        fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+            FixtureAdapter.storage_volumes()
+        }
+        fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+            FixtureAdapter.devices()
+        }
+        fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+            let tick = self.polls.fetch_add(1, Ordering::SeqCst);
+            let status = if tick == 0 {
+                ServiceStatus::down
+            } else {
+                ServiceStatus::up
+            };
+            let pid = if tick == 0 { None } else { Some(9001) };
+            let rec = ServiceRecord::from_atom(RawServiceAtom {
+                id: "Spooler".into(),
+                display_name: "Print Spooler".into(),
+                description: "Spools print jobs.".into(),
+                status,
+                start_mode: ServiceStartMode::auto,
+                service_kind: ServiceKind::own_process,
+                pid,
+                can_stop: status == ServiceStatus::up,
+                exit_code: 0,
+                binary_path: "spoolsv.exe".into(),
+                account: "LocalSystem".into(),
+                caller_elevated: true,
+            });
+            if let Some(k) = point_key
+                && !rec.id.eq_ignore_ascii_case(k)
+            {
+                return Ok(Vec::new());
+            }
+            Ok(vec![rec])
+        }
+        fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+            FixtureAdapter.processes()
+        }
+        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
+        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
+        fn service_verb(
+            &self,
+            id: &str,
+            verb: ServiceVerb,
+            dry_run: bool,
+        ) -> Result<MutationReceipt, S2Error> {
+            Ok(MutationReceipt {
+                domain: "services".into(),
+                entity_id: id.to_owned(),
+                verb: verb.as_str().into(),
+                dry_run,
+                outcome: ReceiptOutcome::converged,
+                converged: true,
+                backend: "mock".into(),
+                elevation_required: false,
+                pre_status: "down".into(),
+                post_status: "up".into(),
+                expected_status: "up".into(),
+                elapsed_ms: 5,
+                message: "restarted".into(),
+                native_action: match verb {
+                    ServiceVerb::start => format!("sc.exe start {id}"),
+                    ServiceVerb::stop => format!("sc.exe stop {id}"),
+                    ServiceVerb::restart => format!("sc.exe stop {id} && sc.exe start {id}"),
+                },
+                inspect_native: format!("sc.exe qc {id}"),
+            })
+        }
+        fn wait_service_event(&self, _timeout: Duration) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_stream_detects_changed_fields_and_mutate_then_watch_converges() {
+        let engine = Arc::new(S2Engine::new(Arc::new(FlappingServiceAdapter {
+            polls: AtomicUsize::new(0),
+        })));
+
+        // Non-dry-run elevated mutation followed by convergence watch produces Mutation + WatchRequired
+        let resp = engine
+            .execute_str(
+                "this service Spooler restart then watch service Spooler where status=up within 2s every 20ms",
+            )
+            .unwrap();
+        match resp {
+            S2Response::Batch { mode, results } => {
+                assert_eq!(mode, BatchMode::Sequential);
+                assert_eq!(results.len(), 2);
+                assert!(matches!(results[0], S2Response::Mutation(_)));
+                assert!(matches!(results[1], S2Response::WatchRequired(_)));
+            }
+            other => panic!("expected Batch with Mutation + WatchRequired, got {other:?}"),
+        }
+
+        // Watch with --no-initial detects exact changed_fields when status transitions down -> up
+        let spec = WatchSpec {
+            domain: CanonicalDomain::Services,
+            point_key: Some("Spooler".into()),
+            wire_query: WireQuery::default(),
+            take: Some(1),
+            within: Some(Duration::from_secs(2)),
+            interval: Duration::from_millis(20),
+            no_initial: true,
+        };
+        let events: Vec<_> = engine
+            .watch(spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, StreamEventKind::changed);
+        assert_eq!(events[0].key, "Spooler");
+        assert!(events[0].changed_fields.contains(&"status".to_owned()));
+        assert!(events[0].changed_fields.contains(&"pid".to_owned()));
+    }
+
+    #[test]
+    fn where_precedence_parens_string_ops_in_null_and_json_roundtrip() {
+        let engine = fixture_engine();
+
+        // Precedence: `or` < `and` < `not` + parens + `in` + `contains` + `isnull`
+        match engine
+            .execute_str(
+                "this services where (id=EventLog or id=Dhcp) and not crashed and description contains log",
+            )
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "EventLog");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        match engine
+            .execute_str("this services where status in up,down and pid isnull")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "Spooler");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        match engine
+            .execute_str("this services where display_name startswith windows and id endswith log")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "EventLog");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // Suffix watch form `[this] <domain> watch ...` & duration parsing & `--changes-only` alias
+        match parse_command_str(
+            "this services watch where status=up select status,pid take 2 within 1m every 500ms --changes-only",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => {
+                assert_eq!(spec.domain, CanonicalDomain::Services);
+                assert_eq!(spec.take, Some(2));
+                assert_eq!(spec.within, Some(Duration::from_secs(60)));
+                assert_eq!(spec.interval, Duration::from_millis(500));
+                assert!(spec.no_initial);
+                assert_eq!(
+                    spec.wire_query.select,
+                    Some(vec!["status".to_owned(), "pid".to_owned()])
+                );
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+        match parse_command_str("this watch services changes_only take 1").unwrap() {
+            S2Command::Watch(spec) => {
+                assert!(spec.point_key.is_none());
+                assert!(spec.no_initial);
+                assert_eq!(spec.take, Some(1));
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+
+        // S2Response JSON tagging & round-trip check
+        let resp = engine.execute_str("this services where status=up take 1").unwrap();
+        let val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(val["kind"], "query_result");
+        let roundtrip: S2Response = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, resp);
+    }
+
+    #[tokio::test]
+    async fn watch_with_select_excluding_id_still_keys_rows() {
+        let engine = fixture_engine();
+        let cmd = parse_command_str(
+            "this watch services where status=up select status,pid take 2 within 2s",
+        )
+        .unwrap();
+        let S2Command::Watch(spec) = cmd else {
+            panic!("expected Watch");
+        };
+        let events: Vec<_> = engine
+            .watch(spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(!events[0].key.is_empty());
+        assert!(events[0].row.get("id").is_none());
+        assert!(events[0].row.get("status").is_some());
+    }
+}

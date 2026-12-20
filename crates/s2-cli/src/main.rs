@@ -1,0 +1,471 @@
+#![forbid(unsafe_code)]
+
+mod render;
+
+use futures_util::StreamExt;
+use s2_adapter_windows::WindowsAdapter;
+use s2_engine::{S2Engine, S2Response, WatchSpec};
+use std::io::{self, ErrorKind, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const DEFAULT_SERVE_PORT: u16 = 7722;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CliOptions {
+    json: bool,
+    compact: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CliAction {
+    Serve { addr: SocketAddr },
+    ServeHelp,
+    Execute { tokens: Vec<String> },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&raw_args).await
+}
+
+async fn run_cli(raw_args: &[String]) -> ExitCode {
+    let (opts, action) = match parse_cli_args(raw_args) {
+        Ok(parsed) => parsed,
+        Err((msg, hint)) => {
+            let formatted = render::render_cli_error(&msg, hint.as_deref(), false, false);
+            let _ = writeln!(io::stderr(), "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match action {
+        CliAction::ServeHelp => {
+            let _ = writeln!(
+                io::stdout(),
+                "Usage: s2 serve [--bind <host:port>] [--port <port>]\n\n\
+                 Options:\n  \
+                   --bind <addr>   Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
+                   --port <port>   TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})"
+            );
+            ExitCode::SUCCESS
+        }
+        CliAction::Serve { addr } => {
+            let engine = Arc::new(S2Engine::new(Arc::new(WindowsAdapter::new())));
+            eprintln!("s2 web ingest listening on http://{addr}");
+            eprintln!("  (GET / for console or JSON manifest, GET /api/watch/<domain> for SSE)");
+            match s2_web::serve(engine, addr).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let formatted = render::render_cli_error(
+                        &format!("failed to serve web ingest on {addr}: {err}"),
+                        Some("Verify the port is available or specify `--port <port>` / `--bind <addr>`."),
+                        opts.json,
+                        opts.compact,
+                    );
+                    let _ = writeln!(io::stderr(), "{formatted}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliAction::Execute { tokens } => {
+            let engine = Arc::new(S2Engine::new(Arc::new(WindowsAdapter::new())));
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            execute_and_emit(&engine, &tokens, opts, &mut stdout, &mut stderr).await
+        }
+    }
+}
+
+/// Parses global CLI formatting flags (`--json`, `--compact`) anywhere in `argv` and
+/// dispatches either `s2 serve ...` or an `S2Engine` token invocation.
+fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (String, Option<String>)> {
+    let mut opts = CliOptions::default();
+    let mut tokens = Vec::with_capacity(raw_args.len());
+
+    for arg in raw_args {
+        match arg.as_str() {
+            "--json" => opts.json = true,
+            "--compact" => opts.compact = true,
+            _ => tokens.push(arg.clone()),
+        }
+    }
+
+    if let Some(first) = tokens.first()
+        && first.eq_ignore_ascii_case("serve")
+    {
+        let action = parse_serve_args(&tokens[1..])?;
+        return Ok((opts, action));
+    }
+
+    Ok((opts, CliAction::Execute { tokens }))
+}
+
+fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
+    let mut bind_addr: Option<SocketAddr> = None;
+    let mut port_override: Option<u16> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliAction::ServeHelp);
+        } else if arg == "--bind" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    "missing value for `--bind`".into(),
+                    Some(format!("Example: `s2 serve --bind 127.0.0.1:{DEFAULT_SERVE_PORT}`")),
+                ));
+            };
+            bind_addr = Some(parse_socket_addr(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--bind=") {
+            bind_addr = Some(parse_socket_addr(val)?);
+            i += 1;
+        } else if arg == "--port" || arg == "-p" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    format!("missing value for `{arg}`"),
+                    Some(format!("Example: `s2 serve --port {DEFAULT_SERVE_PORT}`")),
+                ));
+            };
+            port_override = Some(parse_port(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--port=") {
+            port_override = Some(parse_port(val)?);
+            i += 1;
+        } else {
+            return Err((
+                format!("unexpected argument `{arg}` for `s2 serve`"),
+                Some(format!(
+                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>]`"
+                )),
+            ));
+        }
+    }
+
+    let addr = match (bind_addr, port_override) {
+        (Some(mut addr), Some(p)) => {
+            addr.set_port(p);
+            addr
+        }
+        (Some(addr), None) => addr,
+        (None, Some(p)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p),
+        (None, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_SERVE_PORT),
+    };
+
+    Ok(CliAction::Serve { addr })
+}
+
+fn parse_socket_addr(raw: &str) -> Result<SocketAddr, (String, Option<String>)> {
+    raw.parse::<SocketAddr>().map_err(|err| {
+        (
+            format!("invalid `--bind` address `{raw}`: {err}"),
+            Some(format!(
+                "Provide `<ip>:<port>`, e.g. `127.0.0.1:{DEFAULT_SERVE_PORT}` or `0.0.0.0:8080`."
+            )),
+        )
+    })
+}
+
+fn parse_port(raw: &str) -> Result<u16, (String, Option<String>)> {
+    raw.parse::<u16>().map_err(|err| {
+        (
+            format!("invalid `--port` value `{raw}`: {err}"),
+            Some("Provide a TCP port number between 0 and 65535.".into()),
+        )
+    })
+}
+
+async fn execute_and_emit<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    tokens: &[String],
+    opts: CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let response = match engine.execute_tokens(tokens) {
+        Ok(resp) => resp,
+        Err(err) => {
+            let formatted = render::render_error(&err, opts.json, opts.compact);
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    emit_response(engine, response, opts, stdout, stderr).await
+}
+
+fn contains_watch(resp: &S2Response) -> bool {
+    match resp {
+        S2Response::WatchRequired(_) => true,
+        S2Response::Batch { results, .. } => results.iter().any(contains_watch),
+        _ => false,
+    }
+}
+
+async fn emit_response<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    response: S2Response,
+    opts: CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    match response {
+        S2Response::WatchRequired(spec) => stream_watch_ndjson(engine, spec, opts, stdout, stderr).await,
+        S2Response::Batch { mode, results } if results.iter().any(contains_watch) => {
+            let _ = mode;
+            for step in results {
+                match step {
+                    S2Response::WatchRequired(spec) => {
+                        let code = stream_watch_ndjson(engine, spec, opts, stdout, stderr).await;
+                        if code != ExitCode::SUCCESS {
+                            return code;
+                        }
+                    }
+                    other => {
+                        let line = if opts.json {
+                            // Keep stream NDJSON-compatible when mixing receipts with watch events.
+                            render::render_json(&other, true)
+                        } else {
+                            render::render_response(&other)
+                        };
+                        if !write_and_flush(stdout, &line) {
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        other => {
+            let rendered = if opts.json {
+                render::render_json(&other, opts.compact)
+            } else {
+                render::render_response(&other)
+            };
+            let _ = write_and_flush(stdout, &rendered);
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+async fn stream_watch_ndjson<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    spec: WatchSpec,
+    opts: CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let mut stream = engine.watch(spec);
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => {
+                let line = render::render_stream_event_ndjson(&event);
+                if !write_and_flush(stdout, &line) {
+                    // Downstream pipe closed (e.g. `| head -n 1`); exit cleanly.
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(err) => {
+                let formatted = render::render_error(&err, opts.json, opts.compact);
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Writes `line` followed by a newline and flushes immediately.
+/// Returns `false` if the sink closed with `BrokenPipe`.
+fn write_and_flush<W: Write>(out: &mut W, line: &str) -> bool {
+    if let Err(err) = writeln!(out, "{line}") {
+        return err.kind() != ErrorKind::BrokenPipe;
+    }
+    if let Err(err) = out.flush() {
+        return err.kind() != ErrorKind::BrokenPipe;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s2_engine::FixtureAdapter;
+    use serde_json::Value;
+
+    fn args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn fixture_engine() -> Arc<S2Engine> {
+        Arc::new(S2Engine::new(Arc::new(FixtureAdapter)))
+    }
+
+    #[test]
+    fn parses_global_flags_anywhere_in_argv() {
+        let (opts, action) =
+            parse_cli_args(&args(&["this", "--json", "services", "--compact", "take", "5"]))
+                .unwrap();
+        assert_eq!(
+            opts,
+            CliOptions {
+                json: true,
+                compact: true
+            }
+        );
+        assert_eq!(
+            action,
+            CliAction::Execute {
+                tokens: args(&["this", "services", "take", "5"])
+            }
+        );
+    }
+
+    #[test]
+    fn parses_serve_defaults_bind_and_port() {
+        let (_, act_default) = parse_cli_args(&args(&["serve"])).unwrap();
+        assert_eq!(
+            act_default,
+            CliAction::Serve {
+                addr: "127.0.0.1:7722".parse().unwrap()
+            }
+        );
+
+        let (_, act_port) = parse_cli_args(&args(&["serve", "--port", "8088"])).unwrap();
+        assert_eq!(
+            act_port,
+            CliAction::Serve {
+                addr: "127.0.0.1:8088".parse().unwrap()
+            }
+        );
+
+        let (_, act_bind_override) = parse_cli_args(&args(&[
+            "serve",
+            "--bind",
+            "0.0.0.0:7722",
+            "--port=9001",
+        ]))
+        .unwrap();
+        assert_eq!(
+            act_bind_override,
+            CliAction::Serve {
+                addr: "0.0.0.0:9001".parse().unwrap()
+            }
+        );
+
+        let (_, act_help) = parse_cli_args(&args(&["serve", "--help"])).unwrap();
+        assert_eq!(act_help, CliAction::ServeHelp);
+
+        assert!(parse_cli_args(&args(&["serve", "--port", "notanumber"])).is_err());
+        assert!(parse_cli_args(&args(&["serve", "--bogus"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_and_emit_handles_json_compact_human_and_errors() {
+        let engine = fixture_engine();
+
+        // Compact JSON output
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["this", "services", "where", "status=up", "count"]),
+            CliOptions {
+                json: true,
+                compact: true,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let parsed: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed["kind"], "scalar_count");
+        assert_eq!(parsed["count"], 2);
+
+        // Error emits JSON to stderr and exits non-zero
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["this", "unknown_xyz"]),
+            CliOptions {
+                json: true,
+                compact: true,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+        let err_json: Value = serde_json::from_str(std::str::from_utf8(&err).unwrap().trim())
+            .expect("valid JSON error");
+        assert_eq!(err_json["kind"], "unknown_domain");
+    }
+
+    #[tokio::test]
+    async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
+        let engine = fixture_engine();
+
+        // Pure watch stream -> 1-line NDJSON per event
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&[
+                "this", "watch", "services", "where", "status=up", "take", "2", "within", "2s",
+                "every", "20ms",
+            ]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let stdout_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout_str.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let ev: Value = serde_json::from_str(line).expect("NDJSON line");
+            assert_eq!(ev["domain"], "services");
+            assert_eq!(ev["event"], "snapshot");
+        }
+
+        // Sequential `then` batch ending in WatchRequired prints earlier step then streams watch NDJSON!
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&[
+                "this", "services", "where", "status=up", "count", "then", "watch", "services",
+                "where", "status=up", "take", "1", "within", "2s", "every", "20ms",
+            ]),
+            CliOptions {
+                json: true,
+                compact: true,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let stdout_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout_str.lines().collect();
+        assert_eq!(lines.len(), 2, "expected step 1 receipt + 1 watch event: {stdout_str}");
+        let step1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(step1["kind"], "scalar_count");
+        let step2_ev: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(step2_ev["domain"], "services");
+        assert_eq!(step2_ev["event"], "snapshot");
+    }
+}

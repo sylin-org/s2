@@ -1,0 +1,335 @@
+use s2_spec::AdapterInfo;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AskMatch {
+    pub rank: usize,
+    pub score: f64,
+    pub domain: String,
+    pub intent: String,
+    pub cli: String,
+    pub web: String,
+    pub target: String,
+    pub auth_status: String,
+    pub schema_cmd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AskResponse {
+    pub query: String,
+    pub cold_inert: bool,
+    pub target: String,
+    pub matches: Vec<AskMatch>,
+    pub tip: String,
+}
+
+struct CatalogEntry {
+    domain: &'static str,
+    requires_elevation: bool,
+    intent: &'static str,
+    cli: &'static str,
+    web: &'static str,
+    keywords: &'static [&'static str],
+}
+
+const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry {
+        domain: "this",
+        requires_elevation: false,
+        intent: "Instant single-turn host triage summary (OS, CPU, RAM, GPU VRAM, storage, services, sockets, anomalies)",
+        cli: "s2 this",
+        web: "GET /api/this",
+        keywords: &[
+            "host", "summary", "overview", "sysinfo", "system", "info", "orientation", "triage",
+            "machine", "specs", "hardware", "os", "windows", "uptime", "cpu",
+        ],
+    },
+    CatalogEntry {
+        domain: "doctor",
+        requires_elevation: false,
+        intent: "Audit host for synthetic anomalies, driver errors, USB/link bottlenecks, crashed services, and exposed ports",
+        cli: "s2 this doctor",
+        web: "GET /api/this/doctor",
+        keywords: &[
+            "doctor", "health", "anomaly", "anomalies", "issues", "problems", "audit", "broken",
+            "diagnose", "check", "warnings", "errors", "bottleneck", "wtf",
+        ],
+    },
+    CatalogEntry {
+        domain: "memory",
+        requires_elevation: false,
+        intent: "Inspect all physical DRAM, OS commit, and dedicated GPU VRAM / shared GPU memory pools",
+        cli: "s2 this memory",
+        web: "GET /api/this/memory",
+        keywords: &[
+            "memory", "ram", "dram", "pools", "commit", "pagefile", "swap", "free", "available",
+            "pressure", "usage",
+        ],
+    },
+    CatalogEntry {
+        domain: "memory",
+        requires_elevation: false,
+        intent: "Query dedicated GPU VRAM capacity and available video memory",
+        cli: "s2 this memory where medium=vram",
+        web: "GET /api/this/memory?q=where%20medium=vram",
+        keywords: &[
+            "vram", "gpu", "video", "graphics", "cuda", "dedicated", "memory", "nvidia", "amd",
+            "intel", "dxgi", "llm", "fit",
+        ],
+    },
+    CatalogEntry {
+        domain: "storage",
+        requires_elevation: false,
+        intent: "List mounted disks and storage volumes with NVMe/SATA/USB bus, filesystem, free space, and VSS capability",
+        cli: "s2 this storage orderby available_mb desc",
+        web: "GET /api/this/storage?q=orderby%20available_mb%20desc",
+        keywords: &[
+            "storage", "disk", "disks", "drive", "drives", "volume", "volumes", "space", "free",
+            "ntfs", "nvme", "ssd", "vss", "snapshot", "filesystem", "mount",
+        ],
+    },
+    CatalogEntry {
+        domain: "devices",
+        requires_elevation: false,
+        intent: "Inspect GPU hardware adapters, vendors, VRAM, and kernel driver service bindings",
+        cli: "s2 this devices where class=gpu select id,name,vendor,vram_mb,binding,driver_service",
+        web: "GET /api/this/devices?q=where%20class=gpu",
+        keywords: &[
+            "gpu", "graphics", "display", "card", "adapter", "video", "nvidia", "radeon", "arc",
+            "vram", "pci", "pcie", "driver",
+        ],
+    },
+    CatalogEntry {
+        domain: "devices",
+        requires_elevation: false,
+        intent: "Find degraded/faulting Device Manager drivers or physical link speed bottlenecks (e.g. USB-C on USB 2.0)",
+        cli: "s2 this devices where binding=degraded or bus.bottlenecked",
+        web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked",
+        keywords: &[
+            "device", "devices", "usb", "usb-c", "usbc", "bottleneck", "bottlenecked", "slow",
+            "cable", "speed", "driver", "degraded", "fault", "problem", "error", "hardware",
+        ],
+    },
+    CatalogEntry {
+        domain: "devices",
+        requires_elevation: false,
+        intent: "Find hardware devices exporting cross-domain storage or memory pools",
+        cli: "s2 this devices having exports where domain=memory",
+        web: "GET /api/this/devices?q=having%20exports%20where%20domain=memory",
+        keywords: &["exports", "cross-domain", "topology", "bindings", "device", "having"],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "List running Windows services with their semantic descriptions, categories, and PIDs",
+        cli: "s2 this services where status=up select id,display_name,category,pid,description take 25",
+        web: "GET /api/this/services?q=where%20status=up%20take%2025",
+        keywords: &[
+            "service", "services", "running", "active", "up", "scm", "daemon", "daemons",
+            "background", "description", "what", "purpose",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "Filter services by semantic subsystem category (network, security, storage, virtualization_containers, etc.)",
+        cli: "s2 this services where category=network and status=up select id,display_name,pid,description",
+        web: "GET /api/this/services?q=where%20category=network%20and%20status=up",
+        keywords: &[
+            "network", "security", "firewall", "defender", "docker", "hyper-v", "wsl", "category",
+            "service", "services", "dns", "dhcp", "ssh",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "Find autostart services that are currently stopped or crashed with non-zero exit codes",
+        cli: "s2 this services where autostart and status=down select id,display_name,exit_code,crashed,description",
+        web: "GET /api/this/services?q=where%20autostart%20and%20status=down",
+        keywords: &[
+            "crashed", "crash", "failed", "down", "stopped", "dead", "autostart", "exit", "service",
+            "services",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: true,
+        intent: "Plan or execute a service restart with race-free status=up stream convergence receipt",
+        cli: "s2 this service <id> restart --dry-run",
+        web: "POST /api/exec {\"cmd\":\"this service <id> restart --dry-run\"}",
+        keywords: &[
+            "restart", "start", "stop", "reload", "bounce", "mutate", "plan", "dry-run", "service",
+            "converge",
+        ],
+    },
+    CatalogEntry {
+        domain: "processes",
+        requires_elevation: false,
+        intent: "Find top memory-consuming running processes sorted by working set RAM",
+        cli: "s2 this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,private_mb,threads",
+        web: "GET /api/this/processes?q=orderby%20working_set_mb%20desc%20take%2010",
+        keywords: &[
+            "process", "processes", "ps", "top", "hog", "memory", "ram", "pid", "running", "apps",
+            "executable", "threads", "leak",
+        ],
+    },
+    CatalogEntry {
+        domain: "sockets",
+        requires_elevation: false,
+        intent: "List listening TCP/UDP ports exposed to LAN or wildcard (0.0.0.0 / ::) with owning process",
+        cli: "s2 this sockets where state=listen and exposure ne loopback orderby port asc",
+        web: "GET /api/this/sockets?q=where%20state=listen%20and%20exposure%20ne%20loopback",
+        keywords: &[
+            "port", "ports", "socket", "sockets", "listen", "listening", "open", "exposed",
+            "exposure", "wildcard", "lan", "public", "netstat", "tcp", "udp", "firewall", "network",
+        ],
+    },
+    CatalogEntry {
+        domain: "metrics",
+        requires_elevation: false,
+        intent: "Read normalized saturation ratios (0.0..1.0) for CPU, DRAM, commit, GPU VRAM, and storage",
+        cli: "s2 this metrics",
+        web: "GET /api/this/metrics",
+        keywords: &[
+            "metrics", "cpu", "load", "utilization", "saturation", "telemetry", "pressure",
+            "performance", "signals", "percentage",
+        ],
+    },
+    CatalogEntry {
+        domain: "services",
+        requires_elevation: false,
+        intent: "Stream live reactive events as services, processes, or sockets change state",
+        cli: "s2 this watch services take 5 within 10s",
+        web: "GET /api/watch/services?take=5&within=10s",
+        keywords: &[
+            "watch", "stream", "events", "live", "reactive", "follow", "subscribe", "monitor",
+            "sse", "changes", "tail",
+        ],
+    },
+];
+
+fn expand_synonyms(token: &str) -> &'static [&'static str] {
+    match token {
+        "ram" | "dram" => &["memory", "dram", "working_set"],
+        "vram" | "cuda" => &["vram", "gpu", "video", "memory"],
+        "gpu" | "graphics" | "video" => &["gpu", "vram", "graphics"],
+        "hdd" | "ssd" | "nvme" | "disk" | "drive" => &["storage", "volume", "disk", "nvme"],
+        "port" | "ports" | "netstat" | "listening" => &["sockets", "port", "listen", "exposure"],
+        "svc" | "daemon" | "daemons" | "systemd" | "systemctl" => &["services", "service", "scm"],
+        "ps" | "tasklist" | "top" | "htop" | "btop" => &["processes", "process", "metrics", "this"],
+        "slow" | "cable" | "usbc" => &["bottlenecked", "usb-c", "speed", "devices"],
+        "broken" | "error" | "errors" | "issue" | "issues" | "problem" => {
+            &["doctor", "degraded", "crashed", "anomaly"]
+        }
+        "follow" | "tail" | "subscribe" | "sse" => &["watch", "stream", "live"],
+        _ => &[],
+    }
+}
+
+fn tokenize(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in input
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|s| !s.is_empty())
+    {
+        let low = raw.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "a" | "an" | "the" | "is" | "are" | "on" | "in" | "of" | "to" | "for" | "with"
+                | "show" | "me" | "get" | "list" | "find" | "how" | "much" | "many" | "my" | "this"
+        ) {
+            continue;
+        }
+        for syn in expand_synonyms(&low) {
+            out.push((*syn).to_owned());
+        }
+        out.push(low);
+    }
+    out
+}
+
+/// Cold, zero-hardware-I/O intent resolver (`s2 ask "<intent>"`).
+pub fn resolve_ask(query: &str, adapter: &AdapterInfo) -> AskResponse {
+    let q_tokens = tokenize(query);
+    let elevated = adapter.elevation.is_privileged();
+
+    let mut scored: Vec<(f64, &CatalogEntry)> = CATALOG
+        .iter()
+        .map(|entry| {
+            let mut score = 0.0;
+            for qt in &q_tokens {
+                if entry.domain == qt {
+                    score += 3.5;
+                }
+                for kw in entry.keywords {
+                    if kw == qt {
+                        score += 2.5;
+                    } else if kw.starts_with(qt.as_str()) || qt.starts_with(*kw) {
+                        score += 1.2;
+                    }
+                }
+                if entry.intent.to_ascii_lowercase().contains(qt.as_str()) {
+                    score += 1.0;
+                }
+            }
+            (score, entry)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let max_score = scored.first().map_or(1.0, |(s, _)| (*s).max(1.0));
+    let matches: Vec<AskMatch> = scored
+        .into_iter()
+        .filter(|(s, _)| *s > 0.0 || q_tokens.is_empty())
+        .take(4)
+        .enumerate()
+        .map(|(idx, (s, entry))| {
+            let norm = if q_tokens.is_empty() {
+                1.0
+            } else {
+                ((s / max_score) * 100.0).round() / 100.0
+            };
+            let auth_status = if !entry.requires_elevation || elevated {
+                "ok".to_owned()
+            } else {
+                "requires_elevation (use --dry-run to plan without elevation)".to_owned()
+            };
+            AskMatch {
+                rank: idx + 1,
+                score: norm,
+                domain: entry.domain.to_owned(),
+                intent: entry.intent.to_owned(),
+                cli: entry.cli.to_owned(),
+                web: entry.web.to_owned(),
+                target: "this".to_owned(),
+                auth_status,
+                schema_cmd: format!("s2 describe {}", entry.domain),
+            }
+        })
+        .collect();
+
+    let final_matches = if matches.is_empty() {
+        vec![AskMatch {
+            rank: 1,
+            score: 0.5,
+            domain: "this".into(),
+            intent: CATALOG[0].intent.into(),
+            cli: CATALOG[0].cli.into(),
+            web: CATALOG[0].web.into(),
+            target: "this".into(),
+            auth_status: "ok".into(),
+            schema_cmd: "s2 describe".into(),
+        }]
+    } else {
+        matches
+    };
+
+    AskResponse {
+        query: query.to_owned(),
+        cold_inert: true,
+        target: "this".into(),
+        matches: final_matches,
+        tip: "Run `s2 describe <domain>` to inspect all queryable fields, enum values, and verbs before filtering.".into(),
+    }
+}
