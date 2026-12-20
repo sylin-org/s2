@@ -123,12 +123,12 @@ pub fn bind_sockets_with_inodes(
 
     for entry in entries {
         let (pid, process_name) = if entry.inode > 0 {
-            inode_map
-                .get(&entry.inode)
-                .cloned()
-                .unwrap_or_else(|| (0, "unknown".to_owned()))
+            match inode_map.get(&entry.inode) {
+                Some((p, name)) => (Some(*p), name.clone()),
+                None => (None, "unprivileged".to_owned()),
+            }
         } else {
-            (0, "unknown".to_owned())
+            (None, "unprivileged".to_owned())
         };
 
         let binding = SocketBinding::from_atom(RawSocketAtom {
@@ -247,20 +247,29 @@ mod tests {
         let ssh = bindings.iter().find(|b| b.port == 22).expect("ssh");
         assert_eq!(ssh.local_addr, "192.168.1.10");
         assert_eq!(ssh.exposure, ExposureScope::lan);
-        assert_eq!(ssh.pid, 900);
+        assert_eq!(ssh.pid, Some(900));
         assert_eq!(ssh.process_name, "sshd");
 
         let pg = bindings.iter().find(|b| b.port == 5432).expect("pg");
         assert_eq!(pg.local_addr, "0.0.0.0");
         assert_eq!(pg.state, SocketState::listen);
         assert_eq!(pg.exposure, ExposureScope::wildcard);
+        assert_eq!(pg.pid, Some(2000));
         assert_eq!(pg.process_name, "postgres");
 
         let s2 = bindings.iter().find(|b| b.port == 7722).expect("s2");
         assert_eq!(s2.local_addr, "127.0.0.1");
         assert_eq!(s2.state, SocketState::listen);
         assert_eq!(s2.exposure, ExposureScope::loopback);
-        assert_eq!(s2.pid, 1234);
+        assert_eq!(s2.pid, Some(1234));
+
+        // Verify honest unprivileged attribution when inode is hidden from /proc/<pid>/fd/*
+        let unpriv_entries = parse_proc_net_table(tcp_fixture, SocketProto::tcp, false);
+        let unpriv_bindings = bind_sockets_with_inodes(unpriv_entries, &HashMap::new());
+        let unpriv_ssh = unpriv_bindings.iter().find(|b| b.port == 22).expect("unpriv ssh");
+        assert_eq!(unpriv_ssh.pid, None);
+        assert_eq!(unpriv_ssh.process_name, "unprivileged");
+        assert!(unpriv_ssh.id.ends_with("-unpriv"));
     }
 
     #[test]

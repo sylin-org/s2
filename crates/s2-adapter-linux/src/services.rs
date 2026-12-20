@@ -650,13 +650,16 @@ fn build_pid_socket_summary() -> HashMap<u64, (u32, ServiceExposure)> {
         return map;
     };
     for sock in sockets {
-        if sock.pid == 0
+        let Some(pid) = sock.pid else {
+            continue;
+        };
+        if pid == 0
             || !matches!(sock.state, SocketState::listen | SocketState::bound)
         {
             continue;
         }
         let exp = scope_to_service_exposure(sock.exposure);
-        let entry = map.entry(sock.pid).or_insert((0, ServiceExposure::none));
+        let entry = map.entry(pid).or_insert((0, ServiceExposure::none));
         entry.0 = entry.0.saturating_add(1);
         if exposure_rank(exp) > exposure_rank(entry.1) {
             entry.1 = exp;

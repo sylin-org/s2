@@ -45,6 +45,60 @@ const CATALOG: &[CatalogEntry] = &[
         ],
     },
     CatalogEntry {
+        domain: "card",
+        requires_elevation: false,
+        intent: "Inspect this host's compact MachineCard (OS, distro, CPU, DRAM, GPU/VRAM, storage buses, capabilities, health)",
+        cli: "s2 this card",
+        web: "GET /api/this/card",
+        keywords: &[
+            "card", "machinecard", "spec", "identity", "mdns", "compact", "capabilities",
+            "profile", "fingerprint",
+        ],
+    },
+    CatalogEntry {
+        domain: "lan",
+        requires_elevation: false,
+        intent: "Query discovered LAN peer MachineCards zero-TCP via mDNS (e.g. count machines with less than 8 GiB RAM)",
+        cli: "s2 lan cards where dram_mb lt 8192 count",
+        web: "GET /api/lan?q=where%20dram_mb%20lt%208192%20count",
+        keywords: &[
+            "lan", "cards", "fleet", "peers", "nodes", "machines", "hosts", "mdns", "discover",
+            "discovery", "count", "less", "8gb", "dram_mb", "ram", "inventory",
+        ],
+    },
+    CatalogEntry {
+        domain: "lan",
+        requires_elevation: false,
+        intent: "Fan out a doctor anomaly audit or domain query across all discovered LAN peer hosts",
+        cli: "s2 lan/all doctor",
+        web: "POST /api/exec {\"cmd\":\"lan/all doctor\"}",
+        keywords: &[
+            "lan", "fleet", "all", "fanout", "remote", "peers", "nodes", "machines", "doctor",
+            "health", "audit", "across", "cluster",
+        ],
+    },
+    CatalogEntry {
+        domain: "this",
+        requires_elevation: false,
+        intent: "Capture a point-in-time host baseline snapshot (memory, sockets, services, processes, anomalies) to JSON",
+        cli: "s2 this snapshot baseline.json",
+        web: "POST /api/exec {\"cmd\":\"this snapshot\"}",
+        keywords: &[
+            "snapshot", "baseline", "capture", "save", "checkpoint", "freeze", "before", "state",
+        ],
+    },
+    CatalogEntry {
+        domain: "this",
+        requires_elevation: false,
+        intent: "Compare live host state against a saved baseline snapshot JSON to detect drift",
+        cli: "s2 this diff baseline.json",
+        web: "POST /api/exec {\"cmd\":\"this diff baseline.json\"}",
+        keywords: &[
+            "diff", "drift", "compare", "changed", "changes", "delta", "baseline", "after",
+            "regression",
+        ],
+    },
+    CatalogEntry {
         domain: "doctor",
         requires_elevation: false,
         intent: "Audit host for synthetic anomalies, driver errors, USB/link bottlenecks, crashed services, and exposed ports",
@@ -295,6 +349,12 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
             &["doctor", "degraded", "crashed", "anomaly"]
         }
         "follow" | "tail" | "subscribe" | "sse" => &["watch", "stream", "live"],
+        "machines" | "hosts" | "fleet" | "peers" | "nodes" | "cluster" => {
+            &["lan", "cards", "fleet", "peers", "machines"]
+        }
+        "mdns" | "bonjour" | "zeroconf" => &["lan", "cards", "mdns", "discover"],
+        "baseline" | "checkpoint" => &["snapshot", "diff", "baseline"],
+        "drift" | "compare" | "delta" => &["diff", "drift", "compare", "baseline"],
         _ => &[],
     }
 }

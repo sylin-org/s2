@@ -1,6 +1,6 @@
 use crate::domains::{
-    AdapterInfo, Archetype, DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord,
-    ServiceDependency, ServiceRecord, SocketBinding, StorageVolume,
+    AdapterInfo, Archetype, DeviceExport, DeviceRecord, MachineCard, MemoryPool, MetricSample,
+    ProcessRecord, ServiceDependency, ServiceRecord, SocketBinding, StorageVolume,
 };
 use linqr::entity::{ColType, ColumnDef, Queryable};
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,8 @@ pub struct SubstrateOverview {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CanonicalDomain {
     This,
+    Card,
+    Lan,
     Doctor,
     Memory,
     Storage,
@@ -100,6 +102,8 @@ pub enum CanonicalDomain {
 impl CanonicalDomain {
     pub const ALL: &'static [Self] = &[
         Self::This,
+        Self::Card,
+        Self::Lan,
         Self::Doctor,
         Self::Memory,
         Self::Storage,
@@ -113,6 +117,8 @@ impl CanonicalDomain {
     pub fn parse(token: &str) -> Option<Self> {
         match token.trim().to_ascii_lowercase().as_str() {
             "this" | "host" | "system" | "sysinfo" => Some(Self::This),
+            "card" | "spec" => Some(Self::Card),
+            "lan" | "cards" | "fleet" | "peers" | "nodes" => Some(Self::Lan),
             "doctor" | "anomalies" | "health" | "audit" | "wtf" => Some(Self::Doctor),
             "memory" | "mem" | "ram" | "vram" | "pools" | "memory_pools" => Some(Self::Memory),
             "storage" | "disk" | "disks" | "volume" | "volumes" | "fs" => Some(Self::Storage),
@@ -132,6 +138,8 @@ impl CanonicalDomain {
     pub fn name(self) -> &'static str {
         match self {
             Self::This => "this",
+            Self::Card => "card",
+            Self::Lan => "lan",
             Self::Doctor => "doctor",
             Self::Memory => "memory",
             Self::Storage => "storage",
@@ -146,6 +154,8 @@ impl CanonicalDomain {
     pub fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::This => &["host", "sysinfo"],
+            Self::Card => &["spec"],
+            Self::Lan => &["cards", "fleet", "peers", "nodes"],
             Self::Doctor => &["health", "anomalies", "audit"],
             Self::Memory => &["mem", "ram", "vram", "pools"],
             Self::Storage => &["volume", "volumes", "disk", "disks"],
@@ -208,6 +218,31 @@ fn build_fields<T: Queryable>(
         .collect()
 }
 
+fn machine_card_fields() -> Vec<FieldDescriptor> {
+    build_fields::<MachineCard>(|name| match name {
+        "id" => (false, "Host identifier / hostname (O(1) key)"),
+        "address" => (false, "Peer IPv4 address ('127.0.0.1' locally)"),
+        "port" => (false, "HTTP API port (0 locally when not serving, e.g. 7722 for peers)"),
+        "os" => (false, "Normalized OS family ('windows' | 'linux')"),
+        "distro" => (false, "Compact OS / distribution label (e.g. 'Windows 11 Pro', 'CachyOS')"),
+        "arch" => (false, "CPU architecture ('x86_64', 'i686', 'aarch64')"),
+        "init" => (false, "Service manager ('scm', 'systemd', 'openrc', 'unknown')"),
+        "mode" => (false, "Access posture ('local' | 'ro' | 'rw')"),
+        "cpu_brand" => (false, "CPU model string"),
+        "cpu_cores" => (false, "Physical CPU core count"),
+        "cpu_threads" => (false, "Logical CPU thread count"),
+        "dram_mb" => (false, "Total physical DRAM in MiB"),
+        "gpu" => (false, "Primary GPU adapter name or 'none'"),
+        "vram_mb" => (false, "Total dedicated GPU VRAM in MiB (0 when integrated/headless)"),
+        "storage_gb" => (false, "Total mounted storage capacity in GiB"),
+        "storage_buses" => (false, "Sorted unique comma-joined storage buses (e.g. 'nvme,sata,usb')"),
+        "caps" => (false, "Comma-joined active S² capability tags"),
+        "health" => (true, "High-level health rollup ('ok' | 'attention')"),
+        "anomalies" => (true, "Active doctor anomaly count"),
+        _ => (false, "MachineCard attribute"),
+    })
+}
+
 pub fn describe_overview(adapter: &AdapterInfo) -> SubstrateOverview {
     let domains = CanonicalDomain::ALL
         .iter()
@@ -267,6 +302,74 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
             ],
             json_schema: serde_json::json!({"type": "object", "title": "ThisRollup"}),
         },
+        CanonicalDomain::Card => {
+            let fields = machine_card_fields();
+            DomainDescriptor {
+                domain: "card".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: "Machine Identity Card".into(),
+                summary: "Compact, single-UDP mDNS-TXT-compatible hardware, OS, capability, and anomaly health identity card for the local host.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: false,
+                supports_watch: false,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: Vec::new(),
+                examples: vec![ExampleDescriptor {
+                    intent: "Inspect this host's compact MachineCard (OS, CPU, DRAM, GPU/VRAM, storage buses, capabilities, health)".into(),
+                    cli: "s2 this card".into(),
+                    web: "GET /api/this/card".into(),
+                }],
+                json_schema: linqr_wire::entity_json_schema::<MachineCard>(None),
+            }
+        }
+        CanonicalDomain::Lan => {
+            let fields = machine_card_fields();
+            DomainDescriptor {
+                domain: "lan".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: Archetype::topology_and_bindings.as_str().into(),
+                summary: "Gear-1 zero-TCP mDNS LAN peer MachineCard catalog queryable via Shell-Native LINQ, plus Gear-2 `lan/<host|all> <cmd>` remote fan-out with capability pruning.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: true,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: Vec::new(),
+                examples: vec![
+                    ExampleDescriptor {
+                        intent: "List all discovered LAN peer MachineCards zero-TCP via mDNS".into(),
+                        cli: "s2 lan cards".into(),
+                        web: "GET /api/lan".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Count LAN machines with less than 8 GiB RAM".into(),
+                        cli: "s2 lan cards where dram_mb lt 8192 count".into(),
+                        web: "GET /api/lan?q=where%20dram_mb%20lt%208192%20count".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Fan out a doctor audit across all discovered LAN peers".into(),
+                        cli: "s2 lan/all doctor".into(),
+                        web: "POST /api/exec {\"cmd\":\"lan/all doctor\"}".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Query dedicated GPU VRAM across capable LAN peers (auto-skips hosts with vram_mb=0)".into(),
+                        cli: "s2 lan/all memory where medium=vram".into(),
+                        web: "POST /api/exec {\"cmd\":\"lan/all memory where medium=vram\"}".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Stream live LAN peer arrival, health changes, and departure events".into(),
+                        cli: "s2 watch lan cards take 5 within 10s".into(),
+                        web: "GET /api/watch/lan?take=5&within=10s".into(),
+                    },
+                ],
+                json_schema: linqr_wire::entity_json_schema::<MachineCard>(None),
+            }
+        }
         CanonicalDomain::Doctor => DomainDescriptor {
             domain: "doctor".into(),
             aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
@@ -594,7 +697,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 "local_addr" => (false, "Bound local IPv4 or IPv6 address"),
                 "port" => (false, "Local TCP/UDP port number"),
                 "state" => (false, "Socket state (listen | established | bound | other)"),
-                "pid" => (false, "Owning OS process ID"),
+                "pid" => (false, "Owning OS process ID (null when hidden from an unprivileged caller)"),
                 "process_name" => (false, "Correlated executable name owning the socket"),
                 "exposure" => (true, "Synthesized network reachability (loopback | lan | wildcard | public)"),
                 _ => (false, "Socket binding attribute"),

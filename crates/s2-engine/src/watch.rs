@@ -223,6 +223,20 @@ async fn fetch_and_eval_tick(
     let domain_name = domain.name();
 
     match domain {
+        CanonicalDomain::Lan => {
+            let fleet = Arc::clone(engine.fleet());
+            let rows = tokio::task::spawn_blocking(move || fleet.discover_cards())
+                .await
+                .map_err(|e| S2Error::Adapter(format!("watch task join error: {e}")))??;
+            let filtered = if let Some(ref k) = point_key {
+                rows.into_iter()
+                    .filter(|r| r.id.eq_ignore_ascii_case(k))
+                    .collect()
+            } else {
+                rows
+            };
+            eval_feed_snapshot(filtered, &spec.wire_query, domain_name).await
+        }
         CanonicalDomain::Services => {
             let rows = tokio::task::spawn_blocking(move || adapter.services(point_key.as_deref()))
                 .await
@@ -309,10 +323,10 @@ async fn fetch_and_eval_tick(
             };
             eval_feed_snapshot(filtered, &spec.wire_query, domain_name).await
         }
-        CanonicalDomain::This | CanonicalDomain::Doctor => Err(S2Error::Query {
+        CanonicalDomain::This | CanonicalDomain::Card | CanonicalDomain::Doctor => Err(S2Error::Query {
             domain: domain_name.to_owned(),
             message: format!("domain `{domain_name}` does not support reactive watch streams"),
-            hint: "Watchable domains: services, processes, sockets, memory, storage, devices, metrics."
+            hint: "Watchable domains: lan, services, processes, sockets, memory, storage, devices, metrics."
                 .into(),
         }),
     }

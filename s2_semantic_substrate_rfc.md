@@ -1,8 +1,8 @@
 # $S^2$ (Semantic Substrate): Product & Architecture Proposal
 
-**Status:** Draft RFC / v0.2 Architecture & First-Principles Synthesis  
-**Scope:** Cross-Platform Semantic Command, Introspection & Reactive Telemetry Plane (`Linux` + `Windows` first, `macOS` slot, Tethered Peripherals, LAN Mesh)  
-**Core Engine:** Rust + `LinqR` (Resource Querying, Shell-Native LINQ Translation & Reactive Streams)
+**Status:** Draft RFC / v0.3 Live-Proven Architecture Synthesis  
+**Scope:** Cross-Platform Semantic Command, Introspection, Machine Card Mesh & Reactive Telemetry Plane (`Linux` + `Windows` live-proven across 4 physical hosts, `macOS` slot, Tethered Peripherals, LAN Mesh)  
+**Core Engine:** Rust + `LinqR` (Resource Querying, Shell-Native LINQ Translation, `linqr-wire` AST Pushdown & Reactive Streams)
 
 ---
 
@@ -113,28 +113,48 @@ Humans and untrained LLMs never have to guess field names, enum strings, or host
    **One macro table powers four subsystems with zero schema drift:** (a) `s2 describe`, (b) quote-free literal type coercion in the `LinqR` translator, (c) `having` scope switching and 1-turn self-correcting enum errors (`invalid variant 'running' for service.status — valid: [up, down, starting, stopping, degraded]`), and (d) field/enum shell autocomplete (`s2 completions pwsh|bash|zsh|fish`).
 3. **`s2 ask "<intent>"` *(Cold Semantic Lookup)*:** Resolves fuzzy natural-language intents in ~1–3 ms against pre-indexed command manifests (synonym-enriched BM25/FST + feature-gated `ese` / `Model2Vec` quantized embeddings) with zero device wakeup—returning a ~15-token Shell-Native LINQ / verb template, live addressable targets, and elevation status.
 
-### 4.4 The Four Canonical Collection Archetypes
+### 4.4 Machine Card (`MachineCard` / `s2 this card` / `s2 lan cards`) & Two-Gear LAN Execution
+Inspired by the physical **pull-out thin-client spec tag** bolted to enterprise workstations and servers, every $S^2$ host can emit a compact, deterministic **`MachineCard`** (`s2 this card`)—and advertise it passively over mDNS **`_s2._tcp.local.` TXT** records under strict multicast hygiene (**~250 bytes** total TXT budget, well inside a single Ethernet MTU, zero secrets, zero polling storms, and zero wake-on-LAN side effects):
+
+```text
+# ~250-byte _s2._tcp.local. TXT payload (conceptual wire keys)
+v=1 host=leo-desktop-01 os=win11 arch=x86_64 init=scm
+cpu=16c/32t dram=65536 gpu="RX 7900 XTX" vram=24576
+caps=dxgi_vram,win32_scm,win32_scm_notify,setupapi_cfgmgr32,iphelper_sockets,ntfs_vss
+anomalies=0 port=7722
+```
+
+This turns mDNS from a dumb hostname directory into a **Two-Gear LAN Query Engine**:
+1. **Gear 1 — Zero-TCP `LinqR` Fleet Table (`s2 lan cards`):** Passive mDNS `_s2._tcp.local.` TXT records materialize directly as a live, queryable `LinqR` collection with **zero TCP handshakes**:
+   ```bash
+   # Instant zero-TCP placement & capability query over multicast cache
+   s2 lan cards where vram_mb ge 6144 and caps contains dxgi_vram orderby vram_mb desc
+   ```
+2. **Gear 2 — Capability-Pruned Parallel `WireQuery` HTTP Fan-Out (`s2 lan/all ...`):** When a query requires deep live telemetry (such as per-pool available VRAM, active listening sockets, or service blast radius), `s2 lan/all ...` consults Gear-1 `MachineCard` records first to **prune irrelevant peers** (for example, skipping Intel-only headless Stones when querying `memory where medium=vram`), then fans out typed `linqr-wire` `WireQuery` requests in parallel over HTTP (`s2 serve` / port `7722`) only to matching nodes.
+
+### 4.5 The Four Canonical Collection Archetypes
 Rather than inventing dozens of ad-hoc schemas, OS subsystems normalize into four recurring structural shapes inside `s2-spec`:
 
 | Archetype | Structural Invariant | Target Domains |
 | :--- | :--- | :--- |
 | **1. Pool & Claims** | Outer physical capacity (`total`, `available`, `medium`) + inner `shared[]` / `pools[]` claims (`used`, `limit`, `consumer`) preventing double-counting | `memory` (DRAM, discrete VRAM, unified, `zram`, GPU shared apertures), `storage` (disks -> volumes/subvols), `power` |
-| **2. Topology & Bindings** | Physical/bus graph (`port`, `bus`) + driver `binding` (`bound`, `degraded`, `unbound`) + cross-domain `exports[]` | `devices` (unified cross-OS Device Manager), `ports` (`usb-c` multi-bus correlation), `ui/displays`, `net/interfaces` |
-| **3. Lifecycle Entities** | Named state machines (`id`, `status`, `healthy`, `flapping`, `autostart`) + uniform outcome verbs (`start`, `stop`, `restart`) | `services` (`systemd`, `OpenRC`, `runit`, Win32 `SCM`), `processes`, `containers`, `scheduled_tasks` |
+| **2. Topology & Bindings** | Physical/bus graph (`port`, `bus`) + driver `binding` (`bound`, `degraded`, `unbound`) + cross-domain `exports[]` | `devices` (unified cross-OS Device Manager), `ports` (`usb-c` multi-bus correlation), `ui/displays`, `net/interfaces`, `sockets` |
+| **3. Lifecycle Entities** | Named state machines (`id`, `status`, `healthy`, `flapping`, `autostart`) + uniform outcome verbs (`start`, `stop`, `restart`, `enable`, `disable`) | `services` (`systemd`, `OpenRC`, `runit`, Win32 `SCM`), `processes`, `containers`, `scheduled_tasks` |
 | **4. Signals & Streams** | Windowed utilization & stall saturation (`0.0..1.0`) + dimensional event records | `metrics` (compute/memory/IO/network saturation without raw-counter two-turn math), `events` |
 
-### 4.5 Three-Stage Normalization & Transactional Mutation Protocol
+### 4.6 Three-Stage Normalization, Transactional Mutations & Semantic Snapshots
 Adapters (`L`, `W`) never format strings or invent JSON keys:
 1. **Stage 1 — Raw Adapter Atoms:** Platform crates populate strict Rust structs/enums (`PortFamily::Usb`, `PortForm::C`, `speed_mbps: 480`, `max_speed_mbps: Some(10000)`), dumpable via `s2 debug dump-atoms --redact` as portable hardware test fixtures.
-2. **Stage 2 — Agnostic Constructor & Pure Synthesis (`s2-core`):** Validates cross-field invariants and deterministically computes synthetic handles at construction time (`.port.connector`, `.bus.bottlenecked`, `.exposure`, `.usage_ratio`, `.flapping`).
-3. **Stage 3 — Conformance & Transactional Mutations (`s2-conformance`):** Enforces referential integrity across `exports[]` pointers and governs mutations via a strict 3-step contract:
-   * **`plan` (`--dry-run`):** Reports the exact native mechanism resolved (e.g., `backend: linux/hyprpaper` or `backend: windows/idesktopwallpaper`), required privileges, and reversible pre-state.
-   * **`converge`:** Pre-registers the post-condition event stream before mutating state and awaits convergence (`within <dur>`), emitting a structured receipt (with pre-state/undo metadata).
+2. **Stage 2 — Agnostic Constructor & Pure Synthesis (`s2-spec` / `s2-engine`):** Validates cross-field invariants and deterministically computes synthetic handles at construction time (`.port.connector`, `.bus.bottlenecked`, `.exposure`, `.usage_ratio`, `.pressure`, `.crashed`, `.blast_radius`).
+3. **Stage 3 — Conformance, Transactional Mutations & Semantic Diffing:** Enforces referential integrity across `exports[]` pointers and governs state transitions cleanly:
+   * **`plan` (`--dry-run`):** Reports the exact native mechanism resolved (e.g., `backend: windows/win32-scm`, `linux/systemd`, or `linux/openrc`), required privileges, computed running-dependent `blast_radius`, and reversible pre-state.
+   * **`converge`:** Pre-registers the post-condition event stream before mutating state and awaits convergence (`within <dur>`), emitting a structured `MutationReceipt` (with pre-state/native escape hatch).
    * **`fail-closed`:** If a bespoke host configuration cannot be mutated safely (e.g., hand-rolled `/etc/nftables.conf`), $S^2$ never hacks text files blindly—it returns `UnsupportedBackend { inspect }` so the operator or agent can inspect natively.
+   * **`s2 this snapshot` / `s2 this diff <snap>` *(v0.3 Target)*:** Captures a compact, deterministic JSON snapshot of normalized host state (`ThisRollup`, memory/storage pools, topology, services, listening sockets, and `doctor` findings) and computes a structured semantic delta after an operator change or autonomous coding-agent session—exposing newly opened ports, changed service states, memory/storage shifts, or new anomalies in one command.
 
-### 4.6 Dual Agent Harness: Direct CLI + 2-Tool `s2 mcp`
+### 4.7 Dual Agent Harness: Direct CLI + Live 2-Tool `s2 mcp` (`stdio`)
 * **Shell-Enabled Agents:** Invoke `s2` directly in `bash` or `pwsh` with zero upfront schema tax.
-* **Sandboxed / GUI Agents:** Run `s2 mcp` over `stdio`, exposing **only two tools** (`s2_discover` wrapping `describe`/`ask`, and `s2_exec` accepting either Shell-Native LINQ or JSON/BSON AST plans—total schema `<250 tokens`), delivering the entire cross-OS plane at ~1/30th the context cost of traditional multi-tool MCP servers.
+* **Sandboxed / GUI Agents (`s2 mcp` — Implemented & Live-Verified):** `crates/s2-cli/src/mcp.rs` ships a newline-delimited JSON-RPC 2.0 MCP server over `stdin`/`stdout` (`initialize`, `ping`, `tools/list`, `tools/call`) exposing **strictly two tools**—`s2_discover` (wrapping cold zero-I/O `help`, `describe`, and `ask`) and `s2_exec` (executing Shell-Native LINQ queries, `doctor` audits, `--dry-run` mutation plans, or typed `WireQuery` ASTs—total schema `<250 tokens`), delivering the entire cross-OS plane at ~1/30th the context cost of traditional multi-tool MCP servers.
 
 ---
 
@@ -185,15 +205,49 @@ Adapters (`L`, `W`) never format strings or invent JSON keys:
 
 ---
 
-## 7. v0.1 Execution Milestone ("Node Zero": Windows + Linux)
+## 7. Live 4-Machine Validation, Per-OS Lessons Ledger & 3-Arm Discovery Benchmark
 
-To prove the architecture end-to-end on real physical hardware without boiling the ocean:
+### 7.1 Live 4-Machine Silicon Validation
+Rather than relying on mocked sysfs/Win32 fixtures alone, $S^2$ v0.2–v0.3 has been deployed and validated live across four heterogeneous physical machines spanning Windows 11, rolling-release Linux, stable Debian server, and low-power thin-client "Stone" hardware:
 
-* **Workspace Spine (`sylin-org/s2`):**
-  * `s2-spec` + `s2-derive`: The 4 core archetype structs, `#[derive(S2Resource)]` compile-time schema descriptors (powering `describe`, literal coercion, and completions), `Atoms -> Record` synthesis rules, and capability facet registry.
-  * `s2-lexer` + `s2-engine`: Uniform path target parser (`this`, `usb/...`, `lan/...`), `then`/`also` batch planner, and **Shell-Native LINQ -> `LinqR`** translator + JSON/BSON wire AST bridge.
-  * `s2-discover`: Inert `s2 describe` engine + `s2 ask` (synonym-enriched BM25/FST baseline + feature-gated `ese` / `Model2Vec` static embeddings).
-  * `s2-adapter-linux` & `s2-adapter-windows`: Native Rust implementations (`procfs`/`sysfs`/`netlink`/`udev`/Varlink on Linux; `windows-rs` SCM/`SetupAPI`/`UcmCx`/ETW/Desktop APIs on Windows) + `s2-conformance` & `dump-atoms` hardware snapshot replay.
-  * `s2-cli` (`s2` / `s2s`): Human TTY tables, `doctor` anomaly callouts, NDJSON streaming pipes, shell completions, and `s2 mcp` 2-tool `stdio` mode.
-* **Initial Domains:** `this` + `doctor` (host rollup & synthetic anomalies), `memory`, `storage`, `devices` (PCI + USB/Type-C bottleneck detection), `user/permissions`, `services`, `processes`, `metrics`, and `ui/wallpaper` (proving multi-backend desktop intent across Linux compositors + Windows).
-* **Real-Hardware Validation & "$S^2$-Bench" v0.1:** Validate live across a **Windows workstation**, a Wayland thin client (**HP t630** on CachyOS `systemd`), and a stripped headless node (**Wyse 5070** / `aarch64` on Alpine `OpenRC`)—benchmarking **task accuracy, wall-clock latency, and token consumption** for both a frontier model and a local 4B–8B model executing cross-OS tasks via `s2` (`describe`/`ask` + Shell-Native LINQ) versus raw `bash`/`pwsh`.
+| Host | OS & Supervisor | Hardware Profile | Key Real-Silicon Findings Absorbed |
+| :--- | :--- | :--- | :--- |
+| **`leo-desktop-01`** | Windows 11 Pro 26H2 (Win32 SCM) | AMD Radeon RX 7900 XTX (24 GiB), DisplayLink USB Indirect Display, Realtek 2.5GbE, NVMe + SATA AHCI | Suppressed DisplayLink phantom DXGI mirror (48 GiB → true 24 GiB); switched to budget-derived VRAM & `NtQuerySystemInformation` for unprivileged `svchost.exe` memory; added reverse-BFS SCM `blast_radius` (`81` running `RpcSs` dependents); normalized Win11 Registry `ProductName`; linked `HDC` AHCI parents & idle GPU PCIe Gen; proved PowerShell 5.1 shell-safe grammar (`lan/all`, `then`/`also`). |
+| **`test-01`** | CachyOS Linux (`systemd`, GLIBC 2.44) | NVIDIA GeForce RTX 3050 (8 GiB, x8-in-x16 slot), Btrfs 7-subvolume root (`/dev/sda2`) | Deduplicated 7 Btrfs subvolumes (`3.24 TB` → true `484 GB`, labeled `btrfs: 7 subvols`); added PCI `0x10de`-gated `nvidia-smi` VRAM telemetry; suppressed duplicate `.1` GPU HDMI audio function while flagging true x8-vs-x16 lane bottleneck. |
+| **`stone-obsidian-summit`** | Debian 13 Server (`systemd`, GLIBC 2.41) | Intel Core i5-13500, LVM `dm-0` over NVMe (`CT500P5PSSD8`), MongoDB (`tcp/27017`) | Traversed `/sys/block/dm-0/slaves/` to uncover real NVMe hardware & drive model; confirmed zero `nvidia-smi` subprocesses on Intel host; surfaced unprivileged `/proc/<root-pid>/fd/*` socket ownership boundary honestly; validated static `x86_64-musl` binary eliminating GLIBC 2.44 vs. 2.41 drift. |
+| **`stone-topaz-butte`** | Debian 13 Thin Client (`systemd`) | Dell Wyse 5070, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash | Verified multi-hop `dm-*` slave resolution to physical SATA bus, low-memory footprint, and zero-overhead cold discovery on low-power Stone silicon. |
+
+### 7.2 Per-OS Adapter Lessons Ledger
+Every OS quirk encountered on physical hardware is recorded once, bound to an explicit **S² Capability Handle** advertised on the host's **Machine Card**, and locked in with a regression test so future refactors cannot re-introduce OS lies:
+
+* **Contract & Matrix:** [`docs/adapters/README.md`](./docs/adapters/README.md) — defines the Adapter Lessons Contract (Silicon Quirk → Capability Handle → Code & Test Anchor) and tracks `Windows (W)`, `Linux (L)`, and the reserved `macOS (M)` slot.
+* **Windows Ledger:** [`docs/adapters/windows.md`](./docs/adapters/windows.md) — 7 verified lessons across `dxgi_vram`, `setupapi_cfgmgr32`, `nt_process_info`, `win32_scm`, `win32_host`, and `shell_native_linq`.
+* **Linux Ledger:** [`docs/adapters/linux.md`](./docs/adapters/linux.md) — 5 verified lessons across `procfs_storage_dedup`, `sysfs_dm_slaves`, `nvidia_vram`, `proc_net_sockets`, and `systemd`/`openrc` + static `x86_64-musl`.
+
+### 7.3 3-Arm Machine Capability Discovery Benchmark
+To measure $S^2$'s real empirical lift for both frontier models and small local models (3B–8B) without cherry-picking prompts, **$S^2$-Bench** evaluates identical cross-OS diagnostic and operational tasks (hardware bottlenecks, true VRAM/storage headroom, service blast radius, wildcard port exposure, and dry-run plans across Windows + Linux) under a strict **3-Arm Protocol**:
+
+| Benchmark Arm | Harness Setup | What It Measures |
+| :--- | :--- | :--- |
+| **Arm 1 — Cold Native Shell** | Stock `bash` / `pwsh` only (`s2` absent) | Baseline OS dialect friction, orientation turns, parsing failures, and silent OS-lie traps (e.g., Btrfs 7x storage inflation, DisplayLink 2x VRAM, Win11 Registry lie). |
+| **Arm 2 — Ambient `s2`** | `s2` installed on `$PATH` with **0 prompt tokens** mentioning it | Organic discoverability when an agent explores host tools or encounters `s2 --help` / `s2 describe` / `s2 ask` unprompted. |
+| **Arm 3 — 25-Token Seed Hint** | `s2` on `$PATH` + a single ~25-token system hint (*"Host has `s2`; prefer `s2 this`, `s2 describe`, and `s2 ask` before raw OS commands"*) | True amortized efficiency of $S^2$'s cold discovery triad and Shell-Native LINQ vs. both raw shells (Arm 1) and 80-tool MCP schemas—measuring **accuracy, tool turns, wall-clock latency, and total tokens**. |
+
+---
+
+## 8. Implementation Status (v0.1–v0.2 Live-Proven) & v0.3 Execution Roadmap
+
+### Live-Proven Workspace Spine (`sylin-org/s2`)
+The 6-crate workspace is built, tested, and verified live on Windows 11 and Linux (`x86_64-unknown-linux-musl`):
+* **`s2-spec`:** The 4 core archetype models (`MemoryPool`, `StorageVolume`, `DeviceRecord` + `DeviceExport`, `ServiceRecord` + `ServiceDependency`, `ProcessRecord`, `SocketBinding`, `MetricSample`, `ThisRollup`, `DoctorReport`, `MutationReceipt`), `LinqR` `Queryable` + `#[rules]` policy checks, and cold schema descriptors powering `s2 describe`.
+* **`s2-adapter-windows`:** Direct `windows-rs` FFI over Win32, DXGI 1.4, WDK `NtQuerySystemInformation`, SetupAPI/CfgMgr32, IP Helper, and Win32 SCM + `NotifyServiceStatusChangeW` (zero PowerShell/WMIC subprocesses).
+* **`s2-adapter-linux`:** `#![forbid(unsafe_code)]` `/proc` + `/sys` + DRM + `0x10de`-gated `nvidia-smi` + symmetric `systemd`/`OpenRC` adapter shipped as a portable static `x86_64-musl` binary.
+* **`s2-engine`:** Shell-Native LINQ parser (`where`, `having`, `orderby`, `skip`, `take`, `select`, `count`, `exists`, `then`, `also`), `LinqR` / `linqr-wire` query execution, `s2 ask` cold semantic lookup, `evaluate_doctor`, and reactive `watch` streams.
+* **`s2-web`:** Embedded Axum HTTP/JSON/SSE ingest server (`s2 serve`, default port `7722`).
+* **`s2-cli` (`s2`):** TTY tables, `--json` / `--compact` structured pipes, NDJSON watch streaming, and the live **2-tool `s2 mcp` (`stdio`)** JSON-RPC 2.0 server (`s2_discover`, `s2_exec`).
+
+### v0.3 Next Milestones
+1. **Machine Card & Two-Gear LAN Mesh (`s2 this card` / `s2 lan cards` / `s2 lan/all`):** Implement `MachineCard` serialization (~250-byte mDNS `_s2._tcp.local.` TXT record), Gear-1 zero-TCP mDNS `LinqR` fleet queries, and Gear-2 capability-pruned parallel `WireQuery` HTTP fan-out.
+2. **Semantic State Diffing (`s2 this snapshot` / `s2 this diff <snap>`):** Deterministic host-state snapshots and structured deltas for operator verification and autonomous coding-agent blast-radius audits.
+3. **Honest Unprivileged Socket Boundary & Granular Capability Advertising:** Promote `SocketBinding.pid` to `Option<u64>` (`pid: null` / `"unprivileged"` on inaccessible Linux `/proc/<root-pid>/fd/*` sockets) and advertise fine-grained capability handles (`nt_process_info`, `win32_host`, `procfs_storage_dedup`, `sysfs_dm_slaves`, `nvidia_vram`) directly on `MachineCard`.
+4. **3-Arm Discovery Benchmark Publication:** Execute Arm 1 (Cold Native Shell) vs. Arm 2 (Ambient `s2`) vs. Arm 3 (25-Token Seed Hint) across `leo-desktop-01`, `test-01`, `stone-obsidian-summit`, and `stone-topaz-butte` on both frontier and local 4B–8B models.

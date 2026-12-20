@@ -74,11 +74,26 @@ pub fn build_adapter_info(
     caller_user: String,
     elevation: ElevationLevel,
 ) -> AdapterInfo {
+    build_adapter_info_with_flags(init, caller_user, elevation, false)
+}
+
+/// Builds cold `AdapterInfo` for the Linux adapter with optional hardware capability flags.
+pub fn build_adapter_info_with_flags(
+    init: InitSystem,
+    caller_user: String,
+    elevation: ElevationLevel,
+    has_nvidia_vram: bool,
+) -> AdapterInfo {
     let mut capabilities = vec![
         "procfs".to_owned(),
+        "procfs_storage_dedup".to_owned(),
         "sysfs_pci_usb".to_owned(),
+        "sysfs_dm_slaves".to_owned(),
         "drm_vram".to_owned(),
     ];
+    if has_nvidia_vram {
+        capabilities.push("nvidia_vram".to_owned());
+    }
     match init {
         InitSystem::Systemd => capabilities.push("systemd".to_owned()),
         InitSystem::OpenRc => capabilities.push("openrc".to_owned()),
@@ -109,8 +124,10 @@ pub fn read_adapter_info(init: InitSystem) -> AdapterInfo {
         .and_then(|s| parse_proc_status_uids(&s));
     let has_sudo_user = std::env::var_os("SUDO_USER").is_some();
     let elevation = elevation_from_uids(uids, has_sudo_user);
+    let has_nvidia_vram =
+        Path::new("/proc/driver/nvidia/gpus").exists() || Path::new("/dev/nvidiactl").exists();
 
-    build_adapter_info(init, caller_user, elevation)
+    build_adapter_info_with_flags(init, caller_user, elevation, has_nvidia_vram)
 }
 
 #[cfg(test)]
@@ -156,6 +173,17 @@ mod tests {
         assert_eq!(sd.os_family, "linux");
         assert!(sd.capabilities.iter().any(|c| c == "systemd"));
         assert!(sd.capabilities.iter().any(|c| c == "drm_vram"));
+        assert!(sd.capabilities.iter().any(|c| c == "procfs_storage_dedup"));
+        assert!(sd.capabilities.iter().any(|c| c == "sysfs_dm_slaves"));
+        assert!(!sd.capabilities.iter().any(|c| c == "nvidia_vram"));
+
+        let nv = build_adapter_info_with_flags(
+            InitSystem::Systemd,
+            "leo".to_owned(),
+            ElevationLevel::standard,
+            true,
+        );
+        assert!(nv.capabilities.iter().any(|c| c == "nvidia_vram"));
 
         let rc = build_adapter_info(
             InitSystem::OpenRc,

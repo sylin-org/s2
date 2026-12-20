@@ -3,8 +3,8 @@ use crate::watch::{WatchSpec, default_watch_interval, serde_domain};
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr_wire::{WireFilter, WireOp, WireQuery, WireSort, WireSortDir, WireTerminal};
 use s2_spec::{
-    CanonicalDomain, DeviceExport, DeviceRecord, MemoryPool, MetricSample, ProcessRecord,
-    ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    CanonicalDomain, DeviceExport, DeviceRecord, MachineCard, MemoryPool, MetricSample,
+    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,7 +48,19 @@ pub enum S2Command {
         clauses: Vec<S2Command>,
     },
     HostRollup,
+    Card,
     Doctor,
+    Snapshot {
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        path: Option<String>,
+    },
+    Diff {
+        path: String,
+    },
+    FleetExec {
+        target_host: String,
+        inner_cmd: String,
+    },
     ServiceAction {
         id: String,
         verb: ServiceVerb,
@@ -61,6 +73,7 @@ pub enum S2Command {
 /// Returns the LinqR entity schema for queryable canonical domains.
 pub fn schema_for_domain(domain: CanonicalDomain) -> Option<&'static Schema> {
     match domain {
+        CanonicalDomain::Lan => Some(MachineCard::schema()),
         CanonicalDomain::Memory => Some(MemoryPool::schema()),
         CanonicalDomain::Storage => Some(StorageVolume::schema()),
         CanonicalDomain::Devices => Some(DeviceRecord::schema()),
@@ -68,7 +81,7 @@ pub fn schema_for_domain(domain: CanonicalDomain) -> Option<&'static Schema> {
         CanonicalDomain::Processes => Some(ProcessRecord::schema()),
         CanonicalDomain::Sockets => Some(SocketBinding::schema()),
         CanonicalDomain::Metrics => Some(MetricSample::schema()),
-        CanonicalDomain::This | CanonicalDomain::Doctor => None,
+        CanonicalDomain::This | CanonicalDomain::Card | CanonicalDomain::Doctor => None,
     }
 }
 
@@ -222,7 +235,8 @@ pub fn parse_watch_query_str(
     query_str: &str,
 ) -> Result<WatchSpec, S2Error> {
     let rest = tokenize_command_str(query_str)?;
-    parse_watch_clauses(domain, &rest)
+    let watch_tail = strip_lan_cards_subnoun(domain, &rest);
+    parse_watch_clauses(domain, watch_tail)
 }
 
 /// Parses CLI/Web argument tokens into a typed [`S2Command`].
@@ -353,6 +367,52 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return Ok(S2Command::Help);
     }
 
+    // Gear-2 Fleet fan-out: `lan/<host_or_all> <rest...>`
+    if head.starts_with("lan/") {
+        let target_host = slice[0][4..].trim().to_owned();
+        if target_host.is_empty() {
+            return Err(S2Error::Parse {
+                message: "`lan/<target>` requires a peer host name or `all`".into(),
+                hint: "Try `s2 lan/all doctor` or `s2 lan/test-01 storage`.".into(),
+            });
+        }
+        let inner_cmd = if tail.is_empty() {
+            "this".to_owned()
+        } else {
+            join_shell_tokens(tail)
+        };
+        return Ok(S2Command::FleetExec {
+            target_host,
+            inner_cmd,
+        });
+    }
+
+    // Host state baseline snapshot: `[this] snapshot [path]`
+    if head == "snapshot" {
+        if tail.len() > 1 {
+            return Err(S2Error::Parse {
+                message: "`snapshot` accepts at most one optional file path".into(),
+                hint: "Try `s2 this snapshot` or `s2 this snapshot baseline.json`.".into(),
+            });
+        }
+        return Ok(S2Command::Snapshot {
+            path: tail.first().cloned(),
+        });
+    }
+
+    // Host state drift diff: `[this] diff <path>`
+    if head == "diff" {
+        if tail.len() != 1 {
+            return Err(S2Error::Parse {
+                message: "`diff` requires a baseline snapshot JSON path".into(),
+                hint: "Try `s2 this diff baseline.json`.".into(),
+            });
+        }
+        return Ok(S2Command::Diff {
+            path: tail[0].clone(),
+        });
+    }
+
     // Cold discovery: `describe [domain]`
     if matches!(head.as_str(), "describe" | "schema") {
         if tail.is_empty() {
@@ -375,55 +435,95 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         let Some(dom_tok) = tail.first() else {
             return Err(S2Error::Parse {
                 message: "`watch` requires a target domain".into(),
-                hint: "Try `s2 this watch services take 5 within 10s` (watchable: services, processes, sockets, memory, storage, devices, metrics).".into(),
+                hint: "Try `s2 this watch services take 5 within 10s` (watchable: lan, services, processes, sockets, memory, storage, devices, metrics).".into(),
             });
         };
         let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
             requested: dom_tok.clone(),
         })?;
-        return parse_watch_clauses(domain, &tail[1..]).map(S2Command::Watch);
+        let watch_tail = strip_lan_cards_subnoun(domain, &tail[1..]);
+        return parse_watch_clauses(domain, watch_tail).map(S2Command::Watch);
     }
 
     // Resolve domain
     let domain = CanonicalDomain::parse(&head).ok_or_else(|| S2Error::UnknownDomain {
         requested: slice[0].clone(),
     })?;
+    let effective_tail = strip_lan_cards_subnoun(domain, tail);
 
     // Suffix `<domain> describe`
-    if tail.len() == 1 && matches!(tail[0].to_ascii_lowercase().as_str(), "describe" | "schema") {
+    if effective_tail.len() == 1
+        && matches!(
+            effective_tail[0].to_ascii_lowercase().as_str(),
+            "describe" | "schema"
+        )
+    {
         return Ok(S2Command::DescribeDomain(domain));
     }
 
     // Suffix `<domain> watch ...` or `<domain> <key> watch ...`
-    if tail.first().is_some_and(|t| t.eq_ignore_ascii_case("watch")) {
-        return parse_watch_clauses(domain, &tail[1..]).map(S2Command::Watch);
-    }
-    if tail.get(1).is_some_and(|t| t.eq_ignore_ascii_case("watch"))
-        && !is_query_clause_keyword(&tail[0])
+    if effective_tail
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
     {
-        let mut combined = Vec::with_capacity(tail.len() - 1);
-        combined.push(tail[0].clone());
-        combined.extend_from_slice(&tail[2..]);
+        return parse_watch_clauses(domain, &effective_tail[1..]).map(S2Command::Watch);
+    }
+    if effective_tail
+        .get(1)
+        .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
+        && !is_query_clause_keyword(&effective_tail[0])
+    {
+        let mut combined = Vec::with_capacity(effective_tail.len() - 1);
+        combined.push(effective_tail[0].clone());
+        combined.extend_from_slice(&effective_tail[2..]);
         return parse_watch_clauses(domain, &combined).map(S2Command::Watch);
     }
 
     match domain {
         CanonicalDomain::This => {
-            if tail.is_empty() {
+            if effective_tail.is_empty() {
                 Ok(S2Command::HostRollup)
             } else {
-                parse_single_clause(tail)
+                parse_single_clause(effective_tail)
             }
         }
+        CanonicalDomain::Card => Ok(S2Command::Card),
         CanonicalDomain::Doctor => Ok(S2Command::Doctor),
         CanonicalDomain::Services => {
-            if let Some(action) = try_parse_service_action(tail)? {
+            if let Some(action) = try_parse_service_action(effective_tail)? {
                 return Ok(action);
             }
-            parse_domain_query(domain, tail).map(S2Command::Query)
+            parse_domain_query(domain, effective_tail).map(S2Command::Query)
         }
-        _ => parse_domain_query(domain, tail).map(S2Command::Query),
+        _ => parse_domain_query(domain, effective_tail).map(S2Command::Query),
     }
+}
+
+fn strip_lan_cards_subnoun(domain: CanonicalDomain, tail: &[String]) -> &[String] {
+    if domain == CanonicalDomain::Lan
+        && tail
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("cards") || t.eq_ignore_ascii_case("card"))
+    {
+        &tail[1..]
+    } else {
+        tail
+    }
+}
+
+fn join_shell_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|tok| {
+            if tok.contains(char::is_whitespace) || tok.is_empty() {
+                let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                tok.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn is_dry_run_flag(tok: &str) -> bool {
@@ -493,7 +593,7 @@ fn ensure_watchable_domain(domain: CanonicalDomain) -> Result<&'static Schema, S
     schema_for_domain(domain).ok_or_else(|| S2Error::Query {
         domain: domain.name().to_owned(),
         message: format!("domain `{}` does not support `watch` streams", domain.name()),
-        hint: "Watchable domains: services, processes, sockets, memory, storage, devices, metrics."
+        hint: "Watchable domains: lan, services, processes, sockets, memory, storage, devices, metrics."
             .into(),
     })
 }

@@ -1,7 +1,11 @@
-use s2_engine::{AskResponse, BatchMode, HelpGuide, S2Error, S2Response, WatchSpec, schema_for_domain};
+use s2_engine::{
+    AskResponse, BatchMode, FleetHostFailure, FleetHostResponse, HelpGuide, S2Error, S2Response,
+    WatchSpec, schema_for_domain,
+};
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor,
-    MutationReceipt, ReceiptOutcome, S2StreamEvent, SubstrateOverview, ThisRollup,
+    AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor, HostDiff,
+    HostSnapshot, MachineCard, MutationReceipt, ReceiptOutcome, S2StreamEvent, SubstrateOverview,
+    ThisRollup,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +19,19 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::DescribeDomain(desc) => render_describe_domain(desc),
         S2Response::Ask(ask) => render_ask(ask),
         S2Response::HostRollup(rollup) => render_host_rollup(rollup),
+        S2Response::Card(card) => render_card(card),
         S2Response::Doctor(report) => render_doctor(report),
+        S2Response::Snapshot { snapshot, saved_to } => {
+            render_snapshot(snapshot, saved_to.as_deref())
+        }
+        S2Response::Diff(diff) => render_diff(diff),
+        S2Response::FleetResult {
+            target,
+            queried_hosts,
+            skipped_hosts,
+            failures,
+            results,
+        } => render_fleet_result(target, queried_hosts, skipped_hosts, failures, results),
         S2Response::QueryResult {
             domain,
             archetype,
@@ -148,6 +164,7 @@ fn render_help(guide: &HelpGuide) -> String {
 
     let _ = writeln!(out, "DISCOVERY (cold, zero hardware I/O):");
     let _ = writeln!(out, "  s2 this                        1-turn host triage card (OS, CPU, RAM, VRAM, anomalies)");
+    let _ = writeln!(out, "  s2 this card                   Pull-out hardware & capability spec tag (mDNS card)");
     let _ = writeln!(out, "  s2 this doctor                 Cross-domain policy & bottleneck anomaly audit");
     let _ = writeln!(out, "  s2 describe                    List all domains, archetypes, capabilities & verbs");
     let _ = writeln!(out, "  s2 describe <domain>           Typed fields, enum variants, verbs & examples");
@@ -174,7 +191,7 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     out.push('\n');
 
-    let _ = writeln!(out, "BATCHING, MUTATIONS & WATCH:");
+    let _ = writeln!(out, "BATCHING, MUTATIONS, FLEET, DRIFT & WATCH:");
     let _ = writeln!(
         out,
         "  batch     : then (sequential / mutate-then-watch) | also (concurrent scatter-gather)"
@@ -185,6 +202,14 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
+        "  fleet     : s2 lan cards | s2 lan/all doctor | s2 lan/<host> <cmd>"
+    );
+    let _ = writeln!(
+        out,
+        "  drift     : s2 this snapshot [path] | s2 this diff <path>"
+    );
+    let _ = writeln!(
+        out,
         "  watch     : s2 this watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]"
     );
     out.push('\n');
@@ -192,7 +217,7 @@ fn render_help(guide: &HelpGuide) -> String {
     let _ = writeln!(out, "WEB SERVER & OUTPUT FLAGS:");
     let _ = writeln!(
         out,
-        "  web       : s2 serve [--bind 127.0.0.1:7722] [--port <port>]"
+        "  web       : s2 serve [--bind 0.0.0.0:7722] [--read-only] [--no-mdns]"
     );
     let _ = writeln!(
         out,
@@ -539,6 +564,242 @@ fn render_host_rollup(r: &ThisRollup) -> String {
     trim_trailing_newline(out)
 }
 
+fn render_card(card: &MachineCard) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "MACHINE CARD: {} ({})", card.id, card.mode.as_str());
+    if card.port > 0 && !card.address.trim().is_empty() {
+        let _ = writeln!(out, "  endpoint     : {}:{}", card.address, card.port);
+    }
+    let _ = writeln!(
+        out,
+        "  os / arch    : {} | {} ({}, init: {})",
+        card.os, card.distro, card.arch, card.init
+    );
+    let _ = writeln!(
+        out,
+        "  cpu          : {} ({}c/{}t)",
+        card.cpu_brand, card.cpu_cores, card.cpu_threads
+    );
+
+    let gpu_trimmed = card.gpu.trim();
+    let has_gpu = !gpu_trimmed.is_empty() && !gpu_trimmed.eq_ignore_ascii_case("none");
+    if card.vram_mb > 0 {
+        if has_gpu {
+            let _ = writeln!(
+                out,
+                "  memory       : {} MiB DRAM | {} MiB VRAM ({gpu_trimmed})",
+                card.dram_mb, card.vram_mb
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  memory       : {} MiB DRAM | {} MiB VRAM",
+                card.dram_mb, card.vram_mb
+            );
+        }
+    } else if has_gpu {
+        let _ = writeln!(
+            out,
+            "  memory       : {} MiB DRAM | 0 MiB VRAM ({gpu_trimmed})",
+            card.dram_mb
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  memory       : {} MiB DRAM | no dedicated GPU VRAM",
+            card.dram_mb
+        );
+    }
+
+    let buses_trimmed = card.storage_buses.trim();
+    if buses_trimmed.is_empty() {
+        let _ = writeln!(out, "  storage      : {} GB", card.storage_gb);
+    } else {
+        let _ = writeln!(
+            out,
+            "  storage      : {} GB ({buses_trimmed})",
+            card.storage_gb
+        );
+    }
+
+    let noun = if card.anomalies == 1 {
+        "anomaly"
+    } else {
+        "anomalies"
+    };
+    let _ = writeln!(
+        out,
+        "  health       : {} ({} {noun})",
+        card.health.as_str(),
+        card.anomalies
+    );
+
+    let caps: Vec<&str> = card
+        .caps
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let _ = writeln!(
+        out,
+        "  capabilities : {}",
+        if caps.is_empty() {
+            "-".to_owned()
+        } else {
+            caps.join(", ")
+        }
+    );
+
+    trim_trailing_newline(out)
+}
+
+fn render_snapshot(snapshot: &HostSnapshot, saved_to: Option<&str>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "HOST SNAPSHOT: {}", snapshot.hostname);
+    if let Some(path) = saved_to {
+        let _ = writeln!(out, "  saved_to  : {path}");
+    }
+    let _ = writeln!(out, "  timestamp : {} ms", snapshot.timestamp_ms);
+    let _ = writeln!(
+        out,
+        "  memory    : {} MiB DRAM used | {} MiB VRAM used",
+        snapshot.dram_used_mb, snapshot.vram_used_mb
+    );
+    let _ = writeln!(
+        out,
+        "  counts    : {} sockets | {} services | {} processes | {} anomalies",
+        snapshot.sockets.len(),
+        snapshot.services.len(),
+        snapshot.process_names.len(),
+        snapshot.anomaly_keys.len()
+    );
+    trim_trailing_newline(out)
+}
+
+fn render_diff(diff: &HostDiff) -> String {
+    let mut out = String::new();
+    let status_tag = if diff.clean {
+        "CLEAN"
+    } else {
+        "DRIFT DETECTED"
+    };
+    let _ = writeln!(out, "HOST DIFF: {} [{status_tag}]", diff.baseline_hostname);
+    let _ = writeln!(
+        out,
+        "  memory    : DRAM {} | VRAM {}",
+        format_signed_mib(diff.dram_delta_mb),
+        format_signed_mib(diff.vram_delta_mb)
+    );
+
+    if diff.clean {
+        let _ = writeln!(out, "  status    : no structural drift detected since baseline");
+        return trim_trailing_newline(out);
+    }
+
+    if !diff.sockets_added.is_empty() || !diff.sockets_removed.is_empty() {
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "SOCKETS (+{} / -{}):",
+            diff.sockets_added.len(),
+            diff.sockets_removed.len()
+        );
+        for s in &diff.sockets_added {
+            let _ = writeln!(out, "  + {s}");
+        }
+        for s in &diff.sockets_removed {
+            let _ = writeln!(out, "  - {s}");
+        }
+    }
+
+    if !diff.services_changed.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "SERVICES CHANGED ({}):", diff.services_changed.len());
+        for svc in &diff.services_changed {
+            let _ = writeln!(out, "  ~ {}: {} -> {}", svc.id, svc.before, svc.after);
+        }
+    }
+
+    if !diff.processes_added.is_empty() || !diff.processes_removed.is_empty() {
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "PROCESSES (+{} / -{}):",
+            diff.processes_added.len(),
+            diff.processes_removed.len()
+        );
+        for p in &diff.processes_added {
+            let _ = writeln!(out, "  + {p}");
+        }
+        for p in &diff.processes_removed {
+            let _ = writeln!(out, "  - {p}");
+        }
+    }
+
+    if !diff.anomalies_added.is_empty() || !diff.anomalies_removed.is_empty() {
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "ANOMALIES (+{} / -{}):",
+            diff.anomalies_added.len(),
+            diff.anomalies_removed.len()
+        );
+        for a in &diff.anomalies_added {
+            let _ = writeln!(out, "  + {a}");
+        }
+        for a in &diff.anomalies_removed {
+            let _ = writeln!(out, "  - {a}");
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
+fn render_fleet_result(
+    target: &str,
+    queried_hosts: &[String],
+    skipped_hosts: &[String],
+    failures: &[FleetHostFailure],
+    results: &[FleetHostResponse],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "FLEET RESULT: lan/{target} (queried: {}, skipped: {}, failures: {})",
+        queried_hosts.len(),
+        skipped_hosts.len(),
+        failures.len()
+    );
+
+    if !skipped_hosts.is_empty() {
+        let _ = writeln!(
+            out,
+            "  skipped : {} (pruned by capability card)",
+            skipped_hosts.join(", ")
+        );
+    }
+
+    if results.is_empty() && failures.is_empty() {
+        let _ = writeln!(out, "  (no peers responded)");
+        return trim_trailing_newline(out);
+    }
+
+    for item in results {
+        let _ = writeln!(out, "--- {} ---", item.host);
+        out.push_str(&render_response(&item.response));
+        out.push('\n');
+    }
+
+    if !failures.is_empty() {
+        let _ = writeln!(out, "FAILURES ({}):", failures.len());
+        for f in failures {
+            let _ = writeln!(out, "  - {}: {}", f.host, f.error);
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
 fn render_doctor(report: &DoctorReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DOCTOR AUDIT: {}", report.hostname);
@@ -762,6 +1023,20 @@ fn render_watch_summary(spec: &WatchSpec) -> String {
 
 fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
     match domain {
+        "lan" => Some(&[
+            "id",
+            "os",
+            "arch",
+            "cpu_cores",
+            "dram_mb",
+            "vram_mb",
+            "storage_gb",
+            "health",
+            "anomalies",
+            "address",
+            "port",
+            "mode",
+        ]),
         "memory" => Some(&[
             "id",
             "medium",
@@ -1167,6 +1442,14 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
+fn format_signed_mib(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{delta} MiB")
+    } else {
+        format!("{delta} MiB")
+    }
+}
+
 fn format_mib(mb: u64) -> String {
     if mb >= 1_048_576 {
         format!("{:.2} TiB", (mb as f64) / 1_048_576.0)
@@ -1239,8 +1522,13 @@ mod tests {
         }
 
         let help = render_response(&engine.execute_str("help").unwrap());
+        assert!(help.contains("s2 this card"));
         assert!(help.contains("s2 this doctor"));
-        assert!(help.contains("s2 serve"));
+        assert!(help.contains("s2 lan cards"));
+        assert!(help.contains("s2 lan/all doctor"));
+        assert!(help.contains("s2 this snapshot [path]"));
+        assert!(help.contains("s2 this diff <path>"));
+        assert!(help.contains("s2 serve [--bind 0.0.0.0:7722] [--read-only] [--no-mdns]"));
         assert!(help.contains("--json"));
         assert!(help.contains("--changes-only|--no-initial"));
         assert!(help.contains("start|stop|restart|enable|disable"));
@@ -1420,5 +1708,138 @@ mod tests {
         assert!(rendered.contains(
             "blast_radius  : 81 running dependent services [Svc01, Svc02, Svc03, Svc04, Svc05, Svc06, Svc07, Svc08, Svc09, Svc10, ... (+71 more)]"
         ));
+    }
+
+    #[test]
+    fn renders_machine_card_and_lan_summary_table() {
+        use s2_engine::FixtureFleetProvider;
+
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        ));
+
+        let card_resp = engine.execute_str("this card").expect("this card");
+        let card_text = render_response(&card_resp);
+        assert!(card_text.contains("MACHINE CARD: node-zero (local)"));
+        assert!(card_text.contains("os / arch    : windows |"));
+        assert!(card_text.contains("cpu          :"));
+        assert!(card_text.contains("memory       :"));
+        assert!(card_text.contains("MiB DRAM |"));
+        assert!(card_text.contains("MiB VRAM"));
+        assert!(card_text.contains("storage      :"));
+        assert!(card_text.contains("health       : attention"));
+        assert!(card_text.contains("capabilities :"));
+        assert!(!card_text.contains('\x1b'));
+
+        let lan_resp = engine.execute_str("lan cards").expect("lan cards");
+        let lan_text = render_response(&lan_resp);
+        assert!(lan_text.starts_with("LAN ("), "unexpected lan header:\n{lan_text}");
+        for col in [
+            "id",
+            "os",
+            "arch",
+            "cpu_cores",
+            "dram_mb",
+            "vram_mb",
+            "storage_gb",
+            "health",
+            "anomalies",
+            "address",
+            "port",
+            "mode",
+        ] {
+            assert!(lan_text.contains(col), "missing lan column `{col}`:\n{lan_text}");
+        }
+        assert!(lan_text.contains("rows: "), "expected row footer:\n{lan_text}");
+    }
+
+    #[test]
+    fn renders_snapshot_diff_and_fleet_result() {
+        use s2_spec::ServiceDelta;
+        use std::collections::BTreeMap;
+
+        let snap = HostSnapshot {
+            timestamp_ms: 1_700_000_000_000,
+            hostname: "node-zero".into(),
+            dram_used_mb: 12_288,
+            vram_used_mb: 4_096,
+            sockets: vec!["tcp 127.0.0.1:7722 (s2)".into()],
+            services: BTreeMap::from([
+                ("EventLog".into(), "up".into()),
+                ("Spooler".into(), "down".into()),
+            ]),
+            process_names: BTreeMap::from([(100, "init".into()), (200, "s2".into())]),
+            anomaly_keys: vec!["services:SERVICE_NOT_CRASHED:Spooler".into()],
+        };
+        let snap_text = render_response(&S2Response::Snapshot {
+            snapshot: snap.clone(),
+            saved_to: Some("baseline.json".into()),
+        });
+        assert!(snap_text.contains("HOST SNAPSHOT: node-zero"));
+        assert!(snap_text.contains("saved_to  : baseline.json"));
+        assert!(snap_text.contains("12288 MiB DRAM used | 4096 MiB VRAM used"));
+        assert!(snap_text.contains("1 sockets | 2 services | 2 processes | 1 anomalies"));
+
+        let clean_diff = HostDiff::between(&snap, &snap);
+        let clean_text = render_response(&S2Response::Diff(clean_diff));
+        assert!(clean_text.contains("HOST DIFF: node-zero [CLEAN]"));
+        assert!(clean_text.contains("DRAM 0 MiB | VRAM 0 MiB"));
+        assert!(clean_text.contains("no structural drift"));
+
+        let drift = HostDiff {
+            baseline_hostname: "node-zero".into(),
+            baseline_timestamp_ms: 1_000,
+            current_timestamp_ms: 2_000,
+            dram_delta_mb: 512,
+            vram_delta_mb: -256,
+            sockets_added: vec!["tcp 0.0.0.0:8080 (nginx)".into()],
+            sockets_removed: vec!["tcp 127.0.0.1:7722 (s2)".into()],
+            services_changed: vec![ServiceDelta {
+                id: "Spooler".into(),
+                before: "down".into(),
+                after: "up".into(),
+            }],
+            processes_added: vec!["nginx (pid 300)".into()],
+            processes_removed: vec!["s2 (pid 200)".into()],
+            anomalies_added: vec!["sockets:SENSITIVE_PORT_EXPOSURE:tcp-0.0.0.0:5432".into()],
+            anomalies_removed: vec!["services:SERVICE_NOT_CRASHED:Spooler".into()],
+            clean: false,
+        };
+        let drift_text = render_response(&S2Response::Diff(drift));
+        assert!(drift_text.contains("HOST DIFF: node-zero [DRIFT DETECTED]"));
+        assert!(drift_text.contains("DRAM +512 MiB | VRAM -256 MiB"));
+        assert!(drift_text.contains("+ tcp 0.0.0.0:8080 (nginx)"));
+        assert!(drift_text.contains("- tcp 127.0.0.1:7722 (s2)"));
+        assert!(drift_text.contains("~ Spooler: down -> up"));
+        assert!(drift_text.contains("+ nginx (pid 300)"));
+        assert!(drift_text.contains("- s2 (pid 200)"));
+        assert!(drift_text.contains("+ sockets:SENSITIVE_PORT_EXPOSURE:tcp-0.0.0.0:5432"));
+        assert!(drift_text.contains("- services:SERVICE_NOT_CRASHED:Spooler"));
+
+        let fleet_resp = S2Response::FleetResult {
+            target: "all".into(),
+            queried_hosts: vec!["gpu-rig-01".into(), "dead-box".into()],
+            skipped_hosts: vec!["pi-zero".into()],
+            failures: vec![FleetHostFailure {
+                host: "dead-box".into(),
+                error: "connection refused".into(),
+            }],
+            results: vec![FleetHostResponse {
+                host: "gpu-rig-01".into(),
+                response: S2Response::ScalarCount {
+                    domain: "memory".into(),
+                    count: 2,
+                },
+            }],
+        };
+        let fleet_text = render_response(&fleet_resp);
+        assert!(fleet_text.contains("FLEET RESULT: lan/all (queried: 2, skipped: 1, failures: 1)"));
+        assert!(fleet_text.contains("skipped : pi-zero (pruned by capability card)"));
+        assert!(fleet_text.contains("--- gpu-rig-01 ---"));
+        assert!(fleet_text.contains("COUNT (memory): 2"));
+        assert!(fleet_text.contains("FAILURES (1):"));
+        assert!(fleet_text.contains("- dead-box: connection refused"));
+        assert!(!fleet_text.contains('\x1b'));
     }
 }

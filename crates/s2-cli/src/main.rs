@@ -4,7 +4,15 @@ mod mcp;
 mod render;
 
 use futures_util::StreamExt;
-use s2_engine::{PlatformAdapter, S2Engine, S2Response, WatchSpec};
+use s2_engine::{PlatformAdapter, S2Engine, S2Response, WatchSpec, assemble_machine_card};
+use s2_fleet::{MdnsAdvertiser, MdnsFleetProvider};
+use s2_spec::CardMode;
+use s2_web::ServeOptions;
+use std::io::{self, ErrorKind, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn native_adapter() -> Arc<dyn PlatformAdapter> {
     #[cfg(windows)]
@@ -20,12 +28,13 @@ fn native_adapter() -> Arc<dyn PlatformAdapter> {
         Arc::new(s2_engine::FixtureAdapter)
     }
 }
-use std::io::{self, ErrorKind, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::ExitCode;
-use std::sync::Arc;
+
+fn native_engine() -> S2Engine {
+    S2Engine::with_fleet(native_adapter(), Arc::new(MdnsFleetProvider::new()))
+}
 
 const DEFAULT_SERVE_PORT: u16 = 7722;
+const MDNS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CliOptions {
@@ -35,7 +44,11 @@ struct CliOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CliAction {
-    Serve { addr: SocketAddr },
+    Serve {
+        addr: SocketAddr,
+        read_only: bool,
+        no_mdns: bool,
+    },
     ServeHelp,
     Mcp,
     McpHelp,
@@ -62,18 +75,39 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 serve [--bind <host:port>] [--port <port>]\n\n\
+                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--no-mdns]\n\n\
                  Options:\n  \
-                   --bind <addr>   Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
-                   --port <port>   TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})"
+                   --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
+                   --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
+                   --read-only, --ro  Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
+                   --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising"
             );
             ExitCode::SUCCESS
         }
-        CliAction::Serve { addr } => {
-            let engine = Arc::new(S2Engine::new(native_adapter()));
-            eprintln!("s2 web ingest listening on http://{addr}");
-            eprintln!("  (GET / for console or JSON manifest, GET /api/watch/<domain> for SSE)");
-            match s2_web::serve(engine, addr).await {
+        CliAction::Serve {
+            addr,
+            read_only,
+            no_mdns,
+        } => {
+            let engine = Arc::new(native_engine());
+            let serve_opts = ServeOptions { read_only };
+            let card_mode = if read_only { CardMode::Ro } else { CardMode::Rw };
+
+            let mdns_handle = if no_mdns {
+                eprintln!("s2 mDNS advertising disabled (--no-mdns)");
+                None
+            } else {
+                start_mdns_background(Arc::clone(&engine), card_mode, addr.port()).await
+            };
+
+            let serve_result = s2_web::serve_with_options(engine, addr, serve_opts).await;
+
+            if let Some((stop_tx, handle)) = mdns_handle {
+                let _ = stop_tx.send(());
+                let _ = handle.await;
+            }
+
+            match serve_result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     let formatted = render::render_cli_error(
@@ -97,7 +131,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Mcp => {
-            let engine = S2Engine::new(native_adapter());
+            let engine = native_engine();
             match mcp::run_mcp_stdio(&engine) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -113,7 +147,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             }
         }
         CliAction::Execute { tokens } => {
-            let engine = Arc::new(S2Engine::new(native_adapter()));
+            let engine = Arc::new(native_engine());
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
             execute_and_emit(&engine, &tokens, opts, &mut stdout, &mut stderr).await
@@ -165,6 +199,8 @@ fn parse_mcp_args(args: &[String]) -> Result<CliAction, (String, Option<String>)
 fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
     let mut bind_addr: Option<SocketAddr> = None;
     let mut port_override: Option<u16> = None;
+    let mut read_only = false;
+    let mut no_mdns = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -195,11 +231,17 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         } else if let Some(val) = arg.strip_prefix("--port=") {
             port_override = Some(parse_port(val)?);
             i += 1;
+        } else if arg == "--read-only" || arg == "--ro" {
+            read_only = true;
+            i += 1;
+        } else if arg == "--no-mdns" {
+            no_mdns = true;
+            i += 1;
         } else {
             return Err((
                 format!("unexpected argument `{arg}` for `s2 serve`"),
                 Some(format!(
-                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>]`"
+                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--no-mdns]`"
                 )),
             ));
         }
@@ -215,7 +257,97 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         (None, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_SERVE_PORT),
     };
 
-    Ok(CliAction::Serve { addr })
+    Ok(CliAction::Serve {
+        addr,
+        read_only,
+        no_mdns,
+    })
+}
+
+/// Starts LAN mDNS (`_s2._tcp.local.`) advertising for `engine` and spawns a 60s refresh
+/// task that strictly only re-announces when `(card.health, card.anomalies)` changes.
+async fn start_mdns_background(
+    engine: Arc<S2Engine>,
+    mode: CardMode,
+    port: u16,
+) -> Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+    let init_engine = Arc::clone(&engine);
+    let init_result = tokio::task::spawn_blocking(move || {
+        let card = assemble_machine_card(init_engine.adapter().as_ref(), mode, u64::from(port))?;
+        let advertiser = MdnsAdvertiser::start(&card, port)?;
+        Ok::<_, s2_engine::S2Error>((card, advertiser))
+    })
+    .await;
+
+    let (initial_card, advertiser) = match init_result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            eprintln!(
+                "warning: mDNS advertising unavailable ({err}); continuing HTTP server without mDNS"
+            );
+            return None;
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: mDNS startup task failed ({err}); continuing HTTP server without mDNS"
+            );
+            return None;
+        }
+    };
+
+    eprintln!(
+        "s2 mDNS advertising {} (mode={}, health={}, anomalies={})",
+        advertiser.fullname(),
+        mode.as_str(),
+        initial_card.health.as_str(),
+        initial_card.anomalies
+    );
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let initial_state = (initial_card.health, initial_card.anomalies);
+
+    let handle = tokio::spawn(async move {
+        let mut advertiser = advertiser;
+        let mut last_state = initial_state;
+        let mut ticker = tokio::time::interval(MDNS_REFRESH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // consume immediate initial tick
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = ticker.tick() => {
+                    let refresh_engine = Arc::clone(&engine);
+                    let refreshed = tokio::task::spawn_blocking(move || {
+                        assemble_machine_card(
+                            refresh_engine.adapter().as_ref(),
+                            mode,
+                            u64::from(port),
+                        )
+                    })
+                    .await;
+
+                    if let Ok(Ok(new_card)) = refreshed {
+                        let new_state = (new_card.health, new_card.anomalies);
+                        if new_state != last_state {
+                            match advertiser.update(&new_card) {
+                                Ok(()) => {
+                                    last_state = new_state;
+                                }
+                                Err(err) => {
+                                    eprintln!("warning: failed to refresh mDNS MachineCard: {err}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = tokio::task::spawn_blocking(move || advertiser.shutdown()).await;
+    });
+
+    Some((stop_tx, handle))
 }
 
 fn parse_socket_addr(raw: &str) -> Result<SocketAddr, (String, Option<String>)> {
@@ -385,12 +517,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_serve_defaults_bind_and_port() {
+    fn parses_serve_defaults_bind_port_read_only_and_no_mdns() {
         let (_, act_default) = parse_cli_args(&args(&["serve"])).unwrap();
         assert_eq!(
             act_default,
             CliAction::Serve {
-                addr: "127.0.0.1:7722".parse().unwrap()
+                addr: "127.0.0.1:7722".parse().unwrap(),
+                read_only: false,
+                no_mdns: false,
             }
         );
 
@@ -398,7 +532,9 @@ mod tests {
         assert_eq!(
             act_port,
             CliAction::Serve {
-                addr: "127.0.0.1:8088".parse().unwrap()
+                addr: "127.0.0.1:8088".parse().unwrap(),
+                read_only: false,
+                no_mdns: false,
             }
         );
 
@@ -407,12 +543,27 @@ mod tests {
             "--bind",
             "0.0.0.0:7722",
             "--port=9001",
+            "--read-only",
+            "--no-mdns",
         ]))
         .unwrap();
         assert_eq!(
             act_bind_override,
             CliAction::Serve {
-                addr: "0.0.0.0:9001".parse().unwrap()
+                addr: "0.0.0.0:9001".parse().unwrap(),
+                read_only: true,
+                no_mdns: true,
+            }
+        );
+
+        let (_, act_ro_short) =
+            parse_cli_args(&args(&["serve", "--ro", "-p", "7733"])).unwrap();
+        assert_eq!(
+            act_ro_short,
+            CliAction::Serve {
+                addr: "127.0.0.1:7733".parse().unwrap(),
+                read_only: true,
+                no_mdns: false,
             }
         );
 

@@ -14,7 +14,7 @@ use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 struct SocketCollector<'a> {
     pid_names: &'a HashMap<u32, String>,
-    seen: HashSet<(u8, String, u64, u64)>,
+    seen: HashSet<(u8, String, u64, Option<u64>)>,
     out: Vec<SocketBinding>,
 }
 
@@ -40,27 +40,26 @@ impl<'a> SocketCollector<'a> {
             SocketProto::udp => 1u8,
         };
         let port_u64 = port as u64;
-        let pid_u64 = pid as u64;
-        if !self.seen.insert((proto_tag, local_addr.clone(), port_u64, pid_u64)) {
+        let (pid_opt, process_name) = if let Some(name) = self.pid_names.get(&pid) {
+            (Some(pid as u64), name.clone())
+        } else if pid == 0 {
+            (None, "unknown".into())
+        } else if pid == 4 {
+            (Some(4), "System".into())
+        } else {
+            (Some(pid as u64), format!("pid:{pid}"))
+        };
+
+        if !self.seen.insert((proto_tag, local_addr.clone(), port_u64, pid_opt)) {
             return;
         }
-
-        let process_name = self
-            .pid_names
-            .get(&pid)
-            .cloned()
-            .unwrap_or_else(|| match pid {
-                0 => "System Idle Process".into(),
-                4 => "System".into(),
-                other => format!("pid:{other}"),
-            });
 
         self.out.push(SocketBinding::from_atom(RawSocketAtom {
             protocol,
             local_addr,
             port: port_u64,
             state,
-            pid: pid_u64,
+            pid: pid_opt,
             process_name,
         }));
     }

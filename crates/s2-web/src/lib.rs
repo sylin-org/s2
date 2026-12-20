@@ -9,8 +9,8 @@ use axum::routing::{get, post};
 use futures_util::StreamExt;
 use linqr_wire::WireQuery;
 use s2_engine::{
-    S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_domain_query_str, parse_duration,
-    parse_watch_query_str,
+    S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str,
+    parse_domain_query_str, parse_duration, parse_watch_query_str,
 };
 use s2_spec::{CanonicalDomain, StreamEventKind};
 use serde::{Deserialize, Serialize};
@@ -23,8 +23,27 @@ use std::time::Duration;
 
 const CONSOLE_HTML: &str = include_str!("console.html");
 
-/// Builds the Axum router serving the self-describing Web Console, REST API, and SSE Watch streams.
+/// Configuration options for the S² Web Adapter server.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServeOptions {
+    pub read_only: bool,
+}
+
+#[derive(Clone)]
+struct AppState {
+    engine: Arc<S2Engine>,
+    opts: ServeOptions,
+}
+
+/// Builds the Axum router serving the self-describing Web Console, REST API, and SSE Watch streams
+/// using default [`ServeOptions`].
 pub fn build_router(engine: Arc<S2Engine>) -> axum::Router {
+    build_router_with_options(engine, ServeOptions::default())
+}
+
+/// Builds the Axum router with explicit [`ServeOptions`] (such as `--read-only` telemetry mode).
+pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> axum::Router {
+    let state = AppState { engine, opts };
     axum::Router::new()
         .route("/", get(root_handler))
         .route("/api", get(help_handler))
@@ -33,29 +52,43 @@ pub fn build_router(engine: Arc<S2Engine>) -> axum::Router {
         .route("/api/describe/{domain}", get(describe_domain_handler))
         .route("/api/ask", get(ask_get_handler).post(ask_post_handler))
         .route("/api/this", get(this_handler))
+        .route("/api/this/card", get(card_handler))
         .route("/api/this/doctor", get(doctor_handler))
         .route("/api/this/{domain}", get(domain_query_handler))
         .route("/api/this/{domain}/{key}", get(domain_point_lookup_handler))
+        .route("/api/lan", get(lan_query_handler))
+        .route("/api/lan/cards", get(lan_query_handler))
+        .route("/api/lan/{target}/exec", post(lan_exec_handler))
         .route("/api/exec", post(exec_handler))
         .route("/api/query/{domain}", post(wire_query_handler))
         .route("/api/watch/{domain}", get(watch_handler))
-        .with_state(engine)
+        .with_state(state)
 }
 
-/// Binds a TCP listener on `addr` and serves the S² Web Ingest Adapter.
+/// Binds a TCP listener on `addr` and serves the S² Web Ingest Adapter with default [`ServeOptions`].
 pub async fn serve(engine: Arc<S2Engine>, addr: SocketAddr) -> Result<(), std::io::Error> {
+    serve_with_options(engine, addr, ServeOptions::default()).await
+}
+
+/// Binds a TCP listener on `addr` and serves the S² Web Ingest Adapter with explicit [`ServeOptions`].
+pub async fn serve_with_options(
+    engine: Arc<S2Engine>,
+    addr: SocketAddr,
+    opts: ServeOptions,
+) -> Result<(), std::io::Error> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let info = engine.adapter_info();
+    let mode = if opts.read_only { "ro" } else { "rw" };
 
     eprintln!(
-        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/watch/services",
+        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/this/card | /api/lan/cards | /api/watch/services",
         env!("CARGO_PKG_VERSION"),
         info.adapter_id,
         info.elevation,
     );
 
-    axum::serve(listener, build_router(engine)).await
+    axum::serve(listener, build_router_with_options(engine, opts)).await
 }
 
 // ============================================================================
@@ -172,8 +205,34 @@ impl ApiError {
         }
     }
 
+    fn read_only() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            body: ErrorBody {
+                error: "mutations are disabled in read-only telemetry mode (use --dry-run to plan)"
+                    .into(),
+                kind: "read_only",
+                hint: "Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only."
+                    .into(),
+                available_domains: None,
+                watch_url: None,
+            },
+        }
+    }
+
     fn from_json_rejection(rej: JsonRejection, hint: impl Into<String>) -> Self {
         Self::bad_request("parse", rej.body_text(), hint)
+    }
+}
+
+fn command_contains_mutation(cmd: &S2Command) -> bool {
+    match cmd {
+        S2Command::ServiceAction { dry_run: false, .. } => true,
+        S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
+        S2Command::FleetExec { inner_cmd, .. } => {
+            parse_command_str(inner_cmd).is_ok_and(|inner| command_contains_mutation(&inner))
+        }
+        _ => false,
     }
 }
 
@@ -236,6 +295,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Single-turn host triage rollup (OS, CPU, DRAM, GPU VRAM, storage, services, sockets, anomalies)",
         ),
         (
+            "GET /api/this/card",
+            "Compact single-UDP MachineCard specification and health summary for this host",
+        ),
+        (
             "GET /api/this/doctor",
             "Compiled LinqR #[rules] anomaly & policy audit across all host domains",
         ),
@@ -246,6 +309,18 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         (
             "GET /api/this/{domain}/{key}",
             "O(1) point lookup for a single entity by canonical key",
+        ),
+        (
+            "GET /api/lan",
+            "Zero-TCP mDNS LAN fleet discovery (?q=<shell-linq> OR ?where=&orderby=&take=&select=&count=&exists=)",
+        ),
+        (
+            "GET /api/lan/cards",
+            "Alias for GET /api/lan — query discovered LAN peer MachineCards via Shell-Native LINQ",
+        ),
+        (
+            "POST /api/lan/{target}/exec",
+            "Gear-2 fleet fan-out executor accepting {\"cmd\": \"...\"} against a LAN peer or `all` (with capability pruning)",
         ),
         (
             "POST /api/exec",
@@ -358,6 +433,7 @@ struct DiscoveryManifest {
     service: &'static str,
     version: &'static str,
     target: &'static str,
+    mode: &'static str,
     adapter: String,
     os_family: String,
     caller_user: String,
@@ -370,18 +446,19 @@ struct DiscoveryManifest {
     next_step: &'static str,
 }
 
-async fn root_handler(State(engine): State<Arc<S2Engine>>, headers: HeaderMap) -> Response {
+async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     if wants_html(accept) {
         return Html(CONSOLE_HTML).into_response();
     }
 
-    let info = engine.adapter_info();
-    let guide = engine.help();
+    let info = state.engine.adapter_info();
+    let guide = state.engine.help();
     let manifest = DiscoveryManifest {
         service: "s2-semantic-substrate",
         version: env!("CARGO_PKG_VERSION"),
         target: "this",
+        mode: if state.opts.read_only { "ro" } else { "rw" },
         adapter: info.adapter_id,
         os_family: info.os_family,
         caller_user: info.caller_user,
@@ -392,7 +469,10 @@ async fn root_handler(State(engine): State<Arc<S2Engine>>, headers: HeaderMap) -
         endpoints: endpoint_map(),
         examples: vec![
             "GET /api/this",
+            "GET /api/this/card",
             "GET /api/this/doctor",
+            "GET /api/lan/cards?q=where%20dram_mb%20lt%208192",
+            "POST /api/lan/all/exec {\"cmd\":\"memory where medium=vram\"}",
             "GET /api/describe/services",
             "GET /api/ask?q=gpu+vram",
             "GET /api/this/services?q=where%20status=up%20take%2010",
@@ -400,7 +480,7 @@ async fn root_handler(State(engine): State<Arc<S2Engine>>, headers: HeaderMap) -
             "POST /api/exec {\"cmd\":\"this devices where bus.bottlenecked\"}",
             "GET /api/watch/services?take=5&within=10s",
         ],
-        next_step: "Inspect /api/help, /api/describe, or /api/ask?q=<intent> (cold, zero I/O); triage host via /api/this and /api/this/doctor; stream live deltas via /api/watch/{domain}.",
+        next_step: "Inspect /api/help, /api/describe, or /api/ask?q=<intent> (cold, zero I/O); triage host via /api/this, /api/this/card, and /api/this/doctor; discover peers via /api/lan/cards; stream live deltas via /api/watch/{domain}.",
     };
 
     Json(manifest).into_response()
@@ -413,24 +493,24 @@ struct ApiHelpResponse {
     endpoints: BTreeMap<&'static str, &'static str>,
 }
 
-async fn help_handler(State(engine): State<Arc<S2Engine>>) -> impl IntoResponse {
+async fn help_handler(State(state): State<AppState>) -> impl IntoResponse {
     let resp = ApiHelpResponse {
-        help: S2Response::Help(engine.help()),
+        help: S2Response::Help(state.engine.help()),
         endpoints: endpoint_map(),
     };
     Json(resp)
 }
 
-async fn describe_overview_handler(State(engine): State<Arc<S2Engine>>) -> impl IntoResponse {
-    Json(engine.describe_overview())
+async fn describe_overview_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.describe_overview())
 }
 
 async fn describe_domain_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     Path(domain): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let canonical = parse_domain_or_404(&domain)?;
-    Ok(Json(engine.describe_domain(canonical)))
+    Ok(Json(state.engine.describe_domain(canonical)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -440,14 +520,14 @@ struct AskQuery {
 }
 
 async fn ask_get_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     Query(params): Query<AskQuery>,
 ) -> impl IntoResponse {
-    Json(engine.ask(&params.q))
+    Json(state.engine.ask(&params.q))
 }
 
 async fn ask_post_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     payload: Result<Json<AskQuery>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(body) = payload.map_err(|rej| {
@@ -456,16 +536,21 @@ async fn ask_post_handler(
             "Send JSON body {\"q\": \"gpu vram\"} or use GET /api/ask?q=gpu+vram.",
         )
     })?;
-    Ok(Json(engine.ask(&body.q)))
+    Ok(Json(state.engine.ask(&body.q)))
 }
 
-async fn this_handler(State(engine): State<Arc<S2Engine>>) -> Result<impl IntoResponse, ApiError> {
-    let resp = run_engine_blocking(engine, |eng| eng.execute_str("this")).await?;
+async fn this_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("this")).await?;
     Ok(Json(resp))
 }
 
-async fn doctor_handler(State(engine): State<Arc<S2Engine>>) -> Result<impl IntoResponse, ApiError> {
-    let resp = run_engine_blocking(engine, |eng| eng.execute_str("this doctor")).await?;
+async fn card_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("this card")).await?;
+    Ok(Json(resp))
+}
+
+async fn doctor_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("this doctor")).await?;
     Ok(Json(resp))
 }
 
@@ -534,7 +619,7 @@ impl DomainQueryParams {
 }
 
 async fn domain_query_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     Path(domain): Path<String>,
     Query(params): Query<DomainQueryParams>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -542,33 +627,47 @@ async fn domain_query_handler(
 
     match canonical {
         CanonicalDomain::This => {
-            let resp =
-                run_engine_blocking(engine, |eng| eng.execute_command(S2Command::HostRollup))
-                    .await?;
+            let resp = run_engine_blocking(state.engine, |eng| {
+                eng.execute_command(S2Command::HostRollup)
+            })
+            .await?;
+            Ok(Json(resp))
+        }
+        CanonicalDomain::Card => {
+            let resp = run_engine_blocking(state.engine, |eng| {
+                eng.execute_command(S2Command::Card)
+            })
+            .await?;
             Ok(Json(resp))
         }
         CanonicalDomain::Doctor => {
-            let resp =
-                run_engine_blocking(engine, |eng| eng.execute_command(S2Command::Doctor)).await?;
+            let resp = run_engine_blocking(state.engine, |eng| {
+                eng.execute_command(S2Command::Doctor)
+            })
+            .await?;
             Ok(Json(resp))
         }
         other => {
             let linq = params.to_linq_string();
             let dq = parse_domain_query_str(other, &linq)?;
-            let resp =
-                run_engine_blocking(engine, move |eng| eng.execute_command(S2Command::Query(dq)))
-                    .await?;
+            let resp = run_engine_blocking(state.engine, move |eng| {
+                eng.execute_command(S2Command::Query(dq))
+            })
+            .await?;
             Ok(Json(resp))
         }
     }
 }
 
 async fn domain_point_lookup_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     Path((domain, key)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let canonical = parse_domain_or_404(&domain)?;
-    if matches!(canonical, CanonicalDomain::This | CanonicalDomain::Doctor) {
+    if matches!(
+        canonical,
+        CanonicalDomain::This | CanonicalDomain::Card | CanonicalDomain::Doctor
+    ) {
         return Err(ApiError::from_s2(S2Error::Query {
             domain: canonical.name().to_owned(),
             message: format!(
@@ -579,10 +678,57 @@ async fn domain_point_lookup_handler(
         }));
     }
 
-    let resp = run_engine_blocking(engine, move |eng| {
+    let resp = run_engine_blocking(state.engine, move |eng| {
         eng.execute_wire_query(canonical, WireQuery::default(), Some(&key))
     })
     .await?;
+    Ok(Json(resp))
+}
+
+async fn lan_query_handler(
+    State(state): State<AppState>,
+    Query(params): Query<DomainQueryParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let linq = params.to_linq_string();
+    let dq = parse_domain_query_str(CanonicalDomain::Lan, &linq)?;
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        eng.execute_command(S2Command::Query(dq))
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct LanExecPayload {
+    cmd: String,
+}
+
+async fn lan_exec_handler(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+    payload: Result<Json<LanExecPayload>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(body) = payload.map_err(|rej| {
+        ApiError::from_json_rejection(
+            rej,
+            "Send JSON body {\"cmd\": \"doctor\"} or {\"cmd\": \"memory where medium=vram\"}.",
+        )
+    })?;
+
+    let full_cmd = if body.cmd.trim().is_empty() {
+        format!("lan/{target}")
+    } else {
+        format!("lan/{target} {}", body.cmd.trim())
+    };
+    let parsed = parse_command_str(&full_cmd)?;
+    if state.opts.read_only && command_contains_mutation(&parsed) {
+        return Err(ApiError::read_only());
+    }
+
+    let resp = run_engine_blocking(state.engine, move |eng| eng.execute_str(&full_cmd)).await?;
+    if let S2Response::WatchRequired(spec) = resp {
+        return Err(ApiError::watch_required(&spec));
+    }
     Ok(Json(resp))
 }
 
@@ -596,7 +742,7 @@ struct WireExecPayload {
 }
 
 async fn exec_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(val) = payload.map_err(|rej| {
@@ -622,8 +768,12 @@ async fn exec_handler(
                 "Example: {\"cmd\": \"this services where status=up take 5\"}.",
             ));
         };
-        let cmd_owned = cmd_str.to_owned();
-        let resp = run_engine_blocking(engine, move |eng| eng.execute_str(&cmd_owned)).await?;
+        let parsed = parse_command_str(cmd_str)?;
+        if state.opts.read_only && command_contains_mutation(&parsed) {
+            return Err(ApiError::read_only());
+        }
+        let resp =
+            run_engine_blocking(state.engine, move |eng| eng.execute_command(parsed)).await?;
         if let S2Response::WatchRequired(spec) = resp {
             return Err(ApiError::watch_required(&spec));
         }
@@ -639,7 +789,7 @@ async fn exec_handler(
             )
         })?;
         let canonical = parse_domain_or_404(&wire_req.domain)?;
-        let resp = run_engine_blocking(engine, move |eng| {
+        let resp = run_engine_blocking(state.engine, move |eng| {
             eng.execute_wire_query(canonical, wire_req.wire_query, wire_req.point_key.as_deref())
         })
         .await?;
@@ -654,7 +804,7 @@ async fn exec_handler(
 }
 
 async fn wire_query_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     Path(domain): Path<String>,
     payload: Result<Json<WireQuery>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -665,7 +815,7 @@ async fn wire_query_handler(
             "Send a valid linqr-wire WireQuery JSON object (e.g. {\"take\": 10}).",
         )
     })?;
-    let resp = run_engine_blocking(engine, move |eng| {
+    let resp = run_engine_blocking(state.engine, move |eng| {
         eng.execute_wire_query(canonical, wire_query, None)
     })
     .await?;
@@ -725,7 +875,7 @@ fn stream_event_kind_str(kind: StreamEventKind) -> &'static str {
 }
 
 async fn watch_handler(
-    State(engine): State<Arc<S2Engine>>,
+    State(state): State<AppState>,
     Path(domain): Path<String>,
     Query(params): Query<WatchQueryParams>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -756,7 +906,7 @@ async fn watch_handler(
             params.no_initial.unwrap_or(false) || params.changes_only.unwrap_or(false);
     }
 
-    let raw_stream = engine.watch(spec);
+    let raw_stream = state.engine.watch(spec);
     let sse_stream = raw_stream
         .map(|item| -> Result<Event, Infallible> {
             match item {
@@ -789,7 +939,7 @@ async fn watch_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use s2_engine::FixtureAdapter;
+    use s2_engine::{FixtureAdapter, FixtureFleetProvider};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -805,15 +955,27 @@ mod tests {
         }
     }
 
-    async fn spawn_fixture_server() -> TestServer {
-        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    async fn spawn_server(engine: Arc<S2Engine>, opts: ServeOptions) -> TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_router(engine);
+        let app = build_router_with_options(engine, opts);
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         TestServer { addr, handle }
+    }
+
+    async fn spawn_fixture_server() -> TestServer {
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+        spawn_server(engine, ServeOptions::default()).await
+    }
+
+    async fn spawn_fleet_server(opts: ServeOptions) -> TestServer {
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        ));
+        spawn_server(engine, opts).await
     }
 
     struct HttpResponse {
@@ -924,8 +1086,13 @@ mod tests {
         let manifest: Value = serde_json::from_str(&json_res.body).unwrap();
         assert_eq!(manifest["service"], "s2-semantic-substrate");
         assert_eq!(manifest["target"], "this");
+        assert_eq!(manifest["mode"], "rw");
         assert_eq!(manifest["adapter"], "fixture/windows-sim");
         assert!(manifest["endpoints"].is_object());
+        assert!(manifest["endpoints"]["GET /api/this/card"].is_string());
+        assert!(manifest["endpoints"]["GET /api/lan"].is_string());
+        assert!(manifest["endpoints"]["GET /api/lan/cards"].is_string());
+        assert!(manifest["endpoints"]["POST /api/lan/{target}/exec"].is_string());
         assert!(
             manifest["endpoints"]["GET /api/watch/{domain}"]
                 .as_str()
@@ -964,6 +1131,13 @@ mod tests {
         assert!(html_res.body.contains("this devices having exports where domain=storage"));
         assert!(html_res.body.contains("this services where status=up and exposure=wildcard"));
         assert!(html_res.body.contains("this services having dependencies where target=RpcSs"));
+        assert!(html_res.body.contains("LAN Fleet Cards"));
+        assert!(html_res.body.contains("_s2._tcp.local."));
+        assert!(html_res.body.contains("/api/lan/cards"));
+        assert!(html_res.body.contains("data-cmd=\"this card\""));
+        assert!(html_res.body.contains("data-cmd=\"lan cards\""));
+        assert!(html_res.body.contains("data-cmd=\"lan cards where dram_mb lt 8192 count\""));
+        assert!(html_res.body.contains("data-cmd=\"lan/all doctor\""));
     }
 
     #[tokio::test]
@@ -1338,5 +1512,192 @@ mod tests {
         assert_eq!(bad_watch.status, 400);
         let bw_v: Value = serde_json::from_str(&bad_watch.body).unwrap();
         assert_eq!(bw_v["kind"], "query");
+    }
+
+    #[tokio::test]
+    async fn this_card_returns_valid_machine_card() {
+        let srv = spawn_fixture_server().await;
+
+        let res = http_request(srv.addr, "GET", "/api/this/card", &[], None).await;
+        assert_eq!(res.status, 200);
+        let card: Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(card["kind"], "card");
+        assert_eq!(card["id"], "node-zero");
+        assert_eq!(card["os"], "windows");
+        assert_eq!(card["arch"], "x86_64");
+        assert!(card["cpu_cores"].as_u64().unwrap() > 0);
+        assert!(card["dram_mb"].as_u64().unwrap() > 0);
+        assert!(card["vram_mb"].as_u64().unwrap() > 0);
+        assert!(card["storage_gb"].as_u64().unwrap() > 0);
+        assert!(card["health"].is_string());
+    }
+
+    #[tokio::test]
+    async fn lan_cards_queries_and_fleet_exec_capability_pruning() {
+        let srv = spawn_fleet_server(ServeOptions::default()).await;
+
+        // GET /api/lan returns all 3 fixture peers
+        let all_res = http_request(srv.addr, "GET", "/api/lan", &[], None).await;
+        assert_eq!(all_res.status, 200);
+        let all_v: Value = serde_json::from_str(&all_res.body).unwrap();
+        assert_eq!(all_v["kind"], "query_result");
+        assert_eq!(all_v["domain"], "lan");
+        assert_eq!(all_v["count"], 3);
+
+        // GET /api/lan/cards?q=where%20dram_mb%20lt%208192 returns stone-topaz-butte
+        let filt_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/lan/cards?q=where%20dram_mb%20lt%208192",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(filt_res.status, 200);
+        let filt_v: Value = serde_json::from_str(&filt_res.body).unwrap();
+        assert_eq!(filt_v["kind"], "query_result");
+        assert_eq!(filt_v["domain"], "lan");
+        assert_eq!(filt_v["count"], 1);
+        assert_eq!(filt_v["rows"][0]["id"], "stone-topaz-butte");
+
+        // Ergonomic params: ?where=dram_mb%20lt%208192&count=true
+        let cnt_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/lan/cards?where=dram_mb%20lt%208192&count=true",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(cnt_res.status, 200);
+        let cnt_v: Value = serde_json::from_str(&cnt_res.body).unwrap();
+        assert_eq!(cnt_v["kind"], "scalar_count");
+        assert_eq!(cnt_v["domain"], "lan");
+        assert_eq!(cnt_v["count"], 1);
+
+        // POST /api/lan/all/exec with capability-pruned VRAM query
+        let fleet_body = json!({"cmd": "memory where medium=vram"}).to_string();
+        let fleet_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/all/exec",
+            &[("Content-Type", "application/json")],
+            Some(&fleet_body),
+        )
+        .await;
+        assert_eq!(fleet_res.status, 200);
+        let fleet_v: Value = serde_json::from_str(&fleet_res.body).unwrap();
+        assert_eq!(fleet_v["kind"], "fleet_result");
+        assert_eq!(fleet_v["target"], "all");
+        let queried: Vec<&str> = fleet_v["queried_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let skipped: Vec<&str> = fleet_v["skipped_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(queried.contains(&"leo-desktop-01"));
+        assert!(queried.contains(&"test-01"));
+        assert_eq!(skipped, vec!["stone-topaz-butte"]);
+        assert_eq!(fleet_v["failures"].as_array().unwrap().len(), 0);
+        assert_eq!(fleet_v["results"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
+        let srv = spawn_fleet_server(ServeOptions { read_only: true }).await;
+
+        // Discovery manifest advertises mode: "ro"
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert_eq!(manifest["mode"], "ro");
+
+        // Non-dry-run service mutation -> 403 Forbidden
+        let mut_body = json!({"cmd": "this service Spooler restart"}).to_string();
+        let mut_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&mut_body),
+        )
+        .await;
+        assert_eq!(mut_res.status, 403);
+        let mut_v: Value = serde_json::from_str(&mut_res.body).unwrap();
+        assert_eq!(mut_v["kind"], "read_only");
+        assert_eq!(
+            mut_v["error"],
+            "mutations are disabled in read-only telemetry mode (use --dry-run to plan)"
+        );
+
+        // Batched mutation -> 403 Forbidden
+        let batch_body = json!({"cmd": "this card then this service Spooler restart"}).to_string();
+        let batch_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&batch_body),
+        )
+        .await;
+        assert_eq!(batch_res.status, 403);
+        let batch_v: Value = serde_json::from_str(&batch_res.body).unwrap();
+        assert_eq!(batch_v["kind"], "read_only");
+
+        // Fleet mutation -> 403 Forbidden
+        let lan_mut_body = json!({"cmd": "this service Spooler restart"}).to_string();
+        let lan_mut_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/test-01/exec",
+            &[("Content-Type", "application/json")],
+            Some(&lan_mut_body),
+        )
+        .await;
+        assert_eq!(lan_mut_res.status, 403);
+        let lan_mut_v: Value = serde_json::from_str(&lan_mut_res.body).unwrap();
+        assert_eq!(lan_mut_v["kind"], "read_only");
+
+        // Dry-run mutation plan -> 200 OK
+        let dry_body = json!({"cmd": "this service Spooler restart --dry-run"}).to_string();
+        let dry_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&dry_body),
+        )
+        .await;
+        assert_eq!(dry_res.status, 200);
+        let dry_v: Value = serde_json::from_str(&dry_res.body).unwrap();
+        assert_eq!(dry_v["kind"], "mutation");
+        assert_eq!(dry_v["dry_run"], true);
+
+        // Read/card/snapshot/lan commands remain allowed in read-only mode
+        for cmd in ["this card", "this snapshot", "lan cards", "lan/all doctor"] {
+            let body = json!({"cmd": cmd}).to_string();
+            let res = http_request(
+                srv.addr,
+                "POST",
+                "/api/exec",
+                &[("Content-Type", "application/json")],
+                Some(&body),
+            )
+            .await;
+            assert_eq!(res.status, 200, "expected `{cmd}` to succeed in read-only mode");
+        }
     }
 }

@@ -1,0 +1,36 @@
+# S² Per-OS Adapter Lessons Ledger
+
+Real operating systems do not fail cleanly—they lie by omission, double-count virtualized views, hide physical buses behind software mappers, and enforce silent privilege boundaries. Every time S² encounters an OS-specific quirk on physical silicon, that finding is absorbed **once** at the compile-time Adapter Seam (`s2-adapter-*`) and permanently recorded in this ledger.
+
+---
+
+## The Adapter Lessons Contract
+
+Every OS lesson in this ledger obeys a four-part engineering contract:
+
+1. **Record Once on Real Silicon:** Document the exact **OS Quirk / Trap**, the **Observed Live Symptom** (with concrete hardware/OS metrics), and the **Adapter Decision** chosen to produce truthful Stage-1 atoms.
+2. **Bind to an S² Capability Handle:** Every adapter behavior or hardware-specific strategy maps to an explicit capability handle surfaced cold (zero hardware I/O) via `AdapterInfo.capabilities`, `s2 describe`, and the host's **Machine Card** (`s2 this card` / mDNS `_s2._tcp.local.` TXT). Consumers—humans, LLMs, and Gear-2 LAN query planners—never guess whether an adapter supports DXGI VRAM, LVM slave traversal, `systemd`, or `OpenRC`.
+3. **Lock In With a Regression Anchor:** Every lesson points directly to its implementing file/symbol and a unit or live conformance test (`cargo test -p s2-adapter-*`) so future refactors cannot silently re-introduce OS lies.
+4. **Fail Honest, Never Fabricate:** When caller privileges or kernel boundaries block visibility (for example, unprivileged `/proc/<root-pid>/fd/*` reads on Linux or protected SCM DACLs on Windows), the adapter either computes the truth from an authorized kernel view (`NtQuerySystemInformation`, reverse-BFS over `lpDependencies`) or reports an explicit boundary (`pid: null` / `unprivileged`) rather than emitting fabricated zeros.
+
+---
+
+## Per-OS Adapter Matrix
+
+| OS Adapter | Ledger | Status | Verified Live Hardware & OS Targets | `adapter_id` | Advertised & Tracked Capability Handles | Recorded Lessons |
+| :--- | :--- | :--- | :--- | :--- | :--- | :---: |
+| **Windows (`W`)** | [`windows.md`](./windows.md) | **Live-Proven** | `leo-desktop-01` — Windows 11 Pro 26H2, AMD Radeon RX 7900 XTX (24 GiB), DisplayLink USB Indirect Display, Realtek 2.5GbE | `windows/win32+dxgi+scm` | **Advertised (`identity.rs`):** `dxgi_vram`, `win32_scm`, `win32_scm_notify`, `setupapi_cfgmgr32`, `iphelper_sockets`, `ntfs_vss`<br>**Tracked Granular Handles:** `nt_process_info`, `win32_host`, `shell_native_linq` | 7 |
+| **Linux (`L`)** | [`linux.md`](./linux.md) | **Live-Proven** | `test-01` (CachyOS, `systemd`, Btrfs 7-subvol, RTX 3050, GLIBC 2.44)<br>`stone-obsidian-summit` (Debian 13, Core i5-13500, `systemd`, LVM `dm-0` NVMe, GLIBC 2.41)<br>`stone-topaz-butte` (Wyse 5070, Pentium J5005, LVM SATA flash) | `linux/procfs+sysfs+<systemd\|openrc>` | **Advertised (`identity.rs`):** `procfs`, `sysfs_pci_usb`, `drm_vram`, `systemd` / `openrc`, `proc_net_sockets`<br>**Tracked Granular Handles:** `procfs_storage_dedup`, `sysfs_dm_slaves`, `nvidia_vram` | 5 |
+| **macOS (`M`)** | *(reserved slot)* | **Planned** | Apple Silicon (Unified Memory / IOKit / `launchd`) | `macos/iokit+launchd` *(planned)* | `iokit_topology`, `unified_memory`, `launchd`, `bsd_sockets` *(planned)* | 0 |
+
+---
+
+## Standard Entry Format
+
+All per-OS ledger files use the same five-field structure per lesson so lessons stay scannable, auditable, and directly linked to code:
+
+- **OS Quirk / Trap:** The kernel, driver, registry, sysfs, or shell mechanic that misleads naive callers.
+- **Observed Live Symptom:** Exact failure or false metric reproduced on named physical hardware.
+- **Adapter Decision:** Deterministic normalization, fallback, or grammar rule implemented in S².
+- **Capability Handle:** The S² capability handle advertised on `AdapterInfo` / the host's `MachineCard`.
+- **Code & Test Anchor:** Exact crate file paths, function/struct symbols, and verified unit or live test names.

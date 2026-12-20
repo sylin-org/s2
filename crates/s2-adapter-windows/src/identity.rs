@@ -22,6 +22,7 @@ pub fn adapter_info() -> AdapterInfo {
             "win32_scm_notify".into(),
             "setupapi_cfgmgr32".into(),
             "iphelper_sockets".into(),
+            "nt_process_info".into(),
             "ntfs_vss".into(),
         ],
     }

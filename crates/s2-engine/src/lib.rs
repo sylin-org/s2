@@ -6,7 +6,9 @@ pub mod linq_parser;
 pub mod watch;
 
 pub use adapter::{
-    FixtureAdapter, HostFacts, PlatformAdapter, S2Error, assemble_this_rollup, evaluate_doctor,
+    FixtureAdapter, FixtureFleetProvider, FleetProvider, HostFacts, NoopFleetProvider,
+    PlatformAdapter, S2Error, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
+    evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
 pub use linq_parser::{
@@ -20,13 +22,15 @@ use futures_core::Stream;
 use linqr::entity::Queryable;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
 use s2_spec::{
-    AdapterInfo, Archetype, CanonicalDomain, DoctorReport, DomainDescriptor, MutationReceipt,
-    ReceiptOutcome, S2StreamEvent, SubstrateOverview, ThisRollup, describe_domain,
-    describe_overview,
+    AdapterInfo, Archetype, CanonicalDomain, CardMode, DoctorReport, DomainDescriptor, HostDiff,
+    HostSnapshot, MachineCard, MutationReceipt, ReceiptOutcome, S2StreamEvent, SubstrateOverview,
+    ThisRollup, describe_domain, describe_overview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -51,6 +55,20 @@ pub struct HelpGuide {
     pub web_api: Vec<String>,
 }
 
+/// Single peer execution result inside [`S2Response::FleetResult`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FleetHostResponse {
+    pub host: String,
+    pub response: S2Response,
+}
+
+/// Single peer execution failure recorded inside [`S2Response::FleetResult`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetHostFailure {
+    pub host: String,
+    pub error: String,
+}
+
 /// Unified typed response returned by [`S2Engine`] for both CLI and Web adapters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -60,7 +78,21 @@ pub enum S2Response {
     DescribeDomain(DomainDescriptor),
     Ask(AskResponse),
     HostRollup(ThisRollup),
+    Card(MachineCard),
     Doctor(DoctorReport),
+    Snapshot {
+        snapshot: HostSnapshot,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        saved_to: Option<String>,
+    },
+    Diff(HostDiff),
+    FleetResult {
+        target: String,
+        queried_hosts: Vec<String>,
+        skipped_hosts: Vec<String>,
+        failures: Vec<FleetHostFailure>,
+        results: Vec<FleetHostResponse>,
+    },
     QueryResult {
         domain: String,
         archetype: String,
@@ -89,15 +121,27 @@ pub enum S2Response {
 /// Ingest-agnostic S² execution engine shared by CLI and Web/HTTP/SSE adapters.
 pub struct S2Engine {
     adapter: Arc<dyn PlatformAdapter>,
+    fleet: Arc<dyn FleetProvider>,
 }
 
 impl S2Engine {
     pub fn new(adapter: Arc<dyn PlatformAdapter>) -> Self {
-        Self { adapter }
+        Self::with_fleet(adapter, Arc::new(NoopFleetProvider))
+    }
+
+    pub fn with_fleet(
+        adapter: Arc<dyn PlatformAdapter>,
+        fleet: Arc<dyn FleetProvider>,
+    ) -> Self {
+        Self { adapter, fleet }
     }
 
     pub fn adapter(&self) -> &Arc<dyn PlatformAdapter> {
         &self.adapter
+    }
+
+    pub fn fleet(&self) -> &Arc<dyn FleetProvider> {
+        &self.fleet
     }
 
     /// Cold, zero-hardware-I/O adapter identity and caller privilege level.
@@ -113,6 +157,8 @@ impl S2Engine {
             grammar: "s2 [this] <domain> [key] [having <subcol>] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
             domains: vec![
                 "this".into(),
+                "card".into(),
+                "lan".into(),
                 "doctor".into(),
                 "memory".into(),
                 "storage".into(),
@@ -144,6 +190,8 @@ impl S2Engine {
             verbs: vec![
                 "service <id> start|stop|restart|enable|disable [--dry-run]".into(),
                 "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
+                "snapshot [path] | diff <path>".into(),
+                "lan/<host|all> <cmd>".into(),
             ],
             combinators: vec![
                 "then (sequential / mutate-then-watch)".into(),
@@ -205,7 +253,17 @@ impl S2Engine {
                 let rollup = assemble_this_rollup(self.adapter.as_ref())?;
                 Ok(S2Response::HostRollup(rollup))
             }
+            S2Command::Card => {
+                let card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                Ok(S2Response::Card(card))
+            }
             S2Command::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            S2Command::Snapshot { path } => self.execute_snapshot(path),
+            S2Command::Diff { path } => self.execute_diff(&path),
+            S2Command::FleetExec {
+                target_host,
+                inner_cmd,
+            } => self.execute_fleet(&target_host, &inner_cmd),
             S2Command::ServiceAction { id, verb, dry_run } => {
                 let receipt = self.adapter.service_verb(&id, verb, dry_run)?;
                 Ok(S2Response::Mutation(receipt))
@@ -316,6 +374,129 @@ impl S2Engine {
         ))
     }
 
+    fn execute_snapshot(&self, path: Option<String>) -> Result<S2Response, S2Error> {
+        let snapshot = capture_host_snapshot(self.adapter.as_ref())?;
+        if let Some(ref p) = path {
+            let file_path = Path::new(p);
+            if let Some(parent) = file_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    S2Error::Adapter(format!("failed to create snapshot directory `{}`: {e}", parent.display()))
+                })?;
+            }
+            let json = serde_json::to_string_pretty(&snapshot).map_err(|e| {
+                S2Error::Adapter(format!("failed to serialize host snapshot: {e}"))
+            })?;
+            fs::write(file_path, json).map_err(|e| {
+                S2Error::Adapter(format!("failed to write snapshot to `{p}`: {e}"))
+            })?;
+        }
+        Ok(S2Response::Snapshot {
+            snapshot,
+            saved_to: path,
+        })
+    }
+
+    fn execute_diff(&self, path: &str) -> Result<S2Response, S2Error> {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            S2Error::Adapter(format!("failed to read baseline snapshot `{path}`: {e}"))
+        })?;
+        let baseline: HostSnapshot = serde_json::from_str(&raw).map_err(|e| {
+            S2Error::Adapter(format!("invalid snapshot JSON in `{path}`: {e}"))
+        })?;
+        let current = capture_host_snapshot(self.adapter.as_ref())?;
+        Ok(S2Response::Diff(HostDiff::between(&baseline, &current)))
+    }
+
+    fn execute_fleet(&self, target_host: &str, inner_cmd: &str) -> Result<S2Response, S2Error> {
+        let cards = self.fleet.discover_cards()?;
+        let is_all = target_host.eq_ignore_ascii_case("all") || target_host == "*";
+        let prune_vram = is_all && inner_cmd_requires_vram(inner_cmd);
+
+        let mut selected = Vec::new();
+        let mut skipped_hosts = Vec::new();
+
+        if is_all {
+            for card in cards {
+                if prune_vram && card.vram_mb == 0 {
+                    skipped_hosts.push(card.id);
+                } else {
+                    selected.push(card);
+                }
+            }
+        } else {
+            let matched = cards
+                .into_iter()
+                .find(|c| c.id.eq_ignore_ascii_case(target_host));
+            let Some(peer) = matched else {
+                return Err(S2Error::NotFound {
+                    domain: "lan".into(),
+                    id: target_host.to_owned(),
+                });
+            };
+            selected.push(peer);
+        }
+
+        let queried_hosts: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+
+        if selected.len() <= 1 {
+            for peer in &selected {
+                match self.fleet.remote_exec(peer, inner_cmd) {
+                    Ok(response) => results.push(FleetHostResponse {
+                        host: peer.id.clone(),
+                        response,
+                    }),
+                    Err(e) => failures.push(FleetHostFailure {
+                        host: peer.id.clone(),
+                        error: e.to_string(),
+                    }),
+                }
+            }
+        } else {
+            let outcomes: Vec<(String, Result<S2Response, S2Error>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = selected
+                    .iter()
+                    .map(|peer| {
+                        let fleet = Arc::clone(&self.fleet);
+                        let host = peer.id.clone();
+                        s.spawn(move || (host, fleet.remote_exec(peer, inner_cmd)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                "unknown".to_owned(),
+                                Err(S2Error::Adapter("fleet worker thread panicked".into())),
+                            )
+                        })
+                    })
+                    .collect()
+            });
+            for (host, outcome) in outcomes {
+                match outcome {
+                    Ok(response) => results.push(FleetHostResponse { host, response }),
+                    Err(e) => failures.push(FleetHostFailure {
+                        host,
+                        error: e.to_string(),
+                    }),
+                }
+            }
+        }
+
+        Ok(S2Response::FleetResult {
+            target: target_host.to_owned(),
+            queried_hosts,
+            skipped_hosts,
+            failures,
+            results,
+        })
+    }
+
     fn execute_domain_query(&self, dq: DomainQuery) -> Result<S2Response, S2Error> {
         let details = dq.details || dq.point_key.is_some();
         self.execute_wire_query_inner(
@@ -339,6 +520,29 @@ impl S2Engine {
             CanonicalDomain::This => {
                 let rollup = assemble_this_rollup(self.adapter.as_ref())?;
                 Ok(S2Response::HostRollup(rollup))
+            }
+            CanonicalDomain::Card => {
+                let card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                Ok(S2Response::Card(card))
+            }
+            CanonicalDomain::Lan => {
+                let mut rows = self.fleet.discover_cards()?;
+                if let Some(k) = point_key {
+                    rows.retain(|r| r.id.eq_ignore_ascii_case(k));
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "lan".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::topology_and_bindings,
+                    &rows,
+                    query,
+                    details,
+                )
             }
             CanonicalDomain::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
             CanonicalDomain::Memory => {
@@ -517,6 +721,33 @@ impl S2Engine {
                 )
             }
         }
+    }
+}
+
+fn filter_requires_vram(filter: &linqr_wire::WireFilter) -> bool {
+    match filter {
+        linqr_wire::WireFilter::Predicate { field, op, value } => {
+            field == "medium"
+                && matches!(op, linqr_wire::WireOp::Eq | linqr_wire::WireOp::Ieq)
+                && value
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("vram"))
+        }
+        linqr_wire::WireFilter::And { and } => and.iter().any(filter_requires_vram),
+        linqr_wire::WireFilter::Or { or } => !or.is_empty() && or.iter().all(filter_requires_vram),
+        linqr_wire::WireFilter::Not { .. } => false,
+    }
+}
+
+fn inner_cmd_requires_vram(inner_cmd: &str) -> bool {
+    match parse_command_str(inner_cmd) {
+        Ok(S2Command::Query(dq)) if dq.domain == CanonicalDomain::Memory => dq
+            .wire_query
+            .filter
+            .as_ref()
+            .is_some_and(filter_requires_vram),
+        _ => false,
     }
 }
 
@@ -1458,5 +1689,326 @@ mod tests {
             "unexpected summary: {}",
             svc_finding.summary
         );
+    }
+
+    #[test]
+    fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        ));
+
+        // 1. Local `s2 this card`
+        match engine.execute_str("this card").unwrap() {
+            S2Response::Card(card) => {
+                assert_eq!(card.id, "node-zero");
+                assert_eq!(card.os, "windows");
+                assert_eq!(card.init, "scm");
+                assert_eq!(card.mode, CardMode::Local);
+                assert_eq!(card.dram_mb, 65_536);
+                assert_eq!(card.vram_mb, 24_576);
+                assert_eq!(card.storage_buses, "nvme");
+                assert_eq!(card.health, s2_spec::CardHealth::Attention);
+                assert!(card.anomalies >= 4);
+            }
+            other => panic!("expected Card, got {other:?}"),
+        }
+
+        // 2. Gear-1 zero-TCP `s2 lan cards where dram_mb lt 8192 count`
+        match engine
+            .execute_str("lan cards where dram_mb lt 8192 count")
+            .unwrap()
+        {
+            S2Response::ScalarCount { domain, count } => {
+                assert_eq!(domain, "lan");
+                assert_eq!(count, 1);
+            }
+            other => panic!("expected ScalarCount, got {other:?}"),
+        }
+
+        // 2b. `s2 lan where health=attention` matches `test-01`
+        match engine
+            .execute_str("lan where health=attention select id,distro,vram_mb")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "lan");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "test-01");
+                assert_eq!(rows[0]["vram_mb"], 8192);
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 3. Gear-2 capability pruning: `s2 lan/all memory where medium=vram`
+        // Must query `leo-desktop-01` & `test-01` and skip `stone-topaz-butte` (vram_mb == 0)
+        match engine
+            .execute_str("lan/all memory where medium=vram")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                target,
+                queried_hosts,
+                skipped_hosts,
+                failures,
+                results,
+            } => {
+                assert_eq!(target, "all");
+                assert_eq!(queried_hosts, vec!["leo-desktop-01", "test-01"]);
+                assert_eq!(skipped_hosts, vec!["stone-topaz-butte"]);
+                assert!(failures.is_empty());
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0].host, "leo-desktop-01");
+                assert_eq!(results[1].host, "test-01");
+                match &results[0].response {
+                    S2Response::QueryResult { count, rows, .. } => {
+                        assert_eq!(*count, 1);
+                        assert_eq!(rows[0]["total_mb"], 24_576);
+                    }
+                    other => panic!("expected QueryResult from peer, got {other:?}"),
+                }
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        // 4. Gear-2 `s2 lan/all doctor` hits all 3 peers
+        match engine.execute_str("lan/all doctor").unwrap() {
+            S2Response::FleetResult {
+                queried_hosts,
+                skipped_hosts,
+                failures,
+                results,
+                ..
+            } => {
+                assert_eq!(queried_hosts.len(), 3);
+                assert!(skipped_hosts.is_empty());
+                assert!(failures.is_empty());
+                assert_eq!(results.len(), 3);
+                let test01 = results.iter().find(|r| r.host == "test-01").unwrap();
+                assert!(matches!(
+                    &test01.response,
+                    S2Response::Doctor(d) if !d.healthy && d.anomaly_count == 1
+                ));
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        // 5. Gear-2 targeted peer `s2 lan/test-01 storage` + unknown peer NotFound
+        match engine.execute_str("lan/test-01 storage").unwrap() {
+            S2Response::FleetResult {
+                target,
+                queried_hosts,
+                results,
+                ..
+            } => {
+                assert_eq!(target, "test-01");
+                assert_eq!(queried_hosts, vec!["test-01"]);
+                assert_eq!(results.len(), 1);
+                assert!(matches!(
+                    &results[0].response,
+                    S2Response::QueryResult { domain, count: 1, .. } if domain == "storage"
+                ));
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        let err = engine.execute_str("lan/ghost-box doctor").unwrap_err();
+        assert!(matches!(err, S2Error::NotFound { domain, .. } if domain == "lan"));
+    }
+
+    #[tokio::test]
+    async fn watch_lan_cards_streams_discovered_peers() {
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        ));
+        let cmd = parse_command_str("watch lan cards where health=attention take 1 within 2s")
+            .unwrap();
+        let S2Command::Watch(spec) = cmd else {
+            panic!("expected Watch");
+        };
+        assert_eq!(spec.domain, CanonicalDomain::Lan);
+        assert!(spec.point_key.is_none());
+
+        let events: Vec<_> = engine
+            .watch(spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].key, "test-01");
+        assert_eq!(events[0].row["distro"], "CachyOS");
+    }
+
+    #[test]
+    fn host_snapshot_and_diff_end_to_end() {
+        let engine = fixture_engine();
+        let tmp_path = std::env::temp_dir().join(format!(
+            "s2_test_snapshot_{}.json",
+            std::process::id()
+        ));
+        let path_str = tmp_path.to_string_lossy().into_owned();
+
+        // Capture & write snapshot
+        let snap = match engine
+            .execute_str(&format!("this snapshot \"{path_str}\""))
+            .unwrap()
+        {
+            S2Response::Snapshot { snapshot, saved_to } => {
+                assert_eq!(saved_to.as_deref(), Some(path_str.as_str()));
+                assert_eq!(snapshot.hostname, "node-zero");
+                assert_eq!(snapshot.dram_used_mb, 24_576);
+                assert_eq!(snapshot.vram_used_mb, 4_096);
+                snapshot
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+
+        // Diff against identical baseline is clean
+        match engine
+            .execute_str(&format!("this diff \"{path_str}\""))
+            .unwrap()
+        {
+            S2Response::Diff(diff) => {
+                assert!(diff.clean);
+                assert_eq!(diff.dram_delta_mb, 0);
+                assert_eq!(diff.vram_delta_mb, 0);
+                assert!(diff.sockets_added.is_empty());
+                assert!(diff.services_changed.is_empty());
+            }
+            other => panic!("expected Diff, got {other:?}"),
+        }
+
+        // Mutate baseline file slightly to verify drift reporting
+        let mut modified = snap;
+        modified.dram_used_mb -= 512;
+        modified.services.insert("Spooler".into(), "up".into());
+        modified.sockets.push("tcp 0.0.0.0:9999 (old-daemon)".into());
+        fs::write(&tmp_path, serde_json::to_string_pretty(&modified).unwrap()).unwrap();
+
+        match engine
+            .execute_str(&format!("this diff \"{path_str}\""))
+            .unwrap()
+        {
+            S2Response::Diff(diff) => {
+                assert!(!diff.clean);
+                assert_eq!(diff.dram_delta_mb, 512);
+                assert_eq!(diff.sockets_removed, vec!["tcp 0.0.0.0:9999 (old-daemon)"]);
+                assert_eq!(diff.services_changed.len(), 1);
+                assert_eq!(diff.services_changed[0].id, "Spooler");
+                assert_eq!(diff.services_changed[0].before, "up");
+                assert_eq!(diff.services_changed[0].after, "down");
+            }
+            other => panic!("expected Diff, got {other:?}"),
+        }
+
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn evaluate_doctor_maps_should_vs_must_severities_accurately() {
+        use s2_spec::{
+            AnomalySeverity, MemoryMedium, RawMemoryPoolAtom, RawSocketAtom,
+            RawStorageVolumeAtom, SocketProto, SocketState,
+        };
+
+        // 92% memory (#[should]) -> advisory; 96% memory -> critical
+        let mems = vec![
+            MemoryPool::from_atom(RawMemoryPoolAtom {
+                id: "dram-warn".into(),
+                name: "DRAM 92%".into(),
+                medium: MemoryMedium::dram,
+                adapter: "system".into(),
+                total_mb: 1000,
+                used_mb: 920,
+                available_mb: 80,
+            }),
+            MemoryPool::from_atom(RawMemoryPoolAtom {
+                id: "dram-crit".into(),
+                name: "DRAM 96%".into(),
+                medium: MemoryMedium::dram,
+                adapter: "system".into(),
+                total_mb: 1000,
+                used_mb: 960,
+                available_mb: 40,
+            }),
+        ];
+        // 93% storage (#[should]) -> advisory; 97% storage -> critical
+        let vols = vec![
+            StorageVolume::from_atom(RawStorageVolumeAtom {
+                id: "d".into(),
+                mount: "D:\\".into(),
+                label: "Data".into(),
+                filesystem: "NTFS".into(),
+                bus: BusFamily::nvme,
+                removable: false,
+                readonly: false,
+                total_mb: 1000,
+                available_mb: 70,
+            }),
+            StorageVolume::from_atom(RawStorageVolumeAtom {
+                id: "e".into(),
+                mount: "E:\\".into(),
+                label: "Full".into(),
+                filesystem: "NTFS".into(),
+                bus: BusFamily::sata,
+                removable: false,
+                readonly: false,
+                total_mb: 1000,
+                available_mb: 30,
+            }),
+        ];
+        // Unprivileged exposed socket (pid: None) -> warning + "pid unprivileged"
+        let socks = vec![SocketBinding::from_atom(RawSocketAtom {
+            protocol: SocketProto::tcp,
+            local_addr: "0.0.0.0".into(),
+            port: 6379,
+            state: SocketState::listen,
+            pid: None,
+            process_name: "unprivileged".into(),
+        })];
+
+        let report = evaluate_doctor("sev-host", &mems, &vols, &[], &socks, &[]);
+        assert_eq!(report.anomaly_count, 5);
+
+        let f = |id: &str| {
+            report
+                .findings
+                .iter()
+                .find(|x| x.entity_id == id)
+                .unwrap_or_else(|| panic!("missing finding for {id}"))
+        };
+        assert_eq!(f("dram-warn").severity, AnomalySeverity::advisory);
+        assert_eq!(f("dram-crit").severity, AnomalySeverity::critical);
+        assert_eq!(f("d").severity, AnomalySeverity::advisory);
+        assert_eq!(f("e").severity, AnomalySeverity::critical);
+        let sock_f = f("tcp-0.0.0.0:6379-unpriv");
+        assert_eq!(sock_f.severity, AnomalySeverity::warning);
+        assert!(sock_f.summary.contains("pid unprivileged"));
+    }
+
+    #[test]
+    fn ask_resolves_card_lan_fleet_snapshot_and_diff_intents() {
+        let engine = fixture_engine();
+
+        let lan_ram = engine.ask("how many machines have less than 8gb ram");
+        assert_eq!(lan_ram.matches[0].domain, "lan");
+        assert!(lan_ram.matches[0].cli.contains("lan cards"));
+
+        let card_q = engine.ask("machine card identity");
+        assert_eq!(card_q.matches[0].cli, "s2 this card");
+
+        let fleet_doc = engine.ask("run doctor audit across all lan fleet peers");
+        assert_eq!(fleet_doc.matches[0].cli, "s2 lan/all doctor");
+
+        let snap_q = engine.ask("save host baseline snapshot");
+        assert_eq!(snap_q.matches[0].cli, "s2 this snapshot baseline.json");
+
+        let diff_q = engine.ask("compare drift diff against baseline");
+        assert_eq!(diff_q.matches[0].cli, "s2 this diff baseline.json");
     }
 }

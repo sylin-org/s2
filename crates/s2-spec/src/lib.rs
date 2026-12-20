@@ -171,6 +171,184 @@ mod tests {
 
         let violations = (&devices).audit(&DeviceRecord::policy()).run().unwrap();
         assert_eq!(violations.len(), 2);
+
+        // Verify genuine RuleSeverity::Must vs RuleSeverity::Warn from #[must] vs #[should]
+        let usb_viols = &violations
+            .iter()
+            .find(|(d, _)| d.id == "usb-ssd-1")
+            .expect("usb-ssd-1 violation")
+            .1;
+        assert_eq!(usb_viols[0].code, "DEVICE_LINK_FULL_SPEED");
+        assert_eq!(usb_viols[0].severity, RuleSeverity::Warn);
+
+        let sata_viols = &violations
+            .iter()
+            .find(|(d, _)| d.id == "sata-0")
+            .expect("sata-0 violation")
+            .1;
+        assert_eq!(sata_viols[0].code, "DEVICE_DRIVER_HEALTHY");
+        assert_eq!(sata_viols[0].severity, RuleSeverity::Must);
+    }
+
+    #[test]
+    fn linqr_multi_severity_policies_and_unprivileged_socket_id() {
+        let hot_mem = vec![MemoryPool::from_atom(RawMemoryPoolAtom {
+            id: "dram-system".into(),
+            name: "DRAM".into(),
+            medium: MemoryMedium::dram,
+            adapter: "system".into(),
+            total_mb: 1000,
+            used_mb: 930,
+            available_mb: 70,
+        })];
+        let mem_v = (&hot_mem).audit(&MemoryPool::policy()).run().unwrap();
+        assert_eq!(mem_v.len(), 1);
+        assert_eq!(mem_v[0].1[0].code, "MEM_POOL_HEADROOM");
+        assert_eq!(mem_v[0].1[0].severity, RuleSeverity::Warn);
+
+        let full_vol = vec![StorageVolume::from_atom(RawStorageVolumeAtom {
+            id: "c".into(),
+            mount: "C:\\".into(),
+            label: "OS".into(),
+            filesystem: "NTFS".into(),
+            bus: BusFamily::nvme,
+            removable: false,
+            readonly: false,
+            total_mb: 1000,
+            available_mb: 50,
+        })];
+        let vol_v = (&full_vol).audit(&StorageVolume::policy()).run().unwrap();
+        assert_eq!(vol_v.len(), 1);
+        assert_eq!(vol_v[0].1[0].code, "STORAGE_VOLUME_HEADROOM");
+        assert_eq!(vol_v[0].1[0].severity, RuleSeverity::Warn);
+
+        let sock_unpriv = SocketBinding::from_atom(RawSocketAtom {
+            protocol: SocketProto::tcp,
+            local_addr: "0.0.0.0".into(),
+            port: 5432,
+            state: SocketState::listen,
+            pid: None,
+            process_name: "unprivileged".into(),
+        });
+        assert_eq!(sock_unpriv.id, "tcp-0.0.0.0:5432-unpriv");
+        assert_eq!(sock_unpriv.pid, None);
+        let sock_v = (&[sock_unpriv]).audit(&SocketBinding::policy()).run().unwrap();
+        assert_eq!(sock_v.len(), 1);
+        assert_eq!(sock_v[0].1[0].code, "SENSITIVE_PORT_EXPOSURE");
+        assert_eq!(sock_v[0].1[0].severity, RuleSeverity::Warn);
+    }
+
+    #[test]
+    fn machine_card_mdns_txt_roundtrip_and_snake_case_enums() {
+        let card = MachineCard {
+            id: "leo-desktop-01".into(),
+            address: "192.168.1.10".into(),
+            port: 7722,
+            os: "windows".into(),
+            distro: "Windows 11 Pro".into(),
+            arch: "x86_64".into(),
+            init: "scm".into(),
+            mode: CardMode::Ro,
+            cpu_brand: "AMD Ryzen 9 7950X".into(),
+            cpu_cores: 16,
+            cpu_threads: 32,
+            dram_mb: 65_536,
+            gpu: "NVIDIA GeForce RTX 4090".into(),
+            vram_mb: 24_576,
+            storage_gb: 2048,
+            storage_buses: "nvme,sata".into(),
+            caps: "dxgi_vram,win32_scm,nt_process_info".into(),
+            health: CardHealth::Ok,
+            anomalies: 0,
+        };
+
+        let txt = card.to_mdns_txt();
+        let encoded_bytes: usize = txt.iter().map(|(k, v)| 1 + k.len() + 1 + v.len()).sum();
+        assert!(
+            encoded_bytes <= 400,
+            "expected compact single-UDP mDNS TXT <= 400 bytes, got {encoded_bytes}"
+        );
+
+        let decoded = MachineCard::from_mdns_txt("leo-desktop-01", "192.168.1.10", 7722, &txt)
+            .expect("lossless mDNS decode");
+        assert_eq!(decoded, card);
+
+        // Long CPU/GPU strings truncate cleanly to <= 48 chars
+        let mut long_card = card.clone();
+        long_card.cpu_brand = "Intel(R) Xeon(R) Platinum 8490H Processor With Very Long Marketing Name".into();
+        long_card.gpu = "NVIDIA RTX 6000 Ada Generation Workstation Edition With Extra Labels".into();
+        let long_txt = long_card.to_mdns_txt();
+        let long_decoded =
+            MachineCard::from_mdns_txt("leo-desktop-01", "192.168.1.10", 7722, &long_txt)
+                .expect("truncated decode");
+        assert!(long_decoded.cpu_brand.chars().count() <= 48);
+        assert!(long_decoded.gpu.chars().count() <= 48);
+
+        // Malformed TXT without os/arch returns None
+        assert!(MachineCard::from_mdns_txt("x", "1.2.3.4", 7722, &[]).is_none());
+
+        // Verify #[linqr(rename_all = "snake_case")] variants on CardMode & CardHealth
+        let schema = MachineCard::schema();
+        let mode_col = schema.columns.iter().find(|c| c.path == ["mode"]).unwrap();
+        assert_eq!(mode_col.variants, Some(&["local", "ro", "rw"][..]));
+        let health_col = schema.columns.iter().find(|c| c.path == ["health"]).unwrap();
+        assert_eq!(health_col.variants, Some(&["ok", "attention"][..]));
+    }
+
+    #[test]
+    fn host_diff_detects_clean_and_changed_state() {
+        use std::collections::BTreeMap;
+
+        let base = HostSnapshot {
+            timestamp_ms: 1_000,
+            hostname: "node-zero".into(),
+            dram_used_mb: 8_000,
+            vram_used_mb: 2_000,
+            sockets: vec!["tcp 127.0.0.1:7722 (s2)".into()],
+            services: BTreeMap::from([("EventLog".into(), "up".into()), ("Spooler".into(), "down".into())]),
+            process_names: BTreeMap::from([(100, "init".into()), (200, "old".into())]),
+            anomaly_keys: vec!["services:SERVICE_NOT_CRASHED:Spooler".into()],
+        };
+
+        let clean = HostDiff::between(&base, &base);
+        assert!(clean.clean);
+        assert_eq!(clean.dram_delta_mb, 0);
+
+        let next = HostSnapshot {
+            timestamp_ms: 2_000,
+            hostname: "node-zero".into(),
+            dram_used_mb: 8_512,
+            vram_used_mb: 1_500,
+            sockets: vec![
+                "tcp 127.0.0.1:7722 (s2)".into(),
+                "tcp 0.0.0.0:8080 (nginx)".into(),
+            ],
+            services: BTreeMap::from([("EventLog".into(), "up".into()), ("Spooler".into(), "up".into())]),
+            process_names: BTreeMap::from([(100, "init".into()), (300, "nginx".into())]),
+            anomaly_keys: Vec::new(),
+        };
+
+        let diff = HostDiff::between(&base, &next);
+        assert!(!diff.clean);
+        assert_eq!(diff.dram_delta_mb, 512);
+        assert_eq!(diff.vram_delta_mb, -500);
+        assert_eq!(diff.sockets_added, vec!["tcp 0.0.0.0:8080 (nginx)"]);
+        assert!(diff.sockets_removed.is_empty());
+        assert_eq!(
+            diff.services_changed,
+            vec![ServiceDelta {
+                id: "Spooler".into(),
+                before: "down".into(),
+                after: "up".into(),
+            }]
+        );
+        assert_eq!(diff.processes_added, vec!["nginx (pid 300)"]);
+        assert_eq!(diff.processes_removed, vec!["old (pid 200)"]);
+        assert!(diff.anomalies_added.is_empty());
+        assert_eq!(
+            diff.anomalies_removed,
+            vec!["services:SERVICE_NOT_CRASHED:Spooler"]
+        );
     }
 
     #[test]

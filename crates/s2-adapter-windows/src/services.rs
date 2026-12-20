@@ -74,8 +74,11 @@ impl RuntimeEnrichment {
 fn build_socket_enrichment_map() -> HashMap<u64, (u32, ServiceExposure)> {
     let mut map: HashMap<u64, (u32, ServiceExposure)> = HashMap::new();
     for sock in sockets::collect_sockets().unwrap_or_default() {
+        let Some(pid) = sock.pid else {
+            continue;
+        };
         let exp = map_exposure(sock.exposure);
-        map.entry(sock.pid)
+        map.entry(pid)
             .and_modify(|(count, worst)| {
                 *count = count.saturating_add(1);
                 if exposure_rank(exp) > exposure_rank(*worst) {

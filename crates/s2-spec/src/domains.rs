@@ -1,5 +1,6 @@
 use linqr::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The four canonical structural archetypes of S².
 #[allow(non_camel_case_types)]
@@ -145,7 +146,7 @@ impl MemoryPool {
 #[rules]
 impl MemoryPool {
     /// Memory and VRAM pools should keep at least 10% headroom to avoid paging or PCIe thrash.
-    #[must("MEM_POOL_HEADROOM")]
+    #[should("MEM_POOL_HEADROOM")]
     pub fn healthy_headroom(&self) -> bool {
         self.total_mb == 0 || self.usage_ratio < 0.90
     }
@@ -236,7 +237,7 @@ impl StorageVolume {
 #[rules]
 impl StorageVolume {
     /// Writable filesystems degrade and risk allocation failures above 92% utilization.
-    #[must("STORAGE_VOLUME_HEADROOM")]
+    #[should("STORAGE_VOLUME_HEADROOM")]
     pub fn healthy_headroom(&self) -> bool {
         self.readonly || self.total_mb == 0 || self.usage_ratio < 0.92
     }
@@ -447,7 +448,7 @@ impl DeviceRecord {
     }
 
     /// Physical links (USB-C, PCIe, Ethernet) should negotiate at full rated bandwidth.
-    #[must("DEVICE_LINK_FULL_SPEED")]
+    #[should("DEVICE_LINK_FULL_SPEED")]
     pub fn unbottlenecked_link(&self) -> bool {
         !self.bus.bottlenecked
     }
@@ -895,7 +896,7 @@ pub struct RawSocketAtom {
     pub local_addr: String,
     pub port: u64,
     pub state: SocketState,
-    pub pid: u64,
+    pub pid: Option<u64>,
     pub process_name: String,
 }
 
@@ -906,7 +907,7 @@ pub struct SocketBinding {
     pub local_addr: String,
     pub port: u64,
     pub state: SocketState,
-    pub pid: u64,
+    pub pid: Option<u64>,
     pub process_name: String,
     /// Synthetic Stage-2 network reachability classification (`loopback`, `lan`, `wildcard`, `public`).
     pub exposure: ExposureScope,
@@ -917,7 +918,11 @@ impl SocketBinding {
         let exposure = classify_ip_exposure(&atom.local_addr);
         let id = format!(
             "{:?}-{}:{}-{}",
-            atom.protocol, atom.local_addr, atom.port, atom.pid
+            atom.protocol,
+            atom.local_addr,
+            atom.port,
+            atom.pid
+                .map_or_else(|| "unpriv".to_owned(), |p| p.to_string())
         );
         Self {
             id,
@@ -935,7 +940,7 @@ impl SocketBinding {
 #[rules]
 impl SocketBinding {
     /// Sensitive database, management, and RPC ports should not bind wildcard (`0.0.0.0` / `::`) unintentionally.
-    #[must("SENSITIVE_PORT_EXPOSURE")]
+    #[should("SENSITIVE_PORT_EXPOSURE")]
     pub fn safe_sensitive_exposure(&self) -> bool {
         let sensitive = matches!(
             self.port,
@@ -1098,4 +1103,335 @@ pub struct ThisRollup {
     pub wildcard_sockets: usize,
     pub anomaly_count: usize,
     pub top_anomalies: Vec<AnomalyFinding>,
+}
+
+// ============================================================================
+// 9. MACHINE CARD (`this card` / Gear-1 mDNS `lan cards`)
+// ============================================================================
+
+/// Access posture advertised by a host's `MachineCard`.
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum CardMode {
+    Local,
+    Ro,
+    Rw,
+}
+
+impl CardMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Ro => "ro",
+            Self::Rw => "rw",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "ro" => Some(Self::Ro),
+            "rw" => Some(Self::Rw),
+            _ => None,
+        }
+    }
+}
+
+/// High-level anomaly health rollup advertised in a host's `MachineCard`.
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum CardHealth {
+    Ok,
+    Attention,
+}
+
+impl CardHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Attention => "attention",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ok" => Some(Self::Ok),
+            "attention" => Some(Self::Attention),
+            _ => None,
+        }
+    }
+}
+
+/// Compact, mDNS-TXT-sized hardware, OS, capability, and health identity card for local or LAN peer hosts.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineCard {
+    pub id: String,
+    pub address: String,
+    pub port: u64,
+    pub os: String,
+    pub distro: String,
+    pub arch: String,
+    pub init: String,
+    pub mode: CardMode,
+    pub cpu_brand: String,
+    pub cpu_cores: u64,
+    pub cpu_threads: u64,
+    pub dram_mb: u64,
+    pub gpu: String,
+    pub vram_mb: u64,
+    pub storage_gb: u64,
+    pub storage_buses: String,
+    pub caps: String,
+    pub health: CardHealth,
+    pub anomalies: u64,
+}
+
+fn truncate_clean(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    trimmed
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+impl MachineCard {
+    /// Encodes the card into compact DNS-SD TXT `(key, value)` pairs (~220–360 bytes total)
+    /// suitable for single-UDP mDNS multicast announcements.
+    pub fn to_mdns_txt(&self) -> Vec<(String, String)> {
+        vec![
+            ("v".to_owned(), "1".to_owned()),
+            ("os".to_owned(), truncate_clean(&self.os, 16)),
+            ("distro".to_owned(), truncate_clean(&self.distro, 48)),
+            ("arch".to_owned(), truncate_clean(&self.arch, 16)),
+            ("init".to_owned(), truncate_clean(&self.init, 16)),
+            ("mode".to_owned(), self.mode.as_str().to_owned()),
+            ("cpu".to_owned(), truncate_clean(&self.cpu_brand, 48)),
+            (
+                "cores".to_owned(),
+                format!("{}/{}", self.cpu_cores, self.cpu_threads),
+            ),
+            ("dram".to_owned(), self.dram_mb.to_string()),
+            ("gpu".to_owned(), truncate_clean(&self.gpu, 48)),
+            ("vram".to_owned(), self.vram_mb.to_string()),
+            ("stor".to_owned(), self.storage_gb.to_string()),
+            ("buses".to_owned(), truncate_clean(&self.storage_buses, 48)),
+            ("caps".to_owned(), truncate_clean(&self.caps, 128)),
+            ("health".to_owned(), self.health.as_str().to_owned()),
+            ("anom".to_owned(), self.anomalies.to_string()),
+        ]
+    }
+
+    /// Reconstructs a [`MachineCard`] from discovered DNS-SD TXT `(key, value)` pairs.
+    pub fn from_mdns_txt(
+        id: &str,
+        address: &str,
+        port: u64,
+        txt: &[(String, String)],
+    ) -> Option<Self> {
+        let map: BTreeMap<&str, &str> = txt
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+
+        let os = map.get("os").copied()?.trim();
+        let arch = map.get("arch").copied()?.trim();
+        if id.trim().is_empty() || os.is_empty() || arch.is_empty() {
+            return None;
+        }
+
+        let (cpu_cores, cpu_threads) = if let Some(cores_val) = map.get("cores") {
+            let (c, t) = cores_val.split_once('/')?;
+            (c.trim().parse::<u64>().ok()?, t.trim().parse::<u64>().ok()?)
+        } else {
+            (0, 0)
+        };
+
+        let mode = map
+            .get("mode")
+            .and_then(|v| CardMode::parse(v))
+            .unwrap_or(CardMode::Ro);
+
+        let dram_mb = map
+            .get("dram")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let vram_mb = map
+            .get("vram")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let storage_gb = map
+            .get("stor")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let anomalies = map
+            .get("anom")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let health = map
+            .get("health")
+            .and_then(|v| CardHealth::parse(v))
+            .unwrap_or(if anomalies == 0 {
+                CardHealth::Ok
+            } else {
+                CardHealth::Attention
+            });
+
+        Some(Self {
+            id: id.trim().to_owned(),
+            address: address.trim().to_owned(),
+            port,
+            os: os.to_owned(),
+            distro: map.get("distro").copied().unwrap_or(os).trim().to_owned(),
+            arch: arch.to_owned(),
+            init: map.get("init").copied().unwrap_or("unknown").trim().to_owned(),
+            mode,
+            cpu_brand: map.get("cpu").copied().unwrap_or("unknown").trim().to_owned(),
+            cpu_cores,
+            cpu_threads,
+            dram_mb,
+            gpu: map.get("gpu").copied().unwrap_or("none").trim().to_owned(),
+            vram_mb,
+            storage_gb,
+            storage_buses: map.get("buses").copied().unwrap_or("").trim().to_owned(),
+            caps: map.get("caps").copied().unwrap_or("").trim().to_owned(),
+            health,
+            anomalies,
+        })
+    }
+}
+
+// ============================================================================
+// 10. HOST SNAPSHOT & DIFF (`this snapshot` / `this diff`)
+// ============================================================================
+
+/// Single service status transition detected between baseline and live host state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDelta {
+    pub id: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// Point-in-time host baseline snapshot for drift comparison via `s2 this diff <path>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSnapshot {
+    pub timestamp_ms: u64,
+    pub hostname: String,
+    pub dram_used_mb: u64,
+    pub vram_used_mb: u64,
+    pub sockets: Vec<String>,
+    pub services: BTreeMap<String, String>,
+    pub process_names: BTreeMap<u64, String>,
+    pub anomaly_keys: Vec<String>,
+}
+
+/// Structured state drift between a saved [`HostSnapshot`] baseline and current live host state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDiff {
+    pub baseline_hostname: String,
+    pub baseline_timestamp_ms: u64,
+    pub current_timestamp_ms: u64,
+    pub dram_delta_mb: i64,
+    pub vram_delta_mb: i64,
+    pub sockets_added: Vec<String>,
+    pub sockets_removed: Vec<String>,
+    pub services_changed: Vec<ServiceDelta>,
+    pub processes_added: Vec<String>,
+    pub processes_removed: Vec<String>,
+    pub anomalies_added: Vec<String>,
+    pub anomalies_removed: Vec<String>,
+    pub clean: bool,
+}
+
+impl HostDiff {
+    /// Computes a deterministic drift report from `baseline` to `current`.
+    pub fn between(baseline: &HostSnapshot, current: &HostSnapshot) -> Self {
+        let dram_delta_mb = (current.dram_used_mb as i64) - (baseline.dram_used_mb as i64);
+        let vram_delta_mb = (current.vram_used_mb as i64) - (baseline.vram_used_mb as i64);
+
+        let base_socks: BTreeSet<&str> = baseline.sockets.iter().map(String::as_str).collect();
+        let cur_socks: BTreeSet<&str> = current.sockets.iter().map(String::as_str).collect();
+        let sockets_added: Vec<String> = cur_socks
+            .difference(&base_socks)
+            .map(|s| (*s).to_owned())
+            .collect();
+        let sockets_removed: Vec<String> = base_socks
+            .difference(&cur_socks)
+            .map(|s| (*s).to_owned())
+            .collect();
+
+        let all_svcs: BTreeSet<&str> = baseline
+            .services
+            .keys()
+            .chain(current.services.keys())
+            .map(String::as_str)
+            .collect();
+        let mut services_changed = Vec::new();
+        for svc_id in all_svcs {
+            let before = baseline.services.get(svc_id).map(String::as_str);
+            let after = current.services.get(svc_id).map(String::as_str);
+            if before != after {
+                services_changed.push(ServiceDelta {
+                    id: svc_id.to_owned(),
+                    before: before.unwrap_or("absent").to_owned(),
+                    after: after.unwrap_or("absent").to_owned(),
+                });
+            }
+        }
+
+        let processes_added: Vec<String> = current
+            .process_names
+            .iter()
+            .filter(|(pid, _)| !baseline.process_names.contains_key(*pid))
+            .map(|(pid, name)| format!("{name} (pid {pid})"))
+            .collect();
+        let processes_removed: Vec<String> = baseline
+            .process_names
+            .iter()
+            .filter(|(pid, _)| !current.process_names.contains_key(*pid))
+            .map(|(pid, name)| format!("{name} (pid {pid})"))
+            .collect();
+
+        let base_anoms: BTreeSet<&str> = baseline.anomaly_keys.iter().map(String::as_str).collect();
+        let cur_anoms: BTreeSet<&str> = current.anomaly_keys.iter().map(String::as_str).collect();
+        let anomalies_added: Vec<String> = cur_anoms
+            .difference(&base_anoms)
+            .map(|s| (*s).to_owned())
+            .collect();
+        let anomalies_removed: Vec<String> = base_anoms
+            .difference(&cur_anoms)
+            .map(|s| (*s).to_owned())
+            .collect();
+
+        let clean = sockets_added.is_empty()
+            && sockets_removed.is_empty()
+            && services_changed.is_empty()
+            && processes_added.is_empty()
+            && processes_removed.is_empty()
+            && anomalies_added.is_empty()
+            && anomalies_removed.is_empty();
+
+        Self {
+            baseline_hostname: baseline.hostname.clone(),
+            baseline_timestamp_ms: baseline.timestamp_ms,
+            current_timestamp_ms: current.timestamp_ms,
+            dram_delta_mb,
+            vram_delta_mb,
+            sockets_added,
+            sockets_removed,
+            services_changed,
+            processes_added,
+            processes_removed,
+            anomalies_added,
+            anomalies_removed,
+            clean,
+        }
+    }
 }
