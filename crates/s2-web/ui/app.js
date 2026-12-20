@@ -8,7 +8,7 @@
   const SEED_PROMPT =
     "Use S2 via s2_discover (help/describe/ask) then s2_exec (this, card, doctor, lan cards, or Shell-Native LINQ); use --dry-run before mutations.";
 
-  const VIEWS = ["cards", "workbench", "connect", "settings", "about"];
+  const VIEWS = ["cards", "workbench", "connect", "ask", "settings", "about"];
 
   // ---------------------------- Safe DOM Helpers ----------------------------
 
@@ -382,6 +382,13 @@
 
     if (updateHash && window.location.hash !== `#${target}`) {
       history.replaceState(null, "", `#${target}`);
+    }
+
+    if (target === "ask") {
+      const askInput = $("ask-query");
+      if (askInput) {
+        askInput.focus();
+      }
     }
   }
 
@@ -2337,14 +2344,12 @@
     });
   }
 
-  // ---------------------------- Global Ask Dialog (Ctrl K) -----------------
+  // ---------------------------- Ask View (0-I/O Intent Resolver) -----------
 
   let askDebounce = null;
 
-  function openAskDialog() {
-    const dialog = $("ask-dialog");
-    if (!dialog) return;
-    if (!dialog.open) dialog.showModal();
+  function openAskView() {
+    navigate("ask");
     const input = $("ask-query");
     if (input) {
       input.focus();
@@ -2354,12 +2359,13 @@
 
   async function runAskSearch(query) {
     const container = $("ask-results");
+    if (!container) return;
     clearNode(container);
     const trimmed = String(query || "").trim();
     if (!trimmed) {
       container.appendChild(el("p", {
         class: "muted-note",
-        text: "Type a goal to resolve exact S² CLI and HTTP queries without touching host hardware."
+        text: "Type a goal above—or pick a starter question—to resolve exact S² CLI, HTTP, and Workbench invocations."
       }));
       return;
     }
@@ -2375,8 +2381,37 @@
         return;
       }
 
-      for (const m of matches) {
+      matches.forEach((m, idx) => {
         const cleanCmd = stripS2Prefix(m.cli || "");
+        const acts = [
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            text: "Copy CLI",
+            on: { click: () => copyText(m.cli || `s2 ${cleanCmd}`, "Copied CLI command") }
+          })
+        ];
+        if (m.domain) {
+          acts.push(el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            text: "Schema",
+            on: {
+              click: () => {
+                navigate("workbench");
+                setWorkbenchMode("schema");
+                loadDomainSchema(m.domain, true);
+              }
+            }
+          }));
+        }
+        acts.push(el("button", {
+          class: idx === 0 ? "primary-button sm" : "ghost-button sm",
+          type: "button",
+          text: "Run in Workbench",
+          on: { click: () => openWorkbenchAndRun(cleanCmd) }
+        }));
+
         container.appendChild(el("div", { class: "ask-match" },
           el("div", { class: "ask-match-main" },
             el("div", { class: "ask-match-intent" },
@@ -2384,32 +2419,12 @@
               m.domain ? el("span", { class: "badge action", text: m.domain }) : null,
               m.auth_status ? el("span", { class: "badge", text: m.auth_status }) : null
             ),
-            el("div", { class: "ask-match-cmd" },
-              el("span", { text: m.cli || "" }),
-              m.web ? el("span", { class: "ask-match-web", text: `  ·  ${m.web}` }) : null
-            )
+            el("div", { class: "ask-match-cmd", text: m.cli || "" }),
+            m.web ? el("div", { class: "ask-match-web", text: m.web }) : null
           ),
-          el("div", { class: "ask-match-acts" },
-            el("button", {
-              class: "ghost-button sm",
-              type: "button",
-              text: "Copy CLI",
-              on: { click: () => copyText(m.cli || `s2 ${cleanCmd}`, "Copied CLI command") }
-            }),
-            el("button", {
-              class: "primary-button sm",
-              type: "button",
-              text: "Run in Workbench",
-              on: {
-                click: () => {
-                  $("ask-dialog")?.close();
-                  openWorkbenchAndRun(cleanCmd);
-                }
-              }
-            })
-          )
+          el("div", { class: "ask-match-acts" }, acts)
         ));
-      }
+      });
     } catch (e) {
       container.appendChild(el("div", {
         class: "error-strip",
@@ -2418,34 +2433,14 @@
     }
   }
 
-  function wireAskDialog() {
-    const dialog = $("ask-dialog");
-    const openBtn = $("open-ask-btn");
-    const closeBtn = $("ask-close");
+  function wireAskView() {
+    const form = $("ask-form");
     const input = $("ask-query");
-    if (!dialog) return;
 
-    openBtn?.addEventListener("click", openAskDialog);
-    closeBtn?.addEventListener("click", () => dialog.close());
-
-    // Safari fallback for `closedby="any"` (light-dismiss on backdrop click).
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
-      const outside = (ev) => {
-        const r = dialog.getBoundingClientRect();
-        return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      dialog.addEventListener("pointerdown", (ev) => {
-        pressedOutside = outside(ev);
-      });
-      dialog.addEventListener("pointerup", (ev) => {
-        if (pressedOutside && outside(ev)) dialog.close();
-        pressedOutside = false;
-      });
-    }
-
-    dialog.addEventListener("close", () => {
-      dialog.returnValue = "";
+    form?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (askDebounce) clearTimeout(askDebounce);
+      runAskSearch(input?.value || "");
     });
 
     input?.addEventListener("input", () => {
@@ -2453,13 +2448,16 @@
       askDebounce = setTimeout(() => runAskSearch(input.value), 160);
     });
 
-    input?.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        if (askDebounce) clearTimeout(askDebounce);
-        runAskSearch(input.value);
-      }
-    });
+    for (const chip of document.querySelectorAll("#ask-chips [data-ask]")) {
+      chip.addEventListener("click", () => {
+        const q = chip.dataset.ask || "";
+        if (input) {
+          input.value = q;
+          input.focus();
+        }
+        runAskSearch(q);
+      });
+    }
   }
 
   // ---------------------------- Global Events & Init -----------------------
@@ -2513,11 +2511,11 @@
       btn.addEventListener("click", () => switchSettingsSection(btn.dataset.settingsSection));
     }
 
-    // Keyboard shortcuts: Ctrl+K / Cmd+K for Ask, `/` for active rail search
+    // Keyboard shortcuts: Ctrl+K / Cmd+K jumps to Ask tab, `/` focuses active search
     document.addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
-        openAskDialog();
+        openAskView();
         return;
       }
 
@@ -2525,13 +2523,16 @@
       const typing = tag === "input" || tag === "textarea" || tag === "select"
         || document.activeElement?.isContentEditable;
 
-      if (ev.key === "/" && !typing && !$("ask-dialog")?.open) {
+      if (ev.key === "/" && !typing) {
         if (state.view === "cards" && $("cards-find")) {
           ev.preventDefault();
           $("cards-find").focus();
         } else if (state.view === "workbench" && $("wb-domain-find")) {
           ev.preventDefault();
           $("wb-domain-find").focus();
+        } else if (state.view === "ask" && $("ask-query")) {
+          ev.preventDefault();
+          $("ask-query").focus();
         }
       }
     });
@@ -2548,7 +2549,7 @@
     }
 
     wireEvents();
-    wireAskDialog();
+    wireAskView();
     armHoloCard();
     navigate(readHashView(), false);
     bootstrap();

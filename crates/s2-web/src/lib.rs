@@ -1178,8 +1178,8 @@ mod tests {
         assert!(html_res.body.contains("src=\"/ui/kit/settings.js\""));
         assert!(html_res.body.contains("src=\"/ui/app.js\""));
         assert!(html_res.body.contains("src=\"/ui/assets/s2-mascot.png\""));
-        assert!(html_res.body.contains("id=\"ask-dialog\""));
-        assert!(html_res.body.contains("closedby=\"any\""));
+        assert!(html_res.body.contains("id=\"view-ask\""));
+        assert!(html_res.body.contains("data-view=\"ask\""));
         assert!(html_res.body.contains("_s2._tcp.local."));
         assert!(html_res.body.contains("/api/watch/"));
         assert!(html_res.body.contains("data-cmd=\"card\""));

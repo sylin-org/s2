@@ -26,16 +26,11 @@
         <span class="mode-chip" id="mode-chip" data-mode="rw" hidden>Read-write</span>
       </div>
 
-      <button class="ask-trigger" type="button" id="open-ask-btn" aria-keyshortcuts="Control+K Meta+K">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
-        <span>Ask</span>
-        <kbd aria-hidden="true">Ctrl K</kbd>
-      </button>
-
       <nav class="tabs" aria-label="S² views">
         <button class="tab active" type="button" data-view="cards" aria-current="page">Cards</button>
         <button class="tab" type="button" data-view="workbench">Workbench</button>
         <button class="tab" type="button" data-view="connect">Connect</button>
+        <button class="tab" type="button" data-view="ask">Ask</button>
         <button class="tab" type="button" data-view="settings">Settings</button>
         <button class="tab" type="button" data-view="about">About</button>
       </nav>
@@ -216,7 +211,52 @@
         </div>
       </section>
 
-      <!-- ==================== VIEW 4: SETTINGS ==================== -->
+      <!-- ==================== VIEW 4: ASK ==================== -->
+      <section class="view" id="view-ask" data-page="ask" aria-labelledby="ask-heading">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">Cold 0-I/O intent resolver</span>
+            <h1 id="ask-heading">Ask</h1>
+            <p>Describe what you want to know in plain English. S² maps your goal to exact CLI, HTTP, and Workbench queries without touching hardware.</p>
+          </div>
+          <div class="page-heading-actions">
+            <span class="badge ok">0-I/O · cold catalog</span>
+          </div>
+        </div>
+
+        <div class="ask-surface">
+          <form class="ask-bar" id="ask-form" role="search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+            <label class="sr-only" for="ask-query">Describe what you want to inspect</label>
+            <input
+              id="ask-query"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="e.g. gpu vram, slow usb-c cable, exposed ports, low ram machines on lan…"
+            >
+            <kbd aria-hidden="true">Ctrl K</kbd>
+            <button class="primary-button sm" type="submit">Resolve</button>
+          </form>
+
+          <div class="chip-row ask-chips" id="ask-chips" aria-label="Example questions">
+            <button class="preset-chip" type="button" data-ask="gpu vram">gpu vram</button>
+            <button class="preset-chip" type="button" data-ask="usb bottleneck">usb bottleneck</button>
+            <button class="preset-chip" type="button" data-ask="exposed ports">exposed ports</button>
+            <button class="preset-chip" type="button" data-ask="low ram machines on lan">low ram on LAN</button>
+            <button class="preset-chip" type="button" data-ask="service dependencies RpcSs">depends on RpcSs</button>
+            <button class="preset-chip" type="button" data-ask="restart service dry run">restart service</button>
+            <button class="preset-chip" type="button" data-ask="snapshot diff">snapshot &amp; diff</button>
+            <button class="preset-chip" type="button" data-ask="watch services live">live watch</button>
+          </div>
+
+          <div class="ask-results" id="ask-results" aria-live="polite">
+            <p class="muted-note">Type a goal above—or pick a starter question—to resolve exact S² CLI, HTTP, and Workbench invocations.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 5: SETTINGS ==================== -->
       <section class="view" id="view-settings" data-page="settings" aria-labelledby="settings-heading">
         <div class="page-heading">
           <div>
@@ -414,33 +454,6 @@
       </section>
     </main>
   </div>
-
-  <!-- Global Ask Modal Dialog (Ctrl K / Cmd K) -->
-  <dialog id="ask-dialog" class="ask-dialog" closedby="any" aria-labelledby="ask-dialog-title">
-    <div class="ask-head">
-      <div class="ask-head-title">
-        <h1 id="ask-dialog-title">Ask S²</h1>
-        <span class="badge ok">0-I/O intent resolver</span>
-      </div>
-      <button type="button" class="ghost-button sm" id="ask-close" aria-label="Close Ask dialog">Close</button>
-    </div>
-    <div class="ask-input-wrap">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
-      <label class="sr-only" for="ask-query">Describe what you want to inspect</label>
-      <input
-        id="ask-query"
-        type="text"
-        autocomplete="off"
-        spellcheck="false"
-        autofocus
-        placeholder="e.g. gpu vram, slow usb-c cable, exposed ports, restart service…"
-      >
-      <kbd aria-hidden="true">Esc</kbd>
-    </div>
-    <div class="ask-results" id="ask-results" aria-live="polite">
-      <p class="muted-note">Type a goal to resolve exact S² CLI and HTTP queries without touching host hardware.</p>
-    </div>
-  </dialog>
 
   <div class="notices" id="notices" aria-live="polite"></div>
 
