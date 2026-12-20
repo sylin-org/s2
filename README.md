@@ -16,7 +16,7 @@ Modern workstations, homelabs, and autonomous agents drown in **accidental OS di
 
 S² pushes irreducible OS complexity behind compile-time native Rust adapters (`s2-adapter-windows`, `s2-adapter-linux`) and exposes one uniform, zero-quote **Intent & Topology Contract** northbound:
 
-- **For Humans — Next-Gen `sysinfo` + `doctor` + Reactive Bus:** Zero background daemon, zero idle RAM, zero PowerShell/WMIC forks. Get a 1-turn triage card (`s2 this`), instant cross-domain hardware & service anomaly detection (`s2 this doctor`), safe `--dry-run` blast-radius planning, and NDJSON/SSE streams for status bars and scripts.
+- **For Humans — Next-Gen `sysinfo` + `doctor` + Reactive Bus:** Zero background daemon, zero idle RAM, zero PowerShell/WMIC forks. Get a 1-turn triage card (`s2 this`), instant cross-domain hardware & service anomaly detection (`s2 doctor`), safe `--dry-run` blast-radius planning, and NDJSON/SSE streams for status bars and scripts.
 - **For AI Agents (Frontier & 3B–8B / Flash Models) — Zero-Hallucination Substrate:** Cold, zero-I/O schema & intent discovery (`s2 describe`, `s2 ask`), zero-quote Shell-Native LINQ that survives every shell unescaped, 1-turn self-correcting enum errors, deterministic `--dry-run` safety receipts, and a **2-tool MCP surface in `<250` tokens**.
 
 Every machine where a human installs `s2` for daily triage simultaneously becomes **100% Agent-Ready** out of the box.
@@ -45,23 +45,23 @@ HOST TRIAGE: leo-desktop-01 (this)
   health       : ATTENTION (6 anomalies)
     [WARNING] [DEVICE_DRIVER_HEALTHY] devices/bt-10
       summary: Device `Intel(R) Wireless Bluetooth(R)` has degraded driver binding (Win32 problem_code=31: CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device)
-      inspect: s2 this device bt-10
+      inspect: s2 device bt-10
     [WARNING] [DEVICE_LINK_FULL_SPEED] devices/net-0
       summary: Device `Realtek Gaming 2.5GbE Family Controller` on pcie negotiated 1000 Mbps below rated 2500 Mbps [1000 / 2500 Mbps]
-      inspect: s2 this devices where bus.bottlenecked
+      inspect: s2 devices where bus.bottlenecked
     [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-2
       summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-      inspect: s2 this devices where bus.bottlenecked
+      inspect: s2 devices where bus.bottlenecked
     [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-3
       summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-      inspect: s2 this devices where bus.bottlenecked
+      inspect: s2 devices where bus.bottlenecked
     [WARNING] [DEVICE_LINK_FULL_SPEED] devices/audio-9
       summary: Device `DisplayLink Audio` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-      inspect: s2 this devices where bus.bottlenecked
-    ... 1 more; run `s2 this doctor` for full audit
+      inspect: s2 devices where bus.bottlenecked
+    ... 1 more; run `s2 doctor` for full audit
 ```
 
-### 2. Compiled `LinqR` Policy Audit (`s2 this doctor`)
+### 2. Compiled `LinqR` Policy Audit (`s2 doctor`)
 
 Evaluates compiled `#[rules]` policies across every memory pool, storage volume, hardware link, listening socket, and autostart service in one pass:
 
@@ -73,25 +73,25 @@ DOCTOR AUDIT: leo-desktop-01
 FINDINGS (6):
   [WARNING] [DEVICE_DRIVER_HEALTHY] devices/bt-10
     summary: Device `Intel(R) Wireless Bluetooth(R)` has degraded driver binding (Win32 problem_code=31: CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device)
-    inspect: s2 this device bt-10
+    inspect: s2 device bt-10
   [WARNING] [DEVICE_LINK_FULL_SPEED] devices/net-0
     summary: Device `Realtek Gaming 2.5GbE Family Controller` on pcie negotiated 1000 Mbps below rated 2500 Mbps [1000 / 2500 Mbps]
-    inspect: s2 this devices where bus.bottlenecked
+    inspect: s2 devices where bus.bottlenecked
   [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-2
     summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-    inspect: s2 this devices where bus.bottlenecked
+    inspect: s2 devices where bus.bottlenecked
   [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-3
     summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-    inspect: s2 this devices where bus.bottlenecked
+    inspect: s2 devices where bus.bottlenecked
   [WARNING] [DEVICE_LINK_FULL_SPEED] devices/audio-9
     summary: Device `DisplayLink Audio` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-    inspect: s2 this devices where bus.bottlenecked
+    inspect: s2 devices where bus.bottlenecked
   [WARNING] [SERVICE_NOT_CRASHED] services/MapsBroker
     summary: Autostart service `MapsBroker` (Downloaded Maps Manager) is down with non-zero exit_code=50 (The request is not supported.)
-    inspect: s2 this service MapsBroker
+    inspect: s2 service MapsBroker
 ```
 
-### 3. Transitive Blast-Radius Dry-Run (`s2 this service RpcSs stop --dry-run`)
+### 3. Transitive Blast-Radius Dry-Run (`s2 service RpcSs stop --dry-run`)
 
 Before touching system state, S² computes the transitive running-dependent blast radius, elevation requirements, and native escape hatches:
 
@@ -149,7 +149,7 @@ All 9 active domains (`this`, `doctor`, `memory`, `storage`, `devices`, `service
 S² uses the sibling [`LinqR`](../LinqR) workspace as its unified query, policy, and reactive spine:
 - **`#[derive(Queryable)]`** generates compile-time field schemas that power `s2 describe`, zero-quote literal coercion, and self-correcting enum diagnostics with zero schema drift.
 - **`linqr-wire` (`WireQuery`)** provides the canonical JSON AST shared by Shell-Native LINQ lowering, `POST /api/query/{domain}`, `POST /api/exec`, and `s2 mcp`.
-- **`#[rules]` + `#[must(...)]`** compiles domain health invariants (`MEM_POOL_HEADROOM`, `STORAGE_VOLUME_HEADROOM`, `DEVICE_DRIVER_HEALTHY`, `DEVICE_LINK_FULL_SPEED`, `SERVICE_NOT_CRASHED`, `SENSITIVE_PORT_EXPOSURE`) directly into `s2 this doctor`.
+- **`#[rules]` + `#[must(...)]`** compiles domain health invariants (`MEM_POOL_HEADROOM`, `STORAGE_VOLUME_HEADROOM`, `DEVICE_DRIVER_HEALTHY`, `DEVICE_LINK_FULL_SPEED`, `SERVICE_NOT_CRASHED`, `SENSITIVE_PORT_EXPOSURE`) directly into `s2 doctor`.
 - **`linqr-stream`** underpins reactive watch diffs across CLI NDJSON and Web SSE streams.
 
 ---
@@ -158,7 +158,7 @@ S² uses the sibling [`LinqR`](../LinqR) workspace as its unified query, policy,
 
 To validate S²'s zero-hallucination design under real agent constraints, a fast `flash`-class model was evaluated **completely blind** — zero prior S² documentation, zero prompt examples, given only the running binary / HTTP endpoint:
 
-- **CLI Introspection & Triage:** Used `s2 --help` → `s2 describe` → `s2 this` / `s2 this doctor` to pinpoint exact degraded Bluetooth drivers (`CM_PROB_FAILED_ADD`), 2.5GbE and USB 2.0 link bottlenecks, and crashed autostart services with **100% accuracy**.
+- **CLI Introspection & Triage:** Used `s2 --help` → `s2 describe` → `s2 this` / `s2 doctor` to pinpoint exact degraded Bluetooth drivers (`CM_PROB_FAILED_ADD`), 2.5GbE and USB 2.0 link bottlenecks, and crashed autostart services with **100% accuracy**.
 - **Web API & SSE Consumption:** Discovered the full REST and SSE surface directly from `GET /`, queried filtered domains via `GET /api/this/{domain}?q=...` and `POST /api/exec`, and consumed live `GET /api/watch/{domain}` streams with **100% accuracy**.
 - **Deep Operational Safety Audits:** Traced cross-domain hardware-to-driver bindings (`devices` → `driver_service` → `services`), separated direct SCM `having dependencies` from transitive `blast_radius`, and executed safe `--dry-run` service lifecycle plans with **100% accuracy** and zero destructive side effects.
 
@@ -173,7 +173,7 @@ cargo test --workspace
 
 # 1-turn triage, compiled policy audit, and cold zero-I/O discovery
 ./target/release/s2 this
-./target/release/s2 this doctor
+./target/release/s2 doctor
 ./target/release/s2 describe
 ./target/release/s2 ask "how much gpu vram is free"
 
@@ -183,6 +183,8 @@ cargo test --workspace
 # Or attach any MCP client over stdio (2 tools: s2_discover, s2_exec)
 ./target/release/s2 mcp
 ```
+
+> **Implied Local Scope:** Local host scope (`this`) is implied whenever omitted — `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` returns the single-turn host triage rollup (use explicit `lan ...` / `lan/<host> ...` / `lan/all ...` for LAN fleet queries).
 
 ## Documentation
 

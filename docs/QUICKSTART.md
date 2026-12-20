@@ -31,7 +31,7 @@ Start with **live host triage** and **cold zero-I/O discovery**:
 s2 this
 
 # 2. Full compiled LinqR #[rules] anomaly & bottleneck audit across all domains
-s2 this doctor
+s2 doctor
 
 # 3. Cold zero-I/O overview of every domain, archetype, capability, and mutation verb
 s2 describe
@@ -50,12 +50,14 @@ ASK: "how much gpu vram is free" (target: this, cold/inert: true)
 
 #1 [1.00] memory | auth: ok
   intent : Query dedicated GPU VRAM capacity and available video memory
-  cli    : s2 this memory where medium=vram
+  cli    : s2 memory where medium=vram
   web    : GET /api/this/memory?q=where%20medium=vram
   schema : s2 describe memory
 ```
 
 > **Cold Discovery Guarantee:** `s2 --help`, `s2 describe`, `s2 describe <domain>`, and `s2 ask "..."` read compiled-in schema metadata and passive host capabilities with **zero hardware polling or device wakeup**.
+
+> **Implied Local Scope:** Local host scope (`this`) is implied whenever omitted — `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` returns the single-turn host triage rollup (use explicit `lan ...` / `lan/<host> ...` / `lan/all ...` for LAN peers).
 
 ---
 
@@ -65,25 +67,25 @@ S²'s query grammar uses word operators (`eq`/`=`, `ne`, `gt`, `ge`, `lt`, `le`,
 
 ```bash
 # Filter with `where` and bare boolean truthiness
-s2 this devices where bus.bottlenecked
-s2 this devices where binding=degraded or bus.bottlenecked
+s2 devices where bus.bottlenecked
+s2 devices where binding=degraded or bus.bottlenecked
 
 # Sort, slice, and project specific columns
-s2 this processes orderby working_set_mb desc take 5 select id,name,working_set_mb,threads
+s2 processes orderby working_set_mb desc take 5 select id,name,working_set_mb,threads
 
 # Scope sub-collections with `having` (`exports` on devices, `dependencies` on services, `pools` on memory)
-s2 this memory having pools where medium=vram and available_mb ge 4096
-s2 this devices having exports where domain=storage select id,parent_id,name,export_target
+s2 memory having pools where medium=vram and available_mb ge 4096
+s2 devices having exports where domain=storage select id,parent_id,name,export_target
 
 # Fast scalar aggregates (`count` or `exists`)
-s2 this services where status=up count
-s2 this devices where bus.bottlenecked exists
+s2 services where status=up count
+s2 devices where bus.bottlenecked exists
 
 # Concurrent scatter-gather read in one invocation (`also`)
-s2 this memory also storage also metrics
+s2 memory also storage also metrics
 
 # Sequential causal batch (`then`)
-s2 this memory where medium=vram then sockets where exposure=wildcard take 5
+s2 memory where medium=vram then sockets where exposure=wildcard take 5
 ```
 
 ### Deterministic JSON Output
@@ -91,8 +93,8 @@ s2 this memory where medium=vram then sockets where exposure=wildcard take 5
 Pass `--json` (pretty JSON) or `--json --compact` (single-line JSON) anywhere in the command:
 
 ```bash
-s2 this doctor --json
-s2 this memory where medium=vram --json --compact
+s2 doctor --json
+s2 memory where medium=vram --json --compact
 ```
 
 If you ever pass an invalid field or enum value (e.g. `status=running`), S² returns a 1-turn self-correcting error listing the exact valid enum variants (`up | down | starting | stopping | paused`) and schema command.
@@ -105,10 +107,10 @@ S² supports five lifecycle verbs on `services`: `start`, `stop`, `restart`, `en
 
 ```bash
 # Inspect the transitive blast radius of stopping a core OS service
-s2 this service RpcSs stop --dry-run
+s2 service RpcSs stop --dry-run
 
 # Preview disabling a service without changing system config
-s2 this service Spooler disable --dry-run
+s2 service Spooler disable --dry-run
 ```
 
 Example dry-run receipt:
@@ -131,13 +133,13 @@ Stream live structural deltas as 1-line **NDJSON** frames — ideal for status b
 
 ```bash
 # Emit only live changes (skip initial snapshot), sampling every 250ms, stop after 5 change events
-s2 this watch processes --changes-only every 250ms take 5
+s2 watch processes --changes-only every 250ms take 5
 
 # Watch a single service for up to 10 seconds
-s2 this watch service Spooler within 10s
+s2 watch service Spooler within 10s
 
 # Project only the fields your widget needs
-s2 this watch processes --changes-only every 500ms take 5 select id,name,working_set_mb
+s2 watch processes --changes-only every 500ms take 5 select id,name,working_set_mb
 ```
 
 Each line is a self-contained JSON event (`snapshot`, `added`, `changed`, `removed`, or `heartbeat`):

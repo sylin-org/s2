@@ -116,6 +116,11 @@
     return String(cmd || "").trim().replace(/^s2\s+/i, "");
   }
 
+  function prefixCmd(targetPrefix, cmd) {
+    const clean = String(cmd || "").trim();
+    return targetPrefix ? `${targetPrefix} ${clean}`.trim() : clean;
+  }
+
   // ---------------------------- App State ----------------------------------
 
   const state = {
@@ -404,7 +409,7 @@
     const {
       emptyMessage = "No matching rows.",
       domain = "",
-      targetPrefix = "this",
+      targetPrefix = "",
       caption = "Query results"
     } = opts;
 
@@ -523,7 +528,7 @@
         }));
 
         if (domain === "services" && row.id) {
-          const dryCmd = `${targetPrefix} service ${row.id} stop --dry-run`;
+          const dryCmd = prefixCmd(targetPrefix, `service ${row.id} stop --dry-run`);
           acts.appendChild(el("button", {
             class: "ghost-button sm",
             type: "button",
@@ -532,7 +537,7 @@
           }));
         }
         if (domain === "devices" && row.id) {
-          const devCmd = `${targetPrefix} device ${row.id}`;
+          const devCmd = prefixCmd(targetPrefix, `device ${row.id}`);
           acts.appendChild(el("button", {
             class: "ghost-button sm",
             type: "button",
@@ -821,7 +826,7 @@
         resp = await apiJson("/api/exec", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: `this ${action}` })
+          body: JSON.stringify({ cmd: action })
         });
         if (action === "snapshot") state.thisSnapshot = resp;
         else state.thisDiff = resp;
@@ -901,10 +906,10 @@
                 on: {
                   click: () => {
                     let cmd = stripS2Prefix(finding.inspect_cmd);
-                    if (targetPrefix !== "this" && cmd.startsWith("this ")) {
-                      cmd = `${targetPrefix} ${cmd.slice(5)}`;
+                    if (cmd.startsWith("this ")) {
+                      cmd = cmd.slice(5);
                     }
-                    openWorkbenchAndRun(cmd);
+                    openWorkbenchAndRun(prefixCmd(targetPrefix, cmd));
                   }
                 }
               })
@@ -1070,7 +1075,7 @@
     const rollup = isThis ? state.thisRollup : null;
     const peerEntry = isThis ? null : getPeerEntry(peerId);
     const doctor = isThis ? state.thisDoctor : peerEntry?.doctor;
-    const targetPrefix = isThis ? "this" : `lan/${peerId}`;
+    const targetPrefix = isThis ? "" : `lan/${peerId}`;
 
     if (!peerCard && !rollup) {
       inner.appendChild(el("p", { class: "muted-note", text: "Machine card unavailable." }));
@@ -1300,8 +1305,8 @@
         on: {
           click: () => {
             const cmd = state.activeSublens === "overview"
-              ? (isThis ? "this card" : `lan/${peerId} this`)
-              : `${targetPrefix} ${state.activeSublens}`;
+              ? (isThis ? "card" : `lan/${peerId} this`)
+              : prefixCmd(targetPrefix, state.activeSublens);
             openWorkbenchAndRun(cmd);
           }
         }
@@ -1332,7 +1337,7 @@
       if (!cached) {
         lensBody.appendChild(el("p", {
           class: "muted-note",
-          text: `Querying ${targetPrefix} ${state.activeSublens}…`
+          text: `Querying ${prefixCmd(targetPrefix, state.activeSublens)}…`
         }));
         loadSublensData(state.selectedMachine, state.activeSublens);
       } else if (cached.error) {
@@ -1382,23 +1387,18 @@
 
     container.appendChild(facts);
     container.appendChild(el("div", { class: "chip-row", style: { marginTop: "14px" } },
-      el("button", {
-        class: "preset-chip",
-        type: "button",
-        text: `${targetPrefix} devices where bus.bottlenecked`,
-        on: { click: () => openWorkbenchAndRun(`${targetPrefix} devices where bus.bottlenecked`) }
-      }),
-      el("button", {
-        class: "preset-chip",
-        type: "button",
-        text: `${targetPrefix} services where status=up and exposure=wildcard`,
-        on: { click: () => openWorkbenchAndRun(`${targetPrefix} services where status=up and exposure=wildcard`) }
-      }),
-      el("button", {
-        class: "preset-chip",
-        type: "button",
-        text: `${targetPrefix} memory`,
-        on: { click: () => openWorkbenchAndRun(`${targetPrefix} memory`) }
+      [
+        "devices where bus.bottlenecked",
+        "services where status=up and exposure=wildcard",
+        "memory"
+      ].map((q) => {
+        const fullCmd = prefixCmd(targetPrefix, q);
+        return el("button", {
+          class: "preset-chip",
+          type: "button",
+          text: fullCmd,
+          on: { click: () => openWorkbenchAndRun(fullCmd) }
+        });
       })
     ));
   }
@@ -1735,7 +1735,7 @@
     }
   }
 
-  function renderVisualExecResponse(data) {
+  function renderVisualExecResponse(data, targetPrefix = "") {
     if (!data || typeof data !== "object") {
       return el("pre", { class: "json-pre", text: JSON.stringify(data, null, 2) });
     }
@@ -1743,13 +1743,14 @@
       case "query_result":
         return renderExpandableTable(data.rows || [], {
           domain: data.domain || "",
+          targetPrefix,
           caption: `${data.domain || "query"} results`,
           emptyMessage: `0 matching rows (of ${data.total_unfiltered ?? 0} total in ${data.domain || "domain"}).`
         });
       case "card":
-        return renderExpandableTable([data], { caption: `MachineCard ${data.id || ""}` });
+        return renderExpandableTable([data], { targetPrefix, caption: `MachineCard ${data.id || ""}` });
       case "doctor":
-        return buildDoctorTriageNode(data, false, null, "this");
+        return buildDoctorTriageNode(data, false, null, targetPrefix);
       case "snapshot":
         return renderSnapshotNode(data) || el("pre", { class: "json-pre", text: JSON.stringify(data, null, 2) });
       case "diff":
@@ -1786,7 +1787,7 @@
               el("strong", { text: item.host || "host" }),
               el("span", { class: "badge", text: item.response?.kind || "response" })
             ),
-            renderVisualExecResponse(item.response)
+            renderVisualExecResponse(item.response, item.host ? `lan/${item.host}` : "")
           ));
         }
         return box;
@@ -2113,11 +2114,11 @@
         snippetLabel: "Shell examples",
         snippet: [
           "s2 this",
-          "s2 this doctor",
+          "s2 doctor",
           "s2 lan cards where dram_mb lt 8192",
-          "s2 this devices where bus.bottlenecked",
-          "s2 this service RpcSs stop --dry-run",
-          "s2 this watch services where status=up --compact"
+          "s2 devices where bus.bottlenecked",
+          "s2 service RpcSs stop --dry-run",
+          "s2 watch services where status=up --compact"
         ].join("\n")
       },
       {
@@ -2134,7 +2135,7 @@
         snippet: [
           `curl -s ${origin}/api/this/card`,
           `curl -s "${origin}/api/lan/cards?where=dram_mb%20lt%208192"`,
-          `curl -s -X POST ${origin}/api/exec -H "Content-Type: application/json" -d '{"cmd":"this devices where bus.bottlenecked"}'`,
+          `curl -s -X POST ${origin}/api/exec -H "Content-Type: application/json" -d '{"cmd":"devices where bus.bottlenecked"}'`,
           `curl -N "${origin}/api/watch/services?changes_only=true&every=1s"`
         ].join("\n")
       },

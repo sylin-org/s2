@@ -151,7 +151,7 @@ pub fn evaluate_doctor(
                         row.available_mb,
                         row.total_mb
                     ),
-                    inspect_cmd: format!("s2 this memory {}", row.id),
+                    inspect_cmd: format!("s2 memory {}", row.id),
                 });
             }
         }
@@ -177,7 +177,7 @@ pub fn evaluate_doctor(
                         row.usage_ratio * 100.0,
                         row.available_mb
                     ),
-                    inspect_cmd: format!("s2 this storage {}", row.id),
+                    inspect_cmd: format!("s2 storage {}", row.id),
                 });
             }
         }
@@ -196,7 +196,7 @@ pub fn evaluate_doctor(
                             "Device `{}` has degraded driver binding (Win32 problem_code={}: {})",
                             row.name, row.problem_code, row.problem_reason
                         ),
-                        inspect_cmd: format!("s2 this device {}", row.id),
+                        inspect_cmd: format!("s2 device {}", row.id),
                     });
                 } else if v.code == "DEVICE_LINK_FULL_SPEED" {
                     let detail_suffix = row
@@ -218,7 +218,7 @@ pub fn evaluate_doctor(
                             row.bus.max_mbps.unwrap_or(0),
                             detail_suffix
                         ),
-                        inspect_cmd: "s2 this devices where bus.bottlenecked".into(),
+                        inspect_cmd: "s2 devices where bus.bottlenecked".into(),
                     });
                 }
             }
@@ -240,7 +240,7 @@ pub fn evaluate_doctor(
                         "Sensitive port {}/{:?} ({}, pid {}) is exposed on {:?} ({})",
                         row.port, row.protocol, row.process_name, pid_label, row.exposure, row.local_addr
                     ),
-                    inspect_cmd: format!("s2 this sockets where port={}", row.port),
+                    inspect_cmd: format!("s2 sockets where port={}", row.port),
                 });
             }
         }
@@ -263,7 +263,7 @@ pub fn evaluate_doctor(
                         "Autostart service `{}` ({}) is down with non-zero exit_code={}{}",
                         row.id, row.display_name, row.exit_code, meaning_suffix
                     ),
-                    inspect_cmd: format!("s2 this service {}", row.id),
+                    inspect_cmd: format!("s2 service {}", row.id),
                 });
             }
         }
@@ -461,7 +461,7 @@ pub fn assemble_machine_card(
     })
 }
 
-/// Captures a point-in-time [`HostSnapshot`] for drift comparison via `s2 this diff <path>`.
+/// Captures a point-in-time [`HostSnapshot`] for drift comparison via `s2 diff <path>`.
 pub fn capture_host_snapshot(adapter: &dyn PlatformAdapter) -> Result<HostSnapshot, S2Error> {
     let facts = adapter.host_facts()?;
     let memory = adapter.memory_pools()?;

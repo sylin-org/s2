@@ -1040,7 +1040,7 @@ impl MetricSample {
 }
 
 // ============================================================================
-// 8. HOST ROLLUP (`this`) & DOCTOR ANOMALIES (`this doctor`)
+// 8. HOST ROLLUP (`this`) & DOCTOR ANOMALIES (`doctor`)
 // ============================================================================
 
 #[allow(non_camel_case_types)]
@@ -1106,7 +1106,7 @@ pub struct ThisRollup {
 }
 
 // ============================================================================
-// 9. MACHINE CARD (`this card` / Gear-1 mDNS `lan cards`)
+// 9. MACHINE CARD (`card` / Gear-1 mDNS `lan cards`)
 // ============================================================================
 
 /// Access posture advertised by a host's `MachineCard`.
@@ -1308,7 +1308,7 @@ impl MachineCard {
 }
 
 // ============================================================================
-// 10. HOST SNAPSHOT & DIFF (`this snapshot` / `this diff`)
+// 10. HOST SNAPSHOT & DIFF (`snapshot` / `diff`)
 // ============================================================================
 
 /// Single service status transition detected between baseline and live host state.
@@ -1319,7 +1319,7 @@ pub struct ServiceDelta {
     pub after: String,
 }
 
-/// Point-in-time host baseline snapshot for drift comparison via `s2 this diff <path>`.
+/// Point-in-time host baseline snapshot for drift comparison via `s2 diff <path>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSnapshot {
     pub timestamp_ms: u64,

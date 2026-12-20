@@ -487,7 +487,7 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
             "GET /api/ask?q=gpu+vram",
             "GET /api/this/services?q=where%20status=up%20take%2010",
             "GET /api/this/services/EventLog",
-            "POST /api/exec {\"cmd\":\"this devices where bus.bottlenecked\"}",
+            "POST /api/exec {\"cmd\":\"devices where bus.bottlenecked\"}",
             "GET /api/watch/services?take=5&within=10s",
         ],
         next_step: "Inspect /api/help, /api/describe, or /api/ask?q=<intent> (cold, zero I/O); triage host via /api/this, /api/this/card, and /api/this/doctor; discover peers via /api/lan/cards; stream live deltas via /api/watch/{domain}.",
@@ -581,12 +581,12 @@ async fn this_handler(State(state): State<AppState>) -> Result<impl IntoResponse
 }
 
 async fn card_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("this card")).await?;
+    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("card")).await?;
     Ok(Json(resp))
 }
 
 async fn doctor_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("this doctor")).await?;
+    let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("doctor")).await?;
     Ok(Json(resp))
 }
 
@@ -784,7 +784,7 @@ async fn exec_handler(
     let Json(val) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
             rej,
-            "Send {\"cmd\": \"this services where status=up take 5\"} OR {\"domain\": \"services\", \"wire_query\": {...}}.",
+            "Send {\"cmd\": \"services where status=up take 5\"} OR {\"domain\": \"services\", \"wire_query\": {...}}.",
         )
     })?;
 
@@ -801,7 +801,7 @@ async fn exec_handler(
             return Err(ApiError::bad_request(
                 "parse",
                 "`cmd` field must be a string",
-                "Example: {\"cmd\": \"this services where status=up take 5\"}.",
+                "Example: {\"cmd\": \"services where status=up take 5\"}.",
             ));
         };
         let parsed = parse_command_str(cmd_str)?;
@@ -835,7 +835,7 @@ async fn exec_handler(
     Err(ApiError::bad_request(
         "parse",
         "missing `cmd` or `domain` field in POST /api/exec body",
-        "Send {\"cmd\": \"this services where status=up\"} OR {\"domain\": \"devices\", \"wire_query\": {...}}.",
+        "Send {\"cmd\": \"services where status=up\"} OR {\"domain\": \"devices\", \"wire_query\": {...}}.",
     ))
 }
 
@@ -1182,25 +1182,25 @@ mod tests {
         assert!(html_res.body.contains("closedby=\"any\""));
         assert!(html_res.body.contains("_s2._tcp.local."));
         assert!(html_res.body.contains("/api/watch/"));
-        assert!(html_res.body.contains("data-cmd=\"this card\""));
+        assert!(html_res.body.contains("data-cmd=\"card\""));
         assert!(html_res.body.contains("data-cmd=\"lan cards\""));
         assert!(html_res.body.contains("data-cmd=\"lan cards where dram_mb lt 8192 count\""));
         assert!(html_res.body.contains("data-cmd=\"lan/all doctor\""));
-        assert!(html_res.body.contains("data-cmd=\"this devices where bus.bottlenecked\""));
+        assert!(html_res.body.contains("data-cmd=\"devices where bus.bottlenecked\""));
         assert!(
             html_res
                 .body
-                .contains("data-cmd=\"this devices having exports where domain=storage\"")
+                .contains("data-cmd=\"devices having exports where domain=storage\"")
         );
         assert!(
             html_res
                 .body
-                .contains("data-cmd=\"this services where status=up and exposure=wildcard\"")
+                .contains("data-cmd=\"services where status=up and exposure=wildcard\"")
         );
         assert!(
             html_res
                 .body
-                .contains("data-cmd=\"this services having dependencies where target=RpcSs\"")
+                .contains("data-cmd=\"services having dependencies where target=RpcSs\"")
         );
     }
 
@@ -1378,22 +1378,27 @@ mod tests {
     async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
         let srv = spawn_fixture_server().await;
 
-        // 1. Shell-Native LINQ `cmd` string
-        let cmd_body = json!({"cmd": "this services where status=up orderby id asc take 1"}).to_string();
-        let cmd_res = http_request(
-            srv.addr,
-            "POST",
-            "/api/exec",
-            &[("Content-Type", "application/json")],
-            Some(&cmd_body),
-        )
-        .await;
-        assert_eq!(cmd_res.status, 200);
-        let cmd_v: Value = serde_json::from_str(&cmd_res.body).unwrap();
-        assert_eq!(cmd_v["kind"], "query_result");
-        assert_eq!(cmd_v["domain"], "services");
-        assert_eq!(cmd_v["count"], 1);
-        assert_eq!(cmd_v["rows"][0]["id"], "Dhcp");
+        // 1. Shell-Native LINQ `cmd` string (clean `this`-free default & explicit `this` compat)
+        for cmd in [
+            "services where status=up orderby id asc take 1",
+            "this services where status=up orderby id asc take 1",
+        ] {
+            let cmd_body = json!({"cmd": cmd}).to_string();
+            let cmd_res = http_request(
+                srv.addr,
+                "POST",
+                "/api/exec",
+                &[("Content-Type", "application/json")],
+                Some(&cmd_body),
+            )
+            .await;
+            assert_eq!(cmd_res.status, 200);
+            let cmd_v: Value = serde_json::from_str(&cmd_res.body).unwrap();
+            assert_eq!(cmd_v["kind"], "query_result");
+            assert_eq!(cmd_v["domain"], "services");
+            assert_eq!(cmd_v["count"], 1);
+            assert_eq!(cmd_v["rows"][0]["id"], "Dhcp");
+        }
 
         // 2. Direct `linqr_wire::WireQuery` JSON AST
         let wire_body = json!({
@@ -1423,7 +1428,7 @@ mod tests {
 
         // Showcase relation & exposure queries via POST /api/exec
         let storage_exp_body =
-            json!({"cmd": "this devices having exports where domain=storage"}).to_string();
+            json!({"cmd": "devices having exports where domain=storage"}).to_string();
         let storage_exp_res = http_request(
             srv.addr,
             "POST",
@@ -1437,7 +1442,7 @@ mod tests {
         assert_eq!(storage_exp_v["count"], 2);
 
         let dep_body =
-            json!({"cmd": "this services having dependencies where target=RpcSs"}).to_string();
+            json!({"cmd": "services having dependencies where target=RpcSs"}).to_string();
         let dep_res = http_request(
             srv.addr,
             "POST",
@@ -1451,7 +1456,7 @@ mod tests {
         assert_eq!(dep_v["count"], 2);
 
         let wildcard_body =
-            json!({"cmd": "this services where status=up and exposure=wildcard"}).to_string();
+            json!({"cmd": "services where status=up and exposure=wildcard"}).to_string();
         let wildcard_res = http_request(
             srv.addr,
             "POST",
@@ -1466,7 +1471,7 @@ mod tests {
         assert_eq!(wildcard_v["rows"][0]["id"], "RpcSs");
 
         // 3. Watch command on POST /api/exec -> 400 pointing cleanly to /api/watch/{domain}
-        let watch_body = json!({"cmd": "this watch services take 2 within 3s"}).to_string();
+        let watch_body = json!({"cmd": "watch services take 2 within 3s"}).to_string();
         let watch_res = http_request(
             srv.addr,
             "POST",
@@ -1486,7 +1491,7 @@ mod tests {
         );
 
         // 4. Dry-run service mutation (including blast radius) & `also` concurrent batch via POST /api/exec
-        let dry_body = json!({"cmd": "this service RpcSs stop --dry-run"}).to_string();
+        let dry_body = json!({"cmd": "service RpcSs stop --dry-run"}).to_string();
         let dry_res = http_request(
             srv.addr,
             "POST",
@@ -1502,7 +1507,7 @@ mod tests {
         assert_eq!(dry_v["blast_radius_count"], 1);
         assert_eq!(dry_v["blast_radius"], json!(["Dhcp"]));
 
-        let also_body = json!({"cmd": "this memory also storage"}).to_string();
+        let also_body = json!({"cmd": "memory also storage"}).to_string();
         let also_res = http_request(
             srv.addr,
             "POST",
@@ -1728,7 +1733,7 @@ mod tests {
         assert_eq!(manifest["mode"], "ro");
 
         // Non-dry-run service mutation -> 403 Forbidden
-        let mut_body = json!({"cmd": "this service Spooler restart"}).to_string();
+        let mut_body = json!({"cmd": "service Spooler restart"}).to_string();
         let mut_res = http_request(
             srv.addr,
             "POST",
@@ -1746,7 +1751,7 @@ mod tests {
         );
 
         // Batched mutation -> 403 Forbidden
-        let batch_body = json!({"cmd": "this card then this service Spooler restart"}).to_string();
+        let batch_body = json!({"cmd": "card then service Spooler restart"}).to_string();
         let batch_res = http_request(
             srv.addr,
             "POST",
@@ -1760,7 +1765,7 @@ mod tests {
         assert_eq!(batch_v["kind"], "read_only");
 
         // Fleet mutation -> 403 Forbidden
-        let lan_mut_body = json!({"cmd": "this service Spooler restart"}).to_string();
+        let lan_mut_body = json!({"cmd": "service Spooler restart"}).to_string();
         let lan_mut_res = http_request(
             srv.addr,
             "POST",
@@ -1774,7 +1779,7 @@ mod tests {
         assert_eq!(lan_mut_v["kind"], "read_only");
 
         // Dry-run mutation plan -> 200 OK
-        let dry_body = json!({"cmd": "this service Spooler restart --dry-run"}).to_string();
+        let dry_body = json!({"cmd": "service Spooler restart --dry-run"}).to_string();
         let dry_res = http_request(
             srv.addr,
             "POST",
@@ -1789,7 +1794,7 @@ mod tests {
         assert_eq!(dry_v["dry_run"], true);
 
         // Read/card/snapshot/lan commands remain allowed in read-only mode
-        for cmd in ["this card", "this snapshot", "lan cards", "lan/all doctor"] {
+        for cmd in ["card", "this card", "snapshot", "lan cards", "lan/all doctor"] {
             let body = json!({"cmd": cmd}).to_string();
             let res = http_request(
                 srv.addr,

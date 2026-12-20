@@ -34,7 +34,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// Generous default limits so unfiltered collection queries (`s2 this services`, `s2 this processes`)
+/// Generous default limits so unfiltered collection queries (`s2 services`, `s2 processes`)
 /// do not silently truncate unless the caller explicitly specifies `take`.
 pub const DEFAULT_WIRE_LIMITS: WireLimits = WireLimits {
     default_take: 1_000,
@@ -154,7 +154,7 @@ impl S2Engine {
         HelpGuide {
             name: "s2".into(),
             summary: "System Substrate — query, audit, mutate & watch host resources via Shell-Native LINQ.".into(),
-            grammar: "s2 [this] <domain> [key] [having <subcol>] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
+            grammar: "s2 [this|lan/<host>] <domain> [key] [having <subcol>] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
             domains: vec![
                 "this".into(),
                 "card".into(),
@@ -201,8 +201,8 @@ impl S2Engine {
                 "s2 this".into(),
                 "s2 describe devices".into(),
                 "s2 ask \"gpu vram\"".into(),
-                "s2 this memory having pools where medium=vram and available_mb ge 4096".into(),
-                "s2 this services where status=up select id,category,description take 10".into(),
+                "s2 memory having pools where medium=vram and available_mb ge 4096".into(),
+                "s2 services where status=up select id,category,description take 10".into(),
             ],
             web_api: vec![
                 "GET /api/this | /api/describe/<domain> | /api/this/<domain>?q=...".into(),
@@ -909,7 +909,7 @@ mod tests {
             S2Response::Ask(ask) => {
                 assert!(ask.cold_inert);
                 assert!(!ask.matches.is_empty());
-                assert_eq!(ask.matches[0].cli, "s2 this memory where medium=vram");
+                assert_eq!(ask.matches[0].cli, "s2 memory where medium=vram");
                 assert_eq!(
                     ask.matches[0].web,
                     "GET /api/this/memory?q=where%20medium=vram"
@@ -2000,15 +2000,88 @@ mod tests {
         assert!(lan_ram.matches[0].cli.contains("lan cards"));
 
         let card_q = engine.ask("machine card identity");
-        assert_eq!(card_q.matches[0].cli, "s2 this card");
+        assert_eq!(card_q.matches[0].cli, "s2 card");
 
         let fleet_doc = engine.ask("run doctor audit across all lan fleet peers");
         assert_eq!(fleet_doc.matches[0].cli, "s2 lan/all doctor");
 
         let snap_q = engine.ask("save host baseline snapshot");
-        assert_eq!(snap_q.matches[0].cli, "s2 this snapshot baseline.json");
+        assert_eq!(snap_q.matches[0].cli, "s2 snapshot baseline.json");
 
         let diff_q = engine.ask("compare drift diff against baseline");
-        assert_eq!(diff_q.matches[0].cli, "s2 this diff baseline.json");
+        assert_eq!(diff_q.matches[0].cli, "s2 diff baseline.json");
+    }
+
+    #[test]
+    fn implicit_and_explicit_this_parse_and_execute_identically() {
+        let engine = fixture_engine();
+
+        // Parser equivalence: clean `this`-free form vs backwards-compatible explicit `this <cmd>`
+        let pairs = [
+            ("card", "this card"),
+            ("doctor", "this doctor"),
+            ("memory", "this memory"),
+            ("snapshot baseline.json", "this snapshot baseline.json"),
+            ("diff baseline.json", "this diff baseline.json"),
+            (
+                "devices where bus.bottlenecked",
+                "this devices where bus.bottlenecked",
+            ),
+            (
+                "services having dependencies where target=RpcSs",
+                "this services having dependencies where target=RpcSs",
+            ),
+            (
+                "service RpcSs stop --dry-run",
+                "this service RpcSs stop --dry-run",
+            ),
+            (
+                "watch services where status=up take 2 within 3s",
+                "this watch services where status=up take 2 within 3s",
+            ),
+            ("memory also storage", "this memory also storage"),
+        ];
+
+        for (clean, explicit) in pairs {
+            let parsed_clean = parse_command_str(clean)
+                .unwrap_or_else(|e| panic!("failed to parse `{clean}`: {e}"));
+            let parsed_explicit = parse_command_str(explicit)
+                .unwrap_or_else(|e| panic!("failed to parse `{explicit}`: {e}"));
+            assert_eq!(
+                parsed_clean, parsed_explicit,
+                "AST mismatch between `{clean}` and `{explicit}`"
+            );
+        }
+
+        // Execution equivalence across representative commands
+        for (clean, explicit) in [
+            ("card", "this card"),
+            ("doctor", "this doctor"),
+            (
+                "services having dependencies where target=RpcSs orderby id asc",
+                "this services having dependencies where target=RpcSs orderby id asc",
+            ),
+            (
+                "devices where bus.bottlenecked orderby id asc",
+                "this devices where bus.bottlenecked orderby id asc",
+            ),
+            (
+                "service RpcSs stop --dry-run",
+                "this service RpcSs stop --dry-run",
+            ),
+        ] {
+            let resp_clean = engine.execute_str(clean).unwrap();
+            let resp_explicit = engine.execute_str(explicit).unwrap();
+            assert_eq!(
+                resp_clean, resp_explicit,
+                "response mismatch between `{clean}` and `{explicit}`"
+            );
+        }
+
+        // Bare `this` still executes host rollup
+        assert!(matches!(
+            engine.execute_str("this").unwrap(),
+            S2Response::HostRollup(_)
+        ));
     }
 }

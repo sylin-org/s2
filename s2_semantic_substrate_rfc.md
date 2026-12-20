@@ -47,23 +47,23 @@ If $S^2$ is pitched solely as "AI agent middleware," traditional sysadmins and U
 ## 4. Core Architecture & Capabilities
 
 ### 4.1 Uniform Target Paths & Shell-Proof Batch Grammar
-To guarantee identical `argv` tokenization across POSIX shells and Windows PowerShell (where `@lan` triggers `@` variable splatting and stock `powershell.exe` 5.1 strips trailing `,` array separators), $S^2$ uses **uniform hierarchical target paths** (`this`, `usb/...`, `lan/...`), **singular/plural domain aliases** (`service`/`services`, `device`/`devices`), and **explicit keyword connectors** (`then` for sequential causal batches, `also` for concurrent scatter-gather):
+To guarantee identical `argv` tokenization across POSIX shells and Windows PowerShell (where `@lan` triggers `@` variable splatting and stock `powershell.exe` 5.1 strips trailing `,` array separators), $S^2$ uses **uniform hierarchical target paths** (`this`, `usb/...`, `lan/...`), **singular/plural domain aliases** (`service`/`services`, `device`/`devices`), and **explicit keyword connectors** (`then` for sequential causal batches, `also` for concurrent scatter-gather). Local host scope (`this`) is implied whenever omitted—so `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` returns the single-turn host triage rollup:
 
 ```bash
 # Instant host triage + synthetic anomaly callouts (~60-80 tokens on pipe, clean summary on TTY)
 s2 this
-s2 this doctor
+s2 doctor
 
 # Concurrent scatter-gather read in one invocation
-s2 this memory also storage also metrics
+s2 memory also storage also metrics
 
 # Progressive zoom
-s2 this memory
-s2 this memory details
-s2 this user permissions
+s2 memory
+s2 memory details
+s2 user permissions
 
 # Sequential causal batch: pre-flight checked as one unit, race-free watch pre-subscription
-s2 this wallpaper set zen.png then service nginx restart then watch service nginx where status=up within 5s
+s2 wallpaper set zen.png then service nginx restart then watch service nginx where status=up within 5s
 
 # Retargeting the exact same grammar to tethered peripherals or LAN peers (zero `@` splatting hazard)
 s2 usb/pixel wallpaper set vertical.png --surface=lock
@@ -78,10 +78,10 @@ Instead of forcing unquoted pipes `|x|`, angle brackets `>=`, or deeply nested M
 * **Shell-Safe Operators & Shorthands:** Word operators (`eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `contains`, `and`, `or`, `not`) paired with ergonomic `field=value` equality and bare boolean truthiness (`bus.bottlenecked` -> `bus.bottlenecked eq true`):
   ```bash
   # Bottlenecked USB-C devices
-  s2 this devices where port.connector=usb-c and bus.bottlenecked
+  s2 devices where port.connector=usb-c and bus.bottlenecked
 
   # Top 5 CPU-active processes sorted by memory
-  s2 this processes where cpu_ratio gt 0.10 orderby mem_mb desc take 5 select pid,name,mem_mb
+  s2 processes where cpu_ratio gt 0.10 orderby mem_mb desc take 5 select pid,name,mem_mb
   ```
 * **Unified `LinqR` Lowering & Pushdown:** Both Shell-Native LINQ and wire JSON/BSON ASTs compile into the same `LinqR` expression plan, desugaring synthetic predicates (like `port.connector=usb-c`) into fast Stage-1 atomic enum pushdowns and supporting both point-in-time snapshots and reactive kernel watches (**lossy coalescing** vs. **durable `linqr-sqlite` cursors**).
 
@@ -113,8 +113,8 @@ Humans and untrained LLMs never have to guess field names, enum strings, or host
    **One macro table powers four subsystems with zero schema drift:** (a) `s2 describe`, (b) quote-free literal type coercion in the `LinqR` translator, (c) `having` scope switching and 1-turn self-correcting enum errors (`invalid variant 'running' for service.status — valid: [up, down, starting, stopping, degraded]`), and (d) field/enum shell autocomplete (`s2 completions pwsh|bash|zsh|fish`).
 3. **`s2 ask "<intent>"` *(Cold Semantic Lookup)*:** Resolves fuzzy natural-language intents in ~1–3 ms against pre-indexed command manifests (synonym-enriched BM25/FST + feature-gated `ese` / `Model2Vec` quantized embeddings) with zero device wakeup—returning a ~15-token Shell-Native LINQ / verb template, live addressable targets, and elevation status.
 
-### 4.4 Machine Card (`MachineCard` / `s2 this card` / `s2 lan cards`) & Two-Gear LAN Execution
-Inspired by the physical **pull-out thin-client spec tag** bolted to enterprise workstations and servers, every $S^2$ host can emit a compact, deterministic **`MachineCard`** (`s2 this card`)—and advertise it passively over mDNS **`_s2._tcp.local.` TXT** records under strict multicast hygiene (**~250 bytes** total TXT budget, well inside a single Ethernet MTU, zero secrets, zero polling storms, and zero wake-on-LAN side effects):
+### 4.4 Machine Card (`MachineCard` / `s2 card` / `s2 lan cards`) & Two-Gear LAN Execution
+Inspired by the physical **pull-out thin-client spec tag** bolted to enterprise workstations and servers, every $S^2$ host can emit a compact, deterministic **`MachineCard`** (`s2 card`)—and advertise it passively over mDNS **`_s2._tcp.local.` TXT** records under strict multicast hygiene (**~250 bytes** total TXT budget, well inside a single Ethernet MTU, zero secrets, zero polling storms, and zero wake-on-LAN side effects):
 
 ```text
 # ~250-byte _s2._tcp.local. TXT payload (conceptual wire keys)
@@ -150,7 +150,7 @@ Adapters (`L`, `W`) never format strings or invent JSON keys:
    * **`plan` (`--dry-run`):** Reports the exact native mechanism resolved (e.g., `backend: windows/win32-scm`, `linux/systemd`, or `linux/openrc`), required privileges, computed running-dependent `blast_radius`, and reversible pre-state.
    * **`converge`:** Pre-registers the post-condition event stream before mutating state and awaits convergence (`within <dur>`), emitting a structured `MutationReceipt` (with pre-state/native escape hatch).
    * **`fail-closed`:** If a bespoke host configuration cannot be mutated safely (e.g., hand-rolled `/etc/nftables.conf`), $S^2$ never hacks text files blindly—it returns `UnsupportedBackend { inspect }` so the operator or agent can inspect natively.
-   * **`s2 this snapshot` / `s2 this diff <snap>` *(v0.3 Target)*:** Captures a compact, deterministic JSON snapshot of normalized host state (`ThisRollup`, memory/storage pools, topology, services, listening sockets, and `doctor` findings) and computes a structured semantic delta after an operator change or autonomous coding-agent session—exposing newly opened ports, changed service states, memory/storage shifts, or new anomalies in one command.
+   * **`s2 snapshot` / `s2 diff <snap>` *(v0.3 Target)*:** Captures a compact, deterministic JSON snapshot of normalized host state (`ThisRollup`, memory/storage pools, topology, services, listening sockets, and `doctor` findings) and computes a structured semantic delta after an operator change or autonomous coding-agent session—exposing newly opened ports, changed service states, memory/storage shifts, or new anomalies in one command.
 
 ### 4.7 Dual Agent Harness: Direct CLI + Live 2-Tool `s2 mcp` (`stdio`)
 * **Shell-Enabled Agents:** Invoke `s2` directly in `bash` or `pwsh` with zero upfront schema tax.
@@ -182,7 +182,7 @@ Adapters (`L`, `W`) never format strings or invent JSON keys:
    Surface synthetic cross-domain hardware and OS insights within 10 seconds of installation that no single existing CLI reveals: *"10 Gbps USB-C SSD on port 2 is bottlenecked by a USB 2.0 cable (480 Mbps); service `caddy` flapped 3x in 10m; `0.0.0.0:5432` is LAN-exposed with no active packet filter; memory stall pressure is 0.78."*
 
 3. **Universal Reactive Backend for Desktop Status Bars & Widgets:**  
-   Desktop customization ecosystems (`Waybar`, `Quickshell`, `AGS` on Linux; `Yasb`, `Zebar` on Windows; `SketchyBar` later on macOS) currently rely on dozens of CPU-waking polling scripts. Because `s2 this watch ...` streams event-driven NDJSON directly off kernel notifications (`udev`/netlink, Win32/ETW) with zero polling overhead, $S^2$ becomes the universal reactive backend for dotfiles and desktop shells—driving grassroots human adoption.
+   Desktop customization ecosystems (`Waybar`, `Quickshell`, `AGS` on Linux; `Yasb`, `Zebar` on Windows; `SketchyBar` later on macOS) currently rely on dozens of CPU-waking polling scripts. Because `s2 watch ...` streams event-driven NDJSON directly off kernel notifications (`udev`/netlink, Win32/ETW) with zero polling overhead, $S^2$ becomes the universal reactive backend for dotfiles and desktop shells—driving grassroots human adoption.
 
 4. **`s2-core` + Adapters as the "Next-Gen `sysinfo` Crate" for Rust:**  
    Exposing `s2-spec` and `s2-adapter-{linux,windows}` as clean, Sans-CLI library crates lets Rust TUIs, game launchers, distributed build tools, and local AI runners (checking *true* available discrete VRAM and shared GPU apertures) embed $S^2$ directly—turning external Rust developers into force-multiplying adapter contributors.
@@ -194,7 +194,7 @@ Adapters (`L`, `W`) never format strings or invent JSON keys:
    Combining normalized schemas with `linqr-wire` and mDNS/certmesh discovery (`Koi`) turns a mixed Windows + Linux homelab or edge cluster into a live, queryable state space in `<30 ms`—answering placement questions like *"Which quiet node on `lan/all` has >= 8 GB free VRAM, AC power, and no thermal throttling?"* without Prometheus, Consul, or Ansible.
 
 7. **Built-In Post-Condition Receipts & Coding-Agent "Blast-Radius Diffs":**  
-   `then watch ... within 5s` eliminates silent exit-0 service failures, while `s2 this snapshot` / `s2 this diff <snap>` gives autonomous coding agent harnesses an instant semantic audit of every port, process, service, pool claim, or permission an agent session altered on the host.
+   `then watch ... within 5s` eliminates silent exit-0 service failures, while `s2 snapshot` / `s2 diff <snap>` gives autonomous coding agent harnesses an instant semantic audit of every port, process, service, pool claim, or permission an agent session altered on the host.
 
 8. **Causal "Flight Blackbox" (`linqr-sqlite`) & Portable `.s2` Runbooks:**  
    An optional 16–32 MB `linqr-sqlite` ring buffer records structural state transitions for causal time-travel queries (*"What changed on `this` in the 60s before `net/eth0` dropped?"*), while genericized `.s2` runbooks (`diagnose-usb-bottleneck.s2`, `reclaim-storage.s2`) execute portably across Windows, Alpine, and Arch/CachyOS.
@@ -247,7 +247,7 @@ The 6-crate workspace is built, tested, and verified live on Windows 11 and Linu
 * **`s2-cli` (`s2`):** TTY tables, `--json` / `--compact` structured pipes, NDJSON watch streaming, and the live **2-tool `s2 mcp` (`stdio`)** JSON-RPC 2.0 server (`s2_discover`, `s2_exec`).
 
 ### v0.3 Next Milestones
-1. **Machine Card & Two-Gear LAN Mesh (`s2 this card` / `s2 lan cards` / `s2 lan/all`):** Implement `MachineCard` serialization (~250-byte mDNS `_s2._tcp.local.` TXT record), Gear-1 zero-TCP mDNS `LinqR` fleet queries, and Gear-2 capability-pruned parallel `WireQuery` HTTP fan-out.
-2. **Semantic State Diffing (`s2 this snapshot` / `s2 this diff <snap>`):** Deterministic host-state snapshots and structured deltas for operator verification and autonomous coding-agent blast-radius audits.
+1. **Machine Card & Two-Gear LAN Mesh (`s2 card` / `s2 lan cards` / `s2 lan/all`):** Implement `MachineCard` serialization (~250-byte mDNS `_s2._tcp.local.` TXT record), Gear-1 zero-TCP mDNS `LinqR` fleet queries, and Gear-2 capability-pruned parallel `WireQuery` HTTP fan-out.
+2. **Semantic State Diffing (`s2 snapshot` / `s2 diff <snap>`):** Deterministic host-state snapshots and structured deltas for operator verification and autonomous coding-agent blast-radius audits.
 3. **Honest Unprivileged Socket Boundary & Granular Capability Advertising:** Promote `SocketBinding.pid` to `Option<u64>` (`pid: null` / `"unprivileged"` on inaccessible Linux `/proc/<root-pid>/fd/*` sockets) and advertise fine-grained capability handles (`nt_process_info`, `win32_host`, `procfs_storage_dedup`, `sysfs_dm_slaves`, `nvidia_vram`) directly on `MachineCard`.
 4. **3-Arm Discovery Benchmark Publication:** Execute Arm 1 (Cold Native Shell) vs. Arm 2 (Ambient `s2`) vs. Arm 3 (25-Token Seed Hint) across `leo-desktop-01`, `test-01`, `stone-obsidian-summit`, and `stone-topaz-butte` on both frontier and local 4B–8B models.

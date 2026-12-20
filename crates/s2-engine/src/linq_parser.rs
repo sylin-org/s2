@@ -392,7 +392,7 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if tail.len() > 1 {
             return Err(S2Error::Parse {
                 message: "`snapshot` accepts at most one optional file path".into(),
-                hint: "Try `s2 this snapshot` or `s2 this snapshot baseline.json`.".into(),
+                hint: "Try `s2 snapshot` or `s2 snapshot baseline.json`.".into(),
             });
         }
         return Ok(S2Command::Snapshot {
@@ -405,7 +405,7 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if tail.len() != 1 {
             return Err(S2Error::Parse {
                 message: "`diff` requires a baseline snapshot JSON path".into(),
-                hint: "Try `s2 this diff baseline.json`.".into(),
+                hint: "Try `s2 diff baseline.json`.".into(),
             });
         }
         return Ok(S2Command::Diff {
@@ -435,7 +435,7 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         let Some(dom_tok) = tail.first() else {
             return Err(S2Error::Parse {
                 message: "`watch` requires a target domain".into(),
-                hint: "Try `s2 this watch services take 5 within 10s` (watchable: lan, services, processes, sockets, memory, storage, devices, metrics).".into(),
+                hint: "Try `s2 watch services take 5 within 10s` (watchable: lan, services, processes, sockets, memory, storage, devices, metrics).".into(),
             });
         };
         let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
@@ -557,7 +557,7 @@ fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Erro
     if positional.len() == 1 && ServiceVerb::parse(positional[0]).is_some() {
         return Err(S2Error::Parse {
             message: format!("service verb `{}` requires a service id", positional[0]),
-            hint: format!("Try `s2 this service <id> {} --dry-run`.", positional[0]),
+            hint: format!("Try `s2 service <id> {} --dry-run`.", positional[0]),
         });
     }
 
@@ -582,7 +582,7 @@ fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Erro
         return Err(S2Error::Parse {
             message: "service mutation requires `<id>` and `<start|stop|restart|enable|disable>`"
                 .into(),
-            hint: "Try `s2 this service Spooler restart --dry-run`.".into(),
+            hint: "Try `s2 service Spooler restart --dry-run`.".into(),
         });
     }
 
@@ -684,7 +684,7 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
     let schema = schema_for_domain(domain).ok_or_else(|| S2Error::Query {
         domain: domain.name().to_owned(),
         message: format!("domain `{}` does not accept row queries", domain.name()),
-        hint: "Use `s2 this` or `s2 this doctor` directly.".into(),
+        hint: "Use `s2 this`, `s2 card`, or `s2 doctor` directly.".into(),
     })?;
     let domain_name = domain.name();
 

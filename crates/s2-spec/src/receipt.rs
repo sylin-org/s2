@@ -89,7 +89,7 @@ pub struct MutationReceipt {
     pub inspect_native: String,
 }
 
-/// Reactive stream event kind emitted by `s2 this watch ...` and `/api/watch/...`.
+/// Reactive stream event kind emitted by `s2 watch ...` and `/api/watch/...`.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamEventKind {

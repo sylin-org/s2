@@ -111,8 +111,8 @@
                   type="text"
                   autocomplete="off"
                   spellcheck="false"
-                  value="this services where status=up orderby id asc select id,category,pid,working_set_mb,exposure,dependents_running"
-                  placeholder="this services where status=up take 10 — or paste WireQuery JSON"
+                  value="services where status=up orderby id asc select id,category,pid,working_set_mb,exposure,dependents_running"
+                  placeholder="services where status=up take 10 — or paste WireQuery JSON"
                 >
                 <button class="primary-button" type="submit" id="wb-run">Run</button>
                 <button class="ghost-button" type="button" id="wb-watch-toggle">Watch</button>
@@ -121,18 +121,18 @@
               </form>
 
               <div class="chip-row" id="wb-presets" style="margin-top: 10px;">
-                <button class="preset-chip" type="button" data-cmd="this card">this card</button>
+                <button class="preset-chip" type="button" data-cmd="card">card</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards">lan cards</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards where dram_mb lt 8192 count">low-RAM LAN count</button>
                 <button class="preset-chip" type="button" data-cmd="lan/all doctor">lan/all doctor</button>
-                <button class="preset-chip" type="button" data-cmd="this devices where bus.bottlenecked">bottlenecked devices</button>
-                <button class="preset-chip" type="button" data-cmd="this devices having exports where domain=storage">storage exports</button>
-                <button class="preset-chip" type="button" data-cmd="this services where status=up and exposure=wildcard">wildcard services</button>
-                <button class="preset-chip" type="button" data-cmd="this services having dependencies where target=RpcSs">depends on RpcSs</button>
-                <button class="preset-chip" type="button" data-cmd="this memory having pools where medium=vram">GPU VRAM pools</button>
-                <button class="preset-chip" type="button" data-cmd="this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads">top RAM processes</button>
-                <button class="preset-chip" type="button" data-cmd="this sockets where state=listen and exposure ne loopback orderby port asc">exposed ports</button>
-                <button class="preset-chip" type="button" data-cmd="this service RpcSs stop --dry-run">dry-run stop RpcSs</button>
+                <button class="preset-chip" type="button" data-cmd="devices where bus.bottlenecked">bottlenecked devices</button>
+                <button class="preset-chip" type="button" data-cmd="devices having exports where domain=storage">storage exports</button>
+                <button class="preset-chip" type="button" data-cmd="services where status=up and exposure=wildcard">wildcard services</button>
+                <button class="preset-chip" type="button" data-cmd="services having dependencies where target=RpcSs">depends on RpcSs</button>
+                <button class="preset-chip" type="button" data-cmd="memory having pools where medium=vram">GPU VRAM pools</button>
+                <button class="preset-chip" type="button" data-cmd="processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads">top RAM processes</button>
+                <button class="preset-chip" type="button" data-cmd="sockets where state=listen and exposure ne loopback orderby port asc">exposed ports</button>
+                <button class="preset-chip" type="button" data-cmd="service RpcSs stop --dry-run">dry-run stop RpcSs</button>
               </div>
 
               <div class="watch-bar" id="wb-watch-bar" hidden>

@@ -167,7 +167,7 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "s2_exec",
-                "description": "Execute a Shell-Native LINQ command (e.g. 'this', 'this doctor', 'this devices where bus.bottlenecked', 'this service Spooler restart --dry-run') or structured wire_query against S².",
+                "description": "Execute a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'devices where bus.bottlenecked', 'service Spooler restart --dry-run') or structured wire_query against S².",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -363,8 +363,8 @@ fn watch_guidance_message(spec: &WatchSpec) -> String {
     };
     format!(
         "streaming `watch` is not supported over synchronous MCP tools/call (request/response). \
-         Use CLI `s2 this watch {target} ...` for NDJSON streaming, `GET /api/watch/{domain}` (SSE via `s2 serve`), \
-         or omit `watch` to run a point-in-time snapshot via `s2_exec(cmd=\"this {target}\")`."
+         Use CLI `s2 watch {target} ...` for NDJSON streaming, `GET /api/watch/{domain}` (SSE via `s2 serve`), \
+         or omit `watch` to run a point-in-time snapshot via `s2_exec(cmd=\"{target}\")`."
     )
 }
 
@@ -584,38 +584,35 @@ mod tests {
         assert_eq!(ask["cold_inert"], true);
         let matches = ask["matches"].as_array().unwrap();
         assert!(!matches.is_empty());
-        assert_eq!(matches[0]["cli"], "s2 this memory where medium=vram");
+        assert_eq!(matches[0]["cli"], "s2 memory where medium=vram");
     }
 
     #[test]
     fn tools_call_s2_exec_cmd_and_structured_wire_query() {
         let engine = fixture_engine();
 
-        // Shell-Native LINQ: this doctor
-        let doc_resp = call_tool(&engine, 1, "s2_exec", json!({ "cmd": "this doctor" }));
+        // Shell-Native LINQ: doctor
+        let doc_resp = call_tool(&engine, 1, "s2_exec", json!({ "cmd": "doctor" }));
         let doc = extract_tool_json(&doc_resp);
         assert_eq!(doc["kind"], "doctor");
         assert_eq!(doc["healthy"], false);
         assert!(doc["anomaly_count"].as_u64().unwrap() >= 4);
 
-        // Shell-Native LINQ: this services where status=up
-        let svc_resp = call_tool(
-            &engine,
-            2,
-            "s2_exec",
-            json!({ "cmd": "this services where status=up" }),
-        );
-        let svc = extract_tool_json(&svc_resp);
-        assert_eq!(svc["kind"], "query_result");
-        assert_eq!(svc["domain"], "services");
-        assert_eq!(svc["count"], 3);
+        // Shell-Native LINQ: services where status=up (and backwards-compatible `this services ...`)
+        for cmd in ["services where status=up", "this services where status=up"] {
+            let svc_resp = call_tool(&engine, 2, "s2_exec", json!({ "cmd": cmd }));
+            let svc = extract_tool_json(&svc_resp);
+            assert_eq!(svc["kind"], "query_result");
+            assert_eq!(svc["domain"], "services");
+            assert_eq!(svc["count"], 3);
+        }
 
         // Shell-Native LINQ: dry-run service stop with blast radius
         let mut_resp = call_tool(
             &engine,
             3,
             "s2_exec",
-            json!({ "cmd": "this service RpcSs stop --dry-run" }),
+            json!({ "cmd": "service RpcSs stop --dry-run" }),
         );
         let receipt = extract_tool_json(&mut_resp);
         assert_eq!(receipt["kind"], "mutation");
@@ -667,11 +664,11 @@ mod tests {
             &engine,
             6,
             "s2_exec",
-            json!({ "cmd": "this watch services where status=up" }),
+            json!({ "cmd": "watch services where status=up" }),
         );
         assert_eq!(watch_resp["result"]["isError"], true);
         let watch_msg = watch_resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(watch_msg.contains("s2 this watch services"));
+        assert!(watch_msg.contains("s2 watch services"));
         assert!(watch_msg.contains("/api/watch/services"));
     }
 
@@ -709,7 +706,7 @@ mod tests {
             &engine,
             79,
             "s2_exec",
-            json!({ "cmd": "this services where status=running" }),
+            json!({ "cmd": "services where status=running" }),
         );
         assert_eq!(bad_query["result"]["isError"], true);
         let err_text = bad_query["result"]["content"][0]["text"].as_str().unwrap();

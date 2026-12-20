@@ -48,7 +48,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "card",
         requires_elevation: false,
         intent: "Inspect this host's compact MachineCard (OS, distro, CPU, DRAM, GPU/VRAM, storage buses, capabilities, health)",
-        cli: "s2 this card",
+        cli: "s2 card",
         web: "GET /api/this/card",
         keywords: &[
             "card", "machinecard", "spec", "identity", "mdns", "compact", "capabilities",
@@ -81,8 +81,8 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "this",
         requires_elevation: false,
         intent: "Capture a point-in-time host baseline snapshot (memory, sockets, services, processes, anomalies) to JSON",
-        cli: "s2 this snapshot baseline.json",
-        web: "POST /api/exec {\"cmd\":\"this snapshot\"}",
+        cli: "s2 snapshot baseline.json",
+        web: "POST /api/exec {\"cmd\":\"snapshot\"}",
         keywords: &[
             "snapshot", "baseline", "capture", "save", "checkpoint", "freeze", "before", "state",
         ],
@@ -91,8 +91,8 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "this",
         requires_elevation: false,
         intent: "Compare live host state against a saved baseline snapshot JSON to detect drift",
-        cli: "s2 this diff baseline.json",
-        web: "POST /api/exec {\"cmd\":\"this diff baseline.json\"}",
+        cli: "s2 diff baseline.json",
+        web: "POST /api/exec {\"cmd\":\"diff baseline.json\"}",
         keywords: &[
             "diff", "drift", "compare", "changed", "changes", "delta", "baseline", "after",
             "regression",
@@ -102,7 +102,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "doctor",
         requires_elevation: false,
         intent: "Audit host for synthetic anomalies, driver errors, USB/link bottlenecks, crashed services, and exposed ports",
-        cli: "s2 this doctor",
+        cli: "s2 doctor",
         web: "GET /api/this/doctor",
         keywords: &[
             "doctor", "health", "anomaly", "anomalies", "issues", "problems", "audit", "broken",
@@ -113,7 +113,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "memory",
         requires_elevation: false,
         intent: "Inspect all physical DRAM, OS commit, and dedicated GPU VRAM / shared GPU memory pools",
-        cli: "s2 this memory",
+        cli: "s2 memory",
         web: "GET /api/this/memory",
         keywords: &[
             "memory", "ram", "dram", "pools", "commit", "pagefile", "swap", "free", "available",
@@ -124,7 +124,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "memory",
         requires_elevation: false,
         intent: "Query dedicated GPU VRAM capacity and available video memory",
-        cli: "s2 this memory where medium=vram",
+        cli: "s2 memory where medium=vram",
         web: "GET /api/this/memory?q=where%20medium=vram",
         keywords: &[
             "vram", "gpu", "video", "graphics", "cuda", "dedicated", "memory", "nvidia", "amd",
@@ -135,7 +135,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "storage",
         requires_elevation: false,
         intent: "List mounted disks and storage volumes with NVMe/SATA/USB bus, filesystem, free space, and VSS capability",
-        cli: "s2 this storage orderby available_mb desc",
+        cli: "s2 storage orderby available_mb desc",
         web: "GET /api/this/storage?q=orderby%20available_mb%20desc",
         keywords: &[
             "storage", "disk", "disks", "drive", "drives", "volume", "volumes", "space", "free",
@@ -146,7 +146,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "devices",
         requires_elevation: false,
         intent: "Inspect GPU hardware adapters, vendors, VRAM, and kernel driver service bindings",
-        cli: "s2 this devices where class=gpu select id,name,vendor,vram_mb,binding,driver_service",
+        cli: "s2 devices where class=gpu select id,name,vendor,vram_mb,binding,driver_service",
         web: "GET /api/this/devices?q=where%20class=gpu",
         keywords: &[
             "gpu", "graphics", "display", "card", "adapter", "video", "nvidia", "radeon", "arc",
@@ -157,7 +157,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "devices",
         requires_elevation: false,
         intent: "Find PCIe, NIC (e.g. 2.5GbE at 1GbE), or USB-C physical link speed bottlenecks",
-        cli: "s2 this devices where bus.bottlenecked",
+        cli: "s2 devices where bus.bottlenecked",
         web: "GET /api/this/devices?q=where%20bus.bottlenecked",
         keywords: &[
             "device", "devices", "pcie", "nic", "ethernet", "2.5gbe", "usb", "usb-c", "usbc",
@@ -168,7 +168,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "devices",
         requires_elevation: false,
         intent: "Find degraded/faulting Device Manager drivers with decoded CM_PROB_* problem reasons",
-        cli: "s2 this devices where binding=degraded or bus.bottlenecked",
+        cli: "s2 devices where binding=degraded or bus.bottlenecked",
         web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked",
         keywords: &[
             "device", "devices", "driver", "degraded", "fault", "problem", "error", "hardware",
@@ -179,7 +179,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "devices",
         requires_elevation: false,
         intent: "Trace hardware parent topology and storage devices exporting mounted volumes",
-        cli: "s2 this devices having exports where domain=storage",
+        cli: "s2 devices having exports where domain=storage",
         web: "GET /api/this/devices?q=having%20exports%20where%20domain=storage",
         keywords: &[
             "exports", "cross-domain", "topology", "parent", "tree", "storage", "controller",
@@ -190,7 +190,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "devices",
         requires_elevation: false,
         intent: "Find hardware devices exporting cross-domain memory pools (e.g. GPU VRAM)",
-        cli: "s2 this devices having exports where domain=memory",
+        cli: "s2 devices having exports where domain=memory",
         web: "GET /api/this/devices?q=having%20exports%20where%20domain=memory",
         keywords: &["exports", "cross-domain", "topology", "bindings", "device", "having"],
     },
@@ -198,7 +198,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "List running Windows services with their semantic descriptions, categories, and PIDs",
-        cli: "s2 this services where status=up select id,display_name,category,pid,description take 25",
+        cli: "s2 services where status=up select id,display_name,category,pid,description take 25",
         web: "GET /api/this/services?q=where%20status=up%20take%2025",
         keywords: &[
             "service", "services", "running", "active", "up", "scm", "daemon", "daemons",
@@ -209,7 +209,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "Filter services by semantic subsystem category (network, security, storage, virtualization_containers, etc.)",
-        cli: "s2 this services where category=network and status=up select id,display_name,pid,description",
+        cli: "s2 services where category=network and status=up select id,display_name,pid,description",
         web: "GET /api/this/services?q=where%20category=network%20and%20status=up",
         keywords: &[
             "network", "security", "firewall", "defender", "docker", "hyper-v", "wsl", "category",
@@ -220,7 +220,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "Find autostart services that are currently stopped or crashed with non-zero exit codes",
-        cli: "s2 this services where autostart and status=down select id,display_name,exit_code,crashed,description",
+        cli: "s2 services where autostart and status=down select id,display_name,exit_code,crashed,description",
         web: "GET /api/this/services?q=where%20autostart%20and%20status=down",
         keywords: &[
             "crashed", "crash", "failed", "down", "stopped", "dead", "autostart", "exit", "service",
@@ -231,7 +231,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "Find service dependencies and downstream blast radius for a critical service (e.g. RpcSs)",
-        cli: "s2 this services having dependencies where target=RpcSs",
+        cli: "s2 services having dependencies where target=RpcSs",
         web: "GET /api/this/services?q=having%20dependencies%20where%20target=RpcSs",
         keywords: &[
             "dependencies", "dependency", "dependents", "depends", "blast", "blast-radius",
@@ -242,7 +242,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "Find running services exposed on wildcard/LAN ports sorted by memory usage",
-        cli: "s2 this services where status=up and exposure=wildcard orderby working_set_mb desc",
+        cli: "s2 services where status=up and exposure=wildcard orderby working_set_mb desc",
         web: "GET /api/this/services?q=where%20status=up%20and%20exposure=wildcard%20orderby%20working_set_mb%20desc",
         keywords: &[
             "exposure", "wildcard", "lan", "listening", "ports", "working_set", "memory",
@@ -253,8 +253,8 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: true,
         intent: "Plan or execute enabling/disabling a service boot policy with blast-radius check",
-        cli: "s2 this service <id> disable --dry-run",
-        web: "POST /api/exec {\"cmd\":\"this service <id> disable --dry-run\"}",
+        cli: "s2 service <id> disable --dry-run",
+        web: "POST /api/exec {\"cmd\":\"service <id> disable --dry-run\"}",
         keywords: &[
             "enable", "disable", "disabled", "boot", "startup", "start_mode", "autostart",
             "plan", "dry-run", "service", "mutate",
@@ -264,7 +264,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "Inspect a backing kernel driver service by its driver_service name (e.g. nvlddmkm, stornvme)",
-        cli: "s2 this service <driver_service>",
+        cli: "s2 service <driver_service>",
         web: "GET /api/this/services/<driver_service>",
         keywords: &[
             "kernel", "driver", "driver_service", "kernel_driver", "sys", "nvlddmkm", "stornvme",
@@ -275,8 +275,8 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: true,
         intent: "Plan or execute a service restart with race-free status=up stream convergence receipt",
-        cli: "s2 this service <id> restart --dry-run",
-        web: "POST /api/exec {\"cmd\":\"this service <id> restart --dry-run\"}",
+        cli: "s2 service <id> restart --dry-run",
+        web: "POST /api/exec {\"cmd\":\"service <id> restart --dry-run\"}",
         keywords: &[
             "restart", "start", "stop", "reload", "bounce", "mutate", "plan", "dry-run", "service",
             "converge",
@@ -286,7 +286,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "processes",
         requires_elevation: false,
         intent: "Find top memory-consuming running processes sorted by working set RAM",
-        cli: "s2 this processes orderby working_set_mb desc take 10 select id,name,working_set_mb,private_mb,threads",
+        cli: "s2 processes orderby working_set_mb desc take 10 select id,name,working_set_mb,private_mb,threads",
         web: "GET /api/this/processes?q=orderby%20working_set_mb%20desc%20take%2010",
         keywords: &[
             "process", "processes", "ps", "top", "hog", "memory", "ram", "pid", "running", "apps",
@@ -297,7 +297,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "sockets",
         requires_elevation: false,
         intent: "List listening TCP/UDP ports exposed to LAN or wildcard (0.0.0.0 / ::) with owning process",
-        cli: "s2 this sockets where state=listen and exposure ne loopback orderby port asc",
+        cli: "s2 sockets where state=listen and exposure ne loopback orderby port asc",
         web: "GET /api/this/sockets?q=where%20state=listen%20and%20exposure%20ne%20loopback",
         keywords: &[
             "port", "ports", "socket", "sockets", "listen", "listening", "open", "exposed",
@@ -308,7 +308,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "metrics",
         requires_elevation: false,
         intent: "Read normalized saturation ratios (0.0..1.0) for CPU, DRAM, commit, GPU VRAM, and storage",
-        cli: "s2 this metrics",
+        cli: "s2 metrics",
         web: "GET /api/this/metrics",
         keywords: &[
             "metrics", "cpu", "load", "utilization", "saturation", "telemetry", "pressure",
@@ -319,7 +319,7 @@ const CATALOG: &[CatalogEntry] = &[
         domain: "services",
         requires_elevation: false,
         intent: "Stream live reactive events as services, processes, or sockets change state",
-        cli: "s2 this watch services take 5 within 10s",
+        cli: "s2 watch services take 5 within 10s",
         web: "GET /api/watch/services?take=5&within=10s",
         keywords: &[
             "watch", "stream", "events", "live", "reactive", "follow", "subscribe", "monitor",

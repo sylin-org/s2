@@ -102,7 +102,7 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 "kind": "not_found",
                 "domain": domain,
                 "id": id,
-                "hint": format!("List entities with `s2 this {domain}` or inspect schema with `s2 describe {domain}`."),
+                "hint": format!("List entities with `s2 {domain}` or inspect schema with `s2 describe {domain}`."),
             }),
             S2Error::Adapter(msg) => json!({
                 "error": msg,
@@ -126,7 +126,7 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 "error: unknown domain `{requested}`\nhint : run `s2 describe` to see available domains and aliases"
             ),
             S2Error::NotFound { domain, id } => format!(
-                "error: entity `{id}` not found in domain `{domain}`\nhint : run `s2 this {domain}` to list available entities"
+                "error: entity `{id}` not found in domain `{domain}`\nhint : run `s2 {domain}` to list available entities"
             ),
             S2Error::Adapter(msg) => format!("error: {msg}"),
         }
@@ -164,8 +164,8 @@ fn render_help(guide: &HelpGuide) -> String {
 
     let _ = writeln!(out, "DISCOVERY (cold, zero hardware I/O):");
     let _ = writeln!(out, "  s2 this                        1-turn host triage card (OS, CPU, RAM, VRAM, anomalies)");
-    let _ = writeln!(out, "  s2 this card                   Pull-out hardware & capability spec tag (mDNS card)");
-    let _ = writeln!(out, "  s2 this doctor                 Cross-domain policy & bottleneck anomaly audit");
+    let _ = writeln!(out, "  s2 card                        Pull-out hardware & capability spec tag (mDNS card)");
+    let _ = writeln!(out, "  s2 doctor                      Cross-domain policy & bottleneck anomaly audit");
     let _ = writeln!(out, "  s2 describe                    List all domains, archetypes, capabilities & verbs");
     let _ = writeln!(out, "  s2 describe <domain>           Typed fields, enum variants, verbs & examples");
     let _ = writeln!(out, "  s2 ask \"<intent>\"              Resolve natural-language goal to CLI & Web commands");
@@ -174,7 +174,7 @@ fn render_help(guide: &HelpGuide) -> String {
     let _ = writeln!(out, "QUERY GRAMMAR:");
     let _ = writeln!(
         out,
-        "  s2 this <domain> [key] [having <subcol>] [where <field> <op> <val> [and|or ...]]"
+        "  s2 [this|lan/<host>] <domain> [key] [having <subcol>] [where <field> <op> <val> [and|or ...]]"
     );
     let _ = writeln!(
         out,
@@ -198,7 +198,7 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
-        "  mutate    : s2 this service <id> start|stop|restart|enable|disable [--dry-run]"
+        "  mutate    : s2 service <id> start|stop|restart|enable|disable [--dry-run]"
     );
     let _ = writeln!(
         out,
@@ -206,11 +206,11 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
-        "  drift     : s2 this snapshot [path] | s2 this diff <path>"
+        "  drift     : s2 snapshot [path] | s2 diff <path>"
     );
     let _ = writeln!(
         out,
-        "  watch     : s2 this watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]"
+        "  watch     : s2 watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]"
     );
     out.push('\n');
 
@@ -235,7 +235,7 @@ fn render_help(guide: &HelpGuide) -> String {
             let _ = writeln!(out, "  {ex}");
         }
         if !guide.examples.iter().any(|e| e.contains(" also ")) {
-            let _ = writeln!(out, "  s2 this memory also storage");
+            let _ = writeln!(out, "  s2 memory also storage");
         }
     }
 
@@ -558,7 +558,7 @@ fn render_host_rollup(r: &ThisRollup) -> String {
         if r.anomaly_count > r.top_anomalies.len() {
             let _ = writeln!(
                 out,
-                "    ... {} more; run `s2 this doctor` for full audit",
+                "    ... {} more; run `s2 doctor` for full audit",
                 r.anomaly_count - r.top_anomalies.len()
             );
         }
@@ -1525,19 +1525,19 @@ mod tests {
         }
 
         let help = render_response(&engine.execute_str("help").unwrap());
-        assert!(help.contains("s2 this card"));
-        assert!(help.contains("s2 this doctor"));
+        assert!(help.contains("s2 card"));
+        assert!(help.contains("s2 doctor"));
         assert!(help.contains("s2 lan cards"));
         assert!(help.contains("s2 lan/all doctor"));
-        assert!(help.contains("s2 this snapshot [path]"));
-        assert!(help.contains("s2 this diff <path>"));
+        assert!(help.contains("s2 snapshot [path]"));
+        assert!(help.contains("s2 diff <path>"));
         assert!(help.contains("s2 serve [--bind 0.0.0.0:7722] [--read-only] [--no-mdns]"));
         assert!(help.contains("--json"));
         assert!(help.contains("--changes-only|--no-initial"));
         assert!(help.contains("start|stop|restart|enable|disable"));
         assert!(help.contains("having exports"));
         assert!(help.contains("having dependencies"));
-        assert!(help.contains("s2 this memory also storage"));
+        assert!(help.contains("s2 memory also storage"));
 
         let ov = render_response(&engine.execute_str("describe").unwrap());
         assert!(ov.contains("DOMAIN"));
