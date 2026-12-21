@@ -224,7 +224,14 @@ fn browse_mdns_cards(
                     if let Ok(port_u16) = u16::try_from(card.port) {
                         seen_endpoints.insert((card.address.to_ascii_lowercase(), port_u16));
                     }
-                    cards.insert(key, card);
+                    // Never allow a later IPv6-only resolution to overwrite a reachable IPv4 address.
+                    let preserve_existing_v4 = cards.get(&key).is_some_and(|existing| {
+                        existing.address.parse::<Ipv4Addr>().is_ok()
+                            && card.address.parse::<Ipv4Addr>().is_err()
+                    });
+                    if !preserve_existing_v4 {
+                        cards.insert(key, card);
+                    }
                 }
             }
             Ok(_) => {}
@@ -240,12 +247,24 @@ fn browse_mdns_cards(
 
 fn service_info_to_card(info: &ServiceInfo) -> Option<MachineCard> {
     let instance_id = extract_instance_id(info.get_fullname(), info.get_type());
-    let addr_str = select_preferred_address(info)?;
+    let mut addr_str = select_preferred_address(info)?;
     let txt_pairs: Vec<(String, String)> = info
         .get_properties()
         .iter()
         .map(|prop| (prop.key().to_owned(), prop.val_str().to_owned()))
         .collect();
+
+    // If mDNS resolved only an IPv6 address (e.g., FreeBSD `udp6 *:5353` fallback when another
+    // daemon owns `udp4 *:5353`), prefer a valid non-loopback `ip4` TXT hint when advertised.
+    if addr_str.parse::<Ipv4Addr>().is_err()
+        && let Some((_, ip4_raw)) = txt_pairs.iter().find(|(k, _)| k == "ip4")
+        && let Ok(v4) = ip4_raw.trim().parse::<Ipv4Addr>()
+        && !v4.is_loopback()
+        && !v4.is_unspecified()
+        && !v4.is_link_local()
+    {
+        addr_str = v4.to_string();
+    }
 
     MachineCard::from_mdns_txt(&instance_id, &addr_str, u64::from(info.get_port()), &txt_pairs)
 }
@@ -497,5 +516,27 @@ mod tests {
             extract_instance_id("GPU-Rig-01._S2._TCP.LOCAL.", S2_MDNS_SERVICE_TYPE),
             "GPU-Rig-01"
         );
+    }
+
+    #[test]
+    fn ipv6_only_service_info_uses_txt_ip4_hint() {
+        let mut props: std::collections::HashMap<String, String> =
+            sample_card("bsd-box", 0).to_mdns_txt().into_iter().collect();
+        props.insert("ip4".to_owned(), "192.0.2.42".to_owned());
+
+        let info = ServiceInfo::new(
+            S2_MDNS_SERVICE_TYPE,
+            "bsd-box",
+            "bsd-box.local.",
+            "fd1c:be13:d3b9:651c::1",
+            7722,
+            props,
+        )
+        .expect("ipv6 service info");
+
+        let card = service_info_to_card(&info).expect("resolved card");
+        assert_eq!(card.id, "bsd-box");
+        assert_eq!(card.address, "192.0.2.42");
+        assert_eq!(card.port, 7722);
     }
 }

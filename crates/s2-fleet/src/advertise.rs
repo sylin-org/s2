@@ -3,6 +3,7 @@ use mdns_sd::{ServiceDaemon, ServiceInfo};
 use s2_engine::S2Error;
 use s2_spec::MachineCard;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
@@ -106,11 +107,42 @@ fn shutdown_daemon_quietly(daemon: &ServiceDaemon) {
     }
 }
 
+/// Probes the OS routing table (zero packets sent) for the host's primary non-loopback LAN IPv4.
+///
+/// On dual-stack hosts (notably FreeBSD with `inet6 accept_rtadv` ULA addresses), `mdns-sd`'s
+/// `.enable_addr_auto()` can advertise only an IPv6 ULA even when `s2 serve` is bound to IPv4
+/// `0.0.0.0`. Passing the explicit primary LAN IPv4 ensures peers always receive a reachable A record.
+fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
+    for probe in ["192.0.2.1:80", "10.255.255.254:80", "192.168.0.1:80"] {
+        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+            continue;
+        };
+        if sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+            && !v4.is_loopback()
+            && !v4.is_unspecified()
+            && !v4.is_link_local()
+        {
+            return Some(v4);
+        }
+    }
+    None
+}
+
 fn build_service_info(card: &MachineCard, port: u16) -> Result<ServiceInfo, S2Error> {
     let instance = sanitize_instance(&card.id);
     let host_label = sanitize_host(&card.id);
     let host_name = format!("{host_label}.local.");
-    let properties: HashMap<String, String> = card.to_mdns_txt().into_iter().collect();
+    let mut properties: HashMap<String, String> = card.to_mdns_txt().into_iter().collect();
+
+    // On FreeBSD, when a privileged daemon (e.g. `root koi`) already holds `udp4 *:5353`,
+    // BSD's same-UID `SO_REUSEPORT` rule lets unprivileged `mdns-sd` bind only `udp6 *:5353`,
+    // causing `mdns-sd` to emit only AAAA records. Embedding the primary LAN IPv4 in TXT (`ip4`)
+    // lets peers connect over IPv4 even when discovery happened over IPv6 multicast.
+    if let Some(ipv4) = detect_primary_lan_ipv4() {
+        properties.insert("ip4".to_owned(), ipv4.to_string());
+    }
 
     let info = ServiceInfo::new(
         S2_MDNS_SERVICE_TYPE,

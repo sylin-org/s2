@@ -4,6 +4,7 @@ members = [
     "crates/s2-spec",
     "crates/s2-adapter-windows",
     "crates/s2-adapter-linux",
+    "crates/s2-adapter-freebsd",
     "crates/s2-engine",
     "crates/s2-fleet",
     "crates/s2-web",
@@ -20,6 +21,7 @@ license = "MIT OR Apache-2.0"
 s2-spec = { path = "crates/s2-spec" }
 s2-adapter-windows = { path = "crates/s2-adapter-windows" }
 s2-adapter-linux = { path = "crates/s2-adapter-linux" }
+s2-adapter-freebsd = { path = "crates/s2-adapter-freebsd" }
 s2-engine = { path = "crates/s2-engine" }
 s2-fleet = { path = "crates/s2-fleet" }
 s2-web = { path = "crates/s2-web" }

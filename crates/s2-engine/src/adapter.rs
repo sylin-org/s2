@@ -820,6 +820,8 @@ fn infer_init_system(info: &AdapterInfo, os_family: &str) -> String {
         "systemd".to_owned()
     } else if info.capabilities.iter().any(|c| c == "openrc") {
         "openrc".to_owned()
+    } else if info.capabilities.iter().any(|c| c == "rc_d") {
+        "rc.d".to_owned()
     } else if os_family.eq_ignore_ascii_case("windows") {
         "scm".to_owned()
     } else {

@@ -31,7 +31,11 @@ fn native_adapter() -> Arc<dyn PlatformAdapter> {
     {
         Arc::new(s2_adapter_linux::LinuxAdapter::new())
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "freebsd")]
+    {
+        Arc::new(s2_adapter_freebsd::FreeBsdAdapter::new())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
     {
         Arc::new(s2_engine::FixtureAdapter)
     }

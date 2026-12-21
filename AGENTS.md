@@ -13,6 +13,7 @@ If a user asked you to **audit S² on their machine, report OS/hardware gaps, or
 | `crates/s2-core` | Platform-agnostic Stage-1 atoms, `PlatformAdapter` trait, capability types, `S2Error` | `#![forbid(unsafe_code)]`, minimal deps |
 | `crates/s2-engine` | `S2Engine`, hot `linqr-codec` instance (`codec.rs`), `#[rules]` doctor audit, `CapabilityPolicy`, `DisplayCaptureHub`, `AudioTapHub`, pure-Rust `Fmp4Muxer` (`fmp4.rs`), `MediaPipelineHub` (`pipeline.rs`) | `#![forbid(unsafe_code)]`, zero external media/protocol deps |
 | `crates/s2-adapter-linux` | Linux adapter & composable sub-adapters (`/proc`, `/sys`, `systemd`/`OpenRC`, PipeWire/PulseAudio, modular `desktop/` GUI sub-adapters `gnome`/`kde`/`hyprland`/`wlroots`/`x11`/`headless` + pure-Rust D-Bus v1 `desktop/dbus_portal.rs`, `ffmpeg` media ladder) | `#![forbid(unsafe_code)]`, compiles on **both Linux & Windows** (gate Unix-only stdlib calls with `#[cfg(unix)]` so workspace tests run cross-platform) |
+| `crates/s2-adapter-freebsd` | FreeBSD adapter (`sysctl`, ZFS ARC reclaimable memory, ZFS multi-dataset pool dedup + `geom`, `pciconf` + `ifconfig`, `rc.d` + `daemon(8)` child aggregation, `sockstat`, native OSS `/dev/sndstat` + `mixer`) | `#![forbid(unsafe_code)]`, zero third-party deps, compiles & unit-tests cross-platform on Windows/Linux/FreeBSD |
 | `crates/s2-adapter-windows` | Windows adapter (Win32 SCM, SetupAPI/CfgMgr32, DXGI Desktop Duplication + GPU `VideoProcessorBlt`, WIC, WASAPI, Media Foundation H.264/AAC, COM `IMMNotificationClient`) | Isolated `unsafe` only inside Win32 FFI seams; safe wrappers everywhere else |
 | `crates/s2-cli` | Single-binary CLI (`s2`), Shell-Native LINQ, NDJSON/MJPEG/MP4/WAV/CBOR/Protobuf streaming, `s2 serve`, `s2 launch`, `s2 mcp` | `#![forbid(unsafe_code)]` |
 | `crates/s2-web` | Local HTTP/SSE/Multipart/fMP4 server, embedded zero-CDN Web Console (`crates/s2-web/ui/`), Streamable HTTP MCP (`POST /mcp`) | `#![forbid(unsafe_code)]`, **zero external CDN links**, **zero `innerHTML`** |
@@ -57,6 +58,6 @@ cargo build --release --target x86_64-unknown-linux-musl -p s2-cli
 ## Key References
 
 - **Collaborating a New Setup / OS / Sub-Adapter:** [`docs/adapters/ADAPTER_PLAYBOOK.md`](docs/adapters/ADAPTER_PLAYBOOK.md)
-- **Per-OS Adapter Lessons Ledger:** [`docs/adapters/README.md`](docs/adapters/README.md) · [`docs/adapters/linux.md`](docs/adapters/linux.md) · [`docs/adapters/windows.md`](docs/adapters/windows.md)
+- **Per-OS Adapter Lessons Ledger:** [`docs/adapters/README.md`](docs/adapters/README.md) · [`docs/adapters/linux.md`](docs/adapters/linux.md) · [`docs/adapters/windows.md`](docs/adapters/windows.md) · [`docs/adapters/freebsd.md`](docs/adapters/freebsd.md)
 - **Hot Query Codec & Binary Wire Outputs:** [`docs/CODEC.md`](docs/CODEC.md)
 - **Quickstart & Practical Recipes:** [`docs/QUICKSTART.md`](docs/QUICKSTART.md) · [`docs/HOWTO.md`](docs/HOWTO.md)

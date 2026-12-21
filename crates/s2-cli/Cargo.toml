@@ -26,3 +26,6 @@ s2-adapter-windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 s2-adapter-linux.workspace = true
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+s2-adapter-freebsd.workspace = true
