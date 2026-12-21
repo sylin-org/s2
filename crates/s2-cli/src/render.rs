@@ -3,9 +3,9 @@ use s2_engine::{
     WatchSpec, schema_for_domain,
 };
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor, HostDiff,
-    HostSnapshot, MachineCard, MutationReceipt, ReceiptOutcome, S2StreamEvent, SubstrateOverview,
-    ThisRollup,
+    AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor,
+    ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt, ReceiptOutcome,
+    S2StreamEvent, SubstrateOverview, ThisRollup,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,7 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::HostRollup(rollup) => render_host_rollup(rollup),
         S2Response::Card(card) => render_card(card),
         S2Response::Doctor(report) => render_doctor(report),
+        S2Response::Explain(report) => render_explain(report),
         S2Response::Snapshot { snapshot, saved_to } => {
             render_snapshot(snapshot, saved_to.as_deref())
         }
@@ -611,6 +612,11 @@ fn render_card(card: &MachineCard) -> String {
     if card.port > 0 && !card.address.trim().is_empty() {
         let _ = writeln!(out, "  endpoint     : {}:{}", card.address, card.port);
     }
+    let _ = writeln!(out, "  trust        : {}", card.trust.as_str());
+    let https = card.https_url.trim();
+    if !https.is_empty() {
+        let _ = writeln!(out, "  https_url    : {https}");
+    }
     let _ = writeln!(
         out,
         "  os / arch    : {} | {} ({}, init: {})",
@@ -1020,6 +1026,73 @@ fn query_result_next_line(domain: &str, rows: &[Value]) -> String {
     }
 }
 
+fn render_explain(report: &ExplainReport) -> String {
+    let mut out = String::new();
+    let axis_label = if report.koi_connected {
+        "mesh + host"
+    } else {
+        "host only"
+    };
+    let _ = writeln!(out, "EXPLAIN: {} [{axis_label}]", report.target);
+    let _ = writeln!(out, "  verdict : {}", report.verdict);
+
+    let horizontal: Vec<_> = report
+        .steps
+        .iter()
+        .filter(|s| s.axis.eq_ignore_ascii_case("horizontal"))
+        .collect();
+    let vertical: Vec<_> = report
+        .steps
+        .iter()
+        .filter(|s| s.axis.eq_ignore_ascii_case("vertical"))
+        .collect();
+    let other: Vec<_> = report
+        .steps
+        .iter()
+        .filter(|s| {
+            !s.axis.eq_ignore_ascii_case("horizontal") && !s.axis.eq_ignore_ascii_case("vertical")
+        })
+        .collect();
+
+    if !horizontal.is_empty() {
+        out.push_str("\n[NETWORK & ROUTING]\n");
+        for step in horizontal {
+            let status_tag = format!("[{}]", step.status);
+            let _ = writeln!(out, "  {status_tag:<10} {:<18} {}", step.layer, step.detail);
+        }
+    }
+
+    if !vertical.is_empty() {
+        out.push_str("\n[HOST & SUBSTRATE]\n");
+        for step in vertical {
+            let status_tag = format!("[{}]", step.status);
+            let _ = writeln!(out, "  {status_tag:<10} {:<18} {}", step.layer, step.detail);
+        }
+    }
+
+    if !other.is_empty() {
+        out.push_str("\n[OTHER]\n");
+        for step in other {
+            let status_tag = format!("[{}/{}]", step.axis, step.status);
+            let _ = writeln!(out, "  {status_tag:<16} {:<18} {}", step.layer, step.detail);
+        }
+    }
+
+    let first_inspect = report
+        .inspect_cmds
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let next_line = match first_inspect {
+        Some(cmd) if cmd.eq_ignore_ascii_case("s2 doctor") => format_next(&["s2 doctor"]),
+        Some(cmd) => format_next(&[cmd, "s2 doctor"]),
+        None => format_next(&["s2 doctor"]),
+    };
+    out.push('\n');
+    out.push_str(&next_line);
+    out
+}
+
 fn render_mutation(r: &MutationReceipt) -> String {
     let mut out = String::new();
     let mode_tag = if r.dry_run { "DRY-RUN" } else { "LIVE" };
@@ -1060,6 +1133,13 @@ fn render_mutation(r: &MutationReceipt) -> String {
                 r.blast_radius_count
             );
         }
+    }
+    if !r.horizontal_routes.is_empty() {
+        let _ = writeln!(
+            out,
+            "  horizontal_routes : {}",
+            r.horizontal_routes.join(", ")
+        );
     }
     let _ = writeln!(out, "  message       : {}", r.message);
     if !r.native_action.is_empty() {
@@ -1122,6 +1202,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
     match domain {
         "lan" => Some(&[
             "id",
+            "trust",
             "os",
             "arch",
             "cpu_cores",
@@ -1803,6 +1884,7 @@ mod tests {
             elapsed_ms: 0,
             blast_radius_count: 81,
             blast_radius: services,
+            horizontal_routes: Vec::new(),
             message: "Dry-run plan".into(),
             native_action: "sc.exe stop RpcSs".into(),
             inspect_native: "sc.exe qc RpcSs".into(),
@@ -1825,6 +1907,8 @@ mod tests {
         let card_resp = engine.execute_str("this card").expect("this card");
         let card_text = render_response(&card_resp);
         assert!(card_text.contains("MACHINE CARD: node-zero (local)"));
+        assert!(card_text.contains("trust        : local"));
+        assert!(!card_text.contains("https_url    :"));
         assert!(card_text.contains("os / arch    : windows |"));
         assert!(card_text.contains("cpu          :"));
         assert!(card_text.contains("memory       :"));
@@ -1840,6 +1924,7 @@ mod tests {
         assert!(lan_text.starts_with("LAN ("), "unexpected lan header:\n{lan_text}");
         for col in [
             "id",
+            "trust",
             "os",
             "arch",
             "cpu_cores",
@@ -1855,6 +1940,75 @@ mod tests {
             assert!(lan_text.contains(col), "missing lan column `{col}`:\n{lan_text}");
         }
         assert!(lan_text.contains("rows: "), "expected row footer:\n{lan_text}");
+    }
+
+    #[test]
+    fn renders_verified_card_https_url_and_grouped_explain_trace() {
+        use s2_spec::{CardHealth, CardMode, CardTrust, ExplainStep};
+
+        let verified_card = MachineCard {
+            id: "stone-ember".into(),
+            address: "192.168.1.42".into(),
+            port: 7722,
+            os: "linux".into(),
+            distro: "Ubuntu 24.04".into(),
+            arch: "x86_64".into(),
+            init: "systemd".into(),
+            mode: CardMode::Ro,
+            cpu_brand: "AMD Ryzen 7".into(),
+            cpu_cores: 8,
+            cpu_threads: 16,
+            dram_mb: 32768,
+            gpu: "RTX 4070".into(),
+            vram_mb: 12288,
+            storage_gb: 1000,
+            storage_buses: "nvme".into(),
+            caps: "gpu,nvme".into(),
+            health: CardHealth::Ok,
+            anomalies: 0,
+            trust: CardTrust::Verified,
+            https_url: "https://s2.stone-ember.internal".into(),
+        };
+        let card_text = render_response(&S2Response::Card(verified_card));
+        assert!(card_text.contains("trust        : verified"));
+        assert!(card_text.contains("https_url    : https://s2.stone-ember.internal"));
+        assert!(!card_text.contains('\x1b'));
+
+        let report = ExplainReport {
+            target: "s2".into(),
+            koi_connected: true,
+            verdict: "Healthy end-to-end: Koi HTTPS route backed by listening socket".into(),
+            steps: vec![
+                ExplainStep {
+                    axis: "horizontal".into(),
+                    layer: "koi.dns".into(),
+                    status: "ok".into(),
+                    detail: "s2.node-zero.internal -> 192.168.1.10".into(),
+                },
+                ExplainStep {
+                    axis: "vertical".into(),
+                    layer: "s2.sockets".into(),
+                    status: "ok".into(),
+                    detail: "tcp 127.0.0.1:7722 listening (pid 412)".into(),
+                },
+            ],
+            inspect_cmds: vec![
+                "s2 sockets where port=7722".into(),
+                "s2 process 412".into(),
+            ],
+        };
+        let explain_text = render_response(&S2Response::Explain(report));
+        assert!(explain_text.contains("EXPLAIN: s2 [mesh + host]"));
+        assert!(explain_text.contains("[NETWORK & ROUTING]"));
+        assert!(explain_text.contains("[HOST & SUBSTRATE]"));
+        assert!(explain_text.contains("koi.dns"));
+        assert!(explain_text.contains("s2.sockets"));
+        assert!(!explain_text.ends_with('\n'));
+        assert!(!explain_text.contains('\x1b'));
+        assert_eq!(
+            explain_text.lines().last(),
+            Some("next: s2 sockets where port=7722  |  s2 doctor")
+        );
     }
 
     #[test]
@@ -2210,6 +2364,7 @@ mod tests {
             elapsed_ms: 42,
             blast_radius_count: 0,
             blast_radius: vec![],
+            horizontal_routes: Vec::new(),
             message: "Restarted Spooler".into(),
             native_action: "sc.exe start Spooler".into(),
             inspect_native: "sc.exe qc Spooler".into(),

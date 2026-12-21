@@ -137,6 +137,56 @@ pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
     decode_json_response(host, port, resp)
 }
 
+/// Sends a lightweight HTTP/1.1 `PUT` request with a JSON body and deserializes the JSON response into `Resp`.
+pub fn http_put_json<Req: Serialize, Resp: DeserializeOwned>(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &Req,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Resp, S2Error> {
+    let payload = serde_json::to_vec(body)
+        .map_err(|e| S2Error::Adapter(format!("failed to serialize peer request JSON: {e}")))?;
+    let resp = send_http_request(
+        "PUT",
+        host,
+        port,
+        path,
+        Some(&payload),
+        connect_timeout,
+        read_timeout,
+    )?;
+    decode_json_response(host, port, resp)
+}
+
+/// Sends a lightweight HTTP/1.1 `DELETE` request and validates a 2xx status code.
+pub fn http_delete(
+    host: &str,
+    port: u16,
+    path: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<HttpResponse, S2Error> {
+    let resp = send_http_request(
+        "DELETE",
+        host,
+        port,
+        path,
+        None,
+        connect_timeout,
+        read_timeout,
+    )?;
+    if !(200..300).contains(&resp.status) {
+        let detail = extract_error_detail(&resp.body);
+        return Err(S2Error::Adapter(format!(
+            "peer {host}:{port} returned HTTP {}: {detail}",
+            resp.status
+        )));
+    }
+    Ok(resp)
+}
+
 fn decode_json_response<T: DeserializeOwned>(
     host: &str,
     port: u16,
@@ -150,7 +200,13 @@ fn decode_json_response<T: DeserializeOwned>(
         )));
     }
 
-    serde_json::from_slice(&resp.body).map_err(|e| {
+    let body_slice = if resp.status == 204 || resp.body.iter().all(u8::is_ascii_whitespace) {
+        b"null".as_slice()
+    } else {
+        resp.body.as_slice()
+    };
+
+    serde_json::from_slice(body_slice).map_err(|e| {
         S2Error::Adapter(format!(
             "invalid JSON response from peer {host}:{port}: {e}"
         ))
@@ -302,6 +358,13 @@ fn read_http_response(
     };
 
     let headers = parse_headers(&raw[..body_start], host, port)?;
+
+    if headers.status == 204 || headers.status == 304 {
+        return Ok(HttpResponse {
+            status: headers.status,
+            body: Vec::new(),
+        });
+    }
 
     if headers.chunked {
         loop {
@@ -562,6 +625,8 @@ mod tests {
             caps: "dxgi_vram,win32_scm".to_owned(),
             health: CardHealth::Ok,
             anomalies: 0,
+            trust: s2_spec::CardTrust::Ambient,
+            https_url: String::new(),
         }
     }
 
@@ -768,5 +833,57 @@ mod tests {
         let msg_500 = err_500.to_string();
         assert!(msg_500.contains("HTTP 500"), "got: {msg_500}");
         assert!(msg_500.contains("internal adapter panic"), "got: {msg_500}");
+    }
+
+    #[test]
+    fn http_put_json_and_delete_work_cleanly() {
+        #[derive(Serialize)]
+        struct RouteReq<'a> {
+            prefix: &'a str,
+            upstream: &'a str,
+        }
+
+        let put_body = br#"{"ok":true,"url":"https://s2.node-zero.internal"}"#;
+        let mut put_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            put_body.len()
+        )
+        .into_bytes();
+        put_resp.extend_from_slice(put_body);
+
+        let (put_port, put_handle) = spawn_single_response_server(put_resp);
+        let parsed: Value = http_put_json(
+            "127.0.0.1",
+            put_port,
+            "/v1/routes",
+            &RouteReq {
+                prefix: "s2",
+                upstream: "127.0.0.1:7722",
+            },
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("PUT /v1/routes should succeed");
+        let received_put = put_handle.join().expect("put server thread");
+        assert!(received_put.starts_with("PUT /v1/routes HTTP/1.1\r\n"));
+        assert!(received_put.contains("\"prefix\":\"s2\""));
+        assert_eq!(
+            parsed.get("url").and_then(Value::as_str),
+            Some("https://s2.node-zero.internal")
+        );
+
+        let del_resp = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+        let (del_port, del_handle) = spawn_single_response_server(del_resp);
+        let del_out = http_delete(
+            "127.0.0.1",
+            del_port,
+            "/v1/routes/s2",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("DELETE /v1/routes/s2 should succeed");
+        let received_del = del_handle.join().expect("delete server thread");
+        assert!(received_del.starts_with("DELETE /v1/routes/s2 HTTP/1.1\r\n"));
+        assert_eq!(del_out.status, 204);
     }
 }

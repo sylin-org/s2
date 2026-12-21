@@ -286,15 +286,38 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--panel-2);
-  color: var(--ink-4);
+  color: var(--ink-3);
   font: 500 10px/1 var(--mono);
-  letter-spacing: .12em;
-  text-transform: uppercase;
+  letter-spacing: .06em;
 }
 
 .mode-chip[data-mode="ro"] {
-  border-color: rgba(var(--amber-rgb), .24);
-  color: var(--amber);
+  border-color: var(--line-2);
+  color: var(--ink-3);
+}
+
+.koi-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  font: 500 11px/1 var(--mono);
+  letter-spacing: .02em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .18s var(--calm), background .18s var(--calm), color .18s var(--calm);
+}
+
+.koi-chip:hover {
+  border-color: rgba(var(--ok-rgb), .32);
+  background: rgba(var(--ok-rgb), .07);
+  color: var(--ink);
 }
 
 .tabs {
@@ -742,6 +765,365 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   padding: 14px 10px;
   color: var(--ink-4);
   font-size: 12px;
+}
+
+.trust-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--ink-4);
+  font: 500 9.5px/1 var(--mono);
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+
+.trust-pill.ok {
+  border-color: rgba(var(--ok-rgb), .28);
+  background: rgba(var(--ok-rgb), .07);
+  color: var(--ok);
+}
+
+.meta-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--ink-3);
+  transition: color .14s ease, background .14s ease;
+}
+
+.meta-icon svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.meta-icon.compact {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+}
+
+.meta-icon.compact svg {
+  width: 13px;
+  height: 13px;
+}
+
+.meta-icon.ok {
+  color: var(--ok);
+}
+
+.meta-icon.warn {
+  color: var(--amber);
+}
+
+.meta-icon.crit {
+  color: var(--danger);
+}
+
+.meta-icon.muted {
+  color: var(--ink-4);
+}
+
+.meta-icon:hover {
+  background: rgba(255, 255, 255, .05);
+}
+
+.meta-icon-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.signal-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 500 11px/1 var(--mono);
+  letter-spacing: .03em;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.signal-inline.ok {
+  color: var(--ok);
+}
+
+.signal-inline.warn {
+  color: var(--amber);
+}
+
+.signal-inline.crit {
+  color: var(--danger);
+}
+
+.signal-inline.action {
+  color: var(--action);
+}
+
+.signal-inline .meta-icon {
+  width: auto;
+  height: auto;
+  padding: 0;
+}
+
+.signal-inline .meta-icon:hover {
+  background: transparent;
+}
+
+.signal-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-4);
+  flex: none;
+}
+
+.signal-inline.ok .signal-dot {
+  background: var(--ok);
+}
+
+.signal-inline.warn .signal-dot {
+  background: var(--amber);
+}
+
+.signal-inline.crit .signal-dot {
+  background: var(--danger);
+}
+
+.signal-inline.action .signal-dot {
+  background: var(--action);
+}
+
+.triage-chevron {
+  color: var(--ink-4);
+  font-size: 11px;
+  transition: transform .16s ease, color .16s ease;
+}
+
+.triage-row-btn[aria-expanded="true"] .triage-chevron {
+  transform: rotate(90deg);
+  color: var(--ink-2);
+}
+
+.triage-item.advisory .triage-row-btn {
+  border-left-color: var(--line-3);
+}
+
+/* Ghostlight-style quiet collapsible fold at bottom of Cards rail */
+.rail-fold {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.rail-fold-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: var(--ink-4);
+  font: 400 11.5px/1.35 var(--sans);
+  text-align: left;
+  transition: color .18s var(--calm), background .18s var(--calm);
+}
+
+.rail-fold-toggle:hover {
+  color: var(--ink-2);
+  background: rgba(255, 255, 255, .03);
+}
+
+.rail-fold-caret {
+  display: inline-block;
+  width: 10px;
+  color: var(--muted);
+  font: 400 11px/1 var(--mono);
+  text-align: center;
+}
+
+.rail-fold-body {
+  margin-top: 4px;
+  padding-left: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Horizontal Koi routes on this metal (Cards -> Overview) */
+.koi-routes-section {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.koi-routes-list {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.koi-route-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--line);
+}
+
+.koi-route-row:last-child {
+  border-bottom: 0;
+}
+
+.koi-route-main {
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.koi-route-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.koi-route-prefix {
+  color: var(--ink);
+  font: 500 12.5px/1.3 var(--mono);
+}
+
+.koi-route-link {
+  color: var(--ink-3);
+  font: 400 11.5px/1.3 var(--mono);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  transition: color .18s var(--calm), text-decoration-color .18s var(--calm);
+}
+
+.koi-route-link:hover {
+  color: var(--ink);
+  text-decoration-color: var(--ink-3);
+}
+
+.koi-route-sub {
+  margin-top: 3px;
+  color: var(--ink-4);
+  font: 400 11px/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+/* L-shaped Horizontal + Vertical Explain Causal Trace Card */
+.explain-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.explain-verdict {
+  padding: 10px 13px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--ink-4);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, .18);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.explain-verdict.ok {
+  border-left-color: var(--ok);
+  border-color: rgba(var(--ok-rgb), .2);
+  background: rgba(var(--ok-rgb), .035);
+}
+
+.explain-verdict.warn {
+  border-left-color: var(--amber);
+  border-color: rgba(var(--amber-rgb), .24);
+  background: rgba(var(--amber-rgb), .045);
+}
+
+.explain-verdict.crit {
+  border-left-color: var(--danger);
+  border-color: rgba(var(--danger-rgb), .28);
+  background: rgba(var(--danger-rgb), .055);
+}
+
+.explain-trace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.explain-axis {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.explain-axis.horizontal .explain-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.explain-axis.vertical .explain-steps {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-left: 16px;
+  border-left: 2px solid var(--line-2);
+  margin-left: 6px;
+}
+
+.explain-step {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, .18);
+  min-width: 0;
+}
+
+.explain-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.explain-step-layer {
+  color: var(--ink);
+  font: 500 12px/1.3 var(--mono);
+}
+
+.explain-step-detail {
+  color: var(--ink-3);
+  font: 400 11.5px/1.45 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.explain-next {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 
 .detail-pane {
@@ -2043,6 +2425,7 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 @container shell (max-width: 719px) {
   .state-facts { display: none; }
   .mode-chip { display: none; }
+  .koi-chip { display: none; }
   .view.split-view.active { height: auto; }
   .split-layout {
     grid-template-columns: minmax(0, 1fr);

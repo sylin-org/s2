@@ -50,6 +50,7 @@ pub enum S2Command {
     HostRollup,
     Card,
     Doctor,
+    Explain(String),
     Snapshot {
         #[serde(skip_serializing_if = "Option::is_none", default)]
         path: Option<String>,
@@ -428,6 +429,18 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
     // Cold intent resolution: `ask ...`
     if head == "ask" {
         return Ok(S2Command::Ask(tail.join(" ").trim().to_owned()));
+    }
+
+    // Full-stack horizontal (Koi) + vertical (S²) trace: `[this] explain <service-or-route>`
+    if head == "explain" {
+        let target = tail.join(" ").trim().to_owned();
+        if target.is_empty() {
+            return Err(S2Error::Parse {
+                message: "`explain` requires a target service or route".into(),
+                hint: "Usage: s2 explain <service-or-route>".into(),
+            });
+        }
+        return Ok(S2Command::Explain(target));
     }
 
     // Reactive watch: `[this] watch <domain> ...`

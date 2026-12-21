@@ -24,6 +24,7 @@
           <span class="state-fact fact-services" id="fact-services" hidden></span>
         </span>
         <span class="mode-chip" id="mode-chip" data-mode="rw" hidden>Read-write</span>
+        <a class="koi-chip" id="koi-chip" hidden></a>
       </div>
 
       <nav class="tabs" aria-label="S² views">
@@ -118,6 +119,8 @@
               <div class="chip-row" id="wb-presets" style="margin-top: 10px;">
                 <button class="preset-chip" type="button" data-cmd="card">card</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards">lan cards</button>
+                <button class="preset-chip" type="button" data-cmd="lan cards where trust=verified">verified LAN</button>
+                <button class="preset-chip" type="button" data-cmd="explain s2">explain s2</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards where dram_mb lt 8192 count">low-RAM LAN count</button>
                 <button class="preset-chip" type="button" data-cmd="lan/all doctor">lan/all doctor</button>
                 <button class="preset-chip" type="button" data-cmd="devices where bus.bottlenecked">bottlenecked devices</button>

@@ -121,6 +121,284 @@
     return targetPrefix ? `${targetPrefix} ${clean}`.trim() : clean;
   }
 
+  function safeHttpUrl(raw) {
+    const s = String(raw || "").trim();
+    return /^https?:\/\//i.test(s) ? s : "";
+  }
+
+  function formatKoiSpaceLabel(koi) {
+    const space = String(koi?.space_name || "").trim();
+    const suffix = String(koi?.suffix || "").trim().replace(/^\.+/, "");
+    if (space && suffix) return `${space}.${suffix}`;
+    return space || suffix || "connected";
+  }
+
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v != null) node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function buildMetaIcon(kind, { compact = false, title = "" } = {}) {
+    const svg = svgEl("svg", {
+      viewBox: "0 0 16 16",
+      fill: "none",
+      "aria-hidden": "true"
+    });
+    let tone = "muted";
+    let defaultTitle = "";
+
+    if (kind === "verified") {
+      tone = "ok";
+      defaultTitle = "Verified host identity (signed mesh roster & trusted HTTPS)";
+      svg.appendChild(svgEl("path", {
+        d: "M8 1.75L13 3.85V7.7C13 10.95 10.9 13.45 8 14.35C5.1 13.45 3 10.95 3 7.7V3.85L8 1.75Z",
+        fill: "currentColor",
+        "fill-opacity": "0.14",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linejoin": "round"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M5.75 8.1L7.3 9.65L10.4 6.45",
+        stroke: "currentColor",
+        "stroke-width": "1.45",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round"
+      }));
+    } else if (kind === "ambient") {
+      tone = "muted";
+      defaultTitle = "Ambient LAN peer (unverified mDNS)";
+      svg.appendChild(svgEl("path", {
+        d: "M8 1.75L13 3.85V7.7C13 10.95 10.9 13.45 8 14.35C5.1 13.45 3 10.95 3 7.7V3.85L8 1.75Z",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-dasharray": "2.2 1.6",
+        "stroke-linejoin": "round"
+      }));
+    } else if (kind === "local") {
+      tone = "muted";
+      defaultTitle = "This machine (local host)";
+      svg.appendChild(svgEl("rect", {
+        x: "2",
+        y: "2.5",
+        width: "12",
+        height: "8.5",
+        rx: "1.5",
+        stroke: "currentColor",
+        "stroke-width": "1.35"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M5.5 13.5H10.5M8 11V13.5",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round"
+      }));
+    } else if (kind === "ok") {
+      tone = "ok";
+      defaultTitle = "Healthy";
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "6",
+        fill: "currentColor",
+        "fill-opacity": "0.12",
+        stroke: "currentColor",
+        "stroke-width": "1.35"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M5.4 8.2L7.2 10L10.8 6.3",
+        stroke: "currentColor",
+        "stroke-width": "1.45",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round"
+      }));
+    } else if (kind === "warn") {
+      tone = "warn";
+      defaultTitle = "Attention";
+      svg.appendChild(svgEl("path", {
+        d: "M8 2.1L14.1 13.1C14.3 13.5 14 14 13.5 14H2.5C2 14 1.7 13.5 1.9 13.1L8 2.1Z",
+        fill: "currentColor",
+        "fill-opacity": "0.14",
+        stroke: "currentColor",
+        "stroke-width": "1.3",
+        "stroke-linejoin": "round"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M8 6.2V9.4",
+        stroke: "currentColor",
+        "stroke-width": "1.45",
+        "stroke-linecap": "round"
+      }));
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "11.5",
+        r: "0.75",
+        fill: "currentColor"
+      }));
+    } else if (kind === "crit") {
+      tone = "crit";
+      defaultTitle = "Critical";
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "6",
+        fill: "currentColor",
+        "fill-opacity": "0.14",
+        stroke: "currentColor",
+        "stroke-width": "1.35"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M8 4.9V8.6",
+        stroke: "currentColor",
+        "stroke-width": "1.45",
+        "stroke-linecap": "round"
+      }));
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "11.1",
+        r: "0.8",
+        fill: "currentColor"
+      }));
+    } else if (kind === "info") {
+      tone = "muted";
+      defaultTitle = "Advisory";
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "6",
+        stroke: "currentColor",
+        "stroke-width": "1.3"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M8 7.3V11",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round"
+      }));
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "5.2",
+        r: "0.75",
+        fill: "currentColor"
+      }));
+    } else if (kind === "unknown") {
+      tone = "muted";
+      defaultTitle = "Unknown";
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "6",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-dasharray": "2.2 1.6"
+      }));
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "1.1",
+        fill: "currentColor"
+      }));
+    } else if (kind === "loopback") {
+      tone = "ok";
+      defaultTitle = "Loopback only";
+      svg.appendChild(svgEl("rect", {
+        x: "3.2",
+        y: "7.2",
+        width: "9.6",
+        height: "6.4",
+        rx: "1.5",
+        stroke: "currentColor",
+        "stroke-width": "1.3"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M5.4 7.2V5.4C5.4 3.9 6.5 2.8 8 2.8C9.5 2.8 10.6 3.9 10.6 5.4V7.2",
+        stroke: "currentColor",
+        "stroke-width": "1.3",
+        "stroke-linecap": "round"
+      }));
+    }
+
+    const label = title || defaultTitle;
+    const span = el("span", {
+      class: `meta-icon ${tone}${compact ? " compact" : ""}`,
+      title: label,
+      "aria-label": label,
+      role: "img"
+    });
+    span.appendChild(svg);
+    return span;
+  }
+
+  function buildHealthSignal(healthy, anomalies, { compact = false, healthLabel = "attention" } = {}) {
+    if (healthy) {
+      return buildMetaIcon("ok", { compact, title: "Healthy · 0 anomalies" });
+    }
+    const count = Number(anomalies || 0);
+    const tip = `${healthLabel} · ${count} ${count === 1 ? "anomaly" : "anomalies"}`;
+    const node = el("span", {
+      class: "signal-inline warn",
+      title: tip,
+      "aria-label": tip
+    });
+    node.appendChild(buildMetaIcon("warn", { compact, title: tip }));
+    if (count > 0) {
+      node.appendChild(el("span", { text: String(count) }));
+    }
+    return node;
+  }
+
+  function buildCellSignal(text, tone = "", iconKind = "") {
+    const node = el("span", { class: tone ? `signal-inline ${tone}` : "signal-inline" });
+    if (iconKind) {
+      node.appendChild(buildMetaIcon(iconKind, { compact: true, title: text }));
+    } else {
+      node.appendChild(el("span", { class: "signal-dot", "aria-hidden": "true" }));
+    }
+    node.appendChild(el("span", { text }));
+    return node;
+  }
+
+  function buildTrustIndicator(trust, { compact = false, httpsUrl = "", withLabel = false } = {}) {
+    const norm = String(trust || "").toLowerCase();
+    if (withLabel) {
+      if (norm === "verified") {
+        return buildCellSignal("verified", "ok", "verified");
+      }
+      if (norm === "local") {
+        return buildCellSignal("local", "", "local");
+      }
+      return buildCellSignal("ambient", "", "ambient");
+    }
+
+    if (norm === "verified") {
+      const tip = httpsUrl
+        ? `Verified host identity (signed mesh roster · ${httpsUrl})`
+        : "Verified host identity (signed mesh roster)";
+      return buildMetaIcon("verified", { compact, title: tip });
+    }
+    if (norm === "local") {
+      return compact ? null : buildMetaIcon("local", { compact });
+    }
+    return buildMetaIcon("ambient", { compact });
+  }
+
+  function explainStatusTone(status) {
+    const low = String(status || "").toLowerCase();
+    if (["ok", "up", "listening", "resolved", "healthy", "active", "verified", "found"].includes(low)) {
+      return "ok";
+    }
+    if (["missing", "down", "error", "unreachable", "failed", "crashed", "blocked"].includes(low)) {
+      return "crit";
+    }
+    if (["degraded", "warn", "warning", "ambient", "partial", "unknown", "skipped"].includes(low)) {
+      return "warn";
+    }
+    return "";
+  }
+
   // ---------------------------- App State ----------------------------------
 
   const state = {
@@ -135,10 +413,12 @@
     thisDoctor: null,
     lanPeers: [],
     lanAvailable: true,
+    koi: null,
 
     // Cards view state
-    selectedMachine: "this", // "this" | "all" | "peer:<id>"
+    selectedMachine: "this", // "this" | "all" | "peer:<id>" | "uninstrumented:<name>"
     machineFilter: "",
+    uninstrumentedOpen: false,
     activeSublens: "overview", // overview | devices | services | processes | sockets | diff
     peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, lastDiff, lastSnapshot }
     thisLenses: new Map(), // domain -> response
@@ -278,6 +558,39 @@
       modeChip.textContent = isRo ? "Read-only" : "Read-write";
       modeChip.hidden = false;
     }
+
+    // Trusted mesh space chip
+    const koiChip = $("koi-chip");
+    if (koiChip) {
+      if (state.koi?.connected) {
+        const spaceLabel = formatKoiSpaceLabel(state.koi);
+        clearNode(koiChip);
+        koiChip.appendChild(buildMetaIcon("verified", { compact: true, title: spaceLabel }));
+        koiChip.appendChild(document.createTextNode(spaceLabel));
+        const httpsUrl = safeHttpUrl(state.koi.s2_https_url);
+        if (httpsUrl) {
+          koiChip.href = httpsUrl;
+          koiChip.target = "_blank";
+          koiChip.rel = "noopener noreferrer";
+          koiChip.title = `Open trusted HTTPS console (${httpsUrl})`;
+          koiChip.onclick = null;
+        } else {
+          koiChip.href = "#connect";
+          koiChip.removeAttribute("target");
+          koiChip.removeAttribute("rel");
+          koiChip.title = `Mesh space ${spaceLabel} — view connection details`;
+          koiChip.onclick = (ev) => {
+            ev.preventDefault();
+            state.selectedClient = "koi-mcp";
+            renderConnectView();
+            navigate("connect");
+          };
+        }
+        koiChip.hidden = false;
+      } else {
+        koiChip.hidden = true;
+      }
+    }
   }
 
   // ---------------------------- Network Layer ------------------------------
@@ -327,7 +640,8 @@
       apiJson("/api/this"),
       apiJson("/api/this/card"),
       apiJson("/api/this/doctor"),
-      apiJson("/api/lan/cards")
+      apiJson("/api/lan/cards"),
+      apiJson("/api/koi")
     ]);
 
     if (results[0].status === "fulfilled") state.manifest = results[0].value;
@@ -342,6 +656,12 @@
     } else {
       state.lanPeers = [];
       state.lanAvailable = false;
+    }
+
+    if (results[6].status === "fulfilled" && results[6].value && typeof results[6].value === "object") {
+      state.koi = results[6].value;
+    } else {
+      state.koi = null;
     }
 
     const allFailed = results.every((r) => r.status === "rejected");
@@ -439,7 +759,7 @@
 
     // Prioritize high-signal columns when rows are wide
     const preferredOrder = [
-      "id", "name", "status", "health", "category", "exposure", "port", "protocol",
+      "id", "trust", "name", "status", "health", "category", "exposure", "port", "protocol",
       "state", "pid", "working_set_mb", "dependents_running", "bus", "binding",
       "os", "arch", "dram_mb", "vram_mb", "anomalies"
     ];
@@ -474,7 +794,7 @@
             ? `${val.negotiated_mbps}/${val.rated_mbps} Mbps`
             : val.family || "bus";
           if (val.bottlenecked) {
-            td.appendChild(el("span", { class: "badge warn", text: `bottleneck · ${speed}` }));
+            td.appendChild(buildCellSignal(`bottleneck · ${speed}`, "warn", "warn"));
           } else {
             td.textContent = `${val.family || ""} ${speed}`.trim();
           }
@@ -487,11 +807,13 @@
               : (low === "crashed" || low === "critical" || low === "failed")
                 ? "crit"
                 : "";
-          td.appendChild(el("span", { class: cls ? `badge ${cls}` : "badge", text: String(val ?? "—") }));
+          td.appendChild(buildCellSignal(String(val ?? "—"), cls));
         } else if (col === "exposure") {
           const low = String(val || "").toLowerCase();
           const cls = low === "wildcard" ? "warn" : low === "loopback" ? "ok" : "";
-          td.appendChild(el("span", { class: cls ? `badge ${cls}` : "badge", text: String(val ?? "—") }));
+          td.appendChild(buildCellSignal(String(val ?? "—"), cls));
+        } else if (col === "trust") {
+          td.appendChild(buildTrustIndicator(val, { withLabel: true }));
         } else {
           const txt = formatCellValue(val);
           td.textContent = txt;
@@ -686,7 +1008,12 @@
         el("span", { class: "rail-entry-text" },
           el("span", { class: "rail-entry-name" },
             el("span", { text: thisHost }),
-            el("span", { class: "tag", text: "this" })
+            el("span", { class: "meta-icon-group" },
+              buildMetaIcon("local", { compact: true }),
+              state.thisCard?.trust === "verified"
+                ? buildTrustIndicator("verified", { compact: true, httpsUrl: state.koi?.s2_https_url || "" })
+                : null
+            )
           ),
           el("span", { class: "rail-entry-sub", text: sub, title: sub })
         )
@@ -737,7 +1064,7 @@
           el("span", { class: "rail-entry-text" },
             el("span", { class: "rail-entry-name" },
               el("span", { text: peer.id || "peer" }),
-              el("span", { class: "tag", text: peer.mode || "lan" })
+              buildTrustIndicator(peer.trust, { compact: true, httpsUrl: peer.https_url || "" })
             ),
             el("span", { class: "rail-entry-sub", text: sub, title: sub })
           )
@@ -746,6 +1073,75 @@
     }
 
     list.appendChild(lanGroup);
+
+    // Uninstrumented Koi Space Fold (Ghostlight-style collapsible row at bottom of rail)
+    const allUninst = Array.isArray(state.koi?.uninstrumented_machines)
+      ? state.koi.uninstrumented_machines
+      : [];
+    const filteredUninst = allUninst.filter((m) => {
+      if (!needle) return true;
+      const hay = `${m.name || ""} ${m.address || ""}`.toLowerCase();
+      return hay.includes(needle);
+    });
+
+    if (allUninst.length > 0 && (!needle || filteredUninst.length > 0)) {
+      const selectedIsUninst = state.selectedMachine.startsWith("uninstrumented:");
+      const isOpen = state.uninstrumentedOpen || Boolean(needle && filteredUninst.length) || selectedIsUninst;
+      const count = allUninst.length;
+      const spaceLabel = formatKoiSpaceLabel(state.koi);
+      const foldLabel = `${count} more ${count === 1 ? "machine" : "machines"} on ${spaceLabel}`;
+
+      const fold = el("div", { class: "rail-fold" },
+        el("button", {
+          class: "rail-fold-toggle",
+          type: "button",
+          "aria-expanded": String(isOpen),
+          on: {
+            click: () => {
+              state.uninstrumentedOpen = !isOpen;
+              renderCardsRail();
+            }
+          }
+        },
+          el("span", { class: "rail-fold-caret", "aria-hidden": "true", text: isOpen ? "▾" : "▸" }),
+          el("span", { text: foldLabel })
+        )
+      );
+
+      if (isOpen) {
+        const body = el("div", { class: "rail-fold-body" });
+        for (const stub of filteredUninst) {
+          const key = `uninstrumented:${stub.name}`;
+          const active = state.selectedMachine === key;
+          const sub = stub.address || "Not running S² yet";
+          body.appendChild(el("button", {
+            class: `rail-entry${active ? " active" : ""}`,
+            type: "button",
+            "aria-current": active ? "true" : undefined,
+            on: {
+              click: () => {
+                state.selectedMachine = key;
+                state.uninstrumentedOpen = true;
+                renderCardsRail();
+                renderCardsPane();
+              }
+            }
+          },
+            el("span", { class: "status-dot muted" }),
+            el("span", { class: "rail-entry-text" },
+              el("span", { class: "rail-entry-name" },
+                el("span", { text: stub.name || "machine" }),
+                buildMetaIcon("verified", { compact: true, title: `Verified on ${spaceLabel} · not running S² yet` })
+              ),
+              el("span", { class: "rail-entry-sub", text: sub, title: sub })
+            )
+          ));
+        }
+        fold.appendChild(body);
+      }
+
+      list.appendChild(fold);
+    }
   }
 
   function getPeerEntry(peerId) {
@@ -866,10 +1262,9 @@
     wrap.appendChild(el("div", { class: "triage-head" },
       el("span", { class: "kicker", text: "Doctor & health triage" }),
       doctor
-        ? el("span", {
-            class: `badge ${count === 0 ? "ok" : "warn"}`,
-            text: count === 0 ? `All clear · ${checks} checks` : `${count} findings · ${checks} checks`
-          })
+        ? (count === 0
+            ? buildCellSignal(`all clear · ${checks} checks`, "ok", "ok")
+            : el("span", { class: "results-meta", text: `${count} ${count === 1 ? "finding" : "findings"} · ${checks} checks` }))
         : null
     ));
 
@@ -899,7 +1294,12 @@
     const list = el("div", { class: "triage-list" });
     for (const finding of doctor.findings || []) {
       const sevRaw = String(finding.severity || "warning").toLowerCase();
-      const sevLabel = sevRaw === "critical" ? "must" : "should";
+      const iconKind = sevRaw === "critical" ? "crit" : sevRaw === "advisory" ? "info" : "warn";
+      const sevTip = sevRaw === "critical"
+        ? "Critical (must)"
+        : sevRaw === "advisory"
+          ? "Advisory (should)"
+          : "Warning (should)";
       const item = el("div", { class: `triage-item ${sevRaw}` });
       const details = el("div", { class: "triage-expand", hidden: true },
         el("p", { class: "triage-summary", text: finding.summary || "" }),
@@ -936,13 +1336,13 @@
           }
         }
       },
-        el("span", { class: "triage-sev", text: sevLabel }),
+        buildMetaIcon(iconKind, { compact: true, title: sevTip }),
         el("span", { class: "triage-code", text: finding.code || "RULE" }),
         el("span", {
           class: "triage-entity",
           text: `${finding.domain || ""}/${finding.entity_id || ""}`
         }),
-        el("span", { class: "tag", text: sevRaw })
+        el("span", { class: "triage-chevron", "aria-hidden": "true", text: "▸" })
       );
 
       item.appendChild(rowBtn);
@@ -1076,6 +1476,11 @@
       return;
     }
 
+    if (state.selectedMachine.startsWith("uninstrumented:")) {
+      renderUninstrumentedPane(inner, state.selectedMachine.slice("uninstrumented:".length));
+      return;
+    }
+
     const isThis = state.selectedMachine === "this";
     const peerId = isThis ? null : state.selectedMachine.slice(5);
     const peerCard = isThis ? state.thisCard : state.lanPeers.find((p) => p.id === peerId);
@@ -1102,9 +1507,8 @@
 
     const anoms = Number(doctor?.anomaly_count ?? peerCard?.anomalies ?? 0);
     const healthy = anoms === 0 && String(peerCard?.health || "ok").toLowerCase() === "ok";
-    const healthBadge = el("span", {
-      class: `badge ${healthy ? "ok" : "warn"}`,
-      text: healthy ? "ok · 0 anomalies" : `${peerCard?.health || "attention"} · ${anoms} ${anoms === 1 ? "anomaly" : "anomalies"}`
+    const healthSignal = buildHealthSignal(healthy, anoms, {
+      healthLabel: peerCard?.health || "attention"
     });
 
     // Metric strip
@@ -1222,17 +1626,35 @@
       ? rollup.capabilities
       : String(peerCard?.caps || "").split(",").map((s) => s.trim()).filter(Boolean);
 
+    const cardHttpsUrl = safeHttpUrl(
+      peerCard?.https_url || (isThis ? state.koi?.s2_https_url : "")
+    );
+    const isLocalMode = isThis || String(peerCard?.mode || "").toLowerCase() === "local";
+    const localIcon = isLocalMode ? buildMetaIcon("local") : null;
+    const trustIcon = peerCard?.trust && !(isLocalMode && String(peerCard.trust).toLowerCase() === "local")
+      ? buildTrustIndicator(peerCard.trust, { httpsUrl: cardHttpsUrl || "" })
+      : null;
+    const modeSuffix = !isLocalMode && peerCard?.mode ? ` · ${peerCard.mode}` : "";
+
     const hero = el("article", { class: "machine-hero" },
       el("div", { class: "machine-hero-top" },
         el("div", { class: "machine-title-block" },
           el("div", { class: "machine-host" },
             el("h2", { text: hostname }),
-            healthBadge,
-            peerCard?.mode ? el("span", { class: "badge", text: peerCard.mode }) : null
+            el("span", { class: "meta-icon-group" }, localIcon, trustIcon, healthSignal)
           ),
-          el("div", { class: "machine-meta", text: `${osLabel}${initLabel}${addrLabel}` })
+          el("div", { class: "machine-meta", text: `${osLabel}${initLabel}${addrLabel}${modeSuffix}` })
         ),
         el("div", { class: "machine-actions" },
+          cardHttpsUrl
+            ? el("a", {
+                class: "ghost-button sm",
+                href: cardHttpsUrl,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                text: "Open HTTPS"
+              })
+            : null,
           el("button", {
             class: "ghost-button sm",
             type: "button",
@@ -1393,6 +1815,61 @@
     }
 
     container.appendChild(facts);
+
+    // Horizontal routes on this metal (Koi) — only when viewing `this` machine
+    const localRoutes = !targetPrefix && state.koi?.connected && Array.isArray(state.koi.local_routes)
+      ? state.koi.local_routes
+      : [];
+    if (localRoutes.length > 0) {
+      const routesList = el("div", { class: "koi-routes-list" });
+      for (const route of localRoutes) {
+        const prefix = String(route.prefix || route.fqdn || "route");
+        const routeUrl = safeHttpUrl(route.url);
+        const upstream = String(route.upstream || "—");
+        const subText = route.source
+          ? `upstream ${upstream} · ${route.source}`
+          : `upstream ${upstream}`;
+
+        routesList.appendChild(el("div", { class: "koi-route-row" },
+          el("div", { class: "koi-route-main" },
+            el("div", { class: "koi-route-head" },
+              el("span", { class: "koi-route-prefix", text: prefix }),
+              routeUrl
+                ? el("a", {
+                    class: "koi-route-link",
+                    href: routeUrl,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    text: routeUrl
+                  })
+                : (route.fqdn ? el("span", { class: "koi-route-sub", text: route.fqdn }) : null),
+              route.loopback_only
+                ? buildMetaIcon("loopback", { compact: true, title: "Loopback only" })
+                : null
+            ),
+            el("div", { class: "koi-route-sub", text: subText })
+          ),
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            text: "Explain",
+            on: { click: () => openWorkbenchAndRun(`explain ${prefix}`) }
+          })
+        ));
+      }
+
+      container.appendChild(el("div", { class: "koi-routes-section" },
+        el("div", { class: "triage-head" },
+          el("span", { class: "kicker", text: "PUBLISHED HTTPS ROUTES" }),
+          el("span", {
+            class: "results-meta",
+            text: `${localRoutes.length} ${localRoutes.length === 1 ? "route" : "routes"}`
+          })
+        ),
+        routesList
+      ));
+    }
+
     container.appendChild(el("div", { class: "chip-row", style: { marginTop: "14px" } },
       [
         "devices where bus.bottlenecked",
@@ -1407,6 +1884,94 @@
           on: { click: () => openWorkbenchAndRun(fullCmd) }
         });
       })
+    ));
+  }
+
+  function renderUninstrumentedPane(container, machineName) {
+    const stubs = Array.isArray(state.koi?.uninstrumented_machines)
+      ? state.koi.uninstrumented_machines
+      : [];
+    const stub = stubs.find((m) => m.name === machineName);
+    if (!stub) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: `Mesh machine "${machineName}" is no longer listed as uninstrumented.`
+      }));
+      return;
+    }
+
+    const suffix = String(state.koi?.suffix || "internal").replace(/^\.+/, "");
+    const spaceLabel = formatKoiSpaceLabel(state.koi);
+    const pondUrl = safeHttpUrl(stub.koi_url) || `https://koi.${stub.name}.${suffix}`;
+    const setupCmd = "s2 serve --read-only";
+
+    container.appendChild(el("article", { class: "machine-hero" },
+      el("div", { class: "machine-hero-top" },
+        el("div", { class: "machine-title-block" },
+          el("div", { class: "machine-host" },
+            el("h2", { text: stub.name }),
+            buildMetaIcon("verified", { title: `Verified on ${spaceLabel}` }),
+            el("span", { class: "results-meta", text: "no S² agent" })
+          ),
+          el("div", {
+            class: "machine-meta",
+            text: `${stub.address || "Mesh peer"} · Trusted on ${spaceLabel}, not running S² yet`
+          })
+        ),
+        el("div", { class: "machine-actions" },
+          el("a", {
+            class: "ghost-button sm",
+            href: pondUrl,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: "Open host page"
+          })
+        )
+      )
+    ));
+
+    const facts = el("div", { class: "connect-facts" },
+      el("div", { class: "connect-fact" },
+        el("span", { class: "connect-fact-k", text: "Machine" }),
+        el("span", { class: "connect-fact-v", text: stub.name })
+      ),
+      el("div", { class: "connect-fact" },
+        el("span", { class: "connect-fact-k", text: "Address" }),
+        el("span", { class: "connect-fact-v", text: stub.address || "—" })
+      ),
+      el("div", { class: "connect-fact" },
+        el("span", { class: "connect-fact-k", text: "Host URL" }),
+        el("span", { class: "connect-fact-v" },
+          el("a", {
+            class: "koi-route-link",
+            href: pondUrl,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: pondUrl
+          })
+        )
+      ),
+      el("div", { class: "connect-fact" },
+        el("span", { class: "connect-fact-k", text: "Onboarding" }),
+        el("span", {
+          class: "connect-fact-v",
+          text: "Start S² on this machine to advertise a VERIFIED MachineCard and enable fleet queries."
+        })
+      )
+    );
+    container.appendChild(facts);
+
+    container.appendChild(el("div", { class: "snippet-card" },
+      el("div", { class: "snippet-head" },
+        el("span", { class: "kicker", text: `ONE-LINE SETUP ON ${stub.name.toUpperCase()}` }),
+        el("button", {
+          class: "primary-button sm",
+          type: "button",
+          text: "Copy",
+          on: { click: () => copyText(setupCmd, `Copied setup command for ${stub.name}`) }
+        })
+      ),
+      el("pre", { class: "code-block", text: setupCmd })
     ));
   }
 
@@ -1493,10 +2058,7 @@
             el("div", { class: "fleet-card-name", text: p.id || "peer" }),
             el("div", { class: "fleet-card-sub", text: `${p.distro || p.os || "?"} · ${p.arch || "?"}` })
           ),
-          el("span", {
-            class: `badge ${ok ? "ok" : "warn"}`,
-            text: ok ? "ok" : `${anoms} anom`
-          })
+          buildHealthSignal(ok, anoms, { compact: true, healthLabel: p.health || "attention" })
         ),
         el("div", { class: "fleet-specs" },
           el("div", { class: "fleet-spec" },
@@ -1518,7 +2080,7 @@
         ),
         el("div", { class: "fleet-card-foot" },
           el("span", { text: addr }),
-          el("span", { text: `${p.mode || "lan"} →` })
+          buildTrustIndicator(p.trust, { compact: true, httpsUrl: p.https_url || "" })
         )
       ));
     }
@@ -1731,6 +2293,8 @@
         return `diff · ${data.clean ? "clean" : "drift detected"} · ${ms} ms`;
       case "doctor":
         return `doctor · ${data.anomaly_count || 0} findings · ${ms} ms`;
+      case "explain":
+        return `explain · ${data.target || "target"} (${(data.steps || []).length} steps) · ${ms} ms`;
       case "mutation":
         return `mutation · ${data.outcome || "planned"} (${data.dry_run ? "dry-run" : "live"}) · ${ms} ms`;
       case "scalar_count":
@@ -1758,6 +2322,8 @@
         return renderExpandableTable([data], { targetPrefix, caption: `MachineCard ${data.id || ""}` });
       case "doctor":
         return buildDoctorTriageNode(data, false, null, targetPrefix);
+      case "explain":
+        return renderExplainNode(data, targetPrefix);
       case "snapshot":
         return renderSnapshotNode(data) || el("pre", { class: "json-pre", text: JSON.stringify(data, null, 2) });
       case "diff":
@@ -1823,6 +2389,121 @@
       default:
         return el("pre", { class: "json-pre", text: JSON.stringify(data, null, 2) });
     }
+  }
+
+  function formatInlineCode(text) {
+    const raw = String(text || "");
+    if (!raw.includes("`")) return [document.createTextNode(raw)];
+    const parts = raw.split("`");
+    const nodes = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      if (!parts[i]) continue;
+      if (i % 2 === 1 && i < parts.length - 1) {
+        nodes.push(el("code", { class: "inline-code", text: parts[i] }));
+      } else {
+        nodes.push(document.createTextNode(parts[i]));
+      }
+    }
+    return nodes;
+  }
+
+  function renderExplainNode(report, targetPrefix = "") {
+    const steps = Array.isArray(report.steps) ? report.steps : [];
+    const horizontal = steps.filter((s) => String(s.axis || "").toLowerCase() === "horizontal");
+    const vertical = steps.filter((s) => String(s.axis || "").toLowerCase() === "vertical");
+    const other = steps.filter((s) => {
+      const a = String(s.axis || "").toLowerCase();
+      return a !== "horizontal" && a !== "vertical";
+    });
+
+    const hasCrit = steps.some((s) => explainStatusTone(s.status) === "crit");
+    const hasWarn = steps.some((s) => explainStatusTone(s.status) === "warn");
+    const verdictLow = String(report.verdict || "").toLowerCase();
+    const verdictTone = (hasCrit || verdictLow.startsWith("unreachable") || verdictLow.includes("down"))
+      ? "crit"
+      : (hasWarn || verdictLow.includes("degraded") || verdictLow.includes("warn"))
+        ? "warn"
+        : (steps.length > 0 ? "ok" : "");
+
+    const buildStepCard = (step) => {
+      const tone = explainStatusTone(step.status);
+      const statusIcon = tone === "ok"
+        ? "ok"
+        : tone === "crit"
+          ? "crit"
+          : tone === "warn"
+            ? (String(step.status || "").toLowerCase() === "unknown" ? "unknown" : "warn")
+            : "info";
+      return el("div", { class: "explain-step" },
+        el("div", { class: "explain-step-head" },
+          el("span", { class: "explain-step-layer", text: step.layer || "layer" }),
+          buildCellSignal(step.status || "info", tone, statusIcon)
+        ),
+        el("div", { class: "explain-step-detail" }, formatInlineCode(step.detail || ""))
+      );
+    };
+
+    const trace = el("div", { class: "explain-trace" });
+    if (horizontal.length > 0) {
+      trace.appendChild(el("div", { class: "explain-axis horizontal" },
+        el("span", { class: "kicker", text: "NETWORK & ROUTING" }),
+        el("div", { class: "explain-steps" }, horizontal.map(buildStepCard))
+      ));
+    }
+    if (vertical.length > 0) {
+      trace.appendChild(el("div", { class: "explain-axis vertical" },
+        el("span", { class: "kicker", text: "HOST & SUBSTRATE" }),
+        el("div", { class: "explain-steps" }, vertical.map(buildStepCard))
+      ));
+    }
+    if (other.length > 0) {
+      trace.appendChild(el("div", { class: "explain-axis vertical" },
+        el("span", { class: "kicker", text: "OTHER STEPS" }),
+        el("div", { class: "explain-steps" }, other.map(buildStepCard))
+      ));
+    }
+    if (!steps.length) {
+      trace.appendChild(el("p", { class: "muted-note", text: "No diagnostic steps reported for this target." }));
+    }
+
+    const inspectCmds = Array.isArray(report.inspect_cmds) ? report.inspect_cmds : [];
+
+    return el("article", { class: "machine-hero explain-card" },
+      el("div", { class: "machine-hero-top" },
+        el("div", { class: "machine-title-block" },
+          el("div", { class: "machine-host" },
+            el("h3", { text: `Explain: ${report.target || "target"}` }),
+            buildCellSignal(
+              report.koi_connected ? "mesh + host" : "host only",
+              report.koi_connected ? "ok" : "",
+              report.koi_connected ? "verified" : "local"
+            )
+          )
+        )
+      ),
+      report.verdict
+        ? el("div", {
+            class: verdictTone ? `explain-verdict ${verdictTone}` : "explain-verdict"
+          }, formatInlineCode(report.verdict))
+        : null,
+      trace,
+      inspectCmds.length > 0
+        ? el("div", { class: "explain-next" },
+            el("span", { class: "kicker", text: "INSPECT NEXT" }),
+            el("div", { class: "chip-row" },
+              inspectCmds.map((cmd) => {
+                const clean = stripS2Prefix(cmd);
+                return el("button", {
+                  class: "preset-chip",
+                  type: "button",
+                  text: cmd,
+                  on: { click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, clean)) }
+                });
+              })
+            )
+          )
+        : null
+    );
   }
 
   function renderSchemaTab(container) {
@@ -2033,6 +2714,17 @@
 
   function getConnectClients() {
     const origin = window.location.origin;
+    const koi = state.koi;
+    const koiConnected = Boolean(koi?.connected);
+    const machineName = koi?.machine_name || state.thisCard?.id || state.thisRollup?.hostname || "this";
+    const koiSuffix = String(koi?.suffix || "internal").replace(/^\.+/, "");
+    const koiSpace = koiConnected ? formatKoiSpaceLabel(koi) : "Standalone (no local Koi daemon)";
+    const koiHttpsBase = safeHttpUrl(koi?.s2_https_url)
+      || (koiConnected ? `https://s2.${machineName}.${koiSuffix}` : "");
+    const mcpHttpEndpoint = koiHttpsBase
+      ? `${koiHttpsBase.replace(/\/+$/, "")}/mcp`
+      : `${origin}/mcp`;
+
     const mcpJson = JSON.stringify({
       mcpServers: {
         s2: {
@@ -2043,6 +2735,39 @@
     }, null, 2);
 
     return [
+      {
+        id: "koi-mcp",
+        name: "Koi Mesh & HTTP MCP",
+        transport: "HTTP MCP",
+        summary: "Connect remote or browser-based MCP clients over Streamable HTTP JSON-RPC 2.0 (POST /mcp) using the same 2-tool surface (s2_discover, s2_exec) with Koi Mesh HTTPS identity when present.",
+        facts: [
+          ["Koi status", koiConnected
+            ? `Connected · ${koiSpace}${koi.koi_version ? ` (Koi ${koi.koi_version})` : ""}`
+            : "Standalone — start Koi on this machine to publish trusted Mesh HTTPS"],
+          ["Trusted HTTPS", koiHttpsBase || `Standalone HTTP (${origin})`],
+          ["HTTP MCP endpoint", mcpHttpEndpoint],
+          ["Mesh posture", koiConnected
+            ? `${(koi.verified_machines || []).length} verified · ${(koi.uninstrumented_machines || []).length} uninstrumented · ${(koi.local_routes || []).length} local routes`
+            : `${state.lanPeers.length} ambient LAN peer(s) · honors --read-only`]
+        ],
+        snippetLabel: "Streamable HTTP MCP JSON-RPC curl test",
+        snippet: [
+          `# 1. Initialize MCP session`,
+          `curl -s -X POST "${mcpHttpEndpoint}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'`,
+          ``,
+          `# 2. List tools (s2_discover, s2_exec)`,
+          `curl -s -X POST "${mcpHttpEndpoint}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'`,
+          ``,
+          `# 3. Run full-stack horizontal + vertical explain`,
+          `curl -s -X POST "${mcpHttpEndpoint}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"explain s2"}}}'`
+        ].join("\n")
+      },
       {
         id: "antigravity",
         name: "Antigravity",
@@ -2416,8 +3141,14 @@
           el("div", { class: "ask-match-main" },
             el("div", { class: "ask-match-intent" },
               el("span", { text: m.intent || cleanCmd }),
-              m.domain ? el("span", { class: "badge action", text: m.domain }) : null,
-              m.auth_status ? el("span", { class: "badge", text: m.auth_status }) : null
+              m.domain ? el("span", { class: "signal-inline action", text: m.domain }) : null,
+              m.auth_status
+                ? buildCellSignal(
+                    m.auth_status === "ok" ? "ready" : m.auth_status,
+                    m.auth_status === "ok" ? "ok" : "warn",
+                    m.auth_status === "ok" ? "ok" : "warn"
+                  )
+                : null
             ),
             el("div", { class: "ask-match-cmd", text: m.cli || "" }),
             m.web ? el("div", { class: "ask-match-web", text: m.web }) : null

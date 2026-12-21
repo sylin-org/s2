@@ -14,7 +14,7 @@ use s2_engine::{
 };
 use s2_spec::{CanonicalDomain, StreamEventKind};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -69,9 +69,12 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api/lan", get(lan_query_handler))
         .route("/api/lan/cards", get(lan_query_handler))
         .route("/api/lan/{target}/exec", post(lan_exec_handler))
+        .route("/api/koi", get(koi_handler))
+        .route("/api/explain/{target}", get(explain_handler))
         .route("/api/exec", post(exec_handler))
         .route("/api/query/{domain}", post(wire_query_handler))
         .route("/api/watch/{domain}", get(watch_handler))
+        .route("/mcp", post(mcp_handler))
         .with_state(state)
 }
 
@@ -333,6 +336,14 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Gear-2 fleet fan-out executor accepting {\"cmd\": \"...\"} against a LAN peer or `all` (with capability pruning)",
         ),
         (
+            "GET /api/koi",
+            "Opportunistic horizontal Koi space summary (space name, verified & uninstrumented peers, local MeshHttps routes)",
+        ),
+        (
+            "GET /api/explain/{target}",
+            "Full-stack horizontal (Koi) + vertical (S²) causal explanation for a service, route, or port",
+        ),
+        (
             "POST /api/exec",
             "Agnostic executor accepting {\"cmd\": \"...\"} (incl. then/also/--dry-run) OR {\"domain\": \"...\", \"wire_query\": {...}}",
         ),
@@ -343,6 +354,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         (
             "GET /api/watch/{domain}",
             "Live Server-Sent Events (text/event-stream) reactive watch stream (?q=&where=&select=&take=&within=&every=&changes_only=&no_initial=); initial matching `snapshot` rows count toward `take` unless `changes_only=true` / `no_initial=true` is passed",
+        ),
+        (
+            "POST /mcp",
+            "Streamable HTTP JSON-RPC 2.0 MCP endpoint exposing the 2-tool surface (s2_discover, s2_exec; enforces --read-only)",
         ),
     ])
 }
@@ -768,6 +783,22 @@ async fn lan_exec_handler(
     Ok(Json(resp))
 }
 
+async fn koi_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let summary = run_engine_blocking(state.engine, |eng| Ok(eng.koi_space_summary())).await?;
+    Ok(Json(summary))
+}
+
+async fn explain_handler(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        eng.execute_command(S2Command::Explain(target))
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
 #[derive(Debug, Deserialize)]
 struct WireExecPayload {
     domain: String,
@@ -966,6 +997,452 @@ async fn watch_handler(
 
     Ok(Sse::new(sse_stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+// ============================================================================
+// Streamable HTTP JSON-RPC 2.0 MCP Endpoint (`POST /mcp`)
+// ============================================================================
+
+const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MCP_SERVER_NAME: &str = "s2-semantic-substrate";
+const MCP_SERVER_INSTRUCTIONS: &str = "Use s2_discover(mode='help'|'describe'|'ask') for cold zero-I/O schema/intent lookup, then s2_exec(cmd=...) for Shell-Native LINQ queries, host doctor audits, or --dry-run plans.";
+
+const MCP_ERR_PARSE: i64 = -32700;
+const MCP_ERR_INVALID_REQUEST: i64 = -32600;
+const MCP_ERR_METHOD_NOT_FOUND: i64 = -32601;
+const MCP_ERR_INVALID_PARAMS: i64 = -32602;
+const MCP_ERR_INTERNAL: i64 = -32603;
+
+async fn mcp_handler(State(state): State<AppState>, body: String) -> Response {
+    let engine = state.engine;
+    let opts = state.opts;
+    let outcome = tokio::task::spawn_blocking(move || {
+        handle_mcp_jsonrpc(engine.as_ref(), opts, &body)
+    })
+    .await;
+
+    match outcome {
+        Ok(Some(resp)) => Json(resp).into_response(),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(err) => Json(mcp_jsonrpc_error(
+            Value::Null,
+            MCP_ERR_INTERNAL,
+            "Internal error",
+            Some(json!(format!("worker task failed: {err}"))),
+        ))
+        .into_response(),
+    }
+}
+
+fn handle_mcp_jsonrpc(engine: &S2Engine, opts: ServeOptions, raw: &str) -> Option<Value> {
+    let val: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(mcp_jsonrpc_error(
+                Value::Null,
+                MCP_ERR_PARSE,
+                "Parse error",
+                Some(json!(err.to_string())),
+            ));
+        }
+    };
+
+    let Some(obj) = val.as_object() else {
+        return Some(mcp_jsonrpc_error(
+            Value::Null,
+            MCP_ERR_INVALID_REQUEST,
+            "Invalid Request: expected JSON object",
+            None,
+        ));
+    };
+
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(mcp_jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            MCP_ERR_INVALID_REQUEST,
+            "Invalid Request: missing `method`",
+            None,
+        ));
+    };
+
+    if method == "notifications/initialized" || id.is_none() {
+        return None;
+    }
+
+    let id = id.unwrap_or(Value::Null);
+    let params = obj.get("params");
+
+    match method {
+        "initialize" => {
+            let protocol_version = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(MCP_DEFAULT_PROTOCOL_VERSION);
+            Some(mcp_jsonrpc_result(
+                id,
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": MCP_SERVER_INSTRUCTIONS
+                }),
+            ))
+        }
+        "ping" => Some(mcp_jsonrpc_result(id, json!({}))),
+        "tools/list" => Some(mcp_jsonrpc_result(id, mcp_tools_list_payload())),
+        "tools/call" => Some(handle_mcp_tools_call(engine, opts, id, params)),
+        _ => Some(mcp_jsonrpc_error(
+            id,
+            MCP_ERR_METHOD_NOT_FOUND,
+            "Method not found",
+            Some(json!({ "method": method })),
+        )),
+    }
+}
+
+fn mcp_tools_list_payload() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "s2_discover",
+                "description": "Cold zero-I/O discovery for S² host substrate: help guide, domain schemas/enums, or natural-language intent lookup.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["help", "describe", "ask"]
+                        },
+                        "domain": {
+                            "type": "string",
+                            "description": "Optional domain for mode=describe (e.g. devices, services, memory)"
+                        },
+                        "intent": {
+                            "type": "string",
+                            "description": "Natural-language goal for mode=ask"
+                        }
+                    },
+                    "required": ["mode"]
+                }
+            },
+            {
+                "name": "s2_exec",
+                "description": "Execute a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'devices where bus.bottlenecked', 'service Spooler restart --dry-run') or structured wire_query against S².",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {
+                            "type": "string",
+                            "description": "Shell-Native LINQ command string"
+                        },
+                        "domain": {
+                            "type": "string",
+                            "description": "Target domain when using wire_query instead of cmd"
+                        },
+                        "point_key": {
+                            "type": "string",
+                            "description": "Optional O(1) key lookup"
+                        },
+                        "wire_query": {
+                            "type": "object",
+                            "description": "Optional linqr-wire WireQuery JSON AST"
+                        }
+                    }
+                }
+            }
+        ]
+    })
+}
+
+fn handle_mcp_tools_call(
+    engine: &S2Engine,
+    opts: ServeOptions,
+    id: Value,
+    params: Option<&Value>,
+) -> Value {
+    let Some(params_obj) = params.and_then(Value::as_object) else {
+        return mcp_jsonrpc_error(
+            id,
+            MCP_ERR_INVALID_PARAMS,
+            "Invalid params: expected object with `name`",
+            None,
+        );
+    };
+
+    let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
+        return mcp_jsonrpc_error(
+            id,
+            MCP_ERR_INVALID_PARAMS,
+            "Invalid params: missing tool `name`",
+            None,
+        );
+    };
+
+    let empty_args = serde_json::Map::new();
+    let args = match params_obj.get("arguments") {
+        None | Some(Value::Null) => &empty_args,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return mcp_jsonrpc_result(
+                id,
+                mcp_tool_error("invalid `arguments`: expected a JSON object"),
+            );
+        }
+    };
+
+    let result = match name {
+        "s2_discover" => call_mcp_s2_discover(engine, args),
+        "s2_exec" => call_mcp_s2_exec(engine, opts, args),
+        _ => mcp_tool_error(&format!(
+            "unknown tool `{name}`; available tools: s2_discover, s2_exec"
+        )),
+    };
+
+    mcp_jsonrpc_result(id, result)
+}
+
+fn call_mcp_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>) -> Value {
+    let Some(mode) = args.get("mode").and_then(Value::as_str) else {
+        return mcp_tool_error(
+            "missing required `mode` argument; expected one of: \"help\", \"describe\", \"ask\"",
+        );
+    };
+
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "help" => mcp_tool_response(&S2Response::Help(engine.help())),
+        "describe" => {
+            let domain_arg = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            match domain_arg {
+                Some(raw_domain) => match CanonicalDomain::parse(raw_domain) {
+                    Some(cd) => mcp_tool_response(&S2Response::DescribeDomain(
+                        engine.describe_domain(cd),
+                    )),
+                    None => mcp_tool_s2_error(&S2Error::UnknownDomain {
+                        requested: raw_domain.to_owned(),
+                    }),
+                },
+                None => mcp_tool_response(&S2Response::DescribeOverview(engine.describe_overview())),
+            }
+        }
+        "ask" => {
+            let Some(intent) = args
+                .get("intent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return mcp_tool_error(
+                    "missing required `intent` argument for mode=\"ask\"; e.g. {\"mode\":\"ask\",\"intent\":\"gpu vram\"}",
+                );
+            };
+            mcp_tool_response(&S2Response::Ask(engine.ask(intent)))
+        }
+        other => mcp_tool_error(&format!(
+            "unsupported s2_discover mode `{other}`; expected one of: \"help\", \"describe\", \"ask\""
+        )),
+    }
+}
+
+fn call_mcp_s2_exec(
+    engine: &S2Engine,
+    opts: ServeOptions,
+    args: &serde_json::Map<String, Value>,
+) -> Value {
+    let cmd = args
+        .get("cmd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(cmd_str) = cmd {
+        let parsed = match parse_command_str(cmd_str) {
+            Ok(c) => c,
+            Err(err) => return mcp_tool_s2_error(&err),
+        };
+        if opts.read_only && command_contains_mutation(&parsed) {
+            return mcp_tool_error(
+                "mutations are disabled in read-only telemetry mode (use --dry-run to plan). Hint: Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
+            );
+        }
+        return match engine.execute_command(parsed) {
+            Ok(resp) => finish_mcp_exec_response(resp),
+            Err(err) => mcp_tool_s2_error(&err),
+        };
+    }
+
+    let domain_arg = args
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(raw_domain) = domain_arg else {
+        return mcp_tool_error(
+            "s2_exec requires either `cmd` (Shell-Native LINQ string) or `domain` (with optional `point_key` / `wire_query`).",
+        );
+    };
+
+    let Some(domain) = CanonicalDomain::parse(raw_domain) else {
+        return mcp_tool_s2_error(&S2Error::UnknownDomain {
+            requested: raw_domain.to_owned(),
+        });
+    };
+
+    let point_key = args
+        .get("point_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let wire_query = match args.get("wire_query") {
+        None | Some(Value::Null) => WireQuery::default(),
+        Some(val) => match WireQuery::from_json_value(val.clone()) {
+            Ok(wq) => wq,
+            Err(err) => {
+                return mcp_tool_error(&format!(
+                    "invalid `wire_query` JSON AST: {err}. Hint: inspect fields via s2_discover(mode=\"describe\", domain=\"{}\") or pass a Shell-Native LINQ string via `cmd`.",
+                    domain.name()
+                ));
+            }
+        },
+    };
+
+    match engine.execute_wire_query(domain, wire_query, point_key) {
+        Ok(resp) => finish_mcp_exec_response(resp),
+        Err(err) => mcp_tool_s2_error(&err),
+    }
+}
+
+fn finish_mcp_exec_response(resp: S2Response) -> Value {
+    if let Some(spec) = find_mcp_watch_spec(&resp) {
+        return mcp_tool_error(&mcp_watch_guidance_message(spec));
+    }
+    mcp_tool_response(&resp)
+}
+
+fn find_mcp_watch_spec(resp: &S2Response) -> Option<&WatchSpec> {
+    match resp {
+        S2Response::WatchRequired(spec) => Some(spec),
+        S2Response::Batch { results, .. } => results.iter().find_map(find_mcp_watch_spec),
+        _ => None,
+    }
+}
+
+fn mcp_watch_guidance_message(spec: &WatchSpec) -> String {
+    let domain = spec.domain.name();
+    let target = match &spec.point_key {
+        Some(k) => format!("{domain} {k}"),
+        None => domain.to_owned(),
+    };
+    format!(
+        "streaming `watch` is not supported over synchronous MCP tools/call (request/response). \
+         Use CLI `s2 watch {target} ...` for NDJSON streaming, `GET /api/watch/{domain}` (SSE via `s2 serve`), \
+         or omit `watch` to run a point-in-time snapshot via `s2_exec(cmd=\"{target}\")`."
+    )
+}
+
+fn mcp_tool_response(resp: &S2Response) -> Value {
+    match serde_json::to_string(resp) {
+        Ok(text) => mcp_tool_ok(text),
+        Err(err) => mcp_tool_error(&format!("failed to serialize S² response: {err}")),
+    }
+}
+
+fn mcp_tool_s2_error(err: &S2Error) -> Value {
+    let payload = match err {
+        S2Error::Parse { message, hint } => json!({
+            "error": message,
+            "kind": "parse",
+            "hint": hint,
+        }),
+        S2Error::Query {
+            domain,
+            message,
+            hint,
+        } => json!({
+            "error": format!("query error on `{domain}`: {message}"),
+            "kind": "query",
+            "domain": domain,
+            "hint": hint,
+        }),
+        S2Error::UnknownDomain { requested } => json!({
+            "error": format!("unknown domain `{requested}`"),
+            "kind": "unknown_domain",
+            "requested": requested,
+            "hint": "Call s2_discover(mode=\"describe\") to list all domains and aliases.",
+        }),
+        S2Error::NotFound { domain, id } => json!({
+            "error": format!("entity `{id}` not found in domain `{domain}`"),
+            "kind": "not_found",
+            "domain": domain,
+            "id": id,
+            "hint": format!("List entities with s2_exec(cmd=\"{domain}\") or inspect schema via s2_discover(mode=\"describe\", domain=\"{domain}\")."),
+        }),
+        S2Error::Adapter(msg) => json!({
+            "error": msg,
+            "kind": "adapter",
+        }),
+    };
+    mcp_tool_error(&payload.to_string())
+}
+
+fn mcp_tool_ok(text: String) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text
+            }
+        ],
+        "isError": false
+    })
+}
+
+fn mcp_tool_error(message: &str) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message
+            }
+        ],
+        "isError": true
+    })
+}
+
+fn mcp_jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn mcp_jsonrpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut err = json!({
+        "code": code,
+        "message": message
+    });
+    if let Some(d) = data {
+        err["data"] = d;
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": err
+    })
 }
 
 // ============================================================================
@@ -1806,5 +2283,199 @@ mod tests {
             .await;
             assert_eq!(res.status, 200, "expected `{cmd}` to succeed in read-only mode");
         }
+    }
+
+    #[tokio::test]
+    async fn koi_and_explain_endpoints_return_expected_payloads() {
+        let srv = spawn_fleet_server(ServeOptions::default()).await;
+
+        // Root manifest advertises the new endpoints
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"]["GET /api/koi"].is_string());
+        assert!(manifest["endpoints"]["GET /api/explain/{target}"].is_string());
+        assert!(manifest["endpoints"]["POST /mcp"].is_string());
+
+        // GET /api/koi returns valid JSON with a boolean `connected` field
+        let koi_res = http_request(srv.addr, "GET", "/api/koi", &[], None).await;
+        assert_eq!(koi_res.status, 200);
+        let koi_v: Value = serde_json::from_str(&koi_res.body).unwrap();
+        assert!(
+            koi_v["connected"].is_boolean(),
+            "expected boolean `connected` in /api/koi, got: {koi_v}"
+        );
+
+        // GET /api/explain/RpcSs returns kind == "explain" with vertical steps
+        let exp_res = http_request(srv.addr, "GET", "/api/explain/RpcSs", &[], None).await;
+        assert_eq!(exp_res.status, 200);
+        let exp_v: Value = serde_json::from_str(&exp_res.body).unwrap();
+        assert_eq!(exp_v["kind"], "explain");
+        assert_eq!(exp_v["target"], "RpcSs");
+        let steps = exp_v["steps"].as_array().expect("explain steps array");
+        assert!(!steps.is_empty(), "expected non-empty explain steps");
+        assert!(
+            steps.iter().any(|s| s["axis"] == "vertical"),
+            "expected at least one vertical step in /api/explain/RpcSs, got: {exp_v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement() {
+        let srv = spawn_fleet_server(ServeOptions { read_only: true }).await;
+
+        async fn post_mcp(addr: SocketAddr, payload: &str) -> HttpResponse {
+            http_request(
+                addr,
+                "POST",
+                "/mcp",
+                &[("Content-Type", "application/json")],
+                Some(payload),
+            )
+            .await
+        }
+
+        // 1. initialize
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "http-test", "version": "0.1.0" }
+            }
+        })
+        .to_string();
+        let init_res = post_mcp(srv.addr, &init_req).await;
+        assert_eq!(init_res.status, 200);
+        let init_v: Value = serde_json::from_str(&init_res.body).unwrap();
+        assert_eq!(init_v["jsonrpc"], "2.0");
+        assert_eq!(init_v["id"], 1);
+        assert_eq!(init_v["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_v["result"]["serverInfo"]["name"], "s2-semantic-substrate");
+
+        // 2. notifications/initialized -> 202 Accepted
+        let notif_res = post_mcp(
+            srv.addr,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .await;
+        assert_eq!(notif_res.status, 202);
+
+        // 3. ping
+        let ping_res = post_mcp(
+            srv.addr,
+            r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#,
+        )
+        .await;
+        assert_eq!(ping_res.status, 200);
+        let ping_v: Value = serde_json::from_str(&ping_res.body).unwrap();
+        assert_eq!(ping_v["id"], "p1");
+        assert_eq!(ping_v["result"], json!({}));
+
+        // 4. tools/list -> strictly 2 tools: s2_discover, s2_exec
+        let list_res = post_mcp(
+            srv.addr,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await;
+        assert_eq!(list_res.status, 200);
+        let list_v: Value = serde_json::from_str(&list_res.body).unwrap();
+        let tools = list_v["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "s2_discover");
+        assert_eq!(tools[1]["name"], "s2_exec");
+
+        // 5. tools/call s2_discover (ask)
+        let disc_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "s2_discover",
+                "arguments": { "mode": "ask", "intent": "gpu vram" }
+            }
+        })
+        .to_string();
+        let disc_res = post_mcp(srv.addr, &disc_req).await;
+        assert_eq!(disc_res.status, 200);
+        let disc_v: Value = serde_json::from_str(&disc_res.body).unwrap();
+        assert_eq!(disc_v["result"]["isError"], false);
+        let disc_payload: Value =
+            serde_json::from_str(disc_v["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(disc_payload["kind"], "ask");
+        assert_eq!(disc_payload["cold_inert"], true);
+
+        // 6. tools/call s2_exec (read-only query + explain)
+        let exec_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "s2_exec",
+                "arguments": { "cmd": "explain RpcSs" }
+            }
+        })
+        .to_string();
+        let exec_res = post_mcp(srv.addr, &exec_req).await;
+        assert_eq!(exec_res.status, 200);
+        let exec_v: Value = serde_json::from_str(&exec_res.body).unwrap();
+        assert_eq!(exec_v["result"]["isError"], false);
+        let exec_payload: Value =
+            serde_json::from_str(exec_v["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(exec_payload["kind"], "explain");
+        assert_eq!(exec_payload["target"], "RpcSs");
+
+        // 7. tools/call s2_exec blocks live mutation in --read-only mode with isError: true
+        let mut_req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "s2_exec",
+                "arguments": { "cmd": "service Spooler restart" }
+            }
+        })
+        .to_string();
+        let mut_res = post_mcp(srv.addr, &mut_req).await;
+        assert_eq!(mut_res.status, 200);
+        let mut_v: Value = serde_json::from_str(&mut_res.body).unwrap();
+        assert_eq!(mut_v["result"]["isError"], true);
+        let mut_msg = mut_v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            mut_msg.contains("--dry-run"),
+            "expected --dry-run guidance in read-only MCP error, got: {mut_msg}"
+        );
+
+        // 8. tools/call s2_exec permits --dry-run mutation in --read-only mode
+        let dry_req = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "s2_exec",
+                "arguments": { "cmd": "service Spooler restart --dry-run" }
+            }
+        })
+        .to_string();
+        let dry_res = post_mcp(srv.addr, &dry_req).await;
+        assert_eq!(dry_res.status, 200);
+        let dry_v: Value = serde_json::from_str(&dry_res.body).unwrap();
+        assert_eq!(dry_v["result"]["isError"], false);
+        let dry_payload: Value =
+            serde_json::from_str(dry_v["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dry_payload["kind"], "mutation");
+        assert_eq!(dry_payload["dry_run"], true);
     }
 }

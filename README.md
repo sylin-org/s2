@@ -119,8 +119,30 @@ Every query, policy audit, dry-run plan, and reactive watch lowers through the e
 | Plane | Entrypoint | Highlights |
 | :--- | :--- | :--- |
 | **CLI** | `s2 ...` | **Zero-quote Shell-Native LINQ** (`where`, `having`, `orderby`, `skip`, `take`, `select`, `count`, `exists`, `also`, `then`) verified identical across `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe`. Add `--json` / `--compact` for deterministic JSON or 1-line NDJSON `watch` streams. |
-| **Web / HTTP / SSE** | `s2 serve --port 7722` | Content-negotiated `GET /` serves an interactive dark-mode HTML Console for browsers (`Accept: text/html`) and a self-describing JSON discovery manifest for `curl` & agents. Exposes REST (`/api/this`, `/api/this/doctor`, `/api/describe/{domain}`, `/api/ask`, `/api/this/{domain}?q=...`), `POST /api/exec` (Shell-Native LINQ **or** `linqr-wire` JSON AST), `POST /api/query/{domain}`, and live SSE `GET /api/watch/{domain}` with typed delta events and clean `event: done` termination. |
-| **MCP (stdio)** | `s2 mcp` | Newline-delimited JSON-RPC 2.0 server exposing strictly **two tools** (`s2_discover` and `s2_exec`) in **`<250` tokens** (`<1,400` bytes total schema) — delivering the entire cross-OS substrate at a fraction of the context cost of multi-tool MCP servers. |
+| **Web / HTTP / SSE** | `s2 serve --port 7722` | Content-negotiated `GET /` serves an interactive dark-mode HTML Console for browsers (`Accept: text/html`) and a self-describing JSON discovery manifest for `curl` & agents. Exposes REST (`/api/this`, `/api/this/doctor`, `/api/explain/{target}`, `/api/koi`, `/api/describe/{domain}`, `/api/ask`, `/api/this/{domain}?q=...`), `POST /api/exec` (Shell-Native LINQ **or** `linqr-wire` JSON AST), `POST /api/query/{domain}`, Streamable HTTP MCP (`POST /mcp`), and live SSE `GET /api/watch/{domain}` with typed delta events and clean `event: done` termination. |
+| **MCP (stdio & HTTP)** | `s2 mcp` / `POST /mcp` | JSON-RPC 2.0 server over local stdio (`s2 mcp`) **or** Streamable HTTP (`POST /mcp` on `s2 serve` and Koi Mesh HTTPS `https://s2.<machine>.internal/mcp`, respecting `--read-only`) exposing strictly **two tools** (`s2_discover` and `s2_exec`) in **`<250` tokens** (`<1,400` bytes total schema). |
+
+---
+
+## S² × Koi — Horizontal Mesh Meets Vertical Metal
+
+S² and Koi follow a **"works alone, lights up together"** contract: S² carries **zero Cargo dependency on Koi** and works 100% standalone when Koi is absent. When a local Koi daemon is reachable over HTTP/JSON (`/v1/*` at `http://127.0.0.1:5641`, configurable via `S2_KOI_URL`, opt-out via `S2_NO_KOI=1` or `s2 serve --no-koi`), S² automatically bridges Koi's horizontal mesh with S²'s vertical OS telemetry:
+
+- **Portless Trusted HTTPS & Mesh Offers (`s2 serve`):** Opportunistically publishes `https://s2.<machine>.<suffix>` (e.g. `https://s2.leo-desktop-01.internal`), registers `s2-web` (`_http._tcp`) and `s2-mcp` (`_mcp._tcp`) offers, and periodically reports `s2.doctor` readiness evidence — cleaning up automatically on shutdown.
+- **Trust Provenance (`MachineCard.trust` & `https_url`):** `s2 lan cards` stamps each peer as `verified` (matched against Koi's signed Certmesh roster) or `ambient` (unverified mDNS) and exposes `https_url`. Filter signed fleet members directly with `s2 lan cards where trust=verified`.
+- **Full-Stack Causal Trace (`s2 explain <target>` / `GET /api/explain/{target}`):** Joins Koi horizontal routing, catalog offers, and readiness (`[HORIZONTAL · KOI]`) with S² vertical listening sockets, owning processes, services, and `doctor` anomalies (`[VERTICAL · S²]`) in a single command (e.g. `s2 explain s2`, `s2 explain 7722`).
+- **Combined Blast Radius:** `s2 service <id> <verb> --dry-run` enriches `MutationReceipt.horizontal_routes` with any Koi HTTPS routes riding on that host/port before you mutate state.
+- **Streamable HTTP MCP (`POST /mcp`):** Alongside stdio `s2 mcp`, `s2 serve` exposes the identical 2-tool JSON-RPC 2.0 MCP surface (`s2_discover`, `s2_exec`) over HTTP and Koi Mesh HTTPS (`https://s2.<machine>.internal/mcp`), respecting `--read-only`.
+- **Koi-Aware Web Console (`GET /api/koi`):** Shows a `koi · <space>.<suffix>` pill in the top ribbon; adds `VERIFIED`/`AMBIENT` badges, `Open HTTPS`, a collapsible list of Koi-verified machines without S², and `Horizontal routes on this metal` with 1-click `Explain` in **Cards**; adds `verified LAN` and `explain s2` presets plus an L-shaped trace renderer in **Workbench**; and surfaces `Koi Mesh & HTTP MCP` in **Connect**.
+
+```bash
+# Filter LAN fleet cards to Certmesh-verified peers
+s2 lan cards where trust=verified
+
+# Trace horizontal Koi routes + vertical sockets/processes/services/doctor in one pass
+s2 explain s2
+s2 explain 7722
+```
 
 ---
 
@@ -179,18 +201,28 @@ To validate S²'s zero-hallucination design under real agent constraints, S² ha
 ## Quick Start
 
 ```bash
-# Build the single binary and verify the full workspace
-cargo build --release
-cargo test --workspace
+# Install `s2` onto your PATH (~/.s2/bin) — builds release binary and adds PATH automatically
+# Windows (PowerShell):
+.\scripts\install.ps1
+# Linux / macOS:
+./scripts/install.sh
+
+# Start S² (or reuse an already-running daemon) and pop open the Web Console from anywhere
+s2 launch
 
 # 1-turn triage, compiled policy audit, and cold zero-I/O discovery
-./target/release/s2 this
-./target/release/s2 doctor
-./target/release/s2 describe
-./target/release/s2 ask "how much gpu vram is free"
+s2 this
+s2 doctor
+s2 describe
+s2 ask "how much gpu vram is free"
 
-# Launch the interactive Web Console + REST/SSE API (default: 127.0.0.1:7722)
-./target/release/s2 serve --port 7722
+# Or run the Web Console + REST/SSE API + Streamable HTTP MCP (`POST /mcp`) in the foreground
+# (auto-publishes https://s2.<machine>.<suffix> when local Koi is running; pass --no-koi to opt out)
+s2 serve --port 7722
+
+# Full-stack horizontal (Koi) + vertical (S²) trace & verified LAN fleet cards
+s2 explain s2
+./target/release/s2 lan cards where trust=verified
 
 # Or attach any MCP client over stdio (2 tools: s2_discover, s2_exec)
 ./target/release/s2 mcp
@@ -200,7 +232,7 @@ cargo test --workspace
 
 ## Documentation
 
-- **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, and MCP setup.
-- **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, and embedding S² as a Rust `sysinfo` library.
+- **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, Koi `explain`/trust filtering, and stdio + HTTP MCP setup.
+- **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, S² × Koi Mesh HTTPS & `explain`, and embedding S² as a Rust `sysinfo` library.
 - **[Multi-Vendor Remediation Benchmark (`bench/REMEDIATION_RESULTS.md`)](bench/REMEDIATION_RESULTS.md)** — 77-run evaluation across Claude, Codex, GLM, and local 24 GB GPU models + [raw dataset (`bench/REMEDIATION_RAW_DATA.md`)](bench/REMEDIATION_RAW_DATA.md).
 - **[Architecture & Product RFC (`s2_semantic_substrate_rfc.md`)](s2_semantic_substrate_rfc.md)** — Design principles, red-team audit, and roadmap.

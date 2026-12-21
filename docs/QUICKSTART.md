@@ -11,14 +11,17 @@ Go from source checkout to live host triage, zero-quote queries, safe dry-run se
 - **Workspace Layout:** Ensure the sibling `../LinqR` workspace is checked out alongside `s2` (referenced by path in `Cargo.toml`).
 
 ```bash
-# Build the optimized single binary (`target/release/s2` or `target\release\s2.exe`)
-cargo build --release
+# Install `s2` into ~/.s2/bin and add it to your persistent PATH (builds release binary automatically)
+# Windows (PowerShell):
+.\scripts\install.ps1
+# Linux / macOS:
+./scripts/install.sh
 
-# Run the full workspace test suite
-cargo test --workspace
+# Launch S² from anywhere — starts the daemon (or reuses an existing one) and opens the Web Console
+s2 launch
 ```
 
-*(Tip: Add `target/release` to your `PATH`, or substitute `./target/release/s2` / `.\target\release\s2.exe` in the commands below.)*
+*(Prefer building without installing? Run `cargo build --release` and invoke `./target/release/s2` or `.\target\release\s2.exe`, and run `cargo test --workspace` to verify all tests.)*
 
 ---
 
@@ -160,25 +163,50 @@ Each line is a self-contained JSON event (`snapshot`, `added`, `changed`, `remov
 s2 serve --port 7722
 # Or bind to an explicit address:
 # s2 serve --bind 127.0.0.1:7722
+# Disable opportunistic local Koi integration (or set S2_NO_KOI=1):
+# s2 serve --port 7722 --no-koi
 ```
 
-- **In a browser:** Open `http://127.0.0.1:7722/` (`Accept: text/html`) to launch the built-in dark-mode interactive **S² Web Console** with one-click triage, doctor audit, query runner, and live SSE watch viewer.
-- **From `curl` or an agent:** `curl http://127.0.0.1:7722/` returns the self-describing JSON discovery manifest listing every domain, grammar rule, and REST/SSE endpoint:
+- **In a browser:** Open `http://127.0.0.1:7722/` (`Accept: text/html`) — or `https://s2.<machine>.<suffix>` when local Koi is running (`http://127.0.0.1:5641`, override via `S2_KOI_URL`) — to launch the built-in dark-mode **S² Web Console** with one-click triage, doctor audit, query runner, Koi mesh status, and live SSE watch viewer.
+- **From `curl` or an agent:** `curl http://127.0.0.1:7722/` returns the self-describing JSON discovery manifest listing every domain, grammar rule, and REST/SSE/MCP endpoint:
 
 ```bash
 curl -s http://127.0.0.1:7722/
 curl -s http://127.0.0.1:7722/api/this
+curl -s http://127.0.0.1:7722/api/explain/s2
 curl -s "http://127.0.0.1:7722/api/this/devices?q=where%20bus.bottlenecked"
 curl -s -N "http://127.0.0.1:7722/api/watch/processes?changes_only=true&every=250ms&take=3"
 ```
 
-### Connect an MCP Client (2 Tools, `<250` Tokens)
+### Horizontal (Koi) × Vertical (S²) Triage & Trust Filtering
+
+When Koi is present (zero Cargo dependency; works 100% standalone without it), `s2` enriches fleet cards with signed Certmesh provenance and joins horizontal Koi routes with vertical OS telemetry:
 
 ```bash
+# Filter LAN fleet cards to Certmesh-verified machines (vs ambient unverified mDNS)
+s2 lan cards where trust=verified
+
+# Full-stack causal trace: [HORIZONTAL · KOI] routes/offers/readiness + [VERTICAL · S²] sockets/processes/services/doctor
+s2 explain s2
+s2 explain 7722
+```
+
+### Connect an MCP Client (Stdio or Streamable HTTP, 2 Tools, `<250` Tokens)
+
+```bash
+# Local stdio JSON-RPC 2.0 transport
 s2 mcp
 ```
 
-`s2 mcp` speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` and exposes strictly two tools:
+Or call the exact same 2-tool JSON-RPC 2.0 MCP surface over **Streamable HTTP (`POST /mcp`)** exposed by `s2 serve` (and over Koi Mesh HTTPS at `https://s2.<machine>.internal/mcp`, respecting `--read-only`):
+
+```bash
+curl -s -X POST http://127.0.0.1:7722/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Both `s2 mcp` and `POST /mcp` expose strictly two tools:
 1. **`s2_discover`** — cold zero-I/O `help`, `describe` (overview or single domain), and `ask`.
 2. **`s2_exec`** — executes any Shell-Native LINQ `cmd` string or structured `domain` + `wire_query` / `point_key` lookup.
 

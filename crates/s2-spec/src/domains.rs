@@ -1164,6 +1164,36 @@ impl CardHealth {
     }
 }
 
+/// Cryptographic or local trust provenance of a [`MachineCard`].
+#[derive(Queryable, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum CardTrust {
+    Verified,
+    #[default]
+    Ambient,
+    Local,
+}
+
+impl CardTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Ambient => "ambient",
+            Self::Local => "local",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "verified" => Some(Self::Verified),
+            "ambient" => Some(Self::Ambient),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+}
+
 /// Compact, mDNS-TXT-sized hardware, OS, capability, and health identity card for local or LAN peer hosts.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineCard {
@@ -1186,6 +1216,10 @@ pub struct MachineCard {
     pub caps: String,
     pub health: CardHealth,
     pub anomalies: u64,
+    #[serde(default)]
+    pub trust: CardTrust,
+    #[serde(default)]
+    pub https_url: String,
 }
 
 fn truncate_clean(input: &str, max_chars: usize) -> String {
@@ -1303,6 +1337,8 @@ impl MachineCard {
             caps: map.get("caps").copied().unwrap_or("").trim().to_owned(),
             health,
             anomalies,
+            trust: CardTrust::Ambient,
+            https_url: String::new(),
         })
     }
 }
@@ -1434,4 +1470,72 @@ impl HostDiff {
             clean,
         }
     }
+}
+
+// ============================================================================
+// 11. KOI HORIZONTAL CONTEXT & FULL-STACK EXPLAIN (`explain`)
+// ============================================================================
+
+/// Lightweight peer stub for machines known to Koi Certmesh that do not yet expose S².
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KoiPeerStub {
+    pub name: String,
+    pub address: String,
+    pub koi_url: String,
+}
+
+/// Local reverse-proxy / MeshHttps route published by Koi on this host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KoiRouteInfo {
+    pub prefix: String,
+    pub fqdn: String,
+    pub url: String,
+    pub upstream: String,
+    pub source: String,
+    pub loopback_only: bool,
+}
+
+/// Horizontal space summary discovered opportunistically from a local Koi daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KoiSpaceSummary {
+    pub connected: bool,
+    pub koi_url: String,
+    #[serde(default)]
+    pub koi_version: String,
+    #[serde(default)]
+    pub space_name: String,
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s2_https_url: Option<String>,
+    #[serde(default)]
+    pub verified_machines: Vec<String>,
+    #[serde(default)]
+    pub uninstrumented_machines: Vec<KoiPeerStub>,
+    #[serde(default)]
+    pub local_routes: Vec<KoiRouteInfo>,
+    #[serde(default)]
+    pub local_offers_count: usize,
+}
+
+/// Single diagnostic trace step along either the horizontal (Koi) or vertical (S²) axis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainStep {
+    pub axis: String,
+    pub layer: String,
+    pub status: String,
+    pub detail: String,
+}
+
+/// Full-stack horizontal (Koi) + vertical (S²) explanation report for a target service or route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainReport {
+    pub target: String,
+    pub koi_connected: bool,
+    pub verdict: String,
+    pub steps: Vec<ExplainStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inspect_cmds: Vec<String>,
 }

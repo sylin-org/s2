@@ -262,7 +262,7 @@ curl -s -X POST http://127.0.0.1:7722/api/query/devices \
 
 ## 5. Wiring `s2 mcp` into AI Coding & Ops Agents
 
-`s2 mcp` runs a stateless, zero-daemon JSON-RPC 2.0 MCP server over `stdin`/`stdout` exposing only **two tools** (`s2_discover` and `s2_exec`) in `<250` tokens total schema.
+`s2 mcp` runs a stateless, zero-daemon JSON-RPC 2.0 MCP server over `stdin`/`stdout` exposing only **two tools** (`s2_discover` and `s2_exec`) in `<250` tokens total schema. *(For remote or network-attached MCP clients over HTTP or Koi Mesh HTTPS, see [Section 6: Streamable HTTP MCP (`POST /mcp`)](#connecting-remote-mcp-clients-via-streamable-http-post-mcp) below.)*
 
 ### MCP Client Configuration
 
@@ -310,7 +310,97 @@ printf '%s\n' \
 
 ---
 
-## 6. Embedding `s2-spec` + `s2-adapter-*` as a Next-Gen Rust `sysinfo` Library
+## 6. S² × Koi Mesh: Trusted HTTPS, Trust Filtering, `explain`, & Streamable HTTP MCP
+
+S² integrates with a local Koi daemon strictly at runtime over HTTP/JSON (`/v1/*` at `http://127.0.0.1:5641`, zero Cargo dependency). If Koi is not installed or not running, S² works 100% standalone. Configure a custom endpoint with `S2_KOI_URL` or opt out explicitly with `S2_NO_KOI=1` or `s2 serve --no-koi`.
+
+### Publish Portless Trusted HTTPS & Mesh Offers
+
+```bash
+# Opportunistically registers with local Koi when reachable
+s2 serve --port 7722
+
+# Opt out of Koi integration on a specific run
+s2 serve --port 7722 --no-koi
+
+# Safe read-only web + remote MCP mode (blocks mutating service verbs)
+s2 serve --port 7722 --read-only
+```
+
+When local Koi is present, `s2 serve` automatically:
+1. Publishes a portless trusted HTTPS route at `https://s2.<machine>.<suffix>` (e.g. `https://s2.leo-desktop-01.internal`).
+2. Registers `s2-web` (`_http._tcp`) and `s2-mcp` (`_mcp._tcp`) offers in Koi's catalog.
+3. Periodically reports `s2.doctor` readiness evidence and cleans up routes/offers gracefully on shutdown.
+
+In the **Web Console** (backed by `GET /api/koi`):
+- The top ribbon shows a `koi · <space>.<suffix>` status pill.
+- **Cards** displays `VERIFIED`/`AMBIENT` badges, an `Open HTTPS` action, a collapsible list of Koi-verified machines without S², and `Horizontal routes on this metal` with 1-click `Explain`.
+- **Workbench** includes `verified LAN` and `explain s2` presets plus an L-shaped horizontal + vertical trace renderer.
+- **Connect** includes a **Koi Mesh & HTTP MCP** panel with ready-to-copy URLs.
+
+### Filter Fleet Cards by Certmesh Trust Provenance
+
+`s2 card` and `s2 lan cards` expose `trust` (`verified` against Koi's signed Certmesh roster vs `ambient` unverified mDNS) and `https_url`:
+
+```bash
+# Inspect this machine's card (including https_url and trust provenance)
+s2 card
+
+# List all discovered LAN peers
+s2 lan cards
+
+# Filter strictly to Certmesh-verified fleet members
+s2 lan cards where trust=verified
+```
+
+### Full-Stack Horizontal + Vertical Causal Trace (`s2 explain`) & Combined Blast Radius
+
+Trace any service name, route target, or listening port across both Koi's horizontal mesh (`[HORIZONTAL · KOI]` routing, catalog offers, and readiness) and S²'s vertical OS stack (`[VERTICAL · S²]` listening sockets, owning processes, services, and `doctor` anomalies) in one command:
+
+```bash
+# Trace the S² service/route or a specific listening port end-to-end
+s2 explain s2
+s2 explain 7722
+
+# Equivalent REST endpoint
+curl -s http://127.0.0.1:7722/api/explain/s2
+curl -s http://127.0.0.1:7722/api/explain/7722
+
+# Dry-run service mutations also enrich MutationReceipt.horizontal_routes with any Koi HTTPS routes riding on that host/port
+s2 service Spooler stop --dry-run --json
+```
+
+### Connecting Remote MCP Clients via Streamable HTTP (`POST /mcp`)
+
+In addition to stdio `s2 mcp`, `s2 serve` exposes the exact same 2-tool JSON-RPC 2.0 MCP surface (`s2_discover`, `s2_exec`) over **Streamable HTTP** at `POST /mcp` — locally at `http://127.0.0.1:7722/mcp` or over Koi Mesh HTTPS at `https://s2.<machine>.internal/mcp` (respecting `--read-only`):
+
+```bash
+# List the 2-tool schema over Streamable HTTP MCP
+curl -s -X POST http://127.0.0.1:7722/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+# Execute an S² query over Koi Mesh HTTPS MCP
+curl -s -X POST https://s2.leo-desktop-01.internal/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"explain s2"}}}'
+```
+
+Point any Streamable HTTP MCP client at your machine's mesh endpoint:
+
+```json
+{
+  "mcpServers": {
+    "s2-mesh": {
+      "url": "https://s2.leo-desktop-01.internal/mcp"
+    }
+  }
+}
+```
+
+---
+
+## 7. Embedding `s2-spec` + `s2-adapter-*` as a Next-Gen Rust `sysinfo` Library
 
 Because S²'s CLI, Web, and MCP planes are thin layers over pure library crates, Rust applications (TUIs, game launchers, local AI runners checking true discrete VRAM, build orchestrators) can embed the adapters and `S2Engine` directly without spawning a subprocess.
 

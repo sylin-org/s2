@@ -69,6 +69,17 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         domain: "lan",
         requires_elevation: false,
+        intent: "List cryptographically verified LAN machines on Koi Certmesh",
+        cli: "s2 lan cards where trust=verified",
+        web: "GET /api/lan?q=where%20trust=verified",
+        keywords: &[
+            "lan", "cards", "verified", "trust", "certmesh", "koi", "cryptographic",
+            "cryptographically", "authenticated", "peers", "https", "mesh",
+        ],
+    },
+    CatalogEntry {
+        domain: "lan",
+        requires_elevation: false,
         intent: "Fan out a doctor anomaly audit or domain query across all discovered LAN peer hosts",
         cli: "s2 lan/all doctor",
         web: "POST /api/exec {\"cmd\":\"lan/all doctor\"}",
@@ -96,6 +107,17 @@ const CATALOG: &[CatalogEntry] = &[
         keywords: &[
             "diff", "drift", "compare", "changed", "changes", "delta", "baseline", "after",
             "regression",
+        ],
+    },
+    CatalogEntry {
+        domain: "this",
+        requires_elevation: false,
+        intent: "Why is a service unreachable or slow — full-stack horizontal (Koi) + vertical (S²) trace",
+        cli: "s2 explain <target>",
+        web: "POST /api/exec {\"cmd\":\"explain <target>\"}",
+        keywords: &[
+            "explain", "trace", "unreachable", "why", "koi", "route", "routes", "horizontal",
+            "vertical", "full-stack", "proxy", "https", "debug", "troubleshoot", "slow",
         ],
     },
     CatalogEntry {
@@ -355,6 +377,11 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         "mdns" | "bonjour" | "zeroconf" => &["lan", "cards", "mdns", "discover"],
         "baseline" | "checkpoint" => &["snapshot", "diff", "baseline"],
         "drift" | "compare" | "delta" => &["diff", "drift", "compare", "baseline"],
+        "explain" | "unreachable" | "trace" | "troubleshoot" => {
+            &["explain", "trace", "unreachable", "horizontal", "vertical", "koi"]
+        }
+        "certmesh" | "verified" | "trust" => &["verified", "trust", "certmesh", "koi", "lan"],
+        "koi" => &["koi", "certmesh", "route", "explain", "verified"],
         _ => &[],
     }
 }

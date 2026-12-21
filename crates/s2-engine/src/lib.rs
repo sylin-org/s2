@@ -8,7 +8,7 @@ pub mod watch;
 pub use adapter::{
     FixtureAdapter, FixtureFleetProvider, FleetProvider, HostFacts, NoopFleetProvider,
     PlatformAdapter, S2Error, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
-    evaluate_doctor,
+    enrich_machine_card_with_koi, evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
 pub use linq_parser::{
@@ -22,13 +22,14 @@ use futures_core::Stream;
 use linqr::entity::Queryable;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
 use s2_spec::{
-    AdapterInfo, Archetype, CanonicalDomain, CardMode, DoctorReport, DomainDescriptor, HostDiff,
-    HostSnapshot, MachineCard, MutationReceipt, ReceiptOutcome, S2StreamEvent, SubstrateOverview,
+    AdapterInfo, Archetype, CanonicalDomain, CardMode, DoctorReport, DomainDescriptor,
+    ExplainReport, ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary, MachineCard,
+    MutationReceipt, ReceiptOutcome, S2StreamEvent, ServiceStatus, SocketState, SubstrateOverview,
     ThisRollup, describe_domain, describe_overview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 use std::pin::Pin;
@@ -80,6 +81,7 @@ pub enum S2Response {
     HostRollup(ThisRollup),
     Card(MachineCard),
     Doctor(DoctorReport),
+    Explain(ExplainReport),
     Snapshot {
         snapshot: HostSnapshot,
         #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -149,6 +151,11 @@ impl S2Engine {
         self.adapter.info()
     }
 
+    /// Opportunistically queries the configured fleet provider for local Koi horizontal space state.
+    pub fn koi_space_summary(&self) -> KoiSpaceSummary {
+        self.fleet.koi_space_summary().unwrap_or_default()
+    }
+
     /// Cold, concise micro-manual teaching grammar, domains, operators, verbs, and Web API.
     pub fn help(&self) -> HelpGuide {
         HelpGuide {
@@ -189,6 +196,7 @@ impl S2Engine {
             ],
             verbs: vec![
                 "service <id> start|stop|restart|enable|disable [--dry-run]".into(),
+                "explain <service-or-route>".into(),
                 "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
                 "snapshot [path] | diff <path>".into(),
                 "lan/<host|all> <cmd>".into(),
@@ -254,10 +262,13 @@ impl S2Engine {
                 Ok(S2Response::HostRollup(rollup))
             }
             S2Command::Card => {
-                let card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                let mut card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                let koi = self.koi_space_summary();
+                enrich_machine_card_with_koi(&mut card, &koi);
                 Ok(S2Response::Card(card))
             }
             S2Command::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            S2Command::Explain(target) => self.execute_explain(&target),
             S2Command::Snapshot { path } => self.execute_snapshot(path),
             S2Command::Diff { path } => self.execute_diff(&path),
             S2Command::FleetExec {
@@ -265,7 +276,8 @@ impl S2Engine {
                 inner_cmd,
             } => self.execute_fleet(&target_host, &inner_cmd),
             S2Command::ServiceAction { id, verb, dry_run } => {
-                let receipt = self.adapter.service_verb(&id, verb, dry_run)?;
+                let mut receipt = self.adapter.service_verb(&id, verb, dry_run)?;
+                self.enrich_receipt_horizontal_routes(&id, &mut receipt);
                 Ok(S2Response::Mutation(receipt))
             }
             S2Command::Watch(spec) => Ok(S2Response::WatchRequired(spec)),
@@ -372,6 +384,517 @@ impl S2Engine {
             &sockets,
             &services,
         ))
+    }
+
+    fn execute_explain(&self, target: &str) -> Result<S2Response, S2Error> {
+        let trimmed = target.trim();
+        let target_low = trimmed.to_ascii_lowercase();
+        let target_port = parse_target_port(trimmed);
+        let prefix_candidate = extract_prefix_candidate(trimmed);
+
+        let koi_summary = self.koi_space_summary();
+        let koi_connected = koi_summary.connected;
+
+        let mut steps: Vec<ExplainStep> = Vec::new();
+        let mut inspect_cmds: Vec<String> = Vec::new();
+        let mut matched_ports: BTreeSet<u64> = BTreeSet::new();
+        let mut match_terms: Vec<String> = Vec::new();
+        push_unique_term(&mut match_terms, &target_low);
+        if let Some(ref pref) = prefix_candidate {
+            push_unique_term(&mut match_terms, pref);
+        }
+        if let Some(port) = target_port {
+            matched_ports.insert(port);
+        }
+
+        let mut matched_routes: Vec<&KoiRouteInfo> = Vec::new();
+
+        // 1. Horizontal axis (Koi, opportunistic)
+        if !koi_connected {
+            steps.push(ExplainStep {
+                axis: "horizontal".into(),
+                layer: "koi".into(),
+                status: "unknown".into(),
+                detail: "Local mesh router not detected; running host-only trace."
+                    .into(),
+            });
+        } else {
+            let koi_raw = self.fleet.koi_explain(trimmed);
+
+            for route in &koi_summary.local_routes {
+                let route_port = extract_port_from_upstream(&route.upstream);
+                let route_matches = route.prefix.eq_ignore_ascii_case(&target_low)
+                    || route.fqdn.eq_ignore_ascii_case(&target_low)
+                    || (!target_low.is_empty()
+                        && (route.prefix.to_ascii_lowercase().contains(&target_low)
+                            || route.fqdn.to_ascii_lowercase().contains(&target_low)
+                            || route.url.to_ascii_lowercase().contains(&target_low)))
+                    || prefix_candidate
+                        .as_deref()
+                        .is_some_and(|p| route.prefix.eq_ignore_ascii_case(p))
+                    || route_port.is_some_and(|p| matched_ports.contains(&p));
+
+                if route_matches {
+                    matched_routes.push(route);
+                    if let Some(p) = route_port {
+                        matched_ports.insert(p);
+                    }
+                    push_unique_term(&mut match_terms, &route.prefix.to_ascii_lowercase());
+                    let route_target = if !route.url.is_empty() {
+                        route.url.as_str()
+                    } else {
+                        route.fqdn.as_str()
+                    };
+                    steps.push(ExplainStep {
+                        axis: "horizontal".into(),
+                        layer: "koi.route".into(),
+                        status: "ok".into(),
+                        detail: format!(
+                            "Route `{}` ({}) -> upstream `{}` (source: {}, loopback_only: {})",
+                            route.prefix,
+                            route_target,
+                            route.upstream,
+                            route.source,
+                            route.loopback_only
+                        ),
+                    });
+                }
+            }
+
+            let mut koi_explain_emitted = false;
+            if let Some(val) = koi_raw {
+                collect_ports_from_koi_json(&val, &mut matched_ports);
+
+                if let Some(raw_steps) = val.get("steps").and_then(Value::as_array) {
+                    for item in raw_steps {
+                        let layer = item
+                            .get("layer")
+                            .or_else(|| item.get("stage"))
+                            .or_else(|| item.get("component"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("koi.explain");
+                        let raw_status = item
+                            .get("status")
+                            .or_else(|| item.get("state"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let detail = item
+                            .get("detail")
+                            .or_else(|| item.get("message"))
+                            .or_else(|| item.get("summary"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if !detail.is_empty() {
+                            steps.push(ExplainStep {
+                                axis: "horizontal".into(),
+                                layer: layer.to_owned(),
+                                status: normalize_explain_status(raw_status).to_owned(),
+                                detail: detail.to_owned(),
+                            });
+                            koi_explain_emitted = true;
+                        }
+                    }
+                }
+
+                if let Some(verdict) = val
+                    .get("verdict")
+                    .or_else(|| val.get("summary"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let status = val
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(normalize_explain_status)
+                        .unwrap_or_else(|| infer_status_from_text(verdict));
+                    steps.push(ExplainStep {
+                        axis: "horizontal".into(),
+                        layer: "koi.explain".into(),
+                        status: status.to_owned(),
+                        detail: verdict.to_owned(),
+                    });
+                    koi_explain_emitted = true;
+                }
+            }
+
+            if matched_routes.is_empty() && !koi_explain_emitted {
+                let space_label = if koi_summary.space_name.is_empty() {
+                    "local"
+                } else {
+                    koi_summary.space_name.as_str()
+                };
+                steps.push(ExplainStep {
+                    axis: "horizontal".into(),
+                    layer: "koi.route".into(),
+                    status: "missing".into(),
+                    detail: format!(
+                        "Connected to mesh space `{space_label}` ({}), but no published local route matched `{trimmed}`.",
+                        koi_summary.koi_url
+                    ),
+                });
+            }
+        }
+
+        // 2. Vertical axis (S² live host telemetry)
+        let facts = self.adapter.host_facts()?;
+        let memory = self.adapter.memory_pools()?;
+        let storage = self.adapter.storage_volumes()?;
+        let (devices, _) = self.adapter.devices()?;
+        let services = self.adapter.services(None)?;
+        let processes = self.adapter.processes()?;
+        let sockets = self.adapter.sockets()?;
+        let doctor = evaluate_doctor(
+            &facts.hostname,
+            &memory,
+            &storage,
+            &devices,
+            &sockets,
+            &services,
+        );
+
+        let mut matched_pids: BTreeSet<u64> = BTreeSet::new();
+
+        // First pass: name matches on services and processes
+        let mut matched_service_ids: BTreeSet<String> = BTreeSet::new();
+        for svc in &services {
+            if matches_any_term(&svc.id, &match_terms)
+                || matches_any_term(&svc.display_name, &match_terms)
+                || matches_any_term(&svc.binary_path, &match_terms)
+            {
+                matched_service_ids.insert(svc.id.clone());
+                if let Some(pid) = svc.pid {
+                    matched_pids.insert(pid);
+                }
+            }
+        }
+
+        let mut matched_process_ids: BTreeSet<u64> = BTreeSet::new();
+        for proc in &processes {
+            if matches_any_term(&proc.name, &match_terms)
+                || matches_any_term(&proc.exe_path, &match_terms)
+                || matched_pids.contains(&proc.id)
+            {
+                matched_process_ids.insert(proc.id);
+                matched_pids.insert(proc.id);
+            }
+        }
+
+        // Listening sockets matched by expected port, correlated PID, or process name
+        let matched_sockets: Vec<&s2_spec::SocketBinding> = sockets
+            .iter()
+            .filter(|sock| {
+                sock.state == SocketState::listen
+                    && (matched_ports.contains(&sock.port)
+                        || sock.pid.is_some_and(|pid| matched_pids.contains(&pid))
+                        || matches_any_term(&sock.process_name, &match_terms))
+            })
+            .collect();
+
+        // Back-propagate socket PIDs to catch owning processes & services when traced by port/route
+        for sock in &matched_sockets {
+            if let Some(pid) = sock.pid {
+                matched_pids.insert(pid);
+            }
+        }
+        for svc in &services {
+            if svc.pid.is_some_and(|pid| matched_pids.contains(&pid)) {
+                matched_service_ids.insert(svc.id.clone());
+            }
+        }
+        for proc in &processes {
+            if matched_pids.contains(&proc.id) {
+                matched_process_ids.insert(proc.id);
+            }
+        }
+
+        let matched_services: Vec<&s2_spec::ServiceRecord> = services
+            .iter()
+            .filter(|s| matched_service_ids.contains(&s.id))
+            .collect();
+        let self_pid = u64::from(std::process::id());
+        let self_owns_socket = matched_sockets.iter().any(|s| s.pid == Some(self_pid));
+        let matched_processes: Vec<&s2_spec::ProcessRecord> = processes
+            .iter()
+            .filter(|p| {
+                matched_process_ids.contains(&p.id)
+                    && (p.id != self_pid || self_owns_socket || matched_process_ids.len() == 1)
+            })
+            .collect();
+
+        let mut missing_expected_ports: Vec<u64> = Vec::new();
+        for port in &matched_ports {
+            if !matched_sockets.iter().any(|s| s.port == *port) {
+                missing_expected_ports.push(*port);
+            }
+        }
+
+        if !matched_sockets.is_empty() {
+            for sock in &matched_sockets {
+                let has_finding = doctor
+                    .findings
+                    .iter()
+                    .any(|f| f.domain == "sockets" && f.entity_id == sock.id);
+                let pid_label = sock
+                    .pid
+                    .map_or_else(|| "unprivileged".to_owned(), |p| p.to_string());
+                steps.push(ExplainStep {
+                    axis: "vertical".into(),
+                    layer: "s2.sockets".into(),
+                    status: if has_finding { "attention" } else { "ok" }.into(),
+                    detail: format!(
+                        "{:?} {}:{} listening (exposure: {:?}, process: {}, pid: {})",
+                        sock.protocol,
+                        sock.local_addr,
+                        sock.port,
+                        sock.exposure,
+                        sock.process_name,
+                        pid_label
+                    ),
+                });
+                push_unique_cmd(&mut inspect_cmds, format!("s2 sockets where port={}", sock.port));
+            }
+        }
+        if !missing_expected_ports.is_empty() {
+            let ports_csv = missing_expected_ports
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            steps.push(ExplainStep {
+                axis: "vertical".into(),
+                layer: "s2.sockets".into(),
+                status: "missing".into(),
+                detail: format!(
+                    "No listening socket bound on expected port(s): {ports_csv} on host `{}`",
+                    facts.hostname
+                ),
+            });
+            push_unique_cmd(
+                &mut inspect_cmds,
+                format!("s2 sockets where port={}", missing_expected_ports[0]),
+            );
+        }
+
+        for svc in &matched_services {
+            let status = if svc.crashed || svc.status != ServiceStatus::up {
+                "attention"
+            } else {
+                "ok"
+            };
+            let meaning_suffix = if svc.exit_code != 0 && !svc.exit_code_meaning.trim().is_empty() {
+                format!(" ({})", svc.exit_code_meaning)
+            } else {
+                String::new()
+            };
+            steps.push(ExplainStep {
+                axis: "vertical".into(),
+                layer: "s2.services".into(),
+                status: status.into(),
+                detail: format!(
+                    "Service `{}` ({}) status={:?}, exit_code={}{}, dependents_running={}",
+                    svc.id,
+                    svc.display_name,
+                    svc.status,
+                    svc.exit_code,
+                    meaning_suffix,
+                    svc.dependents_running
+                ),
+            });
+            push_unique_cmd(&mut inspect_cmds, format!("s2 service {}", svc.id));
+        }
+
+        for proc in &matched_processes {
+            let status = if proc.memory_share >= 0.80 {
+                "attention"
+            } else {
+                "ok"
+            };
+            steps.push(ExplainStep {
+                axis: "vertical".into(),
+                layer: "s2.processes".into(),
+                status: status.into(),
+                detail: format!(
+                    "Process `{}` (pid {}, working_set={} MiB, threads={})",
+                    proc.name, proc.id, proc.working_set_mb, proc.threads
+                ),
+            });
+            push_unique_cmd(&mut inspect_cmds, format!("s2 process {}", proc.id));
+        }
+
+        let matched_any_vertical = !matched_sockets.is_empty()
+            || !matched_services.is_empty()
+            || !matched_processes.is_empty();
+
+        if !matched_any_vertical && missing_expected_ports.is_empty() {
+            steps.push(ExplainStep {
+                axis: "vertical".into(),
+                layer: "s2.host".into(),
+                status: "missing".into(),
+                detail: format!(
+                    "No local listening socket, service, or process matched `{trimmed}` on host `{}`.",
+                    facts.hostname
+                ),
+            });
+        }
+
+        // Correlate doctor findings affecting matched entities or host storage/network bottlenecks
+        let matched_socket_ids: BTreeSet<&str> =
+            matched_sockets.iter().map(|s| s.id.as_str()).collect();
+        let mut doctor_step_count = 0usize;
+        for finding in &doctor.findings {
+            let affects_entity = (finding.domain == "services"
+                && matched_service_ids.contains(&finding.entity_id))
+                || (finding.domain == "sockets"
+                    && matched_socket_ids.contains(finding.entity_id.as_str()))
+                || matches_any_term(&finding.entity_id, &match_terms)
+                || matches_any_term(&finding.summary, &match_terms);
+            let is_host_bottleneck = matches!(
+                finding.domain.as_str(),
+                "storage" | "devices" | "memory"
+            );
+
+            if affects_entity || is_host_bottleneck {
+                steps.push(ExplainStep {
+                    axis: "vertical".into(),
+                    layer: format!("s2.doctor.{}", finding.domain),
+                    status: "attention".into(),
+                    detail: format!("[{}] {}", finding.code, finding.summary),
+                });
+                push_unique_cmd(&mut inspect_cmds, finding.inspect_cmd.clone());
+                doctor_step_count += 1;
+            }
+        }
+        push_unique_cmd(&mut inspect_cmds, "s2 doctor".into());
+
+        // 3. Synthesize crisp verdict
+        let down_service = matched_services
+            .iter()
+            .find(|s| s.crashed || s.status != ServiceStatus::up);
+        let horizontal_attention = steps
+            .iter()
+            .any(|s| s.axis == "horizontal" && s.status == "attention");
+        let vertical_attention_count = steps
+            .iter()
+            .filter(|s| s.axis == "vertical" && s.status == "attention")
+            .count();
+
+        let verdict = if !missing_expected_ports.is_empty() {
+            let ports_csv = missing_expected_ports
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Some(svc) = down_service {
+                format!(
+                    "Unreachable: expected port(s) {ports_csv} not listening and service `{}` is {:?} (exit_code={}).",
+                    svc.id, svc.status, svc.exit_code
+                )
+            } else {
+                format!(
+                    "Unreachable: `{trimmed}` expects local port(s) {ports_csv}, but no listening socket is bound on `{}`.",
+                    facts.hostname
+                )
+            }
+        } else if let Some(svc) = down_service {
+            format!(
+                "Attention: service `{}` is {:?} (exit_code={}) on host `{}`.",
+                svc.id, svc.status, svc.exit_code, facts.hostname
+            )
+        } else if !matched_any_vertical && matched_routes.is_empty() {
+            format!(
+                "Not found: no local service, process, listening socket, or published route matched `{trimmed}` on `{}`.",
+                facts.hostname
+            )
+        } else if horizontal_attention || vertical_attention_count > 0 {
+            format!(
+                "Attention: `{trimmed}` is active on `{}`, with {vertical_attention_count} host finding(s){} requiring review.",
+                facts.hostname,
+                if doctor_step_count > 0 {
+                    format!(" ({doctor_step_count} doctor anomaly/bottleneck)")
+                } else {
+                    String::new()
+                }
+            )
+        } else if koi_connected && !matched_routes.is_empty() {
+            format!(
+                "Healthy: `{trimmed}` traced cleanly across mesh routing ({}) and host telemetry on `{}`.",
+                matched_routes[0].url, facts.hostname
+            )
+        } else if koi_connected {
+            format!(
+                "Healthy (local): `{trimmed}` is active on `{}` (no published route mapped).",
+                facts.hostname
+            )
+        } else {
+            format!(
+                "Healthy (host-only): `{trimmed}` is active on `{}`.",
+                facts.hostname
+            )
+        };
+
+        Ok(S2Response::Explain(ExplainReport {
+            target: trimmed.to_owned(),
+            koi_connected,
+            verdict,
+            steps,
+            inspect_cmds,
+        }))
+    }
+
+    fn enrich_receipt_horizontal_routes(&self, service_id: &str, receipt: &mut MutationReceipt) {
+        let koi = self.koi_space_summary();
+        if !koi.connected || koi.local_routes.is_empty() {
+            return;
+        }
+
+        let svc_record = self
+            .adapter
+            .services(Some(service_id))
+            .ok()
+            .and_then(|mut v| v.drain(..).next());
+
+        let is_runtime = is_horizontal_runtime_service(
+            service_id,
+            svc_record.as_ref().map(|s| s.display_name.as_str()),
+            svc_record.as_ref().map(|s| s.binary_path.as_str()),
+        );
+
+        let mut owned_ports: BTreeSet<u64> = BTreeSet::new();
+        if let Some(pid) = svc_record.as_ref().and_then(|s| s.pid)
+            && let Ok(sockets) = self.adapter.sockets()
+        {
+            for sock in sockets {
+                if sock.state == SocketState::listen && sock.pid == Some(pid) {
+                    owned_ports.insert(sock.port);
+                }
+            }
+        }
+
+        let mut routes: Vec<String> = Vec::new();
+        for route in &koi.local_routes {
+            let port_match =
+                extract_port_from_upstream(&route.upstream).is_some_and(|p| owned_ports.contains(&p));
+            if is_runtime || port_match {
+                let lhs = if !route.url.trim().is_empty() {
+                    route.url.trim()
+                } else if !route.fqdn.trim().is_empty() {
+                    route.fqdn.trim()
+                } else {
+                    route.prefix.trim()
+                };
+                let entry = if route.upstream.trim().is_empty() {
+                    lhs.to_owned()
+                } else {
+                    format!("{lhs} -> {}", route.upstream.trim())
+                };
+                if !routes.contains(&entry) {
+                    routes.push(entry);
+                }
+            }
+        }
+        receipt.horizontal_routes = routes;
     }
 
     fn execute_snapshot(&self, path: Option<String>) -> Result<S2Response, S2Error> {
@@ -522,7 +1045,9 @@ impl S2Engine {
                 Ok(S2Response::HostRollup(rollup))
             }
             CanonicalDomain::Card => {
-                let card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                let mut card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                let koi = self.koi_space_summary();
+                enrich_machine_card_with_koi(&mut card, &koi);
                 Ok(S2Response::Card(card))
             }
             CanonicalDomain::Lan => {
@@ -749,6 +1274,165 @@ fn inner_cmd_requires_vram(inner_cmd: &str) -> bool {
             .is_some_and(filter_requires_vram),
         _ => false,
     }
+}
+
+fn parse_target_port(target: &str) -> Option<u64> {
+    let candidate = target
+        .trim()
+        .strip_prefix("port:")
+        .or_else(|| target.trim().strip_prefix(':'))
+        .unwrap_or(target.trim());
+    candidate.parse::<u64>().ok().filter(|p| *p > 0 && *p <= 65_535)
+}
+
+fn extract_prefix_candidate(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("").trim();
+    if let Some((first_label, _)) = host.split_once('.')
+        && !first_label.is_empty()
+        && first_label.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return Some(first_label.to_ascii_lowercase());
+    }
+    None
+}
+
+fn extract_port_from_upstream(upstream: &str) -> Option<u64> {
+    let mut s = upstream.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+    if let Some((authority, _)) = s.split_once(['/', '?', '#']) {
+        s = authority;
+    }
+    if let Some((_, host_port)) = s.rsplit_once('@') {
+        s = host_port;
+    }
+    if let Some(after_bracket) = s.strip_prefix('[') {
+        let (_, port_part) = after_bracket.split_once("]:")?;
+        return port_part.trim().parse::<u64>().ok();
+    }
+    let (_, port_part) = s.rsplit_once(':')?;
+    port_part.trim().parse::<u64>().ok()
+}
+
+fn collect_ports_from_koi_json(val: &Value, ports: &mut BTreeSet<u64>) {
+    if let Some(port) = val.get("port").and_then(Value::as_u64)
+        && port > 0
+        && port <= 65_535
+    {
+        ports.insert(port);
+    }
+    if let Some(upstream) = val.get("upstream").and_then(Value::as_str)
+        && let Some(port) = extract_port_from_upstream(upstream)
+    {
+        ports.insert(port);
+    }
+    if let Some(routes) = val.get("routes").and_then(Value::as_array) {
+        for r in routes {
+            collect_ports_from_koi_json(r, ports);
+        }
+    }
+}
+
+fn normalize_explain_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ok" | "healthy" | "pass" | "passed" | "reachable" | "up" => "ok",
+        "attention" | "warn" | "warning" | "degraded" | "error" | "fail" | "failed"
+        | "unreachable" | "down" => "attention",
+        "missing" | "not_found" | "absent" | "none" => "missing",
+        _ => "unknown",
+    }
+}
+
+fn infer_status_from_text(text: &str) -> &'static str {
+    let low = text.to_ascii_lowercase();
+    if low.contains("unreachable")
+        || low.contains("fail")
+        || low.contains("error")
+        || low.contains("attention")
+        || low.contains("degraded")
+    {
+        "attention"
+    } else if low.contains("not found") || low.contains("missing") {
+        "missing"
+    } else if low.contains("healthy") || low.contains("reachable") || low.contains("ok") {
+        "ok"
+    } else {
+        "unknown"
+    }
+}
+
+fn push_unique_term(terms: &mut Vec<String>, term: &str) {
+    let t = term.trim();
+    if !t.is_empty() && !terms.iter().any(|existing| existing == t) {
+        terms.push(t.to_owned());
+    }
+}
+
+fn push_unique_cmd(cmds: &mut Vec<String>, cmd: String) {
+    if !cmd.trim().is_empty() && !cmds.contains(&cmd) {
+        cmds.push(cmd);
+    }
+}
+
+fn matches_any_term(haystack: &str, terms: &[String]) -> bool {
+    if haystack.trim().is_empty() {
+        return false;
+    }
+    let h = haystack.to_ascii_lowercase();
+    let h_stem = h.strip_suffix(".exe").unwrap_or(&h);
+    terms.iter().any(|term| {
+        let t_stem = term.strip_suffix(".exe").unwrap_or(term.as_str());
+        !t_stem.is_empty() && (h.contains(t_stem) || h_stem == t_stem)
+    })
+}
+
+fn is_horizontal_runtime_service(
+    service_id: &str,
+    display_name: Option<&str>,
+    binary_path: Option<&str>,
+) -> bool {
+    let id_low = service_id.to_ascii_lowercase();
+    let matches_token = |hay: &str| {
+        hay.contains("docker")
+            || hay.contains("podman")
+            || hay.contains("containerd")
+            || hay.contains("w3svc")
+            || hay.contains("nginx")
+            || hay.contains("caddy")
+    };
+    let matches_short_name = |name: &str| {
+        matches!(name, "koi" | "koid" | "s2" | "s2d")
+            || name.starts_with("koi-")
+            || name.starts_with("koi_")
+            || name.starts_with("s2-")
+            || name.starts_with("s2_")
+    };
+    if matches_token(&id_low) || matches_short_name(&id_low) {
+        return true;
+    }
+    if let Some(disp) = display_name {
+        let d_low = disp.to_ascii_lowercase();
+        if matches_token(&d_low) {
+            return true;
+        }
+    }
+    if let Some(bin) = binary_path {
+        let b_low = bin.to_ascii_lowercase();
+        if matches_token(&b_low) {
+            return true;
+        }
+    }
+    false
 }
 
 fn finish_wire_query<T: Queryable>(
@@ -1359,6 +2043,7 @@ mod tests {
                 elapsed_ms: 5,
                 blast_radius_count: 0,
                 blast_radius: Vec::new(),
+                horizontal_routes: Vec::new(),
                 message: "restarted".into(),
                 native_action: match verb {
                     ServiceVerb::start => format!("sc.exe start {id}"),
@@ -2083,5 +2768,359 @@ mod tests {
             engine.execute_str("this").unwrap(),
             S2Response::HostRollup(_)
         ));
+    }
+
+    struct MockKoiFleetProvider {
+        summary: KoiSpaceSummary,
+        explain_payload: Option<Value>,
+    }
+
+    impl FleetProvider for MockKoiFleetProvider {
+        fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+            Ok(FixtureFleetProvider::sample_cards())
+        }
+
+        fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
+            FixtureFleetProvider.remote_exec(peer, cmd)
+        }
+
+        fn koi_space_summary(&self) -> Option<KoiSpaceSummary> {
+            Some(self.summary.clone())
+        }
+
+        fn koi_explain(&self, _target: &str) -> Option<Value> {
+            self.explain_payload.clone()
+        }
+    }
+
+    struct SocketServiceAdapter;
+
+    impl PlatformAdapter for SocketServiceAdapter {
+        fn info(&self) -> AdapterInfo {
+            FixtureAdapter.info()
+        }
+        fn host_facts(&self) -> Result<HostFacts, S2Error> {
+            FixtureAdapter.host_facts()
+        }
+        fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+            FixtureAdapter.memory_pools()
+        }
+        fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+            FixtureAdapter.storage_volumes()
+        }
+        fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+            FixtureAdapter.devices()
+        }
+        fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+            use s2_spec::{
+                RawServiceAtom, ServiceExposure, ServiceKind, ServiceRecoveryAction,
+                ServiceStartMode,
+            };
+            let mut rows = FixtureAdapter.services(None)?;
+            rows.push(ServiceRecord::from_atom(RawServiceAtom {
+                id: "docker".into(),
+                display_name: "Docker Engine".into(),
+                description: "Container runtime daemon".into(),
+                status: ServiceStatus::up,
+                start_mode: ServiceStartMode::auto,
+                service_kind: ServiceKind::own_process,
+                pid: Some(5001),
+                can_stop: true,
+                exit_code: 0,
+                exit_code_meaning: String::new(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::restart,
+                depends_on_count: 0,
+                dependents_running: 0,
+                working_set_mb: 120,
+                listening_ports: 0,
+                exposure: ServiceExposure::none,
+                binary_path: "dockerd.exe".into(),
+                account: "LocalSystem".into(),
+                caller_elevated: false,
+            }));
+            rows.push(ServiceRecord::from_atom(RawServiceAtom {
+                id: "my-api".into(),
+                display_name: "Custom API Service".into(),
+                description: "Internal HTTP API".into(),
+                status: ServiceStatus::up,
+                start_mode: ServiceStartMode::auto,
+                service_kind: ServiceKind::own_process,
+                pid: Some(4242),
+                can_stop: true,
+                exit_code: 0,
+                exit_code_meaning: String::new(),
+                trigger_started: false,
+                recovery_action: ServiceRecoveryAction::restart,
+                depends_on_count: 0,
+                dependents_running: 0,
+                working_set_mb: 64,
+                listening_ports: 1,
+                exposure: ServiceExposure::loopback,
+                binary_path: "C:\\apps\\my-api.exe".into(),
+                account: "LocalSystem".into(),
+                caller_elevated: false,
+            }));
+            if let Some(k) = point_key {
+                rows.retain(|r| r.id.eq_ignore_ascii_case(k));
+            }
+            Ok(rows)
+        }
+        fn service_dependencies(&self) -> Result<Vec<s2_spec::ServiceDependency>, S2Error> {
+            FixtureAdapter.service_dependencies()
+        }
+        fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+            FixtureAdapter.processes()
+        }
+        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
+        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
+        fn service_verb(
+            &self,
+            id: &str,
+            verb: ServiceVerb,
+            dry_run: bool,
+        ) -> Result<MutationReceipt, S2Error> {
+            let svcs = self.services(Some(id))?;
+            let Some(svc) = svcs.first() else {
+                return Err(S2Error::NotFound {
+                    domain: "services".into(),
+                    id: id.to_owned(),
+                });
+            };
+            Ok(MutationReceipt {
+                domain: "services".into(),
+                entity_id: svc.id.clone(),
+                verb: verb.as_str().into(),
+                dry_run,
+                outcome: ReceiptOutcome::planned_dry_run,
+                converged: false,
+                backend: "mock/scm".into(),
+                elevation_required: true,
+                pre_status: format!("{:?}", svc.status),
+                post_status: format!("{:?}", svc.status),
+                expected_status: verb.expected_post_state_label().into(),
+                elapsed_ms: 0,
+                blast_radius_count: 0,
+                blast_radius: Vec::new(),
+                horizontal_routes: Vec::new(),
+                message: "dry-run".into(),
+                native_action: format!("sc.exe {} {}", verb.as_str(), svc.id),
+                inspect_native: format!("sc.exe qc {}", svc.id),
+            })
+        }
+    }
+
+    #[test]
+    fn lan_cards_filter_by_card_trust_and_ask_intents() {
+        let engine = S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        );
+
+        match engine
+            .execute_str("lan cards where trust=verified orderby id asc")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain, count, rows, ..
+            } => {
+                assert_eq!(domain, "lan");
+                assert_eq!(count, 2);
+                assert_eq!(rows[0]["id"], "leo-desktop-01");
+                assert_eq!(rows[0]["trust"], "verified");
+                assert_eq!(rows[0]["https_url"], "https://s2.leo-desktop-01.internal");
+                assert_eq!(rows[1]["id"], "test-01");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        match engine
+            .execute_str("lan cards where trust=ambient")
+            .unwrap()
+        {
+            S2Response::QueryResult { count, rows, .. } => {
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "stone-topaz-butte");
+                assert_eq!(rows[0]["trust"], "ambient");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // Cold `ask` intents for explain & verified LAN cards
+        let explain_ask = engine.ask("why is jellyfin unreachable explain trace");
+        assert_eq!(explain_ask.matches[0].cli, "s2 explain <target>");
+
+        let verified_ask = engine.ask("list cryptographically verified certmesh lan machines");
+        assert_eq!(
+            verified_ask.matches[0].cli,
+            "s2 lan cards where trust=verified"
+        );
+    }
+
+    #[test]
+    fn explain_standalone_and_parse_errors() {
+        let engine = fixture_engine();
+
+        // Missing target yields helpful Usage hint
+        let err = parse_command_str("explain").unwrap_err();
+        assert!(matches!(
+            err,
+            S2Error::Parse { ref hint, .. } if hint.contains("Usage: s2 explain <service-or-route>")
+        ));
+        assert_eq!(
+            parse_command_str("explain Spooler").unwrap(),
+            parse_command_str("this explain Spooler").unwrap()
+        );
+
+        // Standalone Koi summary reports connected=false
+        assert!(!engine.koi_space_summary().connected);
+
+        // Local card stays CardTrust::Local without Koi
+        match engine.execute_str("card").unwrap() {
+            S2Response::Card(card) => {
+                assert_eq!(card.trust, s2_spec::CardTrust::Local);
+                assert!(card.https_url.is_empty());
+            }
+            other => panic!("expected Card, got {other:?}"),
+        }
+
+        // Vertical-only explain on crashed service `Spooler`
+        match engine.execute_str("explain Spooler").unwrap() {
+            S2Response::Explain(report) => {
+                assert_eq!(report.target, "Spooler");
+                assert!(!report.koi_connected);
+                assert!(report.verdict.contains("Spooler"));
+                assert!(report.steps.iter().any(|s| {
+                    s.axis == "horizontal" && s.layer == "koi" && s.status == "unknown"
+                }));
+                assert!(report.steps.iter().any(|s| {
+                    s.axis == "vertical" && s.layer == "s2.services" && s.status == "attention"
+                }));
+                assert!(report.inspect_cmds.iter().any(|c| c == "s2 service Spooler"));
+                assert!(report.inspect_cmds.iter().any(|c| c == "s2 doctor"));
+            }
+            other => panic!("expected Explain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
+        let koi_summary = KoiSpaceSummary {
+            connected: true,
+            koi_url: "http://127.0.0.1:5641".into(),
+            koi_version: "0.4.0".into(),
+            space_name: "home-lab".into(),
+            suffix: "internal".into(),
+            machine_name: "node-zero".into(),
+            s2_https_url: Some("https://s2.node-zero.internal".into()),
+            verified_machines: vec!["node-zero".into(), "leo-desktop-01".into()],
+            uninstrumented_machines: Vec::new(),
+            local_routes: vec![
+                KoiRouteInfo {
+                    prefix: "substrate".into(),
+                    fqdn: "substrate.node-zero.internal".into(),
+                    url: "https://substrate.node-zero.internal".into(),
+                    upstream: "http://127.0.0.1:7722".into(),
+                    source: "proxy".into(),
+                    loopback_only: true,
+                },
+                KoiRouteInfo {
+                    prefix: "ghost-app".into(),
+                    fqdn: "ghost-app.node-zero.internal".into(),
+                    url: "https://ghost-app.node-zero.internal".into(),
+                    upstream: "http://127.0.0.1:19999".into(),
+                    source: "proxy".into(),
+                    loopback_only: false,
+                },
+            ],
+            local_offers_count: 2,
+        };
+
+        let mock_fleet = Arc::new(MockKoiFleetProvider {
+            summary: koi_summary,
+            explain_payload: Some(serde_json::json!({
+                "verdict": "DNS and TLS certificate healthy for route",
+                "status": "ok",
+                "steps": [
+                    { "layer": "koi.dns", "status": "ok", "detail": "Resolved via local Koi DNS" },
+                    { "layer": "koi.tls", "status": "ok", "detail": "Valid Certmesh leaf cert" }
+                ]
+            })),
+        });
+
+        let engine = S2Engine::with_fleet(Arc::new(SocketServiceAdapter), mock_fleet);
+
+        // 1. Local card enriched to Verified + s2_https_url
+        match engine.execute_str("card").unwrap() {
+            S2Response::Card(card) => {
+                assert_eq!(card.trust, s2_spec::CardTrust::Verified);
+                assert_eq!(card.https_url, "https://s2.node-zero.internal");
+            }
+            other => panic!("expected Card, got {other:?}"),
+        }
+
+        // 2. Full-stack explain correlates Koi route `substrate` -> upstream port 7722 -> `s2.exe` socket & `my-api` service (pid 4242)!
+        match engine.execute_str("explain substrate").unwrap() {
+            S2Response::Explain(report) => {
+                assert!(report.koi_connected);
+                assert!(report.steps.iter().any(|s| s.axis == "horizontal" && s.layer == "koi.route"));
+                assert!(report.steps.iter().any(|s| s.axis == "horizontal" && s.layer == "koi.dns"));
+                assert!(report.steps.iter().any(|s| {
+                    s.axis == "vertical" && s.layer == "s2.sockets" && s.detail.contains("7722")
+                }));
+                assert!(report.steps.iter().any(|s| {
+                    s.axis == "vertical" && s.layer == "s2.processes" && s.detail.contains("s2.exe")
+                }));
+                assert!(report.steps.iter().any(|s| {
+                    s.axis == "vertical" && s.layer == "s2.services" && s.detail.contains("my-api")
+                }));
+                assert!(report.inspect_cmds.iter().any(|c| c == "s2 sockets where port=7722"));
+                assert!(report.inspect_cmds.iter().any(|c| c == "s2 service my-api"));
+            }
+            other => panic!("expected Explain, got {other:?}"),
+        }
+
+        // 3. Explain on unreachable route `ghost-app` (upstream port 19999 not listening) reports missing socket & Unreachable verdict
+        match engine.execute_str("explain ghost-app").unwrap() {
+            S2Response::Explain(report) => {
+                assert!(report.koi_connected);
+                assert!(report.verdict.starts_with("Unreachable:"));
+                assert!(report.steps.iter().any(|s| {
+                    s.axis == "vertical" && s.layer == "s2.sockets" && s.status == "missing" && s.detail.contains("19999")
+                }));
+            }
+            other => panic!("expected Explain, got {other:?}"),
+        }
+
+        // 4. MutationReceipt.horizontal_routes populated for runtime service (`docker`) -> all local routes
+        match engine.execute_str("service docker restart --dry-run").unwrap() {
+            S2Response::Mutation(receipt) => {
+                assert_eq!(receipt.horizontal_routes.len(), 2);
+                assert!(receipt.horizontal_routes.iter().any(|r| r.contains("https://substrate.node-zero.internal")));
+                assert!(receipt.horizontal_routes.iter().any(|r| r.contains("https://ghost-app.node-zero.internal")));
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+
+        // 5. MutationReceipt.horizontal_routes populated via listening socket PID match (`my-api` owns PID 4242 -> port 7722)
+        match engine.execute_str("service my-api stop --dry-run").unwrap() {
+            S2Response::Mutation(receipt) => {
+                assert_eq!(receipt.horizontal_routes.len(), 1);
+                assert!(receipt.horizontal_routes[0].contains("https://substrate.node-zero.internal"));
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
+
+        // 6. Unrelated service (`EventLog`) has empty horizontal_routes
+        match engine.execute_str("service EventLog restart --dry-run").unwrap() {
+            S2Response::Mutation(receipt) => {
+                assert!(receipt.horizontal_routes.is_empty());
+            }
+            other => panic!("expected Mutation, got {other:?}"),
+        }
     }
 }

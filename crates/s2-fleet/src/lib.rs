@@ -2,12 +2,14 @@
 
 pub mod advertise;
 pub mod http_client;
+pub mod koi;
 
 pub use advertise::MdnsAdvertiser;
+pub use koi::{KoiBridge, KoiRegistrar};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use s2_engine::{FleetProvider, S2Error, S2Response};
-use s2_spec::MachineCard;
+use s2_spec::{CardTrust, KoiSpaceSummary, MachineCard};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -30,6 +32,7 @@ const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
 pub struct MdnsFleetProvider {
     browse_timeout: Duration,
     static_peers: Vec<String>,
+    koi: KoiBridge,
 }
 
 impl Default for MdnsFleetProvider {
@@ -66,7 +69,14 @@ impl MdnsFleetProvider {
         Self {
             browse_timeout,
             static_peers,
+            koi: KoiBridge::from_env(),
         }
+    }
+
+    /// Overrides the opportunistic Koi runtime bridge URL (`None` disables Koi probing).
+    pub fn with_koi_url(mut self, url: Option<String>) -> Self {
+        self.koi = KoiBridge::new(url);
+        self
     }
 
     /// Returns the configured mDNS browse window.
@@ -125,6 +135,20 @@ impl FleetProvider for MdnsFleetProvider {
             }
         }
 
+        if let Some(ctx) = self.koi.fetch_space_context() {
+            for card in cards.values_mut() {
+                let key = card.id.to_ascii_lowercase();
+                if ctx.verified_set.contains(&key) {
+                    card.trust = CardTrust::Verified;
+                } else {
+                    card.trust = CardTrust::Ambient;
+                }
+                if let Some(https_url) = ctx.mesh_s2_urls.get(&key) {
+                    card.https_url = https_url.clone();
+                }
+            }
+        }
+
         Ok(cards.into_values().collect())
     }
 
@@ -158,6 +182,14 @@ impl FleetProvider for MdnsFleetProvider {
             REMOTE_EXEC_CONNECT_TIMEOUT,
             REMOTE_EXEC_READ_TIMEOUT,
         )
+    }
+
+    fn koi_space_summary(&self) -> Option<KoiSpaceSummary> {
+        self.koi.fetch_space_context().map(|ctx| ctx.summary)
+    }
+
+    fn koi_explain(&self, target: &str) -> Option<serde_json::Value> {
+        self.koi.explain(target)
     }
 }
 
@@ -309,6 +341,8 @@ mod tests {
                 CardHealth::Attention
             },
             anomalies,
+            trust: s2_spec::CardTrust::Ambient,
+            https_url: String::new(),
         }
     }
 

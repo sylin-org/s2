@@ -1,12 +1,12 @@
 use crate::S2Response;
 use s2_spec::{
-    AdapterInfo, AnomalyFinding, AnomalySeverity, BusFamily, CardHealth, CardMode, DeviceClass,
-    DeviceExport, DeviceRecord, DoctorReport, ElevationLevel, HostSnapshot, MachineCard,
-    MemoryMedium, MemoryPool, MetricSample, MutationReceipt, PortForm, ProcessRecord,
-    RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom, RawSocketAtom,
-    RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind,
-    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
-    SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup, round_ratio,
+    AdapterInfo, AnomalyFinding, AnomalySeverity, BusFamily, CardHealth, CardMode, CardTrust,
+    DeviceClass, DeviceExport, DeviceRecord, DoctorReport, ElevationLevel, HostSnapshot,
+    KoiSpaceSummary, MachineCard, MemoryMedium, MemoryPool, MetricSample, MutationReceipt,
+    PortForm, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom,
+    RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure,
+    ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus,
+    ServiceVerb, SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup, round_ratio,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +89,16 @@ pub trait FleetProvider: Send + Sync + 'static {
 
     /// Gear-2 targeted remote execution of an S² command against a discovered peer.
     fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error>;
+
+    /// Optional opportunistic Koi horizontal space summary (certmesh roster, local routes, HTTPS URL).
+    fn koi_space_summary(&self) -> Option<KoiSpaceSummary> {
+        None
+    }
+
+    /// Optional Koi horizontal route/service trace payload for `s2 explain <target>`.
+    fn koi_explain(&self, _target: &str) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Default no-op fleet provider used when LAN discovery is disabled or unconfigured.
@@ -458,7 +468,29 @@ pub fn assemble_machine_card(
         caps,
         health,
         anomalies,
+        trust: CardTrust::Local,
+        https_url: String::new(),
     })
+}
+
+/// Enriches a locally assembled [`MachineCard`] with cryptographic trust and MeshHttps URL
+/// when an active Koi horizontal space summary recognizes this host.
+pub fn enrich_machine_card_with_koi(card: &mut MachineCard, koi: &KoiSpaceSummary) {
+    if !koi.connected {
+        return;
+    }
+    let is_verified = koi.verified_machines.iter().any(|m| {
+        m.eq_ignore_ascii_case(&card.id)
+            || (!koi.machine_name.is_empty() && m.eq_ignore_ascii_case(&koi.machine_name))
+    });
+    if is_verified {
+        card.trust = CardTrust::Verified;
+    }
+    if let Some(ref url) = koi.s2_https_url
+        && !url.trim().is_empty()
+    {
+        card.https_url = url.clone();
+    }
 }
 
 /// Captures a point-in-time [`HostSnapshot`] for drift comparison via `s2 diff <path>`.
@@ -994,6 +1026,7 @@ impl PlatformAdapter for FixtureAdapter {
                 elapsed_ms: 0,
                 blast_radius_count,
                 blast_radius,
+                horizontal_routes: Vec::new(),
                 message: format!(
                     "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({}){}",
                     verb.as_str(),
@@ -1024,6 +1057,7 @@ impl PlatformAdapter for FixtureAdapter {
             elapsed_ms: 1,
             blast_radius_count,
             blast_radius,
+            horizontal_routes: Vec::new(),
             message: format!(
                 "Caller is running with standard token; mutating Win32 SCM system services requires elevation.{blast_suffix}"
             ),
@@ -1059,6 +1093,8 @@ impl FixtureFleetProvider {
                 caps: "dxgi_vram,win32_scm,nt_process_info".into(),
                 health: CardHealth::Ok,
                 anomalies: 0,
+                trust: CardTrust::Verified,
+                https_url: "https://s2.leo-desktop-01.internal".into(),
             },
             MachineCard {
                 id: "test-01".into(),
@@ -1080,6 +1116,8 @@ impl FixtureFleetProvider {
                 caps: "procfs,sysfs_pci_usb,drm_vram,nvidia_vram,systemd".into(),
                 health: CardHealth::Attention,
                 anomalies: 1,
+                trust: CardTrust::Verified,
+                https_url: "https://s2.test-01.internal".into(),
             },
             MachineCard {
                 id: "stone-topaz-butte".into(),
@@ -1101,6 +1139,8 @@ impl FixtureFleetProvider {
                 caps: "procfs,sysfs_pci_usb,systemd".into(),
                 health: CardHealth::Ok,
                 anomalies: 0,
+                trust: CardTrust::Ambient,
+                https_url: String::new(),
             },
         ]
     }

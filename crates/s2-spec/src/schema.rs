@@ -239,6 +239,8 @@ fn machine_card_fields() -> Vec<FieldDescriptor> {
         "caps" => (false, "Comma-joined active S² capability tags"),
         "health" => (true, "High-level health rollup ('ok' | 'attention')"),
         "anomalies" => (true, "Active doctor anomaly count"),
+        "trust" => (true, "Cryptographic or local trust provenance ('verified' | 'ambient' | 'local')"),
+        "https_url" => (true, "Optional MeshHttps URL when mapped via a local Koi proxy route"),
         _ => (false, "MachineCard attribute"),
     })
 }
@@ -345,6 +347,11 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                         intent: "List all discovered LAN peer MachineCards zero-TCP via mDNS".into(),
                         cli: "s2 lan cards".into(),
                         web: "GET /api/lan".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "List cryptographically verified LAN machines enrolled in Koi Certmesh".into(),
+                        cli: "s2 lan cards where trust=verified".into(),
+                        web: "GET /api/lan?q=where%20trust=verified".into(),
                     },
                     ExampleDescriptor {
                         intent: "Count LAN machines with less than 8 GiB RAM".into(),

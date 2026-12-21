@@ -5,14 +5,15 @@ mod render;
 
 use futures_util::StreamExt;
 use s2_engine::{PlatformAdapter, S2Engine, S2Response, WatchSpec, assemble_machine_card};
-use s2_fleet::{MdnsAdvertiser, MdnsFleetProvider};
-use s2_spec::CardMode;
+use s2_fleet::http_client;
+use s2_fleet::{KoiRegistrar, MdnsAdvertiser, MdnsFleetProvider};
+use s2_spec::{CardMode, KoiSpaceSummary};
 use s2_web::ServeOptions;
 use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn native_adapter() -> Arc<dyn PlatformAdapter> {
     #[cfg(windows)]
@@ -29,8 +30,17 @@ fn native_adapter() -> Arc<dyn PlatformAdapter> {
     }
 }
 
+fn native_engine_with_koi(enable_koi: bool) -> S2Engine {
+    let fleet = if enable_koi {
+        MdnsFleetProvider::new()
+    } else {
+        MdnsFleetProvider::new().with_koi_url(None)
+    };
+    S2Engine::with_fleet(native_adapter(), Arc::new(fleet))
+}
+
 fn native_engine() -> S2Engine {
-    S2Engine::with_fleet(native_adapter(), Arc::new(MdnsFleetProvider::new()))
+    native_engine_with_koi(true)
 }
 
 const DEFAULT_SERVE_PORT: u16 = 7722;
@@ -48,8 +58,18 @@ enum CliAction {
         addr: SocketAddr,
         read_only: bool,
         no_mdns: bool,
+        no_koi: bool,
     },
     ServeHelp,
+    Launch {
+        addr: SocketAddr,
+        read_only: bool,
+        no_mdns: bool,
+        no_koi: bool,
+        foreground: bool,
+        no_open: bool,
+    },
+    LaunchHelp,
     Mcp,
     McpHelp,
     Execute { tokens: Vec<String> },
@@ -75,12 +95,13 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--no-mdns]\n\n\
+                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--no-mdns] [--no-koi]\n\n\
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
                    --read-only, --ro  Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
-                   --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising"
+                   --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
+                   --no-koi           Disable opportunistic Koi route/offer/readiness integration"
             );
             ExitCode::SUCCESS
         }
@@ -88,38 +109,36 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             addr,
             read_only,
             no_mdns,
+            no_koi,
         } => {
-            let engine = Arc::new(native_engine());
-            let serve_opts = ServeOptions { read_only };
-            let card_mode = if read_only { CardMode::Ro } else { CardMode::Rw };
-
-            let mdns_handle = if no_mdns {
-                eprintln!("s2 mDNS advertising disabled (--no-mdns)");
-                None
-            } else {
-                start_mdns_background(Arc::clone(&engine), card_mode, addr.port()).await
-            };
-
-            let serve_result = s2_web::serve_with_options(engine, addr, serve_opts).await;
-
-            if let Some((stop_tx, handle)) = mdns_handle {
-                let _ = stop_tx.send(());
-                let _ = handle.await;
-            }
-
-            match serve_result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    let formatted = render::render_cli_error(
-                        &format!("failed to serve web ingest on {addr}: {err}"),
-                        Some("Verify the port is available or specify `--port <port>` / `--bind <addr>`."),
-                        opts.json,
-                        opts.compact,
-                    );
-                    let _ = writeln!(io::stderr(), "{formatted}");
-                    ExitCode::FAILURE
-                }
-            }
+            run_serve(addr, read_only, no_mdns, no_koi, opts).await
+        }
+        CliAction::LaunchHelp => {
+            let _ = writeln!(
+                io::stdout(),
+                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--no-mdns] [--no-koi] [--foreground] [--no-open]\n\n\
+                 Starts the S² web console (or reuses an already-running instance on the target port)\n\
+                 and opens it in your default browser.\n\n\
+                 Options:\n  \
+                   --bind <addr>       Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
+                   --port, -p <port>   TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
+                   --read-only, --ro   Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
+                   --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
+                   --no-koi            Disable opportunistic Koi route/offer/readiness integration\n  \
+                   --foreground, -f    Keep server attached in the foreground instead of detaching\n  \
+                   --no-open           Start/check the server without opening a browser tab"
+            );
+            ExitCode::SUCCESS
+        }
+        CliAction::Launch {
+            addr,
+            read_only,
+            no_mdns,
+            no_koi,
+            foreground,
+            no_open,
+        } => {
+            run_launch(addr, read_only, no_mdns, no_koi, foreground, no_open, opts).await
         }
         CliAction::McpHelp => {
             let _ = writeln!(
@@ -174,6 +193,10 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (Strin
             let action = parse_serve_args(&tokens[1..])?;
             return Ok((opts, action));
         }
+        if first.eq_ignore_ascii_case("launch") {
+            let action = parse_launch_args(&tokens[1..])?;
+            return Ok((opts, action));
+        }
         if first.eq_ignore_ascii_case("mcp") {
             let action = parse_mcp_args(&tokens[1..])?;
             return Ok((opts, action));
@@ -201,6 +224,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
     let mut port_override: Option<u16> = None;
     let mut read_only = false;
     let mut no_mdns = false;
+    let mut no_koi = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -237,11 +261,14 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         } else if arg == "--no-mdns" {
             no_mdns = true;
             i += 1;
+        } else if arg == "--no-koi" {
+            no_koi = true;
+            i += 1;
         } else {
             return Err((
                 format!("unexpected argument `{arg}` for `s2 serve`"),
                 Some(format!(
-                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--no-mdns]`"
+                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--no-mdns] [--no-koi]`"
                 )),
             ));
         }
@@ -261,7 +288,338 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         addr,
         read_only,
         no_mdns,
+        no_koi,
     })
+}
+
+fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
+    let mut bind_addr: Option<SocketAddr> = None;
+    let mut port_override: Option<u16> = None;
+    let mut read_only = false;
+    let mut no_mdns = false;
+    let mut no_koi = false;
+    let mut foreground = false;
+    let mut no_open = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliAction::LaunchHelp);
+        } else if arg == "--bind" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    "missing value for `--bind`".into(),
+                    Some(format!("Example: `s2 launch --bind 127.0.0.1:{DEFAULT_SERVE_PORT}`")),
+                ));
+            };
+            bind_addr = Some(parse_socket_addr(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--bind=") {
+            bind_addr = Some(parse_socket_addr(val)?);
+            i += 1;
+        } else if arg == "--port" || arg == "-p" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    format!("missing value for `{arg}`"),
+                    Some(format!("Example: `s2 launch --port {DEFAULT_SERVE_PORT}`")),
+                ));
+            };
+            port_override = Some(parse_port(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--port=") {
+            port_override = Some(parse_port(val)?);
+            i += 1;
+        } else if arg == "--read-only" || arg == "--ro" {
+            read_only = true;
+            i += 1;
+        } else if arg == "--no-mdns" {
+            no_mdns = true;
+            i += 1;
+        } else if arg == "--no-koi" {
+            no_koi = true;
+            i += 1;
+        } else if arg == "--foreground" || arg == "-f" {
+            foreground = true;
+            i += 1;
+        } else if arg == "--no-open" {
+            no_open = true;
+            i += 1;
+        } else {
+            return Err((
+                format!("unexpected argument `{arg}` for `s2 launch`"),
+                Some(format!(
+                    "Usage: `s2 launch [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--no-mdns] [--no-koi] [--foreground] [--no-open]`"
+                )),
+            ));
+        }
+    }
+
+    let addr = match (bind_addr, port_override) {
+        (Some(mut addr), Some(p)) => {
+            addr.set_port(p);
+            addr
+        }
+        (Some(addr), None) => addr,
+        (None, Some(p)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p),
+        (None, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_SERVE_PORT),
+    };
+
+    Ok(CliAction::Launch {
+        addr,
+        read_only,
+        no_mdns,
+        no_koi,
+        foreground,
+        no_open,
+    })
+}
+
+async fn run_serve(
+    addr: SocketAddr,
+    read_only: bool,
+    no_mdns: bool,
+    no_koi: bool,
+    opts: CliOptions,
+) -> ExitCode {
+    let engine = Arc::new(native_engine_with_koi(!no_koi));
+    let serve_opts = ServeOptions { read_only };
+    let card_mode = if read_only { CardMode::Ro } else { CardMode::Rw };
+
+    let mdns_handle = if no_mdns {
+        eprintln!("s2 mDNS advertising disabled (--no-mdns)");
+        None
+    } else {
+        start_mdns_background(Arc::clone(&engine), card_mode, addr.port()).await
+    };
+
+    let koi_handle = if no_koi {
+        eprintln!("s2 Koi integration disabled (--no-koi)");
+        None
+    } else {
+        start_koi_background(Arc::clone(&engine), card_mode, addr.port()).await
+    };
+
+    let serve_result = s2_web::serve_with_options(engine, addr, serve_opts).await;
+
+    if let Some((stop_tx, handle)) = koi_handle {
+        let _ = stop_tx.send(());
+        let _ = handle.await;
+    }
+    if let Some((stop_tx, handle)) = mdns_handle {
+        let _ = stop_tx.send(());
+        let _ = handle.await;
+    }
+
+    match serve_result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let formatted = render::render_cli_error(
+                &format!("failed to serve web ingest on {addr}: {err}"),
+                Some("Verify the port is available or specify `--port <port>` / `--bind <addr>`."),
+                opts.json,
+                opts.compact,
+            );
+            let _ = writeln!(io::stderr(), "{formatted}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn local_console_host(addr: SocketAddr) -> String {
+    let ip = addr.ip();
+    if ip.is_unspecified() {
+        "127.0.0.1".to_owned()
+    } else {
+        ip.to_string()
+    }
+}
+
+fn local_console_url(addr: SocketAddr) -> String {
+    let host = local_console_host(addr);
+    if host.contains(':') {
+        format!("http://[{host}]:{}/", addr.port())
+    } else {
+        format!("http://{host}:{}/", addr.port())
+    }
+}
+
+fn probe_running_console(addr: SocketAddr, allow_koi_https: bool) -> Option<String> {
+    let host = local_console_host(addr);
+    let summary: KoiSpaceSummary = http_client::http_get_json(
+        &host,
+        addr.port(),
+        "/api/koi",
+        Duration::from_millis(150),
+        Duration::from_millis(500),
+    )
+    .ok()?;
+    if allow_koi_https
+        && summary.connected
+        && let Some(url) = summary
+            .s2_https_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(url.to_owned());
+    }
+    Some(local_console_url(addr))
+}
+
+fn open_browser_url(url: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+}
+
+fn spawn_detached_serve(
+    addr: SocketAddr,
+    read_only: bool,
+    no_mdns: bool,
+    no_koi: bool,
+) -> io::Result<u32> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve").arg("--bind").arg(addr.to_string());
+    if read_only {
+        cmd.arg("--read-only");
+    }
+    if no_mdns {
+        cmd.arg("--no-mdns");
+    }
+    if no_koi {
+        cmd.arg("--no-koi");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    let child = cmd.spawn()?;
+    Ok(child.id())
+}
+
+async fn wait_for_console_ready(addr: SocketAddr, allow_koi_https: bool, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let probed = tokio::task::spawn_blocking(move || probe_running_console(addr, allow_koi_https))
+            .await
+            .ok()
+            .flatten();
+        if let Some(url) = probed {
+            return Some(url);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn run_launch(
+    addr: SocketAddr,
+    read_only: bool,
+    no_mdns: bool,
+    no_koi: bool,
+    foreground: bool,
+    no_open: bool,
+    opts: CliOptions,
+) -> ExitCode {
+    let allow_koi_https = !no_koi;
+    let existing = tokio::task::spawn_blocking(move || probe_running_console(addr, allow_koi_https))
+        .await
+        .ok()
+        .flatten();
+
+    if let Some(url) = existing {
+        if !no_open && let Err(err) = open_browser_url(&url) {
+            eprintln!("warning: could not launch browser ({err}); open {url} manually");
+        }
+        let _ = writeln!(io::stdout(), "s2 already running — opening {url}");
+        return ExitCode::SUCCESS;
+    }
+
+    if foreground {
+        if !no_open {
+            tokio::spawn(async move {
+                if let Some(url) =
+                    wait_for_console_ready(addr, allow_koi_https, Duration::from_secs(10)).await
+                {
+                    let _ = open_browser_url(&url);
+                }
+            });
+        }
+        return run_serve(addr, read_only, no_mdns, no_koi, opts).await;
+    }
+
+    let pid = match spawn_detached_serve(addr, read_only, no_mdns, no_koi) {
+        Ok(pid) => pid,
+        Err(err) => {
+            let formatted = render::render_cli_error(
+                &format!("failed to spawn detached `s2 serve`: {err}"),
+                Some("Try `s2 launch --foreground` to inspect startup output directly."),
+                opts.json,
+                opts.compact,
+            );
+            let _ = writeln!(io::stderr(), "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let local_url = local_console_url(addr);
+    let ready_url = wait_for_console_ready(addr, allow_koi_https, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|| local_url.clone());
+
+    if !no_open && let Err(err) = open_browser_url(&ready_url) {
+        eprintln!("warning: could not launch browser ({err}); open {ready_url} manually");
+    }
+
+    let _ = writeln!(io::stdout(), "s2 launched (pid {pid})");
+    let _ = writeln!(io::stdout(), "  console : {ready_url}");
+    if ready_url != local_url {
+        let _ = writeln!(io::stdout(), "  local   : {local_url}");
+    }
+    ExitCode::SUCCESS
 }
 
 /// Starts LAN mDNS (`_s2._tcp.local.`) advertising for `engine` and spawns a 60s refresh
@@ -345,6 +703,78 @@ async fn start_mdns_background(
         }
 
         let _ = tokio::task::spawn_blocking(move || advertiser.shutdown()).await;
+    });
+
+    Some((stop_tx, handle))
+}
+
+/// Opportunistically registers S² with a local Koi daemon (MeshHttps `s2` route,
+/// `s2-web` + `s2-mcp` offers, and periodic `s2.doctor` readiness evidence).
+///
+/// Silently returns `None` when Koi is absent or disabled (`S2_NO_KOI=1`).
+async fn start_koi_background(
+    engine: Arc<S2Engine>,
+    mode: CardMode,
+    port: u16,
+) -> Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+    let init_engine = Arc::clone(&engine);
+    let init_result = tokio::task::spawn_blocking(move || {
+        let card = assemble_machine_card(init_engine.adapter().as_ref(), mode, u64::from(port))
+            .ok()?;
+        let registrar = KoiRegistrar::register(None, &card, port)?;
+        Some((card, registrar))
+    })
+    .await;
+
+    let (initial_card, registrar) = match init_result {
+        Ok(Some(pair)) => pair,
+        _ => return None,
+    };
+
+    let url_display = registrar.s2_https_url().unwrap_or("(no https route)");
+    let space_display = if registrar.space_name().is_empty() {
+        "local"
+    } else {
+        registrar.space_name()
+    };
+    eprintln!(
+        "s2 koi registered {} (space={}, health={}, anomalies={})",
+        url_display,
+        space_display,
+        initial_card.health.as_str(),
+        initial_card.anomalies
+    );
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let handle = tokio::spawn(async move {
+        let registrar = Arc::new(registrar);
+        let mut ticker = tokio::time::interval(MDNS_REFRESH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // consume immediate initial tick
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = ticker.tick() => {
+                    let refresh_engine = Arc::clone(&engine);
+                    let refresh_registrar = Arc::clone(&registrar);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(new_card) = assemble_machine_card(
+                            refresh_engine.adapter().as_ref(),
+                            mode,
+                            u64::from(port),
+                        ) {
+                            refresh_registrar.update_health(&new_card);
+                        }
+                    })
+                    .await;
+                }
+            }
+        }
+
+        let shutdown_registrar = Arc::clone(&registrar);
+        let _ = tokio::task::spawn_blocking(move || shutdown_registrar.shutdown()).await;
     });
 
     Some((stop_tx, handle))
@@ -517,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_serve_defaults_bind_port_read_only_and_no_mdns() {
+    fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
         let (_, act_default) = parse_cli_args(&args(&["serve"])).unwrap();
         assert_eq!(
             act_default,
@@ -525,6 +955,7 @@ mod tests {
                 addr: "127.0.0.1:7722".parse().unwrap(),
                 read_only: false,
                 no_mdns: false,
+                no_koi: false,
             }
         );
 
@@ -535,6 +966,7 @@ mod tests {
                 addr: "127.0.0.1:8088".parse().unwrap(),
                 read_only: false,
                 no_mdns: false,
+                no_koi: false,
             }
         );
 
@@ -545,6 +977,7 @@ mod tests {
             "--port=9001",
             "--read-only",
             "--no-mdns",
+            "--no-koi",
         ]))
         .unwrap();
         assert_eq!(
@@ -553,6 +986,7 @@ mod tests {
                 addr: "0.0.0.0:9001".parse().unwrap(),
                 read_only: true,
                 no_mdns: true,
+                no_koi: true,
             }
         );
 
@@ -564,6 +998,7 @@ mod tests {
                 addr: "127.0.0.1:7733".parse().unwrap(),
                 read_only: true,
                 no_mdns: false,
+                no_koi: false,
             }
         );
 
@@ -572,6 +1007,51 @@ mod tests {
 
         assert!(parse_cli_args(&args(&["serve", "--port", "notanumber"])).is_err());
         assert!(parse_cli_args(&args(&["serve", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_launch_subcommand_flags() {
+        let (_, act_default) = parse_cli_args(&args(&["launch"])).unwrap();
+        assert_eq!(
+            act_default,
+            CliAction::Launch {
+                addr: "127.0.0.1:7722".parse().unwrap(),
+                read_only: false,
+                no_mdns: false,
+                no_koi: false,
+                foreground: false,
+                no_open: false,
+            }
+        );
+
+        let (_, act_custom) = parse_cli_args(&args(&[
+            "launch",
+            "--bind",
+            "0.0.0.0:7722",
+            "-p",
+            "7799",
+            "--ro",
+            "--no-mdns",
+            "--no-koi",
+            "-f",
+            "--no-open",
+        ]))
+        .unwrap();
+        assert_eq!(
+            act_custom,
+            CliAction::Launch {
+                addr: "0.0.0.0:7799".parse().unwrap(),
+                read_only: true,
+                no_mdns: true,
+                no_koi: true,
+                foreground: true,
+                no_open: true,
+            }
+        );
+
+        let (_, act_help) = parse_cli_args(&args(&["launch", "--help"])).unwrap();
+        assert_eq!(act_help, CliAction::LaunchHelp);
+        assert!(parse_cli_args(&args(&["launch", "--bogus"])).is_err());
     }
 
     #[test]

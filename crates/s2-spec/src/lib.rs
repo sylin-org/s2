@@ -260,9 +260,15 @@ mod tests {
             caps: "dxgi_vram,win32_scm,nt_process_info".into(),
             health: CardHealth::Ok,
             anomalies: 0,
+            trust: CardTrust::Ambient,
+            https_url: String::new(),
         };
 
         let txt = card.to_mdns_txt();
+        assert!(
+            !txt.iter().any(|(k, _)| k == "trust" || k == "https_url"),
+            "trust must never be self-asserted over unauthenticated mDNS TXT"
+        );
         let encoded_bytes: usize = txt.iter().map(|(k, v)| 1 + k.len() + 1 + v.len()).sum();
         assert!(
             encoded_bytes <= 400,
@@ -293,6 +299,100 @@ mod tests {
         assert_eq!(mode_col.variants, Some(&["local", "ro", "rw"][..]));
         let health_col = schema.columns.iter().find(|c| c.path == ["health"]).unwrap();
         assert_eq!(health_col.variants, Some(&["ok", "attention"][..]));
+        let trust_col = schema.columns.iter().find(|c| c.path == ["trust"]).unwrap();
+        assert_eq!(trust_col.variants, Some(&["verified", "ambient", "local"][..]));
+    }
+
+    #[test]
+    fn card_trust_linq_filtering_and_backwards_compat_json() {
+        assert_eq!(CardTrust::Verified.as_str(), "verified");
+        assert_eq!(CardTrust::Ambient.as_str(), "ambient");
+        assert_eq!(CardTrust::Local.as_str(), "local");
+        assert_eq!(CardTrust::default(), CardTrust::Ambient);
+
+        // Legacy MachineCard JSON without `trust` or `https_url` deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "id": "legacy-node",
+            "address": "192.168.1.44",
+            "port": 7722,
+            "os": "linux",
+            "distro": "Debian 13",
+            "arch": "x86_64",
+            "init": "systemd",
+            "mode": "ro",
+            "cpu_brand": "Intel N100",
+            "cpu_cores": 4,
+            "cpu_threads": 4,
+            "dram_mb": 16384,
+            "gpu": "none",
+            "vram_mb": 0,
+            "storage_gb": 512,
+            "storage_buses": "nvme",
+            "caps": "procfs,systemd",
+            "health": "ok",
+            "anomalies": 0
+        });
+        let legacy_card: MachineCard = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_card.trust, CardTrust::Ambient);
+        assert!(legacy_card.https_url.is_empty());
+
+        let mut verified_card = legacy_card.clone();
+        verified_card.id = "verified-node".into();
+        verified_card.trust = CardTrust::Verified;
+        verified_card.https_url = "https://s2.verified-node.internal".into();
+
+        // Even if someone encodes a Verified card to mDNS TXT, decoding always yields Ambient.
+        let txt = verified_card.to_mdns_txt();
+        let decoded = MachineCard::from_mdns_txt("verified-node", "192.168.1.44", 7722, &txt).unwrap();
+        assert_eq!(decoded.trust, CardTrust::Ambient);
+        assert!(decoded.https_url.is_empty());
+
+        let cards = vec![legacy_card, verified_card];
+        let hits = (&cards)
+            .query(|c| c.trust == CardTrust::Verified)
+            .run()
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "verified-node");
+
+        // ExplainReport & KoiSpaceSummary roundtrip + MutationReceipt backwards compat
+        let report = ExplainReport {
+            target: "s2".into(),
+            koi_connected: true,
+            verdict: "Healthy".into(),
+            steps: vec![ExplainStep {
+                axis: "horizontal".into(),
+                layer: "koi.route".into(),
+                status: "ok".into(),
+                detail: "mapped".into(),
+            }],
+            inspect_cmds: vec!["s2 doctor".into()],
+        };
+        let rt: ExplainReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(rt, report);
+
+        let legacy_receipt_json = serde_json::json!({
+            "domain": "services",
+            "entity_id": "Spooler",
+            "verb": "restart",
+            "dry_run": true,
+            "outcome": "planned_dry_run",
+            "converged": false,
+            "backend": "fixture",
+            "elevation_required": true,
+            "pre_status": "up",
+            "post_status": "up",
+            "expected_status": "up",
+            "elapsed_ms": 0,
+            "message": "dry-run",
+            "native_action": "sc.exe restart Spooler",
+            "inspect_native": "sc.exe qc Spooler"
+        });
+        let receipt: MutationReceipt = serde_json::from_value(legacy_receipt_json).unwrap();
+        assert!(receipt.horizontal_routes.is_empty());
+        let serialized_receipt = serde_json::to_value(&receipt).unwrap();
+        assert!(serialized_receipt.get("horizontal_routes").is_none());
     }
 
     #[test]

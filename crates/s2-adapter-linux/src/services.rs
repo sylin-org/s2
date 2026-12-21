@@ -608,6 +608,7 @@ pub fn build_service_verb_plan(
         elapsed_ms: 0,
         blast_radius_count,
         blast_radius,
+        horizontal_routes: Vec::new(),
         message: format!(
             "Dry-run plan: would execute `{native_action}` ({}){blast_suffix}",
             if svc.elevation_required {

@@ -84,6 +84,8 @@ pub struct MutationReceipt {
     pub blast_radius_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub blast_radius: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub horizontal_routes: Vec<String>,
     pub message: String,
     pub native_action: String,
     pub inspect_native: String,
