@@ -335,12 +335,10 @@ pub(crate) fn find_tmp_dbus_socket() -> Option<PathBuf> {
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, _, path) in candidates {
-        if UnixStream::connect(&path).is_ok() {
-            return Some(path);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .find(|path| UnixStream::connect(path).is_ok())
 }
 
 #[cfg(target_os = "linux")]
