@@ -112,6 +112,10 @@ pub fn build_ffmpeg_h264_args(width: u32, height: u32, fps: u32) -> Vec<String> 
     vec![
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-fflags".to_owned(),
+        "+nobuffer".to_owned(),
+        "-flags".to_owned(),
+        "low_delay".to_owned(),
         "-f".to_owned(),
         "rawvideo".to_owned(),
         "-pix_fmt".to_owned(),
@@ -151,6 +155,10 @@ pub fn build_ffmpeg_aac_args(sample_rate: u32, channels: u16) -> Vec<String> {
     vec![
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-fflags".to_owned(),
+        "+nobuffer".to_owned(),
+        "-flags".to_owned(),
+        "low_delay".to_owned(),
         "-f".to_owned(),
         "s16le".to_owned(),
         "-ar".to_owned(),
@@ -176,6 +184,10 @@ pub fn build_ffmpeg_mp3_args(sample_rate: u32, channels: u16) -> Vec<String> {
     vec![
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-fflags".to_owned(),
+        "+nobuffer".to_owned(),
+        "-flags".to_owned(),
+        "low_delay".to_owned(),
         "-f".to_owned(),
         "s16le".to_owned(),
         "-ar".to_owned(),
@@ -666,10 +678,15 @@ impl FfmpegH264Encoder {
             pps: Vec::new(),
             frames_written: 0,
         };
-        // Bootstrap one black frame so `track_config()` immediately exposes real SPS & PPS
-        // before `Fmp4Muxer::init_segment()` is called.
+        // Bootstrap up to 3 black frames so `ffmpeg`'s rawvideo demuxer primes and emits
+        // real H.264 SPS & PPS parameter sets before `Fmp4Muxer::init_segment()` is called.
         let black = vec![0u8; (even_w as usize) * (even_h as usize) * 3];
-        let _ = enc.encode_rgb(&black, even_w, even_h, 3_000, true)?;
+        for _ in 0..3 {
+            let _ = enc.encode_rgb(&black, even_w, even_h, 3_000, true)?;
+            if enc.sps.len() >= 4 && !enc.pps.is_empty() {
+                break;
+            }
+        }
         if enc.sps.len() < 4 || enc.pps.is_empty() {
             return Err(S2Error::Adapter(
                 "linux/ffmpeg-h264 did not emit H.264 SPS/PPS parameter sets during bootstrap"
@@ -1267,6 +1284,10 @@ mod tests {
             vec![
                 "-loglevel",
                 "error",
+                "-fflags",
+                "+nobuffer",
+                "-flags",
+                "low_delay",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -1305,6 +1326,10 @@ mod tests {
             vec![
                 "-loglevel",
                 "error",
+                "-fflags",
+                "+nobuffer",
+                "-flags",
+                "low_delay",
                 "-f",
                 "s16le",
                 "-ar",
@@ -1329,6 +1354,10 @@ mod tests {
             vec![
                 "-loglevel",
                 "error",
+                "-fflags",
+                "+nobuffer",
+                "-flags",
+                "low_delay",
                 "-f",
                 "s16le",
                 "-ar",
