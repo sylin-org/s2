@@ -6,9 +6,10 @@ use s2_engine::S2Error;
 use s2_engine::display::{EncodedDisplayImage, RawDisplayImage, resize_rgb_aspect, rgb_to_gray};
 use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
 use serde::Deserialize;
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MONITOR_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+const PORTAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MONITOR_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound for raw RGB24 / PPM P6 frame stdout (128 MiB handles up to 8K captures cleanly).
@@ -183,8 +185,13 @@ pub fn detect_display_env() -> (Option<String>, Option<String>, Option<String>) 
     )
 }
 
-fn display_child_env() -> Vec<(&'static str, String)> {
-    let (wayland, x11, runtime_dir) = detect_display_env();
+pub(crate) fn build_session_child_env(
+    wayland: Option<String>,
+    x11: Option<String>,
+    runtime_dir: Option<String>,
+    existing_dbus: Option<String>,
+    has_bus_socket: bool,
+) -> Vec<(&'static str, String)> {
     let mut envs = Vec::with_capacity(4);
     if let Some(w) = wayland {
         envs.push(("WAYLAND_DISPLAY", w));
@@ -192,16 +199,27 @@ fn display_child_env() -> Vec<(&'static str, String)> {
     if let Some(d) = x11 {
         envs.push(("DISPLAY", d));
     }
-    if let Some(ref rt) = runtime_dir {
-        envs.push(("XDG_RUNTIME_DIR", rt.clone()));
-        #[cfg(target_os = "linux")]
-        if non_empty_env("DBUS_SESSION_BUS_ADDRESS").is_none()
-            && std::path::Path::new(rt).join("bus").exists()
-        {
-            envs.push(("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={rt}/bus")));
+    if let Some(rt) = runtime_dir {
+        let dbus =
+            (existing_dbus.is_none() && has_bus_socket).then(|| format!("unix:path={rt}/bus"));
+        envs.push(("XDG_RUNTIME_DIR", rt));
+        if let Some(addr) = dbus {
+            envs.push(("DBUS_SESSION_BUS_ADDRESS", addr));
         }
     }
     envs
+}
+
+pub(crate) fn display_child_env() -> Vec<(&'static str, String)> {
+    let (wayland, x11, runtime_dir) = detect_display_env();
+    let existing_dbus = non_empty_env("DBUS_SESSION_BUS_ADDRESS");
+    #[cfg(target_os = "linux")]
+    let has_bus_socket = runtime_dir
+        .as_deref()
+        .is_some_and(|rt| std::path::Path::new(rt).join("bus").exists());
+    #[cfg(not(target_os = "linux"))]
+    let has_bus_socket = false;
+    build_session_child_env(wayland, x11, runtime_dir, existing_dbus, has_bus_socket)
 }
 
 fn run_display_cmd(
@@ -807,6 +825,637 @@ pub fn parse_xrandr_output(stdout: &str) -> Vec<DisplayMonitorRecord> {
 }
 
 // ============================================================================
+// PURE-RUST GVARIANT TEXT PARSER (GNOME MUTTER DISPLAYCONFIG & XDG PORTAL)
+// ============================================================================
+
+const MAX_GVARIANT_DEPTH: usize = 64;
+
+#[derive(Debug, Clone)]
+enum GVariant {
+    Str(String),
+    Bool(bool),
+    Num(f64),
+    Null,
+    Tuple(Vec<GVariant>),
+    Array(Vec<GVariant>),
+    Dict(Vec<(GVariant, GVariant)>),
+    Variant(Box<GVariant>),
+}
+
+impl GVariant {
+    fn unwrap_variant(&self) -> &Self {
+        match self {
+            Self::Variant(inner) => inner.unwrap_variant(),
+            other => other,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self.unwrap_variant() {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self.unwrap_variant() {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self.unwrap_variant() {
+            Self::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_i32(&self) -> Option<i32> {
+        self.as_f64()
+            .filter(|v| v.is_finite() && *v >= f64::from(i32::MIN) && *v <= f64::from(i32::MAX))
+            .map(|v| v.trunc() as i32)
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        self.as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
+            .map(|v| v.trunc() as u32)
+    }
+
+    fn as_tuple(&self) -> Option<&[GVariant]> {
+        match self.unwrap_variant() {
+            Self::Tuple(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[GVariant]> {
+        match self.unwrap_variant() {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn dict_get(&self, key: &str) -> Option<&GVariant> {
+        match self.unwrap_variant() {
+            Self::Dict(entries) => entries
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+struct GVariantParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GVariantParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_type_annotation(&mut self, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let Some(b) = self.peek() else {
+            return false;
+        };
+        match b {
+            b'a' | b'm' => {
+                self.pos += 1;
+                self.skip_type_annotation(depth - 1)
+            }
+            b'(' => {
+                self.pos += 1;
+                while let Some(next) = self.peek() {
+                    if next == b')' {
+                        self.pos += 1;
+                        return true;
+                    }
+                    if !self.skip_type_annotation(depth - 1) {
+                        return false;
+                    }
+                }
+                false
+            }
+            b'{' => {
+                self.pos += 1;
+                if !self.skip_type_annotation(depth - 1) || !self.skip_type_annotation(depth - 1) {
+                    return false;
+                }
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            b'b' | b'y' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'h' | b'd' | b's' | b'o'
+            | b'g' | b'v' | b'*' | b'?' | b'r' => {
+                self.pos += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<GVariant> {
+        if depth == 0 {
+            return None;
+        }
+        self.skip_ws();
+        if self.peek() == Some(b'@') {
+            self.pos += 1;
+            if !self.skip_type_annotation(depth - 1) {
+                return None;
+            }
+            self.skip_ws();
+        }
+        match self.peek()? {
+            b'(' => self.parse_tuple(depth - 1),
+            b'[' => self.parse_array(depth - 1),
+            b'{' => self.parse_dict(depth - 1),
+            b'<' => {
+                self.pos += 1;
+                let inner = self.parse_value(depth - 1)?;
+                self.skip_ws();
+                if self.peek() != Some(b'>') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(GVariant::Variant(Box::new(inner)))
+            }
+            b'\'' | b'"' => self.parse_string().map(GVariant::Str),
+            b'-' | b'+' | b'0'..=b'9' => self.parse_number().map(GVariant::Num),
+            b'a'..=b'z' | b'A'..=b'Z' => self.parse_keyword_or_typed(depth - 1),
+            _ => None,
+        }
+    }
+
+    fn parse_tuple(&mut self, depth: usize) -> Option<GVariant> {
+        self.pos += 1; // '('
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b')') {
+            self.pos += 1;
+            return Some(GVariant::Tuple(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b')') {
+                        self.pos += 1;
+                        return Some(GVariant::Tuple(items));
+                    }
+                }
+                b')' => {
+                    self.pos += 1;
+                    return Some(GVariant::Tuple(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<GVariant> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(GVariant::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(GVariant::Array(items));
+                    }
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(GVariant::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_dict(&mut self, depth: usize) -> Option<GVariant> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(GVariant::Dict(entries));
+        }
+        loop {
+            let key = self.parse_value(depth)?;
+            self.skip_ws();
+            match self.peek()? {
+                b':' => {
+                    self.pos += 1;
+                    let val = self.parse_value(depth)?;
+                    entries.push((key, val));
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => {
+                            self.pos += 1;
+                            self.skip_ws();
+                            if self.peek() == Some(b'}') {
+                                self.pos += 1;
+                                return Some(GVariant::Dict(entries));
+                            }
+                        }
+                        b'}' => {
+                            self.pos += 1;
+                            return Some(GVariant::Dict(entries));
+                        }
+                        _ => return None,
+                    }
+                }
+                // Standalone GVariant dict-entry `{k, v}`
+                b',' => {
+                    self.pos += 1;
+                    let val = self.parse_value(depth)?;
+                    entries.push((key, val));
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Some(GVariant::Dict(entries));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        let quote = self.peek()?;
+        if quote != b'\'' && quote != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        let mut chars = self.input[self.pos..].chars();
+        while let Some(ch) = chars.next() {
+            self.pos += ch.len_utf8();
+            if ch == quote as char {
+                return Some(out);
+            }
+            if ch == '\\' {
+                let esc = chars.next()?;
+                self.pos += esc.len_utf8();
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        if self.input[self.pos..].starts_with("inf") {
+            self.pos += 3;
+            return Some(if self.bytes[start] == b'-' {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            });
+        }
+        if self.input[self.pos..].starts_with("0x") || self.input[self.pos..].starts_with("0X") {
+            let neg = self.bytes[start] == b'-';
+            self.pos += 2;
+            let hex_start = self.pos;
+            while self
+                .peek()
+                .is_some_and(|b| b.is_ascii_hexdigit())
+            {
+                self.pos += 1;
+            }
+            if self.pos == hex_start {
+                return None;
+            }
+            let val = u64::from_str_radix(&self.input[hex_start..self.pos], 16).ok()? as f64;
+            return Some(if neg { -val } else { val });
+        }
+        let mut saw_digit = false;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        self.input[start..self.pos].parse::<f64>().ok()
+    }
+
+    fn parse_keyword_or_typed(&mut self, depth: usize) -> Option<GVariant> {
+        // GVariant bytestring literal `b'...'` or `b"..."`
+        if self.peek() == Some(b'b')
+            && matches!(self.bytes.get(self.pos + 1), Some(b'\'' | b'"'))
+        {
+            self.pos += 1;
+            return self.parse_string().map(GVariant::Str);
+        }
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.pos += 1;
+        }
+        let word = &self.input[start..self.pos];
+        match word {
+            "true" => Some(GVariant::Bool(true)),
+            "false" => Some(GVariant::Bool(false)),
+            "nothing" => Some(GVariant::Null),
+            "inf" => Some(GVariant::Num(f64::INFINITY)),
+            "nan" => Some(GVariant::Num(f64::NAN)),
+            "just" | "uint32" | "int32" | "uint16" | "int16" | "uint64" | "int64" | "byte"
+            | "double" | "boolean" | "string" | "objectpath" | "signature" | "handle" => {
+                self.parse_value(depth)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_gvariant(raw: &str) -> Option<GVariant> {
+    GVariantParser::new(raw).parse_value(MAX_GVARIANT_DEPTH)
+}
+
+/// Parses `gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig --method org.gnome.Mutter.DisplayConfig.GetCurrentState`
+/// output into deterministic [`DisplayMonitorRecord`]s.
+pub fn parse_mutter_display_config(raw: &str) -> Vec<DisplayMonitorRecord> {
+    let Some(root) = parse_gvariant(raw) else {
+        return Vec::new();
+    };
+    let Some(top) = root.as_tuple() else {
+        return Vec::new();
+    };
+    if top.len() < 3 {
+        return Vec::new();
+    }
+    let Some(monitors_arr) = top[1].as_array() else {
+        return Vec::new();
+    };
+    let logical_arr = top[2].as_array().unwrap_or(&[]);
+
+    // Map connector name -> (x, y, scale, primary) from logical monitor entries.
+    let mut layout_map: HashMap<String, (i32, i32, f64, bool)> = HashMap::new();
+    for lm in logical_arr {
+        let Some(lm_tuple) = lm.as_tuple() else {
+            continue;
+        };
+        if lm_tuple.len() < 6 {
+            continue;
+        }
+        let x = lm_tuple[0].as_i32().unwrap_or(0);
+        let y = lm_tuple[1].as_i32().unwrap_or(0);
+        let scale = lm_tuple[2].as_f64().map(sanitize_scale).unwrap_or(1.0);
+        let primary = lm_tuple[4].as_bool().unwrap_or(false);
+        if let Some(lm_specs) = lm_tuple[5].as_array() {
+            for spec in lm_specs {
+                if let Some(spec_tuple) = spec.as_tuple()
+                    && let Some(connector) = spec_tuple.first().and_then(GVariant::as_str)
+                {
+                    let conn = connector.trim();
+                    if !conn.is_empty() {
+                        layout_map.insert(conn.to_owned(), (x, y, scale, primary));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut monitors = Vec::with_capacity(monitors_arr.len());
+    for entry in monitors_arr {
+        let Some(mon_tuple) = entry.as_tuple() else {
+            continue;
+        };
+        if mon_tuple.len() < 3 {
+            continue;
+        }
+        let Some(spec_tuple) = mon_tuple[0].as_tuple() else {
+            continue;
+        };
+        let Some(connector) = spec_tuple
+            .first()
+            .and_then(GVariant::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let vendor = spec_tuple
+            .get(1)
+            .and_then(GVariant::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let product = spec_tuple
+            .get(2)
+            .and_then(GVariant::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+
+        // Locate the active mode whose properties dict contains `'is-current': <true>`.
+        let Some(modes_arr) = mon_tuple[1].as_array() else {
+            continue;
+        };
+        let active_mode = modes_arr.iter().find_map(|mode| {
+            let mode_tuple = mode.as_tuple()?;
+            let props = mode_tuple.get(6)?;
+            let is_current = props.dict_get("is-current").and_then(GVariant::as_bool)?;
+            if !is_current {
+                return None;
+            }
+            let width = mode_tuple.get(1)?.as_u32()?;
+            let height = mode_tuple.get(2)?.as_u32()?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let refresh_hz = mode_tuple
+                .get(3)
+                .and_then(GVariant::as_f64)
+                .map(sanitize_refresh_hz)
+                .unwrap_or(0);
+            Some((width, height, refresh_hz))
+        });
+
+        let Some((width, height, refresh_hz)) = active_mode else {
+            continue;
+        };
+
+        let display_name = mon_tuple[2]
+            .dict_get("display-name")
+            .and_then(GVariant::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let name = if let Some(dn) = display_name {
+            dn.to_owned()
+        } else if !vendor.is_empty() && !product.is_empty() {
+            format!("{vendor} {product}")
+        } else if !product.is_empty() {
+            product.to_owned()
+        } else if !vendor.is_empty() {
+            vendor.to_owned()
+        } else {
+            connector.to_owned()
+        };
+
+        let (x, y, scale, primary) = layout_map
+            .get(connector)
+            .copied()
+            .unwrap_or((0, 0, 1.0, false));
+
+        monitors.push(DisplayMonitorRecord {
+            id: String::new(),
+            native_id: connector.to_owned(),
+            name,
+            width,
+            height,
+            x,
+            y,
+            refresh_hz,
+            scale,
+            primary,
+        });
+    }
+
+    finalize_monitors(monitors)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn parse_portal_request_path(gdbus_stdout: &str) -> Option<String> {
+    let root = parse_gvariant(gdbus_stdout)?;
+    let top = root.as_tuple()?;
+    let path = top.first()?.as_str()?.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_owned())
+    }
+}
+
+/// Extracts and percent-decodes the local filesystem path from an `xdg-desktop-portal`
+/// `org.freedesktop.portal.Request.Response` line emitted by `gdbus monitor`.
+///
+/// Returns `None` for non-`Response` lines, non-zero portal response codes (cancelled/error),
+/// missing `'uri'` entries, or non-`file://` URIs.
+pub fn parse_portal_screenshot_uri(line: &str) -> Option<String> {
+    let (_, after_resp) = line.split_once("Response")?;
+    let tuple_start = after_resp.find('(')?;
+    let payload = parse_gvariant(&after_resp[tuple_start..])?;
+    let top = payload.as_tuple()?;
+    if top.len() < 2 {
+        return None;
+    }
+    // Portal Response status: 0 = Success, 1 = Cancelled, 2 = Other failure.
+    if top[0].as_u32()? != 0 {
+        return None;
+    }
+    let uri = top[1].dict_get("uri")?.as_str()?.trim();
+    let raw_path = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
+    if raw_path.is_empty() {
+        return None;
+    }
+    Some(percent_decode_uri_path(raw_path))
+}
+
+// ============================================================================
 // PURE-RUST NETPBM PPM P6 (BINARY RGB24) PARSER
 // ============================================================================
 
@@ -1084,6 +1733,32 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
             }
         }
 
+        // GNOME Mutter DisplayConfig D-Bus query (GNOME / Fedora Silverblue / Bluefin Wayland).
+        if command_in_path("gdbus")
+            && let Ok(out) = run_display_cmd(
+                "gdbus",
+                &[
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "--object-path",
+                    "/org/gnome/Mutter/DisplayConfig",
+                    "--method",
+                    "org.gnome.Mutter.DisplayConfig.GetCurrentState",
+                ],
+                MONITOR_QUERY_TIMEOUT,
+                MAX_MONITOR_TEXT_BYTES,
+            )
+            && out.success
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mons = parse_mutter_display_config(&text);
+            if !mons.is_empty() {
+                return mons;
+            }
+        }
+
         // XWayland fallback when Wayland compositor exposes displays via xrandr.
         if probe.x11
             && command_in_path("xrandr")
@@ -1351,6 +2026,203 @@ fn capture_wayland_spectacle(
     ))
 }
 
+struct ChildKillGuard {
+    child: Option<Child>,
+}
+
+impl ChildKillGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+struct RemoveFileOnDrop {
+    path: PathBuf,
+}
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn capture_via_xdg_portal(
+    host: &str,
+    monitors: &[DisplayMonitorRecord],
+    monitor: Option<&DisplayMonitorRecord>,
+) -> Result<(u32, u32, Vec<u8>), S2Error> {
+    static PORTAL_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let handle_token = format!("s2_{pid}_{seq}");
+
+    // 1. Start `gdbus monitor` BEFORE invoking Screenshot so we never miss the Response signal.
+    let mut monitor_cmd = Command::new("gdbus");
+    monitor_cmd
+        .args([
+            "monitor",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (key, val) in display_child_env() {
+        monitor_cmd.env(key, val);
+    }
+    let mut monitor_child = monitor_cmd
+        .spawn()
+        .map_err(|e| S2Error::Adapter(format!("failed to spawn `gdbus monitor`: {e}")))?;
+
+    let monitor_stdout = match monitor_child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = monitor_child.kill();
+            let _ = monitor_child.wait();
+            return Err(S2Error::Adapter(
+                "`gdbus monitor` spawned without a readable stdout pipe".into(),
+            ));
+        }
+    };
+    let mut monitor_guard = ChildKillGuard::new(monitor_child);
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_handle = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(monitor_stdout);
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+            line.clear();
+            if tx.send(trimmed).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Give `gdbus monitor` a brief bounded window to confirm bus attachment before calling Screenshot.
+    let startup_deadline = Instant::now() + Duration::from_millis(150);
+    while let Some(rem) = startup_deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(rem) {
+            Ok(line) if line.contains("owned by") => break,
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+
+    // 2. Call `org.freedesktop.portal.Screenshot.Screenshot` with non-interactive handle token.
+    let options_arg = format!("{{'interactive': <false>, 'handle_token': <'{handle_token}'>}}");
+    let call_out = match run_display_cmd(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+            "--method",
+            "org.freedesktop.portal.Screenshot.Screenshot",
+            "",
+            &options_arg,
+        ],
+        CAPTURE_TIMEOUT,
+        64 * 1024,
+    ) {
+        Ok(out) => out,
+        Err(e) => {
+            monitor_guard.kill_and_wait();
+            let _ = reader_handle.join();
+            return Err(S2Error::Adapter(e));
+        }
+    };
+
+    if !call_out.success {
+        let stderr = String::from_utf8_lossy(&call_out.stderr);
+        monitor_guard.kill_and_wait();
+        let _ = reader_handle.join();
+        return Err(S2Error::Adapter(format!(
+            "`org.freedesktop.portal.Screenshot.Screenshot` failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let call_stdout = String::from_utf8_lossy(&call_out.stdout);
+    let request_path = parse_portal_request_path(&call_stdout);
+
+    // 3. Wait for the matching `Response` signal (bounded to PORTAL_RESPONSE_TIMEOUT).
+    let deadline = Instant::now() + PORTAL_RESPONSE_TIMEOUT;
+    let mut captured_path: Option<String> = None;
+    let mut response_err: Option<String> = None;
+
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                let matches_req = match request_path.as_deref() {
+                    Some(path) => line.contains(path),
+                    None => line.contains(&handle_token),
+                };
+                if !matches_req || !line.contains("Response") {
+                    continue;
+                }
+                if let Some(file_path) = parse_portal_screenshot_uri(&line) {
+                    captured_path = Some(file_path);
+                } else {
+                    response_err = Some(format!(
+                        "xdg-desktop-portal screenshot was cancelled or returned no URI: {line}"
+                    ));
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    monitor_guard.kill_and_wait();
+    let _ = reader_handle.join();
+
+    if let Some(err_msg) = response_err {
+        return Err(S2Error::Adapter(err_msg));
+    }
+
+    let file_path = captured_path.ok_or_else(|| {
+        S2Error::Adapter(format!(
+            "timed out after {}s waiting for `org.freedesktop.portal.Screenshot` Response signal",
+            PORTAL_RESPONSE_TIMEOUT.as_secs()
+        ))
+    })?;
+
+    // 4. Immediately remove the portal's saved screenshot file on scope exit so S² never
+    //    litters `~/Pictures/Screenshot-*.png`.
+    let _cleanup = RemoveFileOnDrop {
+        path: PathBuf::from(&file_path),
+    };
+
+    let media_probe = crate::media::probe_linux_media();
+    let decoded = crate::media::decode_image_file_with_probe(media_probe, host, &file_path)?;
+    Ok(maybe_crop_to_monitor(
+        (decoded.width, decoded.height, decoded.rgb),
+        monitors,
+        monitor,
+    ))
+}
+
 fn capture_x11_import(
     monitor: Option<&DisplayMonitorRecord>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1430,12 +2302,13 @@ pub fn capture_display_screenshot(
     let (src_w, src_h, raw_rgb) = if probe.wayland {
         let has_grim = command_in_path("grim");
         let has_spectacle = command_in_path("spectacle");
-        if !has_grim && !has_spectacle {
+        let has_gdbus = command_in_path("gdbus");
+        if !has_grim && !has_spectacle && !has_gdbus {
             return Err(capability_unavailable(
                 &probe,
                 host,
                 &namespace,
-                "Wayland screenshot capture requires `grim` (wlroots/Hyprland/Sway) or `spectacle` (KDE Plasma) in PATH (install e.g. `sudo pacman -S grim` or `sudo pacman -S spectacle`)",
+                "Wayland screenshot capture requires `grim` (wlroots/Hyprland/Sway), `spectacle` (KDE Plasma), or `gdbus` (GNOME/xdg-desktop-portal) in PATH",
             ));
         }
 
@@ -1450,10 +2323,31 @@ pub fn capture_display_screenshot(
                         }
                     })?
                 }
+                Err(grim_err) if has_gdbus => {
+                    capture_via_xdg_portal(host, &monitors, target).map_err(|portal_err| {
+                        match portal_err {
+                            S2Error::CapabilityUnavailable { .. } => portal_err,
+                            other => S2Error::Adapter(format!("{grim_err}; fallback {other}")),
+                        }
+                    })?
+                }
                 Err(grim_err) => return Err(S2Error::Adapter(grim_err)),
             }
+        } else if has_spectacle {
+            match capture_wayland_spectacle(host, &monitors, target) {
+                Ok(img) => img,
+                Err(spec_err) if has_gdbus => {
+                    capture_via_xdg_portal(host, &monitors, target).map_err(|portal_err| {
+                        match portal_err {
+                            S2Error::CapabilityUnavailable { .. } => portal_err,
+                            other => S2Error::Adapter(format!("{spec_err}; fallback {other}")),
+                        }
+                    })?
+                }
+                Err(spec_err) => return Err(spec_err),
+            }
         } else {
-            capture_wayland_spectacle(host, &monitors, target)?
+            capture_via_xdg_portal(host, &monitors, target)?
         }
     } else {
         let has_import = command_in_path("import");
@@ -2673,5 +3567,162 @@ eDP-1 \"Sharp Built-in\"
         let right_crop = crop_rgb24(&desktop, 4, 2, 2, 0, 2, 2).unwrap();
         assert_eq!(right_crop, [0u8, 0, 255].repeat(4));
         assert!(crop_rgb24(&desktop, 4, 2, 3, 0, 2, 2).is_none());
+
+        // Daemon-safe session environment injection (XDG_RUNTIME_DIR + DBUS_SESSION_BUS_ADDRESS).
+        let injected = build_session_child_env(
+            Some("wayland-0".into()),
+            None,
+            Some("/run/user/1000".into()),
+            None,
+            true,
+        );
+        assert_eq!(
+            injected,
+            vec![
+                ("WAYLAND_DISPLAY", "wayland-0".to_owned()),
+                ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/run/user/1000/bus".to_owned()
+                ),
+            ]
+        );
+        // Existing DBUS_SESSION_BUS_ADDRESS is preserved (never overwritten).
+        let preserved = build_session_child_env(
+            None,
+            Some(":0".into()),
+            Some("/run/user/1000".into()),
+            Some("unix:path=/custom/bus".into()),
+            true,
+        );
+        assert_eq!(
+            preserved,
+            vec![
+                ("DISPLAY", ":0".to_owned()),
+                ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_mutter_display_config_parses_bluefin_single_and_multi_monitor() {
+        // Exact real Bluefin 44 / GNOME Wayland `GetCurrentState` output:
+        let bluefin_single = r#"(uint32 1, [(('HDMI-1', 'GWY', 'KX2153', 'C3AAA0018511'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0, 1.25, 1.3333333730697632, 1.5, 1.6666666269302368, 2.0], {'is-current': <true>, 'is-preferred': <true>}), ('1280x720@60.000', 1280, 720, 60.0, 1.0, [1.0], @a{sv} {})], {'is-builtin': <false>, 'display-name': <'Gateway 2000 22"'>, 'is-underscanning': <false>})], [(0, 0, 1.0, uint32 0, true, [('HDMI-1', 'GWY', 'KX2153', 'C3AAA0018511')], @a{sv} {})], {'layout-mode': <uint32 1>, 'supports-mirroring': <true>})"#;
+
+        let single = parse_mutter_display_config(bluefin_single);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "mon-1");
+        assert_eq!(single[0].native_id, "HDMI-1");
+        assert_eq!(single[0].name, "Gateway 2000 22\"");
+        assert_eq!(single[0].width, 1920);
+        assert_eq!(single[0].height, 1080);
+        assert_eq!(single[0].x, 0);
+        assert_eq!(single[0].y, 0);
+        assert_eq!(single[0].refresh_hz, 60);
+        assert_eq!(single[0].scale, 1.0);
+        assert!(single[0].primary);
+
+        // Multi-monitor with fractional scaling, negative/positive offsets, vendor+product fallback,
+        // and an inactive monitor (no `'is-current': <true>`) that must be skipped.
+        let multi_raw = r#"(uint32 4, [
+            (('eDP-1', 'SDC', '0x4161', '0x00000000'), [
+                ('2880x1800@120.000', 2880, 1800, 119.998, 2.0, [1.0, 1.5, 2.0], {'is-current': <true>, 'is-preferred': <true>}),
+                ('1920x1200@60.000', 1920, 1200, 60.0, 1.0, [1.0], @a{sv} {})
+            ], {'is-builtin': <true>, 'display-name': <'Built-in display'>}),
+            (('DP-2', 'DEL', 'DELL U2723QE', 'C3AAA0099999'), [
+                ('3840x2160@59.997', 3840, 2160, 59.997, 1.5, [1.0, 1.25, 1.5, 2.0], {'is-current': <true>})
+            ], {'is-builtin': <false>}),
+            (('HDMI-2', 'SAM', 'SyncMaster', 'XYZ'), [
+                ('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-preferred': <true>})
+            ], {'is-builtin': <false>, 'display-name': <'Disabled Screen'>})
+        ], [
+            (1920, 0, 1.5, uint32 0, true, [('DP-2', 'DEL', 'DELL U2723QE', 'C3AAA0099999')], @a{sv} {}),
+            (-1440, 180, 1.25, uint32 0, false, [('eDP-1', 'SDC', '0x4161', '0x00000000')], @a{sv} {})
+        ], {'layout-mode': <uint32 1>})"#;
+
+        let multi = parse_mutter_display_config(multi_raw);
+        assert_eq!(multi.len(), 2, "inactive monitors without is-current must be skipped");
+
+        // Primary monitor (`DP-2`) sorted first as `mon-1`, falling back to `vendor + product`.
+        assert_eq!(multi[0].id, "mon-1");
+        assert_eq!(multi[0].native_id, "DP-2");
+        assert_eq!(multi[0].name, "DEL DELL U2723QE");
+        assert_eq!(multi[0].width, 3840);
+        assert_eq!(multi[0].height, 2160);
+        assert_eq!(multi[0].x, 1920);
+        assert_eq!(multi[0].y, 0);
+        assert_eq!(multi[0].refresh_hz, 60);
+        assert_eq!(multi[0].scale, 1.5);
+        assert!(multi[0].primary);
+
+        // Secondary monitor (`eDP-1`) at negative offset with 1.25 fractional scale & 120Hz.
+        assert_eq!(multi[1].id, "mon-2");
+        assert_eq!(multi[1].native_id, "eDP-1");
+        assert_eq!(multi[1].name, "Built-in display");
+        assert_eq!(multi[1].width, 2880);
+        assert_eq!(multi[1].height, 1800);
+        assert_eq!(multi[1].x, -1440);
+        assert_eq!(multi[1].y, 180);
+        assert_eq!(multi[1].refresh_hz, 120);
+        assert_eq!(multi[1].scale, 1.25);
+        assert!(!multi[1].primary);
+
+        // Malformed/empty input returns empty Vec cleanly.
+        assert!(parse_mutter_display_config("").is_empty());
+        assert!(parse_mutter_display_config("Error: GDBus.Error").is_empty());
+    }
+
+    #[test]
+    fn parse_portal_screenshot_uri_extracts_and_decodes_file_uri() {
+        // Plain path without percent-encoding
+        let plain = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_0: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'file:///home/leo/Pictures/Screenshot.png'>})";
+        assert_eq!(
+            parse_portal_screenshot_uri(plain).as_deref(),
+            Some("/home/leo/Pictures/Screenshot.png")
+        );
+
+        // Path with `%20` spaces and UTF-8 percent-encoding
+        let encoded = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_1: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'file:///home/leo/Pictures/Screenshot%20from%202026-04-19%2012-34-56.png'>})";
+        assert_eq!(
+            parse_portal_screenshot_uri(encoded).as_deref(),
+            Some("/home/leo/Pictures/Screenshot from 2026-04-19 12-34-56.png")
+        );
+
+        // Double-quoted GVariant string when filename contains an apostrophe
+        let quoted = r#"/org/freedesktop/portal/desktop/request/1_245/s2_9001_2: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <"file:///home/leo/Leo's%20Shots/cap.png">})"#;
+        assert_eq!(
+            parse_portal_screenshot_uri(quoted).as_deref(),
+            Some("/home/leo/Leo's Shots/cap.png")
+        );
+
+        // Request objectpath parser helper
+        assert_eq!(
+            parse_portal_request_path(
+                "(objectpath '/org/freedesktop/portal/desktop/request/1_245/s2_9001_0',)"
+            )
+            .as_deref(),
+            Some("/org/freedesktop/portal/desktop/request/1_245/s2_9001_0")
+        );
+
+        // Cancelled response (status != 0), missing URI, non-file URI, and unrelated monitor lines
+        let cancelled = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_3: org.freedesktop.portal.Request.Response (uint32 1, @a{sv} {})";
+        assert_eq!(parse_portal_screenshot_uri(cancelled), None);
+
+        let non_file = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_4: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'https://example.com/a.png'>})";
+        assert_eq!(parse_portal_screenshot_uri(non_file), None);
+
+        assert_eq!(
+            parse_portal_screenshot_uri(
+                "Monitoring signals from all objects owned by org.freedesktop.portal.Desktop"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_portal_screenshot_uri(
+                "The name org.freedesktop.portal.Desktop is owned by :1.52"
+            ),
+            None
+        );
+        assert_eq!(parse_portal_screenshot_uri(""), None);
     }
 }

@@ -642,7 +642,12 @@ pub(crate) fn run_cmd_capture_bounded(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
-    run_cmd_capture_bounded_with_env(program, args, &[], timeout, max_stdout_bytes)
+    let owned_env = crate::display::display_child_env();
+    let env_refs: Vec<(&str, &str)> = owned_env
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    run_cmd_capture_bounded_with_env(program, args, &env_refs, timeout, max_stdout_bytes)
 }
 
 pub(crate) fn run_cmd_capture_bounded_with_env(
@@ -724,11 +729,15 @@ fn run_cmd_with_stdin_detached_io(
     input: &[u8],
     timeout: Duration,
 ) -> Result<bool, String> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, val) in crate::display::display_child_env() {
+        cmd.env(key, val);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
 
@@ -2749,11 +2758,15 @@ pub fn start_audio_capture(
         native_channels,
     );
 
-    let mut child = Command::new(program)
-        .args(&args)
+    let mut cmd = Command::new(program);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, val) in crate::display::display_child_env() {
+        cmd.env(key, val);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| S2Error::Adapter(format!("failed to spawn `{program}`: {e}")))?;
 
