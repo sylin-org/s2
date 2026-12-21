@@ -1,16 +1,18 @@
 use crate::namespaces::{
-    CachedProbe, LinuxNamespaceProbe, capability_unavailable, command_in_path, non_empty_env,
-    resolve_probe, run_cmd_capture_bounded,
+    CachedProbe, CmdOutput, LinuxNamespaceProbe, capability_unavailable, command_in_path,
+    non_empty_env, resolve_probe, run_cmd_capture_bounded_with_env,
 };
 use s2_engine::S2Error;
 use s2_engine::display::{EncodedDisplayImage, RawDisplayImage, resize_rgb_aspect, rgb_to_gray};
 use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
 use serde::Deserialize;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MONITOR_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,10 +28,201 @@ const DEFAULT_JPEG_QUALITY: u8 = 80;
 // SESSION & BACKEND DETECTION
 // ============================================================================
 
-/// Returns `true` when the current process environment advertises a graphical display session
-/// (`WAYLAND_DISPLAY` or `DISPLAY` is set and non-empty).
+/// Parses the effective UID (second column of `Uid:`) from Linux `/proc/self/status` text.
+#[cfg(any(target_os = "linux", test))]
+fn parse_effective_uid_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let real = cols.next();
+            let effective = cols.next().or(real)?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Returns `true` when `name` looks like a Wayland display socket (`wayland-*`), excluding `.lock` files.
+#[cfg(any(target_os = "linux", test))]
+fn is_wayland_socket_name(name: &str) -> bool {
+    name.starts_with("wayland-") && name.len() > "wayland-".len() && !name.ends_with(".lock")
+}
+
+/// Parses an X11 Unix socket filename (e.g. `X0` -> `(0, ":0")`, `X1` -> `(1, ":1")`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_socket_name(name: &str) -> Option<(u32, String)> {
+    let rest = name.strip_prefix('X')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u32 = rest.parse().ok()?;
+    Some((num, format!(":{num}")))
+}
+
+#[cfg(target_os = "linux")]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(uid) = parse_effective_uid_from_proc_status(&status)
+    {
+        return Some(uid);
+    }
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(target_os = "linux")]
+fn find_active_wayland_socket(runtime_dir: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let read_dir = std::fs::read_dir(runtime_dir).ok()?;
+    let mut candidates: Vec<(u32, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_wayland_socket_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let is_sock = entry.file_type().is_ok_and(|ft| ft.is_socket())
+            || std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket());
+        if !is_sock {
+            continue;
+        }
+        let sort_key = name
+            .strip_prefix("wayland-")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
+        candidates.push((sort_key, name.to_owned(), path));
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, name, path) in &candidates {
+        if UnixStream::connect(path).is_ok() {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_active_x11_display(x11_dir: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let read_dir = std::fs::read_dir(x11_dir).ok()?;
+    let mut candidates: Vec<(u32, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some((num, display_str)) = parse_x11_socket_name(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let is_sock = entry.file_type().is_ok_and(|ft| ft.is_socket())
+            || std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket());
+        if !is_sock {
+            continue;
+        }
+        candidates.push((num, display_str, path));
+    }
+
+    candidates.sort_by_key(|(num, _, _)| *num);
+    for (_, display_str, path) in &candidates {
+        if UnixStream::connect(path).is_ok() {
+            return Some(display_str.clone());
+        }
+    }
+    None
+}
+
+/// Discovers graphical display environment variables `(WAYLAND_DISPLAY, DISPLAY, XDG_RUNTIME_DIR)`.
+///
+/// Honors explicit environment variables first. On Linux, when both `WAYLAND_DISPLAY` and `DISPLAY`
+/// are unset (e.g. under `systemd` or SSH), scans `XDG_RUNTIME_DIR` (or `/run/user/<effective_uid>`)
+/// for active `wayland-*` sockets (ignoring `.lock` files) and falls back to `/tmp/.X11-unix/X*`.
+#[cfg(target_os = "linux")]
+pub fn detect_display_env() -> (Option<String>, Option<String>, Option<String>) {
+    let mut wayland_display = non_empty_env("WAYLAND_DISPLAY");
+    let mut x11_display = non_empty_env("DISPLAY");
+    let mut xdg_runtime_dir = non_empty_env("XDG_RUNTIME_DIR");
+
+    if xdg_runtime_dir.is_none()
+        && let Some(uid) = current_effective_uid()
+    {
+        let candidate = format!("/run/user/{uid}");
+        if std::path::Path::new(&candidate).is_dir() {
+            xdg_runtime_dir = Some(candidate);
+        }
+    }
+
+    if wayland_display.is_none() && x11_display.is_none() {
+        if let Some(ref runtime_dir) = xdg_runtime_dir {
+            wayland_display = find_active_wayland_socket(std::path::Path::new(runtime_dir));
+        }
+        if wayland_display.is_none() {
+            x11_display = find_active_x11_display(std::path::Path::new("/tmp/.X11-unix"));
+        }
+    }
+
+    (wayland_display, x11_display, xdg_runtime_dir)
+}
+
+/// Discovers graphical display environment variables `(WAYLAND_DISPLAY, DISPLAY, XDG_RUNTIME_DIR)`.
+#[cfg(not(target_os = "linux"))]
+pub fn detect_display_env() -> (Option<String>, Option<String>, Option<String>) {
+    (
+        non_empty_env("WAYLAND_DISPLAY"),
+        non_empty_env("DISPLAY"),
+        non_empty_env("XDG_RUNTIME_DIR"),
+    )
+}
+
+fn display_child_env() -> Vec<(&'static str, String)> {
+    let (wayland, x11, runtime_dir) = detect_display_env();
+    let mut envs = Vec::with_capacity(4);
+    if let Some(w) = wayland {
+        envs.push(("WAYLAND_DISPLAY", w));
+    }
+    if let Some(d) = x11 {
+        envs.push(("DISPLAY", d));
+    }
+    if let Some(ref rt) = runtime_dir {
+        envs.push(("XDG_RUNTIME_DIR", rt.clone()));
+        #[cfg(target_os = "linux")]
+        if non_empty_env("DBUS_SESSION_BUS_ADDRESS").is_none()
+            && std::path::Path::new(rt).join("bus").exists()
+        {
+            envs.push(("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={rt}/bus")));
+        }
+    }
+    envs
+}
+
+fn run_display_cmd(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CmdOutput, String> {
+    let owned_env = display_child_env();
+    let env_refs: Vec<(&str, &str)> = owned_env
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    run_cmd_capture_bounded_with_env(program, args, &env_refs, timeout, max_stdout_bytes)
+}
+
+/// Returns `true` when the current host exposes an active graphical display session
+/// (via explicit `WAYLAND_DISPLAY`/`DISPLAY` env vars or auto-discovered Linux display sockets).
 pub fn has_graphical_session() -> bool {
-    non_empty_env("WAYLAND_DISPLAY").is_some() || non_empty_env("DISPLAY").is_some()
+    let (wayland, x11, _) = detect_display_env();
+    wayland.is_some() || x11.is_some()
 }
 
 /// Returns the advertised `system.display.*` backend label for `probe`, or `None` on headless hosts.
@@ -114,8 +307,157 @@ fn sanitize_refresh_hz(raw: f64) -> u32 {
 }
 
 // ============================================================================
-// PURE-RUST MONITOR PARSERS (HYPRCTL / WLR-RANDR / XRANDR)
+// PURE-RUST MONITOR PARSERS (KSCREEN-DOCTOR / HYPRCTL / WLR-RANDR / XRANDR)
 // ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum KScreenModeId {
+    Str(String),
+    Int(i64),
+    Uint(u64),
+}
+
+impl KScreenModeId {
+    fn as_key(&self) -> String {
+        match self {
+            Self::Str(s) => s.trim().to_owned(),
+            Self::Int(n) => n.to_string(),
+            Self::Uint(n) => n.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KScreenPos {
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KScreenSize {
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct KScreenMode {
+    #[serde(default)]
+    id: Option<KScreenModeId>,
+    #[serde(rename = "refreshRate", default)]
+    refresh_rate: f64,
+    #[serde(default)]
+    size: Option<KScreenSize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KScreenMetadata {
+    #[serde(default)]
+    fullname: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KScreenOutput {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    connected: bool,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    priority: u32,
+    #[serde(default)]
+    pos: KScreenPos,
+    #[serde(default)]
+    size: Option<KScreenSize>,
+    #[serde(default = "default_hypr_scale")]
+    scale: f64,
+    #[serde(rename = "currentModeId", default)]
+    current_mode_id: Option<KScreenModeId>,
+    #[serde(default)]
+    modes: Vec<KScreenMode>,
+    #[serde(default)]
+    metadata: Option<KScreenMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KScreenDoctorOutput {
+    #[serde(default)]
+    outputs: Vec<KScreenOutput>,
+}
+
+/// Parses JSON output from KDE Plasma 6 `kscreen-doctor -j` into deterministic [`DisplayMonitorRecord`]s.
+pub fn parse_kscreen_doctor_json(raw: &str) -> Result<Vec<DisplayMonitorRecord>, String> {
+    let parsed: KScreenDoctorOutput = serde_json::from_str(raw)
+        .map_err(|e| format!("failed to parse kscreen-doctor JSON: {e}"))?;
+
+    let mut monitors = Vec::with_capacity(parsed.outputs.len());
+    for entry in parsed.outputs {
+        if !entry.connected || !entry.enabled {
+            continue;
+        }
+        let native_id = entry.name.trim().to_owned();
+        if native_id.is_empty() {
+            continue;
+        }
+
+        let current_mode_key = entry.current_mode_id.as_ref().map(KScreenModeId::as_key);
+        let active_mode = current_mode_key.as_deref().and_then(|target_id| {
+            entry.modes.iter().find(|mode| {
+                mode.id
+                    .as_ref()
+                    .map(KScreenModeId::as_key)
+                    .as_deref()
+                    == Some(target_id)
+            })
+        });
+
+        let (width, height) = match entry.size {
+            Some(sz) if sz.width == 0 => continue,
+            Some(sz) => (sz.width, sz.height),
+            None => match active_mode.and_then(|m| m.size.as_ref()) {
+                Some(sz) => (sz.width, sz.height),
+                None => continue,
+            },
+        };
+        if width == 0 || height == 0 {
+            continue;
+        }
+
+        let name = entry
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.fullname.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| native_id.clone());
+
+        let refresh_hz = active_mode
+            .map(|m| sanitize_refresh_hz(m.refresh_rate))
+            .unwrap_or(0);
+        let scale = sanitize_scale(entry.scale).max(1.0);
+
+        monitors.push(DisplayMonitorRecord {
+            id: String::new(),
+            native_id,
+            name,
+            width,
+            height,
+            x: entry.pos.x,
+            y: entry.pos.y,
+            refresh_hz,
+            scale,
+            primary: entry.priority == 1,
+        });
+    }
+
+    Ok(finalize_monitors(monitors))
+}
 
 fn default_hypr_scale() -> f64 {
     1.0
@@ -581,6 +923,17 @@ pub fn build_grim_args(monitor: Option<&DisplayMonitorRecord>) -> Vec<String> {
     args
 }
 
+/// Builds KDE Plasma `spectacle` arguments for headless background fullscreen capture to `output_path`.
+pub fn build_spectacle_capture_args(output_path: &str) -> Vec<String> {
+    vec![
+        "-b".to_owned(),
+        "-n".to_owned(),
+        "-f".to_owned(),
+        "-o".to_owned(),
+        output_path.to_owned(),
+    ]
+}
+
 /// Builds ImageMagick `import` arguments for X11 PPM P6 stdout capture.
 pub fn build_imagemagick_import_args(monitor: Option<&DisplayMonitorRecord>) -> Vec<String> {
     let mut args = vec!["-window".to_owned(), "root".to_owned()];
@@ -686,7 +1039,7 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
 
     if probe.wayland {
         if command_in_path("hyprctl")
-            && let Ok(out) = run_cmd_capture_bounded(
+            && let Ok(out) = run_display_cmd(
                 "hyprctl",
                 &["monitors", "-j"],
                 MONITOR_QUERY_TIMEOUT,
@@ -700,8 +1053,23 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
             return mons;
         }
 
+        if command_in_path("kscreen-doctor")
+            && let Ok(out) = run_display_cmd(
+                "kscreen-doctor",
+                &["-j"],
+                MONITOR_QUERY_TIMEOUT,
+                MAX_MONITOR_TEXT_BYTES,
+            )
+            && out.success
+            && let Ok(text) = std::str::from_utf8(&out.stdout)
+            && let Ok(mons) = parse_kscreen_doctor_json(text)
+            && !mons.is_empty()
+        {
+            return mons;
+        }
+
         if command_in_path("wlr-randr")
-            && let Ok(out) = run_cmd_capture_bounded(
+            && let Ok(out) = run_display_cmd(
                 "wlr-randr",
                 &[],
                 MONITOR_QUERY_TIMEOUT,
@@ -719,7 +1087,7 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
         // XWayland fallback when Wayland compositor exposes displays via xrandr.
         if probe.x11
             && command_in_path("xrandr")
-            && let Ok(out) = run_cmd_capture_bounded(
+            && let Ok(out) = run_display_cmd(
                 "xrandr",
                 &["--query"],
                 MONITOR_QUERY_TIMEOUT,
@@ -740,7 +1108,7 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
     // X11 session
     if probe.x11
         && command_in_path("xrandr")
-        && let Ok(out) = run_cmd_capture_bounded(
+        && let Ok(out) = run_display_cmd(
             "xrandr",
             &["--query"],
             MONITOR_QUERY_TIMEOUT,
@@ -749,7 +1117,25 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
         && out.success
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        return parse_xrandr_output(&text);
+        let mons = parse_xrandr_output(&text);
+        if !mons.is_empty() {
+            return mons;
+        }
+    }
+
+    if command_in_path("kscreen-doctor")
+        && let Ok(out) = run_display_cmd(
+            "kscreen-doctor",
+            &["-j"],
+            MONITOR_QUERY_TIMEOUT,
+            MAX_MONITOR_TEXT_BYTES,
+        )
+        && out.success
+        && let Ok(text) = std::str::from_utf8(&out.stdout)
+        && let Ok(mons) = parse_kscreen_doctor_json(text)
+        && !mons.is_empty()
+    {
+        return mons;
     }
 
     Vec::new()
@@ -763,12 +1149,116 @@ pub fn namespace_display_monitors(
     Ok(enumerate_monitors_with_probe(&probe))
 }
 
+struct TempCaptureFile {
+    path: PathBuf,
+}
+
+impl TempCaptureFile {
+    fn new(ext: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("s2-spectacle-{pid}-{nanos}-{seq}.{ext}"));
+        Self { path }
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempCaptureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn crop_rgb24(
+    rgb: &[u8],
+    img_w: u32,
+    img_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Option<Vec<u8>> {
+    if crop_w == 0
+        || crop_h == 0
+        || crop_x.checked_add(crop_w)? > img_w
+        || crop_y.checked_add(crop_h)? > img_h
+    {
+        return None;
+    }
+    let src_stride = (img_w as usize).checked_mul(3)?;
+    let dst_stride = (crop_w as usize).checked_mul(3)?;
+    let expected_src = src_stride.checked_mul(img_h as usize)?;
+    if rgb.len() < expected_src {
+        return None;
+    }
+    let mut out = Vec::with_capacity(dst_stride.checked_mul(crop_h as usize)?);
+    let x_off = (crop_x as usize).checked_mul(3)?;
+    for row in 0..(crop_h as usize) {
+        let sy = (crop_y as usize) + row;
+        let row_start = sy * src_stride + x_off;
+        out.extend_from_slice(&rgb[row_start..row_start + dst_stride]);
+    }
+    Some(out)
+}
+
+fn maybe_crop_to_monitor(
+    img: (u32, u32, Vec<u8>),
+    monitors: &[DisplayMonitorRecord],
+    target: Option<&DisplayMonitorRecord>,
+) -> (u32, u32, Vec<u8>) {
+    let Some(mon) = target else {
+        return img;
+    };
+    if monitors.len() <= 1 {
+        return img;
+    }
+    let (img_w, img_h, ref rgb) = img;
+    if mon.width == img_w && mon.height == img_h {
+        return img;
+    }
+    let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+    let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
+    let Ok(crop_x) = u32::try_from(mon.x - min_x) else {
+        return img;
+    };
+    let Ok(crop_y) = u32::try_from(mon.y - min_y) else {
+        return img;
+    };
+    if let Some(cropped) = crop_rgb24(rgb, img_w, img_h, crop_x, crop_y, mon.width, mon.height) {
+        (mon.width, mon.height, cropped)
+    } else {
+        img
+    }
+}
+
+fn read_bounded_file(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat capture file `{}`: {e}", path.display()))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "capture file `{}` exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    std::fs::read(path)
+        .map_err(|e| format!("failed to read capture file `{}`: {e}", path.display()))
+}
+
 fn capture_wayland_grim(
     monitor: Option<&DisplayMonitorRecord>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let owned_args = build_grim_args(monitor);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let out = run_cmd_capture_bounded("grim", &arg_refs, CAPTURE_TIMEOUT, MAX_CAPTURE_BYTES)?;
+    let out = run_display_cmd("grim", &arg_refs, CAPTURE_TIMEOUT, MAX_CAPTURE_BYTES)?;
     if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`grim` failed: {}", stderr.trim()));
@@ -776,12 +1266,97 @@ fn capture_wayland_grim(
     parse_ppm_p6(&out.stdout)
 }
 
+fn capture_wayland_spectacle(
+    host: &str,
+    monitors: &[DisplayMonitorRecord],
+    monitor: Option<&DisplayMonitorRecord>,
+) -> Result<(u32, u32, Vec<u8>), S2Error> {
+    // 1. Try direct `.ppm` output first (Qt QImageWriter writes binary PPM P6 with zero extra subprocess).
+    let ppm_tmp = TempCaptureFile::new("ppm");
+    let ppm_path = ppm_tmp.path_str();
+    let ppm_args = build_spectacle_capture_args(&ppm_path);
+    let ppm_arg_refs: Vec<&str> = ppm_args.iter().map(String::as_str).collect();
+
+    let mut png_from_ppm: Option<TempCaptureFile> = None;
+    let mut ppm_err_msg: Option<String> = None;
+
+    match run_display_cmd("spectacle", &ppm_arg_refs, CAPTURE_TIMEOUT, 64 * 1024) {
+        Ok(out) if out.success => match read_bounded_file(&ppm_tmp.path, MAX_CAPTURE_BYTES) {
+            Ok(bytes) => {
+                if let Ok(img) = parse_ppm_p6(&bytes) {
+                    return Ok(maybe_crop_to_monitor(img, monitors, monitor));
+                }
+                // Some Spectacle builds force PNG encoding regardless of `.ppm` extension:
+                // reuse the captured file without invoking `spectacle` a second time.
+                if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    let png_tmp = TempCaptureFile::new("png");
+                    if std::fs::rename(&ppm_tmp.path, &png_tmp.path).is_ok() {
+                        png_from_ppm = Some(png_tmp);
+                    }
+                } else {
+                    ppm_err_msg = Some("`spectacle` `.ppm` output was not valid PPM P6".to_owned());
+                }
+            }
+            Err(e) => {
+                ppm_err_msg = Some(e);
+            }
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            ppm_err_msg = Some(format!("`spectacle` (.ppm) failed: {}", stderr.trim()));
+        }
+        Err(e) => {
+            ppm_err_msg = Some(e);
+        }
+    }
+
+    // 2. Fallback to `.png` + `crate::media::decode_image_file_with_probe` (always cleaned up via Drop).
+    let png_tmp = match png_from_ppm {
+        Some(existing) => existing,
+        None => {
+            let fresh_png = TempCaptureFile::new("png");
+            let png_path = fresh_png.path_str();
+            let png_args = build_spectacle_capture_args(&png_path);
+            let png_arg_refs: Vec<&str> = png_args.iter().map(String::as_str).collect();
+            let out = run_display_cmd("spectacle", &png_arg_refs, CAPTURE_TIMEOUT, 64 * 1024)
+                .map_err(|e| {
+                    let prefix = ppm_err_msg
+                        .as_deref()
+                        .map(|m| format!("{m}; "))
+                        .unwrap_or_default();
+                    S2Error::Adapter(format!("{prefix}{e}"))
+                })?;
+            if !out.success {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let prefix = ppm_err_msg
+                    .as_deref()
+                    .map(|m| format!("{m}; "))
+                    .unwrap_or_default();
+                return Err(S2Error::Adapter(format!(
+                    "{prefix}`spectacle` (.png) failed: {}",
+                    stderr.trim()
+                )));
+            }
+            fresh_png
+        }
+    };
+
+    let media_probe = crate::media::probe_linux_media();
+    let decoded =
+        crate::media::decode_image_file_with_probe(media_probe, host, &png_tmp.path_str())?;
+    Ok(maybe_crop_to_monitor(
+        (decoded.width, decoded.height, decoded.rgb),
+        monitors,
+        monitor,
+    ))
+}
+
 fn capture_x11_import(
     monitor: Option<&DisplayMonitorRecord>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let owned_args = build_imagemagick_import_args(monitor);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let out = run_cmd_capture_bounded("import", &arg_refs, CAPTURE_TIMEOUT, MAX_CAPTURE_BYTES)?;
+    let out = run_display_cmd("import", &arg_refs, CAPTURE_TIMEOUT, MAX_CAPTURE_BYTES)?;
     if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`import` (ImageMagick) failed: {}", stderr.trim()));
@@ -795,7 +1370,7 @@ fn capture_x11_ffmpeg(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let (owned_args, is_raw_rgb24) = build_ffmpeg_x11grab_args(display, monitor);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let out = run_cmd_capture_bounded("ffmpeg", &arg_refs, CAPTURE_TIMEOUT, MAX_CAPTURE_BYTES)?;
+    let out = run_display_cmd("ffmpeg", &arg_refs, CAPTURE_TIMEOUT, MAX_CAPTURE_BYTES)?;
     if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`ffmpeg` x11grab failed: {}", stderr.trim()));
@@ -853,15 +1428,33 @@ pub fn capture_display_screenshot(
     let monitor_id = target.map_or_else(|| "mon-1".to_owned(), |m| m.id.clone());
 
     let (src_w, src_h, raw_rgb) = if probe.wayland {
-        if !command_in_path("grim") {
+        let has_grim = command_in_path("grim");
+        let has_spectacle = command_in_path("spectacle");
+        if !has_grim && !has_spectacle {
             return Err(capability_unavailable(
                 &probe,
                 host,
                 &namespace,
-                "Wayland screenshot capture requires `grim` in PATH (install e.g. `sudo pacman -S grim` or `sudo apt install grim`)",
+                "Wayland screenshot capture requires `grim` (wlroots/Hyprland/Sway) or `spectacle` (KDE Plasma) in PATH (install e.g. `sudo pacman -S grim` or `sudo pacman -S spectacle`)",
             ));
         }
-        capture_wayland_grim(target).map_err(S2Error::Adapter)?
+
+        if has_grim {
+            match capture_wayland_grim(target) {
+                Ok(img) => img,
+                Err(grim_err) if has_spectacle => {
+                    capture_wayland_spectacle(host, &monitors, target).map_err(|spec_err| {
+                        match spec_err {
+                            S2Error::CapabilityUnavailable { .. } => spec_err,
+                            other => S2Error::Adapter(format!("{grim_err}; fallback {other}")),
+                        }
+                    })?
+                }
+                Err(grim_err) => return Err(S2Error::Adapter(grim_err)),
+            }
+        } else {
+            capture_wayland_spectacle(host, &monitors, target)?
+        }
     } else {
         let has_import = command_in_path("import");
         let has_ffmpeg = command_in_path("ffmpeg");
@@ -874,7 +1467,8 @@ pub fn capture_display_screenshot(
             ));
         }
 
-        let display_env = non_empty_env("DISPLAY").unwrap_or_else(|| ":0.0".to_owned());
+        let (_, detected_x11, _) = detect_display_env();
+        let display_env = detected_x11.unwrap_or_else(|| ":0.0".to_owned());
         if has_import {
             match capture_x11_import(target) {
                 Ok(img) => img,
@@ -1903,5 +2497,181 @@ eDP-1 \"Sharp Built-in\"
         assert_eq!(raw.mime, "image/png");
         assert_eq!(raw.encoder, "rust/raw-png");
         assert!(raw.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn parse_kscreen_doctor_json_handles_multi_monitor_empty_and_inactive_outputs() {
+        let sample = r#"{
+            "outputs": [
+                {
+                    "name": "HDMI-A-1",
+                    "connected": true,
+                    "enabled": true,
+                    "priority": 2,
+                    "pos": { "x": 2560, "y": 180 },
+                    "size": { "width": 1920, "height": 1080 },
+                    "scale": 0.75,
+                    "currentModeId": "2",
+                    "modes": [
+                        { "id": "1", "refreshRate": 59.94, "size": { "width": 1920, "height": 1080 } },
+                        { "id": "2", "refreshRate": 119.98, "size": { "width": 1920, "height": 1080 } }
+                    ],
+                    "metadata": { "fullname": "LG UltraGear 27" }
+                },
+                {
+                    "name": "DP-1",
+                    "connected": true,
+                    "enabled": true,
+                    "priority": 1,
+                    "pos": { "x": 0, "y": 0 },
+                    "size": { "width": 2560, "height": 1440 },
+                    "scale": 1.25,
+                    "currentModeId": "1",
+                    "modes": [
+                        { "id": "1", "refreshRate": 143.998, "size": { "width": 2560, "height": 1440 } }
+                    ],
+                    "metadata": { "fullname": "Dell U2723QE" }
+                },
+                {
+                    "name": "DP-2",
+                    "connected": false,
+                    "enabled": true,
+                    "priority": 3,
+                    "pos": { "x": 4480, "y": 0 },
+                    "size": { "width": 1920, "height": 1080 },
+                    "scale": 1.0,
+                    "currentModeId": "1",
+                    "modes": [
+                        { "id": "1", "refreshRate": 60.0, "size": { "width": 1920, "height": 1080 } }
+                    ]
+                },
+                {
+                    "name": "eDP-1",
+                    "connected": true,
+                    "enabled": false,
+                    "priority": 4,
+                    "pos": { "x": 0, "y": 1440 },
+                    "size": { "width": 1920, "height": 1080 },
+                    "scale": 1.0
+                },
+                {
+                    "name": "DP-3",
+                    "connected": true,
+                    "enabled": true,
+                    "priority": 5,
+                    "pos": { "x": 0, "y": 0 },
+                    "size": { "width": 0, "height": 1080 },
+                    "scale": 1.0
+                }
+            ]
+        }"#;
+
+        let mons = parse_kscreen_doctor_json(sample).unwrap();
+        assert_eq!(
+            mons.len(),
+            2,
+            "disconnected, disabled, and zero-width outputs must be skipped"
+        );
+
+        // Priority 1 (DP-1) sorted first as primary mon-1
+        assert_eq!(mons[0].id, "mon-1");
+        assert_eq!(mons[0].native_id, "DP-1");
+        assert_eq!(mons[0].name, "Dell U2723QE");
+        assert_eq!(mons[0].width, 2560);
+        assert_eq!(mons[0].height, 1440);
+        assert_eq!(mons[0].x, 0);
+        assert_eq!(mons[0].y, 0);
+        assert_eq!(mons[0].refresh_hz, 144);
+        assert_eq!(mons[0].scale, 1.25);
+        assert!(mons[0].primary);
+
+        // Secondary monitor mon-2 (scale < 1.0 clamped to 1.0)
+        assert_eq!(mons[1].id, "mon-2");
+        assert_eq!(mons[1].native_id, "HDMI-A-1");
+        assert_eq!(mons[1].name, "LG UltraGear 27");
+        assert_eq!(mons[1].width, 1920);
+        assert_eq!(mons[1].height, 1080);
+        assert_eq!(mons[1].x, 2560);
+        assert_eq!(mons[1].y, 180);
+        assert_eq!(mons[1].refresh_hz, 120);
+        assert_eq!(mons[1].scale, 1.0);
+        assert!(!mons[1].primary);
+
+        // No priority == 1 promotes first enabled output and falls back to active mode size + native name
+        let no_priority = r#"{
+            "outputs": [
+                {
+                    "name": "DP-4",
+                    "connected": true,
+                    "enabled": true,
+                    "priority": 2,
+                    "pos": { "x": 0, "y": 0 },
+                    "scale": 1.5,
+                    "currentModeId": 7,
+                    "modes": [
+                        { "id": 7, "refreshRate": 60.0, "size": { "width": 3840, "height": 2160 } }
+                    ]
+                }
+            ]
+        }"#;
+        let fallback_mons = parse_kscreen_doctor_json(no_priority).unwrap();
+        assert_eq!(fallback_mons.len(), 1);
+        assert_eq!(fallback_mons[0].id, "mon-1");
+        assert_eq!(fallback_mons[0].native_id, "DP-4");
+        assert_eq!(fallback_mons[0].name, "DP-4");
+        assert_eq!(fallback_mons[0].width, 3840);
+        assert_eq!(fallback_mons[0].height, 2160);
+        assert_eq!(fallback_mons[0].refresh_hz, 60);
+        assert_eq!(fallback_mons[0].scale, 1.5);
+        assert!(fallback_mons[0].primary);
+
+        // Empty headless KDE output
+        let empty = parse_kscreen_doctor_json(r#"{ "outputs": [] }"#).unwrap();
+        assert!(empty.is_empty());
+
+        // Malformed JSON returns Err
+        assert!(parse_kscreen_doctor_json("{not json").is_err());
+    }
+
+    #[test]
+    fn build_spectacle_capture_args_formats_background_fullscreen_output() {
+        assert_eq!(
+            build_spectacle_capture_args("/tmp/s2-capture.ppm"),
+            vec!["-b", "-n", "-f", "-o", "/tmp/s2-capture.ppm"]
+        );
+        assert_eq!(
+            build_spectacle_capture_args("/tmp/s2-capture.png"),
+            vec!["-b", "-n", "-f", "-o", "/tmp/s2-capture.png"]
+        );
+    }
+
+    #[test]
+    fn display_session_socket_and_crop_helpers_are_deterministic() {
+        let proc_status = "Name:\ts2\nUmask:\t0022\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_effective_uid_from_proc_status(proc_status), Some(1001));
+        assert_eq!(parse_effective_uid_from_proc_status("Name:\ts2\n"), None);
+
+        assert!(is_wayland_socket_name("wayland-0"));
+        assert!(is_wayland_socket_name("wayland-1"));
+        assert!(!is_wayland_socket_name("wayland-0.lock"));
+        assert!(!is_wayland_socket_name("wayland-1.lock"));
+        assert!(!is_wayland_socket_name("wayland-"));
+        assert!(!is_wayland_socket_name("bus"));
+
+        assert_eq!(parse_x11_socket_name("X0"), Some((0, ":0".to_owned())));
+        assert_eq!(parse_x11_socket_name("X12"), Some((12, ":12".to_owned())));
+        assert_eq!(parse_x11_socket_name("X0.lock"), None);
+        assert_eq!(parse_x11_socket_name("X"), None);
+        assert_eq!(parse_x11_socket_name("Xfoo"), None);
+
+        // Pure-Rust RGB24 monitor cropping for multi-monitor Spectacle captures:
+        // 4x2 image where left 2x2 is red (255,0,0) and right 2x2 is blue (0,0,255)
+        let mut desktop = Vec::new();
+        for _row in 0..2 {
+            desktop.extend_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255]);
+        }
+        let right_crop = crop_rgb24(&desktop, 4, 2, 2, 0, 2, 2).unwrap();
+        assert_eq!(right_crop, [0u8, 0, 255].repeat(4));
+        assert!(crop_rgb24(&desktop, 4, 2, 3, 0, 2, 2).is_none());
     }
 }

@@ -292,8 +292,7 @@ pub fn resolve_probe(cache: &Mutex<Option<CachedProbe>>) -> LinuxNamespaceProbe 
 
 /// Fast, bounded live host probe for Wave-1 Linux namespaces.
 pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
-    let wayland_display = non_empty_env("WAYLAND_DISPLAY");
-    let x11_display = non_empty_env("DISPLAY");
+    let (wayland_display, x11_display, _) = crate::display::detect_display_env();
     let xdg_current_desktop = non_empty_env("XDG_CURRENT_DESKTOP");
     let hyprland_signature = non_empty_env("HYPRLAND_INSTANCE_SIGNATURE");
 
@@ -643,11 +642,25 @@ pub(crate) fn run_cmd_capture_bounded(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
-    let mut child = Command::new(program)
-        .args(args)
+    run_cmd_capture_bounded_with_env(program, args, &[], timeout, max_stdout_bytes)
+}
+
+pub(crate) fn run_cmd_capture_bounded_with_env(
+    program: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CmdOutput, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, val) in extra_env {
+        cmd.env(key, val);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
 
