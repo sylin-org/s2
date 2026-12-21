@@ -108,7 +108,10 @@ pub fn build_convert_decode_image_args(path: &str) -> Vec<String> {
 /// Builds `ffmpeg` CLI arguments for low-latency streaming RGB24 -> Annex-B H.264 encoding.
 pub fn build_ffmpeg_h264_args(width: u32, height: u32, fps: u32) -> Vec<String> {
     let (w, h) = align_even_dims(width.max(2), height.max(2));
-    let fps = fps.max(1);
+    let gop = fps.max(1);
+    // Keep rawvideo demuxer rate >= 15 so ffmpeg never stalls stream-probing low-FPS VFR inputs;
+    // actual per-sample VFR durations are stamped by `Fmp4Muxer`.
+    let pipe_fps = gop.max(15);
     vec![
         "-loglevel".to_owned(),
         "error".to_owned(),
@@ -123,7 +126,7 @@ pub fn build_ffmpeg_h264_args(width: u32, height: u32, fps: u32) -> Vec<String> 
         "-s".to_owned(),
         format!("{w}x{h}"),
         "-r".to_owned(),
-        fps.to_string(),
+        pipe_fps.to_string(),
         "-i".to_owned(),
         "pipe:0".to_owned(),
         "-c:v".to_owned(),
@@ -137,7 +140,7 @@ pub fn build_ffmpeg_h264_args(width: u32, height: u32, fps: u32) -> Vec<String> 
         "-pix_fmt".to_owned(),
         "yuv420p".to_owned(),
         "-g".to_owned(),
-        fps.to_string(),
+        gop.to_string(),
         "-bf".to_owned(),
         "0".to_owned(),
         "-flush_packets".to_owned(),
@@ -1295,7 +1298,7 @@ mod tests {
                 "-s",
                 "1280x720",
                 "-r",
-                "1",
+                "15",
                 "-i",
                 "pipe:0",
                 "-c:v",
