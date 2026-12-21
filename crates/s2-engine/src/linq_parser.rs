@@ -16,8 +16,8 @@ use s2_spec::{
     ClipboardMimeEntry, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayColorMode,
     DisplayCompression, DisplayMonitorRecord, DisplayPreviewFrame, MachineCard, MemoryPool,
     MetricSample, NamespaceCapabilityRow, NamespacePath, ProcessRecord, ServiceDependency,
-    ServiceRecord, ServiceVerb, SocketBinding, SpectrumOptions, StorageVolume, SystemEventRecord,
-    is_namespace_moniker,
+    ServiceRecord, ServiceVerb, SetupCategory, SocketBinding, SpectrumOptions, StorageVolume,
+    SystemEventRecord, is_namespace_moniker,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -66,6 +66,10 @@ pub enum S2Command {
     HostRollup,
     Card,
     Doctor,
+    Setup {
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        category: Option<SetupCategory>,
+    },
     Explain(String),
     Snapshot {
         #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -539,6 +543,27 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
             });
         }
         return Ok(S2Command::Explain(target));
+    }
+
+    if head == "setup" {
+        if tail.is_empty() {
+            return Ok(S2Command::Setup { category: None });
+        }
+        if tail.len() == 1 {
+            if let Some(cat) = SetupCategory::parse_str(&tail[0]) {
+                return Ok(S2Command::Setup {
+                    category: Some(cat),
+                });
+            }
+            return Err(S2Error::Parse {
+                message: format!("unknown setup category `{}`", tail[0]),
+                hint: "Valid categories: network_fleet (network), privileges (priv), media_desktop (media), daemon.".into(),
+            });
+        }
+        return Err(S2Error::Parse {
+            message: "`setup` accepts at most one optional category filter".into(),
+            hint: "Try `s2 setup` or `s2 setup network`.".into(),
+        });
     }
 
     if head == "watch" {

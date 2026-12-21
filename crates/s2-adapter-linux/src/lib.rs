@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod namespaces;
 pub mod processes;
 pub mod services;
+pub mod setup;
 pub mod sockets;
 pub mod storage;
 
@@ -29,7 +30,7 @@ use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
     DisplayCaptureOptions, DisplayMonitorRecord, MemoryPool, MetricSample, MutationReceipt,
     NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt, ProcessRecord,
-    ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    ServiceDependency, ServiceRecord, ServiceVerb, SetupReport, SocketBinding, StorageVolume,
     SystemEventRecord,
 };
 use std::sync::atomic::AtomicBool;
@@ -315,6 +316,16 @@ impl PlatformAdapter for LinuxAdapter {
     ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
         let host = self.host_label();
         media::open_mp3_encoder(&self.media_probe, &host, sample_rate, channels)
+    }
+
+    fn setup_check(&self) -> Result<SetupReport, S2Error> {
+        let info = self.info();
+        let facts = self.host_facts()?;
+        Ok(setup::collect_linux_setup(
+            &info,
+            &facts,
+            self.init_system.as_str(),
+        ))
     }
 }
 

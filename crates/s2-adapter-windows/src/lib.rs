@@ -25,6 +25,8 @@ mod namespaces;
 mod processes;
 #[cfg(windows)]
 mod services;
+#[forbid(unsafe_code)]
+pub mod setup;
 #[cfg(windows)]
 mod sockets;
 #[cfg(windows)]
@@ -47,7 +49,7 @@ use s2_spec::{
 use s2_spec::{
     AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DisplayCaptureOptions,
     DisplayMonitorRecord, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
-    NamespaceReceipt, SystemEventRecord,
+    NamespaceReceipt, SetupReport, SystemEventRecord,
 };
 #[cfg(windows)]
 use std::sync::Arc;
@@ -299,6 +301,12 @@ impl PlatformAdapter for WindowsAdapter {
         channels: u16,
     ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
         media::open_mp3_encoder(sample_rate, channels)
+    }
+
+    fn setup_check(&self) -> Result<SetupReport, S2Error> {
+        let info = self.info();
+        let facts = self.host_facts()?;
+        Ok(setup::collect_windows_setup(&info, &facts))
     }
 }
 
@@ -1556,5 +1564,19 @@ mod tests {
             t0.elapsed() < Duration::from_secs(2),
             "expected wait_namespace_event to respect short timeouts cleanly"
         );
+    }
+
+    #[test]
+    fn live_setup_check_returns_valid_windows_report() {
+        let adapter = WindowsAdapter::new();
+        let report = adapter.setup_check().expect("setup_check");
+        assert_eq!(report.os_family, "windows");
+        assert_eq!(report.init_system, "scm");
+        assert_eq!(report.adapter_id, "windows/win32+dxgi+scm");
+        assert!(report.ready_for_core);
+        assert!(report.items.iter().any(|i| i.id == "firewall.windows"));
+        assert!(report.items.iter().any(|i| i.id == "privileges.uac"));
+        assert!(report.items.iter().any(|i| i.id == "media.windows_native"));
+        assert!(report.items.iter().any(|i| i.id == "daemon.schtasks"));
     }
 }

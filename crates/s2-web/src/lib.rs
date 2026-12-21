@@ -21,8 +21,8 @@ use s2_engine::{
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
     DisplayColorMode, DisplayCompression, KoiSpaceSummary, NamespacePath, NamespaceRule,
-    NamespaceValue, PolicyDenial, PolicyPosture, PolicyVerb, SpectrumOptions, StreamEventKind,
-    TrustRing,
+    NamespaceValue, PolicyDenial, PolicyPosture, PolicyVerb, SetupCategory, SpectrumOptions,
+    StreamEventKind, TrustRing,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,6 +77,7 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api/this", get(this_handler))
         .route("/api/this/card", get(card_handler))
         .route("/api/this/doctor", get(doctor_handler))
+        .route("/api/this/setup", get(setup_handler))
         .route("/api/this/capabilities", get(capabilities_handler))
         .route(
             "/api/this/ns/{*path}",
@@ -405,6 +406,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Compiled LinqR #[rules] anomaly & policy audit across all host domains",
         ),
         (
+            "GET /api/this/setup",
+            "Read-only OS-aware host setup, firewall, privilege, media/desktop, and daemon readiness checklist (optional ?category=network|privileges|media|daemon)",
+        ),
+        (
             "GET /api/this/capabilities",
             "List active Tier-0 system.* capability descriptors on this host (supports ?q=<shell-linq>)",
         ),
@@ -729,6 +734,7 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
             "GET /api/this",
             "GET /api/this/card",
             "GET /api/this/doctor",
+            "GET /api/this/setup",
             "GET /api/lan/cards?q=where%20dram_mb%20lt%208192",
             "POST /api/lan/all/exec {\"cmd\":\"memory where medium=vram\"}",
             "GET /api/describe/services",
@@ -889,6 +895,35 @@ async fn card_handler(State(state): State<AppState>) -> Result<impl IntoResponse
 async fn doctor_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let resp = run_engine_blocking(state.engine, |eng| eng.execute_str("doctor")).await?;
     Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SetupQueryParams {
+    category: Option<String>,
+}
+
+async fn setup_handler(
+    State(state): State<AppState>,
+    Query(params): Query<SetupQueryParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let category = match params
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(SetupCategory::parse_str(raw).ok_or_else(|| {
+            ApiError::bad_request(
+                "parse",
+                format!("unknown setup category `{raw}`"),
+                "Valid categories: network (network_fleet), privileges, media (media_desktop), daemon. Example: GET /api/this/setup?category=network",
+            )
+        })?),
+        None => None,
+    };
+
+    let report = run_engine_blocking(state.engine, move |eng| eng.setup_check(category)).await?;
+    Ok(Json(S2Response::Setup(report)))
 }
 
 async fn capabilities_handler(
@@ -7547,5 +7582,69 @@ mod tests {
         assert!(parse_bitrate_param("0").is_err());
         assert!(parse_bitrate_param("-2M").is_err());
         assert!(parse_bitrate_param("turbo").is_err());
+    }
+
+    #[tokio::test]
+    async fn setup_endpoint_and_exec_setup_return_report_and_validate_category() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. GET /api/this/setup (unfiltered)
+        let res = http_request(srv.addr, "GET", "/api/this/setup", &[], None).await;
+        assert_eq!(res.status, 200, "body: {}", res.body);
+        let v: Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(v["kind"], "setup");
+        assert_eq!(v["host"], "node-zero");
+        assert_eq!(v["ready_for_core"], true);
+        assert_eq!(v["ready_for_fleet"], true);
+        assert!(v["items"].is_array());
+        // Verify deserialization into typed SetupReport succeeds seamlessly
+        let typed: s2_spec::SetupReport = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(typed.host, "node-zero");
+        assert!(typed.ready_for_core);
+
+        // 2. GET /api/this/setup?category=network
+        let cat_res =
+            http_request(srv.addr, "GET", "/api/this/setup?category=network", &[], None).await;
+        assert_eq!(cat_res.status, 200, "body: {}", cat_res.body);
+        let cat_v: Value = serde_json::from_str(&cat_res.body).unwrap();
+        assert_eq!(cat_v["kind"], "setup");
+        assert_eq!(cat_v["host"], "node-zero");
+        assert!(cat_v["items"].is_array());
+
+        // 3. Invalid category returns 400 with helpful hint
+        let bad_res =
+            http_request(srv.addr, "GET", "/api/this/setup?category=bogus", &[], None).await;
+        assert_eq!(bad_res.status, 400, "body: {}", bad_res.body);
+        let bad_v: Value = serde_json::from_str(&bad_res.body).unwrap();
+        assert_eq!(bad_v["kind"], "parse");
+        assert!(
+            bad_v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("unknown setup category")),
+            "unexpected error: {}",
+            bad_res.body
+        );
+        assert!(
+            bad_v["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("network") && h.contains("privileges") && h.contains("daemon")),
+            "expected category hint: {}",
+            bad_res.body
+        );
+
+        // 4. POST /api/exec {"cmd": "setup"} works seamlessly (even under read-only semantics)
+        let exec_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"cmd":"setup"}"#),
+        )
+        .await;
+        assert_eq!(exec_res.status, 200, "body: {}", exec_res.body);
+        let exec_v: Value = serde_json::from_str(&exec_res.body).unwrap();
+        assert_eq!(exec_v["kind"], "setup");
+        assert_eq!(exec_v["host"], "node-zero");
+        assert_eq!(exec_v["ready_for_core"], true);
     }
 }

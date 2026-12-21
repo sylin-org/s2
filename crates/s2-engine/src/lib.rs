@@ -69,8 +69,8 @@ use s2_spec::{
     ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary, MachineCard,
     MutationReceipt, NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor, NamespaceKind,
     NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
-    PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SocketState, SubstrateOverview,
-    ThisRollup, TrustRing, describe_domain, describe_overview,
+    PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SetupCategory, SetupReport,
+    SocketState, SubstrateOverview, ThisRollup, TrustRing, describe_domain, describe_overview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -127,6 +127,7 @@ pub enum S2Response {
     HostRollup(ThisRollup),
     Card(MachineCard),
     Doctor(DoctorReport),
+    Setup(SetupReport),
     Explain(ExplainReport),
     Snapshot {
         snapshot: HostSnapshot,
@@ -459,6 +460,15 @@ impl S2Engine {
         resolve_ask(query, &info)
     }
 
+    /// Runs a read-only OS-aware setup, firewall, privilege, and readiness inspection.
+    pub fn setup_check(&self, category: Option<SetupCategory>) -> Result<SetupReport, S2Error> {
+        let report = self.adapter.setup_check()?;
+        Ok(match category {
+            Some(cat) => report.filter_category(cat),
+            None => report,
+        })
+    }
+
     /// Parses and executes a raw command string.
     pub fn execute_str(&self, cmd: &str) -> Result<S2Response, S2Error> {
         let parsed = parse_command_str(cmd)?;
@@ -492,6 +502,7 @@ impl S2Engine {
                 Ok(S2Response::Card(card))
             }
             S2Command::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            S2Command::Setup { category } => Ok(S2Response::Setup(self.setup_check(category)?)),
             S2Command::Explain(target) => self.execute_explain(&target),
             S2Command::Snapshot { path } => self.execute_snapshot(path),
             S2Command::Diff { path } => self.execute_diff(&path),

@@ -6,7 +6,7 @@ use s2_spec::{
     AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, DoctorReport,
     DomainDescriptor, ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt,
     NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome,
-    S2StreamEvent, SubstrateOverview, ThisRollup,
+    S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview, ThisRollup,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,7 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::HostRollup(rollup) => render_host_rollup(rollup),
         S2Response::Card(card) => render_card(card),
         S2Response::Doctor(report) => render_doctor(report),
+        S2Response::Setup(report) => render_setup(report),
         S2Response::Explain(report) => render_explain(report),
         S2Response::Snapshot { snapshot, saved_to } => {
             render_snapshot(snapshot, saved_to.as_deref())
@@ -681,6 +682,108 @@ fn render_host_rollup(r: &ThisRollup) -> String {
         "s2 card",
         "s2 snapshot",
         "s2 watch services",
+    ]));
+    out
+}
+
+pub fn render_setup(report: &SetupReport) -> String {
+    let mut out = String::new();
+    let elev_str = if report.caller_elevated {
+        "elevated"
+    } else {
+        "standard"
+    };
+    let _ = writeln!(out, "S² HOST SETUP & READINESS: {}", report.host);
+    let _ = writeln!(
+        out,
+        "  os / init    : {} ({}, init: {})",
+        report.distro, report.os_family, report.init_system
+    );
+    let _ = writeln!(
+        out,
+        "  adapter      : {} | caller: {} ({})",
+        report.adapter_id, report.caller, elev_str
+    );
+    let fleet_state = if report.ready_for_fleet {
+        "ready"
+    } else {
+        "firewall/network action needed"
+    };
+    let _ = writeln!(
+        out,
+        "  status       : core=ready | fleet={fleet_state} | needed={} config={} optional={} ok={}",
+        report.action_needed_count,
+        report.manual_declarative_count,
+        report.optional_count,
+        report.satisfied_count
+    );
+
+    if report.items.is_empty() {
+        out.push_str("\n  No setup items reported by this host adapter.\n");
+    } else {
+        for &cat in SetupCategory::ALL {
+            let group: Vec<_> = report.items.iter().filter(|i| i.category == cat).collect();
+            if group.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "\n[{}]", cat.label());
+            for item in group {
+                let elev_tag = if item.requires_elevation {
+                    if item.elevation_tool.is_empty() {
+                        " [elevated]"
+                    } else {
+                        // Use format below to avoid lifetime mismatch
+                        " [elev]"
+                    }
+                } else {
+                    ""
+                };
+                if elev_tag == " [elev]" {
+                    let _ = writeln!(
+                        out,
+                        "  [{}] {} [requires {}]  ({})",
+                        item.status.badge(),
+                        item.title,
+                        item.elevation_tool,
+                        item.id
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  [{}] {}{}  ({})",
+                        item.status.badge(),
+                        item.title,
+                        elev_tag,
+                        item.id
+                    );
+                }
+                let _ = writeln!(out, "    observed     : {}", item.detected_detail);
+                if item.status != SetupItemStatus::satisfied {
+                    let _ = writeln!(out, "    without this : {}", item.impact_without);
+                    let _ = writeln!(out, "    unlocks      : {}", item.unlocks);
+                    if let Some(ref snippet) = item.config_snippet {
+                        out.push_str("    config       :\n");
+                        for line in snippet.lines() {
+                            let _ = writeln!(out, "      {line}");
+                        }
+                    }
+                    if !item.native_commands.is_empty() {
+                        out.push_str("    commands     :\n");
+                        for cmd in &item.native_commands {
+                            let _ = writeln!(out, "      $ {cmd}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.push('\n');
+    out.push_str(&format_next(&[
+        "s2 setup --check",
+        "s2 setup --apply",
+        "s2 setup --json",
+        "s2 doctor",
     ]));
     out
 }

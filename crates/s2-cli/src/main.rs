@@ -2,6 +2,7 @@
 
 mod mcp;
 mod render;
+mod setup;
 
 use futures_util::StreamExt;
 use s2_engine::{
@@ -87,6 +88,8 @@ enum CliAction {
     LaunchHelp,
     Mcp,
     McpHelp,
+    Setup(setup::SetupOptions),
+    SetupHelp,
     Execute { tokens: Vec<String> },
 }
 
@@ -180,6 +183,14 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                 }
             }
         }
+        CliAction::SetupHelp => {
+            let _ = writeln!(io::stdout(), "{}", setup::setup_help_text());
+            ExitCode::SUCCESS
+        }
+        CliAction::Setup(setup_opts) => {
+            let engine = native_engine();
+            setup::run_setup(&engine, &setup_opts, opts.json, opts.compact)
+        }
         CliAction::Execute { tokens } => {
             let engine = Arc::new(native_engine());
             let mut stdout = io::stdout();
@@ -192,7 +203,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
 }
 
 /// Parses global CLI formatting and blob I/O flags (`--json`, `--compact`, `--out`, `--in`, `--raw`)
-/// anywhere in `argv` and dispatches `s2 serve`, `s2 launch`, `s2 mcp`, or an `S2Engine` invocation.
+/// anywhere in `argv` and dispatches `s2 serve`, `s2 launch`, `s2 mcp`, `s2 setup`, or an `S2Engine` invocation.
 fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (String, Option<String>)> {
     let mut opts = CliOptions::default();
     let mut tokens = Vec::with_capacity(raw_args.len());
@@ -274,6 +285,13 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (Strin
         }
         if first.eq_ignore_ascii_case("mcp") {
             let action = parse_mcp_args(&tokens[1..])?;
+            return Ok((opts, action));
+        }
+        if first.eq_ignore_ascii_case("setup") {
+            let action = match setup::parse_setup_args(&tokens[1..])? {
+                setup::SetupAction::Help => CliAction::SetupHelp,
+                setup::SetupAction::Run(setup_opts) => CliAction::Setup(setup_opts),
+            };
             return Ok((opts, action));
         }
     }

@@ -5,12 +5,14 @@ pub mod namespace;
 pub mod policy;
 pub mod receipt;
 pub mod schema;
+pub mod setup;
 
 pub use domains::*;
 pub use namespace::*;
 pub use policy::*;
 pub use receipt::*;
 pub use schema::*;
+pub use setup::*;
 
 #[cfg(test)]
 mod tests {

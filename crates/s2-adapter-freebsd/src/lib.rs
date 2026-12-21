@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod namespaces;
 pub mod processes;
 pub mod services;
+pub mod setup;
 pub mod sockets;
 pub mod storage;
 
@@ -18,7 +19,8 @@ use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, DeviceExport, DeviceRecord, MemoryPool, MetricSample,
     MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SetupReport, SocketBinding,
+    StorageVolume,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -160,6 +162,12 @@ impl PlatformAdapter for FreeBsdAdapter {
     ) -> Result<NamespaceReceipt, S2Error> {
         let host = self.host_label();
         namespaces::namespace_run(&self.ns_cache, &host, path, args, dry_run)
+    }
+
+    fn setup_check(&self) -> Result<SetupReport, S2Error> {
+        let info = self.info();
+        let facts = self.host_facts()?;
+        Ok(setup::collect_freebsd_setup(&info, &facts))
     }
 }
 
