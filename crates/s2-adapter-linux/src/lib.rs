@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod desktop;
 pub mod devices;
-pub mod display;
 pub mod events;
 pub mod host;
 pub mod identity;
@@ -16,7 +16,7 @@ pub mod storage;
 
 pub use identity::InitSystem;
 
-use display::DisplayEncoderProbe;
+use desktop::DisplayEncoderProbe;
 use host::CpuStatSample;
 use media::LinuxMediaProbe;
 use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
@@ -233,7 +233,7 @@ impl PlatformAdapter for LinuxAdapter {
     }
 
     fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
-        display::namespace_display_monitors(&self.ns_cache)
+        desktop::namespace_display_monitors(&self.ns_cache)
     }
 
     fn capture_display_screenshot(
@@ -242,11 +242,11 @@ impl PlatformAdapter for LinuxAdapter {
         opts: DisplayCaptureOptions,
     ) -> Result<RawDisplayImage, S2Error> {
         let host = self.host_label();
-        display::capture_display_screenshot(&self.ns_cache, &host, monitor_key, opts)
+        desktop::capture_display_screenshot(&self.ns_cache, &host, monitor_key, opts)
     }
 
     fn display_encoders(&self) -> Vec<String> {
-        display::display_encoders(&self.display_encoder_probe)
+        desktop::display_encoders(&self.display_encoder_probe)
     }
 
     fn encode_display_image(
@@ -255,7 +255,7 @@ impl PlatformAdapter for LinuxAdapter {
         opts: DisplayCaptureOptions,
         prefer_jpeg: bool,
     ) -> Option<EncodedDisplayImage> {
-        display::encode_display_image(&self.display_encoder_probe, img, opts, prefer_jpeg)
+        desktop::encode_display_image(&self.display_encoder_probe, img, opts, prefer_jpeg)
     }
 
     fn media_codecs(&self) -> Vec<String> {

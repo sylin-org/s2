@@ -9,7 +9,6 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
-const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub(crate) const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
@@ -349,7 +348,7 @@ fn detect_running_desktop_from_proc() -> Option<String> {
 
 /// Fast, bounded live host probe for Wave-1 Linux namespaces.
 pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
-    let (wayland_display, x11_display, _) = crate::display::detect_display_env();
+    let (wayland_display, x11_display, _) = crate::desktop::detect_display_env();
     let xdg_current_desktop =
         non_empty_env("XDG_CURRENT_DESKTOP").or_else(detect_running_desktop_from_proc);
     let hyprland_signature = non_empty_env("HYPRLAND_INSTANCE_SIGNATURE");
@@ -449,7 +448,7 @@ pub fn build_capabilities(probe: &LinuxNamespaceProbe) -> Vec<NamespaceDescripto
             out.push(desc);
         }
     }
-    if let Some(display_backend) = crate::display::display_backend_for_probe(probe) {
+    if let Some(display_backend) = crate::desktop::display_backend_for_probe(probe) {
         out.extend(display_namespace_descriptors(display_backend));
     }
     let events_backend = if probe.audio == AudioBackend::PulsePactl {
@@ -690,7 +689,11 @@ pub(crate) fn command_in_path(name: &str) -> bool {
     false
 }
 
-fn run_cmd_capture(program: &str, args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
+pub(crate) fn run_cmd_capture(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CmdOutput, String> {
     run_cmd_capture_bounded(program, args, timeout, MAX_CLIPBOARD_BYTES)
 }
 
@@ -700,7 +703,7 @@ pub(crate) fn run_cmd_capture_bounded(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
-    let owned_env = crate::display::display_child_env();
+    let owned_env = crate::desktop::display_child_env();
     let env_refs: Vec<(&str, &str)> = owned_env
         .iter()
         .map(|(k, v)| (*k, v.as_str()))
@@ -792,7 +795,7 @@ fn run_cmd_with_stdin_detached_io(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (key, val) in crate::display::display_child_env() {
+    for (key, val) in crate::desktop::display_child_env() {
         cmd.env(key, val);
     }
     let mut child = cmd
@@ -2821,7 +2824,7 @@ pub fn start_audio_capture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for (key, val) in crate::display::display_child_env() {
+    for (key, val) in crate::desktop::display_child_env() {
         cmd.env(key, val);
     }
     let mut child = cmd
@@ -2972,271 +2975,6 @@ fn ansi_index_to_hex(idx: u8) -> String {
     .to_owned()
 }
 
-fn unquote_gsettings(raw: &str) -> String {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        .unwrap_or(trimmed)
-        .to_owned()
-}
-
-fn strip_file_uri(raw: &str) -> String {
-    raw.strip_prefix("file://").unwrap_or(raw).to_owned()
-}
-
-fn map_gnome_fit_to_s2(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "zoom" => "cover",
-        "scaled" => "contain",
-        "stretched" => "fill",
-        "wallpaper" => "tile",
-        "centered" => "center",
-        "spanned" => "span",
-        _ => "cover",
-    }
-    .to_owned()
-}
-
-fn map_s2_fit_to_gnome(fit: &str) -> &'static str {
-    match fit {
-        "cover" => "zoom",
-        "contain" => "scaled",
-        "fill" => "stretched",
-        "tile" => "wallpaper",
-        "center" => "centered",
-        "span" => "spanned",
-        _ => "zoom",
-    }
-}
-
-fn parse_kde_rgb_triplet(raw: &str) -> Option<String> {
-    let mut parts = raw.trim().split(',');
-    let r: u8 = parts.next()?.trim().parse().ok()?;
-    let g: u8 = parts.next()?.trim().parse().ok()?;
-    let b: u8 = parts.next()?.trim().parse().ok()?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
-}
-
-fn hex_to_kde_rgb(hex: &str) -> Option<String> {
-    let clean = hex.trim().strip_prefix('#')?;
-    if clean.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
-    Some(format!("{r},{g},{b}"))
-}
-
-fn gsettings_get(schema: &str, key: &str) -> Option<String> {
-    let out = run_cmd_capture("gsettings", &["get", schema, key], PROBE_TIMEOUT).ok()?;
-    if !out.success {
-        return None;
-    }
-    Some(unquote_gsettings(&String::from_utf8_lossy(&out.stdout)))
-}
-
-fn kreadconfig_tool() -> &'static str {
-    if command_in_path("kreadconfig6") {
-        "kreadconfig6"
-    } else {
-        "kreadconfig5"
-    }
-}
-
-fn kwriteconfig_tool() -> &'static str {
-    if command_in_path("kwriteconfig6") {
-        "kwriteconfig6"
-    } else {
-        "kwriteconfig5"
-    }
-}
-
-fn infer_theme_from_rgb_hex(hex: &str) -> Option<&'static str> {
-    let clean = hex.trim().strip_prefix('#')?;
-    if clean.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&clean[0..2], 16).ok()? as f64;
-    let g = u8::from_str_radix(&clean[2..4], 16).ok()? as f64;
-    let b = u8::from_str_radix(&clean[4..6], 16).ok()? as f64;
-    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    Some(if luma < 128.0 { "dark" } else { "light" })
-}
-
-fn read_desktop_theme(backend: AppearanceBackend, fallback: &str) -> String {
-    match backend {
-        AppearanceBackend::GnomeGsettings => {
-            if let Some(scheme) = gsettings_get("org.gnome.desktop.interface", "color-scheme") {
-                if scheme.to_ascii_lowercase().contains("dark") {
-                    return "dark".into();
-                }
-                if scheme.to_ascii_lowercase().contains("light") {
-                    return "light".into();
-                }
-            }
-            if let Some(gtk) = gsettings_get("org.gnome.desktop.interface", "gtk-theme") {
-                return if gtk.to_ascii_lowercase().contains("dark") {
-                    "dark".into()
-                } else {
-                    "light".into()
-                };
-            }
-            fallback.to_owned()
-        }
-        AppearanceBackend::KdePlasma => {
-            if let Ok(out) = run_cmd_capture(
-                kreadconfig_tool(),
-                &["--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"],
-                PROBE_TIMEOUT,
-            ) && out.success
-            {
-                let scheme = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-                if !scheme.is_empty() {
-                    return if scheme.contains("dark") {
-                        "dark".into()
-                    } else {
-                        "light".into()
-                    };
-                }
-            }
-            // Plasma 6 often persists `ColorSchemeHash` without `ColorScheme`; derive light/dark
-            // directly from `[Colors:Window] BackgroundNormal` luminance.
-            if let Ok(out) = run_cmd_capture(
-                kreadconfig_tool(),
-                &[
-                    "--file",
-                    "kdeglobals",
-                    "--group",
-                    "Colors:Window",
-                    "--key",
-                    "BackgroundNormal",
-                ],
-                PROBE_TIMEOUT,
-            ) && out.success
-                && let Some(hex) = parse_kde_rgb_triplet(&String::from_utf8_lossy(&out.stdout))
-                && let Some(inferred) = infer_theme_from_rgb_hex(&hex)
-            {
-                return inferred.into();
-            }
-            fallback.to_owned()
-        }
-        AppearanceBackend::Hyprland | AppearanceBackend::GenericDesktop => {
-            if command_in_path("gsettings")
-                && let Some(scheme) = gsettings_get("org.gnome.desktop.interface", "color-scheme")
-            {
-                return if scheme.to_ascii_lowercase().contains("dark") {
-                    "dark".into()
-                } else {
-                    "light".into()
-                };
-            }
-            fallback.to_owned()
-        }
-        AppearanceBackend::TtyAnsi => fallback.to_owned(),
-    }
-}
-
-fn read_desktop_wallpaper(
-    backend: AppearanceBackend,
-    fallback_path: &str,
-    fallback_fit: &str,
-) -> (String, String) {
-    match backend {
-        AppearanceBackend::GnomeGsettings => {
-            let dark_uri = gsettings_get("org.gnome.desktop.background", "picture-uri-dark")
-                .filter(|s| !s.is_empty());
-            let uri = dark_uri
-                .or_else(|| gsettings_get("org.gnome.desktop.background", "picture-uri"))
-                .map(|s| strip_file_uri(&s))
-                .unwrap_or_else(|| fallback_path.to_owned());
-            let fit = gsettings_get("org.gnome.desktop.background", "picture-options")
-                .map(|s| map_gnome_fit_to_s2(&s))
-                .unwrap_or_else(|| fallback_fit.to_owned());
-            (uri, fit)
-        }
-        AppearanceBackend::KdePlasma => {
-            if let Some(home) = non_empty_env("HOME") {
-                let cfg_path = Path::new(&home)
-                    .join(".config")
-                    .join("plasma-org.kde.plasma.desktop-appletsrc");
-                if let Ok(content) = fs::read_to_string(cfg_path) {
-                    for line in content.lines() {
-                        if let Some(val) = line.trim().strip_prefix("Image=") {
-                            let clean = strip_file_uri(val.trim());
-                            if !clean.is_empty() {
-                                return (clean, fallback_fit.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            (fallback_path.to_owned(), fallback_fit.to_owned())
-        }
-        AppearanceBackend::Hyprland => {
-            if command_in_path("swww")
-                && let Ok(out) = run_cmd_capture("swww", &["query"], PROBE_TIMEOUT)
-                && out.success
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    if let Some((_, img)) = line.split_once("image:") {
-                        let clean = img.trim();
-                        if !clean.is_empty() {
-                            return (clean.to_owned(), fallback_fit.to_owned());
-                        }
-                    }
-                }
-            }
-            (fallback_path.to_owned(), fallback_fit.to_owned())
-        }
-        _ => (fallback_path.to_owned(), fallback_fit.to_owned()),
-    }
-}
-
-fn read_desktop_color(backend: AppearanceBackend, is_bg: bool, fallback: &str) -> String {
-    match backend {
-        AppearanceBackend::GnomeGsettings => {
-            if is_bg
-                && let Some(raw) = gsettings_get("org.gnome.desktop.background", "primary-color")
-                && let Ok(hex) = normalize_color_token(&raw)
-            {
-                return hex;
-            }
-            fallback.to_owned()
-        }
-        AppearanceBackend::KdePlasma => {
-            let key = if is_bg {
-                "BackgroundNormal"
-            } else {
-                "ForegroundNormal"
-            };
-            if let Ok(out) = run_cmd_capture(
-                kreadconfig_tool(),
-                &["--file", "kdeglobals", "--group", "Colors:Window", "--key", key],
-                PROBE_TIMEOUT,
-            ) && out.success
-                && let Some(hex) = parse_kde_rgb_triplet(&String::from_utf8_lossy(&out.stdout))
-            {
-                return hex;
-            }
-            fallback.to_owned()
-        }
-        _ => fallback.to_owned(),
-    }
-}
-
-fn emit_tty_osc_color(code: u8, hex: &str) {
-    // Write OSC 10 (foreground) / OSC 11 (background) strictly to `/dev/tty` if a controlling
-    // terminal exists — never pollute stdout/stderr (which may carry `--json` payloads).
-    if let Ok(mut tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
-        let _ = write!(tty, "\x1b]{code};{hex}\x07");
-        let _ = tty.flush();
-    }
-}
-
 fn get_appearance_namespace(
     probe: &LinuxNamespaceProbe,
     tty_state: &Mutex<TtyAppearanceState>,
@@ -3302,16 +3040,14 @@ fn get_appearance_namespace(
         };
     }
 
+    let desktop = crate::desktop::resolve_desktop(probe);
     match path.canonical.as_str() {
         "system.appearance" => {
-            let theme = read_desktop_theme(probe.appearance, &state.theme);
-            let (img, fit) = read_desktop_wallpaper(
-                probe.appearance,
-                &state.background_image,
-                &state.background_fit,
-            );
-            let bg = read_desktop_color(probe.appearance, true, &state.background_color);
-            let fg = read_desktop_color(probe.appearance, false, &state.foreground_color);
+            let theme = desktop.read_theme(&state.theme);
+            let (img, fit) =
+                desktop.read_wallpaper(&state.background_image, &state.background_fit);
+            let bg = desktop.read_color(true, &state.background_color);
+            let fg = desktop.read_color(false, &state.foreground_color);
             let mut entries = BTreeMap::new();
             entries.insert("theme".into(), json!(theme));
             entries.insert("background.image".into(), json!({"value": img, "fit": fit}));
@@ -3333,15 +3069,12 @@ fn get_appearance_namespace(
             sensitivity: NamespaceSensitivity::Control,
             backend,
             value: NamespaceValue::String {
-                value: read_desktop_theme(probe.appearance, &state.theme),
+                value: desktop.read_theme(&state.theme),
             },
         }),
         "system.appearance.background.image" => {
-            let (img, fit) = read_desktop_wallpaper(
-                probe.appearance,
-                &state.background_image,
-                &state.background_fit,
-            );
+            let (img, fit) =
+                desktop.read_wallpaper(&state.background_image, &state.background_fit);
             Ok(NamespaceReadReport {
                 namespace: "system.appearance.background.image".into(),
                 kind: NamespaceKind::Property,
@@ -3361,7 +3094,7 @@ fn get_appearance_namespace(
             sensitivity: NamespaceSensitivity::Control,
             backend,
             value: NamespaceValue::Color {
-                value: read_desktop_color(probe.appearance, true, &state.background_color),
+                value: desktop.read_color(true, &state.background_color),
             },
         }),
         "system.appearance.foreground.color" => Ok(NamespaceReadReport {
@@ -3371,7 +3104,7 @@ fn get_appearance_namespace(
             sensitivity: NamespaceSensitivity::Control,
             backend,
             value: NamespaceValue::Color {
-                value: read_desktop_color(probe.appearance, false, &state.foreground_color),
+                value: desktop.read_color(false, &state.foreground_color),
             },
         }),
         other => Err(capability_unavailable(
@@ -3412,6 +3145,7 @@ fn set_appearance_namespace(
         ));
     }
 
+    let desktop = crate::desktop::resolve_desktop(probe);
     match path.canonical.as_str() {
         "system.appearance.theme" => {
             let raw_val = args.first().ok_or_else(|| S2Error::Parse {
@@ -3428,118 +3162,13 @@ fn set_appearance_namespace(
             }
             let prev = tty_state
                 .lock()
-                .map(|g| read_desktop_theme(probe.appearance, &g.theme))
+                .map(|g| desktop.read_theme(&g.theme))
                 .unwrap_or_else(|_| "dark".into());
 
-            let native_action = match probe.appearance {
-                AppearanceBackend::GnomeGsettings => {
-                    let scheme = if theme == "dark" {
-                        "prefer-dark"
-                    } else {
-                        "prefer-light"
-                    };
-                    format!("gsettings set org.gnome.desktop.interface color-scheme {scheme}")
-                }
-                AppearanceBackend::KdePlasma => {
-                    let scheme = if theme == "dark" {
-                        "BreezeDark"
-                    } else {
-                        "BreezeLight"
-                    };
-                    format!("plasma-apply-colorscheme {scheme}")
-                }
-                _ => format!(
-                    "gsettings set org.gnome.desktop.interface color-scheme {}",
-                    if theme == "dark" {
-                        "prefer-dark"
-                    } else {
-                        "prefer-light"
-                    }
-                ),
-            };
-
             let started = Instant::now();
-            if !dry_run {
-                match probe.appearance {
-                    AppearanceBackend::GnomeGsettings => {
-                        let scheme = if theme == "dark" {
-                            "prefer-dark"
-                        } else {
-                            "prefer-light"
-                        };
-                        let out = run_cmd_capture(
-                            "gsettings",
-                            &["set", "org.gnome.desktop.interface", "color-scheme", scheme],
-                            CMD_TIMEOUT,
-                        )
-                        .map_err(S2Error::Adapter)?;
-                        if !out.success {
-                            return Err(S2Error::Adapter(format!(
-                                "`{native_action}` failed: {}",
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            )));
-                        }
-                    }
-                    AppearanceBackend::KdePlasma => {
-                        let scheme = if theme == "dark" {
-                            "BreezeDark"
-                        } else {
-                            "BreezeLight"
-                        };
-                        if command_in_path("plasma-apply-colorscheme") {
-                            let out = run_cmd_capture(
-                                "plasma-apply-colorscheme",
-                                &[scheme],
-                                CMD_TIMEOUT,
-                            )
-                            .map_err(S2Error::Adapter)?;
-                            if !out.success {
-                                return Err(S2Error::Adapter(format!(
-                                    "`{native_action}` failed: {}",
-                                    String::from_utf8_lossy(&out.stderr).trim()
-                                )));
-                            }
-                        } else {
-                            let out = run_cmd_capture(
-                                kwriteconfig_tool(),
-                                &[
-                                    "--file",
-                                    "kdeglobals",
-                                    "--group",
-                                    "General",
-                                    "--key",
-                                    "ColorScheme",
-                                    scheme,
-                                ],
-                                CMD_TIMEOUT,
-                            )
-                            .map_err(S2Error::Adapter)?;
-                            if !out.success {
-                                return Err(S2Error::Adapter(format!(
-                                    "kwriteconfig ColorScheme failed: {}",
-                                    String::from_utf8_lossy(&out.stderr).trim()
-                                )));
-                            }
-                        }
-                    }
-                    _ => {
-                        if command_in_path("gsettings") {
-                            let scheme = if theme == "dark" {
-                                "prefer-dark"
-                            } else {
-                                "prefer-light"
-                            };
-                            let _ = run_cmd_capture(
-                                "gsettings",
-                                &["set", "org.gnome.desktop.interface", "color-scheme", scheme],
-                                CMD_TIMEOUT,
-                            );
-                        }
-                    }
-                }
-                if let Ok(mut g) = tty_state.lock() {
-                    g.theme = theme.clone();
-                }
+            let native_action = desktop.set_theme(&theme, dry_run)?;
+            if !dry_run && let Ok(mut g) = tty_state.lock() {
+                g.theme = theme.clone();
             }
 
             Ok(NamespaceReceipt {
@@ -3586,106 +3215,14 @@ fn set_appearance_namespace(
 
             let (prev_img, prev_fit) = tty_state
                 .lock()
-                .map(|g| {
-                    read_desktop_wallpaper(
-                        probe.appearance,
-                        &g.background_image,
-                        &g.background_fit,
-                    )
-                })
+                .map(|g| desktop.read_wallpaper(&g.background_image, &g.background_fit))
                 .unwrap_or_else(|_| (String::new(), "cover".into()));
 
-            let uri = if img_path.starts_with("file://") {
-                img_path.clone()
-            } else {
-                format!("file://{img_path}")
-            };
-            let gnome_fit = map_s2_fit_to_gnome(&fit);
-
-            let native_action = match probe.appearance {
-                AppearanceBackend::GnomeGsettings => format!(
-                    "gsettings set org.gnome.desktop.background picture-uri {uri} && picture-options {gnome_fit}"
-                ),
-                AppearanceBackend::KdePlasma => {
-                    format!("plasma-apply-wallpaperimage {img_path}")
-                }
-                AppearanceBackend::Hyprland => {
-                    if command_in_path("swww") {
-                        format!("swww img {img_path}")
-                    } else {
-                        format!("hyprctl hyprpaper wallpaper ,{img_path}")
-                    }
-                }
-                _ => format!("gsettings set org.gnome.desktop.background picture-uri {uri}"),
-            };
-
             let started = Instant::now();
-            if !dry_run {
-                match probe.appearance {
-                    AppearanceBackend::GnomeGsettings => {
-                        for key in ["picture-uri", "picture-uri-dark"] {
-                            let out = run_cmd_capture(
-                                "gsettings",
-                                &["set", "org.gnome.desktop.background", key, &uri],
-                                CMD_TIMEOUT,
-                            )
-                            .map_err(S2Error::Adapter)?;
-                            if !out.success {
-                                return Err(S2Error::Adapter(format!(
-                                    "gsettings set {key} failed: {}",
-                                    String::from_utf8_lossy(&out.stderr).trim()
-                                )));
-                            }
-                        }
-                        let _ = run_cmd_capture(
-                            "gsettings",
-                            &["set", "org.gnome.desktop.background", "picture-options", gnome_fit],
-                            CMD_TIMEOUT,
-                        );
-                    }
-                    AppearanceBackend::KdePlasma => {
-                        let out = run_cmd_capture(
-                            "plasma-apply-wallpaperimage",
-                            &[img_path],
-                            CMD_TIMEOUT,
-                        )
-                        .map_err(S2Error::Adapter)?;
-                        if !out.success {
-                            return Err(S2Error::Adapter(format!(
-                                "plasma-apply-wallpaperimage failed: {}",
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            )));
-                        }
-                    }
-                    AppearanceBackend::Hyprland => {
-                        let out = if command_in_path("swww") {
-                            run_cmd_capture("swww", &["img", img_path], CMD_TIMEOUT)
-                        } else {
-                            let arg = format!(",{img_path}");
-                            run_cmd_capture(
-                                "hyprctl",
-                                &["hyprpaper", "wallpaper", &arg],
-                                CMD_TIMEOUT,
-                            )
-                        }
-                        .map_err(S2Error::Adapter)?;
-                        if !out.success {
-                            return Err(S2Error::Adapter(format!(
-                                "`{native_action}` failed: {}",
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            )));
-                        }
-                    }
-                    _ => {
-                        return Err(S2Error::Adapter(
-                            "no supported wallpaper backend (`gsettings`, `plasma-apply-wallpaperimage`, `swww`, `hyprctl`) found".into(),
-                        ));
-                    }
-                }
-                if let Ok(mut g) = tty_state.lock() {
-                    g.background_image = img_path.clone();
-                    g.background_fit = fit.clone();
-                }
+            let native_action = desktop.set_wallpaper(img_path, &fit, dry_run)?;
+            if !dry_run && let Ok(mut g) = tty_state.lock() {
+                g.background_image = img_path.clone();
+                g.background_fit = fit.clone();
             }
 
             Ok(NamespaceReceipt {
@@ -3731,11 +3268,7 @@ fn set_appearance_namespace(
                     } else {
                         &g.foreground_color
                     };
-                    if probe.appearance.is_desktop() {
-                        read_desktop_color(probe.appearance, is_bg, fb)
-                    } else {
-                        fb.clone()
-                    }
+                    desktop.read_color(is_bg, fb)
                 })
                 .unwrap_or_else(|_| {
                     if is_bg {
@@ -3745,87 +3278,13 @@ fn set_appearance_namespace(
                     }
                 });
 
-            let osc_code: u8 = if is_bg { 11 } else { 10 };
-            let native_action = match probe.appearance {
-                AppearanceBackend::TtyAnsi => {
-                    format!("OSC {osc_code} ; {hex} (tty {role} palette)")
-                }
-                AppearanceBackend::GnomeGsettings if is_bg => {
-                    format!("gsettings set org.gnome.desktop.background primary-color '{hex}'")
-                }
-                AppearanceBackend::KdePlasma => {
-                    let key = if is_bg {
-                        "BackgroundNormal"
-                    } else {
-                        "ForegroundNormal"
-                    };
-                    let rgb = hex_to_kde_rgb(&hex).unwrap_or_else(|| "0,0,0".into());
-                    format!(
-                        "{} --file kdeglobals --group Colors:Window --key {key} {rgb}",
-                        kwriteconfig_tool()
-                    )
-                }
-                _ => format!("OSC {osc_code} ; {hex} ({role} color)"),
-            };
-
             let started = Instant::now();
-            if !dry_run {
-                match probe.appearance {
-                    AppearanceBackend::TtyAnsi => {
-                        emit_tty_osc_color(osc_code, &hex);
-                    }
-                    AppearanceBackend::GnomeGsettings if is_bg => {
-                        let out = run_cmd_capture(
-                            "gsettings",
-                            &["set", "org.gnome.desktop.background", "primary-color", &hex],
-                            CMD_TIMEOUT,
-                        )
-                        .map_err(S2Error::Adapter)?;
-                        if !out.success {
-                            return Err(S2Error::Adapter(format!(
-                                "`{native_action}` failed: {}",
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            )));
-                        }
-                    }
-                    AppearanceBackend::KdePlasma => {
-                        let key = if is_bg {
-                            "BackgroundNormal"
-                        } else {
-                            "ForegroundNormal"
-                        };
-                        let rgb = hex_to_kde_rgb(&hex).unwrap_or_else(|| "0,0,0".into());
-                        let out = run_cmd_capture(
-                            kwriteconfig_tool(),
-                            &[
-                                "--file",
-                                "kdeglobals",
-                                "--group",
-                                "Colors:Window",
-                                "--key",
-                                key,
-                                &rgb,
-                            ],
-                            CMD_TIMEOUT,
-                        )
-                        .map_err(S2Error::Adapter)?;
-                        if !out.success {
-                            return Err(S2Error::Adapter(format!(
-                                "`{native_action}` failed: {}",
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            )));
-                        }
-                    }
-                    _ => {
-                        emit_tty_osc_color(osc_code, &hex);
-                    }
-                }
-                if let Ok(mut g) = tty_state.lock() {
-                    if is_bg {
-                        g.background_color = hex.clone();
-                    } else {
-                        g.foreground_color = hex.clone();
-                    }
+            let native_action = desktop.set_color(is_bg, &hex, dry_run)?;
+            if !dry_run && let Ok(mut g) = tty_state.lock() {
+                if is_bg {
+                    g.background_color = hex.clone();
+                } else {
+                    g.foreground_color = hex.clone();
                 }
             }
 
@@ -5227,8 +4686,17 @@ Source #21
         assert_eq!(probe.appearance, AppearanceBackend::KdePlasma);
 
         // Plasma 6 `Colors:Window` BackgroundNormal luminance fallback
-        assert_eq!(infer_theme_from_rgb_hex("#202326"), Some("dark"));
-        assert_eq!(infer_theme_from_rgb_hex("#eff0f1"), Some("light"));
-        assert_eq!(infer_theme_from_rgb_hex("invalid"), None);
+        assert_eq!(
+            crate::desktop::kde::infer_theme_from_rgb_hex("#202326"),
+            Some("dark")
+        );
+        assert_eq!(
+            crate::desktop::kde::infer_theme_from_rgb_hex("#eff0f1"),
+            Some("light")
+        );
+        assert_eq!(
+            crate::desktop::kde::infer_theme_from_rgb_hex("invalid"),
+            None
+        );
     }
 }

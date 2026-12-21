@@ -1,7 +1,7 @@
 //! Linux media codec capability ladder, image file decoder (`ppm` in-process, `ffmpeg`,
 //! ImageMagick `convert`), and streaming `ffmpeg` subprocess encoders for H.264, AAC-LC, and MP3.
 
-use crate::display::parse_ppm_p6;
+use crate::desktop::parse_ppm_p6;
 use crate::namespaces::{command_in_path, run_cmd_capture_bounded};
 use s2_engine::fmp4::{
     AacTrackConfig, H264TrackConfig, aac_lc_audio_specific_config, align_even_dims,

@@ -115,10 +115,12 @@ Follow S²'s composable sub-adapter boundaries rather than cramming distro check
 | Hardware topology & bottlenecks | `devices.rs` (PCIe/USB sysfs) | `devices.rs` (SetupAPI/CfgMgr32) | `devices.rs` |
 | Services & dry-run blast radius | `services.rs` (`systemd` + `OpenRC`) | `services.rs` (Win32 SCM) | `services.rs` |
 | Processes & sockets | `processes.rs`, `sockets.rs` | `processes.rs`, `sockets.rs` | `processes.rs`, `sockets.rs` |
-| Tier-0 namespaces (`audio`, `appearance`, `clock`, `clipboard`) | `namespaces.rs` | `namespaces.rs`, `audio.rs` | `namespaces.rs` |
-| Monitors & screen capture | `display.rs` (Hyprland / KDE / wlroots / GNOME D-Bus v1 / X11) | `display.rs` (DXGI GPU + WIC + GDI) | `display.rs` |
+| Tier-0 namespaces (`audio`, `clock`, `clipboard`, capability catalog) | `namespaces.rs` | `namespaces.rs`, `audio.rs` | `namespaces.rs` |
+| Independent GUI / Desktop Sub-Adapters (monitors, capture, appearance) | `desktop/` (`LinuxDesktopAdapter` trait: `gnome.rs`, `kde.rs`, `hyprland.rs`, `wlroots.rs`, `x11.rs`, `headless.rs`, `dbus_portal.rs`) | `display.rs` (DXGI GPU + WIC + GDI) | `desktop/` or `display.rs` |
 | Media encoders & image decode | `media.rs` (`ffmpeg` / ImageMagick / pure-Rust PPM) | `media.rs` (Media Foundation + WIC) | `media.rs` |
 | OS push event bus | `events.rs` (`pactl subscribe`) | `events.rs` (`IMMNotificationClient` + Registry) | `events.rs` |
+
+> **Adding a new Linux GUI / Compositor (e.g., COSMIC, Niri, Xfce, Cinnamon):** Create **one** self-contained file `crates/s2-adapter-linux/src/desktop/<name>.rs` implementing `LinuxDesktopAdapter` (`list_monitors`, `capture_rgb`, `read/set_theme`, `read/set_wallpaper`, `read/set_color` + golden-fixture unit tests) and register it in `desktop/mod.rs` — zero edits required to any other desktop adapter!
 
 ### Sub-Adapter Design Rules
 1. **Pure Parser + Thin Live Wrapper:** Keep all parsing, normalization, command-arg building, and wire framing in pure, deterministic functions that take `&str` / `&[u8]` so they are 100% testable on every OS without hardware.

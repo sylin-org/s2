@@ -25,8 +25,8 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 | `procfs_storage_dedup` | Ledger handle (refined facet of `procfs`) | Canonical block-source mount deduplication for Btrfs subvolumes & bind mounts (`storage.rs`) |
 | `sysfs_dm_slaves` | Ledger handle (refined facet of `sysfs_pci_usb`) | Recursive `/sys/block/dm-*/slaves/` and `md*/slaves/` physical bus & model resolution (`storage.rs`, `devices.rs`) |
 | `nvidia_vram` | Ledger handle (companion to `drm_vram`) | PCI `0x10de`-gated `nvidia-smi` VRAM probe + companion `.1` GPU HDMI audio suppression (`memory.rs`, `devices.rs`) |
-| `linux_display_subadapters` | Tier-0 namespace (`system.display.*`) | Compositor-aware display ladder: Hyprland, KDE Plasma 6 (`kscreen-doctor` + `spectacle`), wlroots (`wlr-randr` + `grim`), GNOME Wayland (`Mutter.DisplayConfig` + pure-Rust D-Bus v1 `xdg-desktop-portal`), X11 (`xrandr` + `x11grab`), honest headless degradation (`display.rs`) |
-| `linux_dbus_portal` | Ledger handle (facet of `system.display.capture`) | Pure-Rust `#![forbid(unsafe_code)]`, zero-dep D-Bus wire protocol v1 client over `UnixStream` (`EXTERNAL` SASL auth, `Hello`, `AddMatch`, unicast `Request.Response`) (`display.rs`) |
+| `linux_display_subadapters` | Tier-0 GUI sub-adapters (`desktop/`) | Independent `LinuxDesktopAdapter` modules (`desktop/{gnome,kde,hyprland,wlroots,x11,headless}.rs`) owning monitors, capture, and appearance (`desktop/mod.rs`) |
+| `linux_dbus_portal` | Ledger handle (facet of `system.display.capture`) | Pure-Rust `#![forbid(unsafe_code)]`, zero-dep D-Bus wire protocol v1 client over `UnixStream` (`EXTERNAL` SASL auth, `Hello`, `AddMatch`, unicast `Request.Response`) (`desktop/dbus_portal.rs`) |
 | `linux_media_pipeline` | Media encoders (`as mp4`/`aac`/`mp3`/`wav`) | Pure-Rust `Fmp4Muxer` + `WavEncoder` paired with low-latency `ffmpeg` H.264/AAC/MP3/decode ladder & pure-Rust PPM P6 decoder (`media.rs`) |
 | `linux_push_events` | Tier-0 stream (`system.events`) | `#![forbid(unsafe_code)]` `pactl subscribe` audio topology push bridge into unified `SystemEventRecord` bus (`events.rs`) |
 
@@ -116,8 +116,8 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 - **Adapter Decision:** Implement a composable Linux display sub-adapter ladder that probes the active graphical stack (`hyprctl` → `kscreen-doctor -j` → `wlr-randr` → `org.gnome.Mutter.DisplayConfig` GVariant parser → `xrandr`) and pairs each compositor with its native capture path (`grim`, `spectacle` with `.ppm` direct fast-path + `.png` fallback, pure-Rust D-Bus `xdg-desktop-portal`, `ffmpeg -f x11grab`). On headless machines (`stone-topaz-butte`), `s2 capabilities` honestly omits `system.display.*` and `system.audio.*` (11/11 headless capabilities) and returns sibling-hinted `capability_unavailable` errors.
 - **Capability Handle:** `linux_display_subadapters`
 - **Code & Test Anchor:**
-  - `crates/s2-adapter-linux/src/display.rs`: `enumerate_monitors_with_probe`, `parse_hyprctl_monitors_json`, `parse_kscreen_doctor_json`, `parse_wlr_randr_output`, `parse_mutter_display_config`, `parse_xrandr_output`, `capture_wayland_spectacle`
-  - Unit tests: `parse_kscreen_doctor_json_handles_multi_monitor_empty_and_inactive_outputs`, `parse_mutter_display_config_parses_bluefin_single_and_multi_monitor`, `headless_degradation_omits_display_capabilities_and_returns_clean_errors`
+  - `crates/s2-adapter-linux/src/desktop/{mod,hyprland,kde,wlroots,gnome,x11,headless}.rs`: `LinuxDesktopAdapter`, `resolve_desktop`, `all_desktop_adapters`, `parse_hyprctl_monitors_json`, `parse_kscreen_doctor_json`, `parse_wlr_randr_output`, `parse_mutter_display_config`, `parse_xrandr_output`, `capture_wayland_spectacle`
+  - Unit tests: `resolve_desktop_dispatches_each_stack_and_all_desktop_adapters_is_deterministic`, `parse_kscreen_doctor_json_handles_multi_monitor_empty_and_inactive_outputs`, `parse_mutter_display_config_parses_bluefin_single_and_multi_monitor`, `headless_degradation_omits_display_capabilities_and_returns_clean_errors`
 
 ---
 
@@ -128,7 +128,7 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 - **Adapter Decision:** Built a self-contained, `#![forbid(unsafe_code)]`, zero-dependency **D-Bus wire protocol v1 client** (`mod dbus_portal` over `std::os::unix::net::UnixStream`) using `EXTERNAL` SASL auth (`\0AUTH EXTERNAL <hex(ascii_uid)>\r\n`) on a single connection: `Hello` → `AddMatch` (covering both `dbus-broker` and classic `dbus-daemon`) → `org.freedesktop.portal.Screenshot.Screenshot` (`{'interactive': <false>}`) → wait for matching unicast `Request.Response`, followed by RAII `RemoveFileOnDrop` cleanup of the temporary PNG. Verified live on `bluefin`: `screen.preview` (`320×180` PNG), `screen.capture width=640` (`640×360` PNG), MJPEG stream, and live `screen.capture + audio/playback as mp4` (`ffprobe`-verified `640×360 H.264 + 48 kHz stereo AAC`). *(Next performance tier for 30–60 Hz GNOME continuous streaming with zero disk writes: `org.freedesktop.portal.ScreenCast` + PipeWire video stream.)*
 - **Capability Handle:** `linux_dbus_portal`
 - **Code & Test Anchor:**
-  - `crates/s2-adapter-linux/src/display.rs`: `mod dbus_portal`, `parse_dbus_unix_socket_path`, `encode_dbus_external_auth`, `build_portal_screenshot_call`, `parse_dbus_message`, `parse_portal_response_body`, `capture_via_xdg_portal`, `RemoveFileOnDrop`
+  - `crates/s2-adapter-linux/src/desktop/dbus_portal.rs`: `parse_dbus_unix_socket_path`, `encode_dbus_external_auth`, `build_portal_screenshot_call`, `parse_dbus_message`, `parse_portal_response_body`, `capture_via_xdg_portal` (`desktop/mod.rs`: `RemoveFileOnDrop`)
   - Unit tests: `parse_dbus_unix_socket_path_handles_standard_guid_percent_encoded_lists_and_ignores_others`, `encode_dbus_external_auth_encodes_ascii_decimal_uid_as_hex`, `build_portal_screenshot_call_frames_and_aligns_wire_protocol_v1_cleanly`, `parse_dbus_message_header_and_body_handles_le_be_bluefin_response_and_errors`
 
 ---
@@ -140,7 +140,7 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 - **Adapter Decision:** Passively discover the active user's runtime sockets (`/run/user/<uid>/wayland-*`, `/tmp/.X11-unix/X*`, `/run/user/<uid>/bus`) in `discover_linux_display_env` / `display_child_env` and propagate them automatically to every graphical sub-command (`gsettings`, `gdbus`, `kscreen-doctor`, `spectacle`, `wl-paste`) and the pure-Rust D-Bus client. Verified live on `bluefin`: `s2 display.monitors` and `s2 appearance` (`linux/gnome-gsettings`) succeed over bare SSH with zero manual exports.
 - **Capability Handle:** `linux_display_subadapters`
 - **Code & Test Anchor:**
-  - `crates/s2-adapter-linux/src/display.rs`: `discover_linux_display_env`, `display_child_env`, `run_display_cmd`
+  - `crates/s2-adapter-linux/src/desktop/mod.rs`: `detect_display_env`, `display_child_env`, `run_display_cmd`
   - `crates/s2-adapter-linux/src/namespaces.rs`: `run_cmd_with_env` (`gsettings` & `wl-paste` session propagation)
   - Unit test: `display_session_socket_and_crop_helpers_are_deterministic`
 
@@ -181,5 +181,6 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 - **Adapter Decision:** When `XDG_CURRENT_DESKTOP` is unset, passively scan `/proc/<pid>/comm` (`detect_running_desktop_from_proc` / `infer_desktop_from_process_names`) for live compositor processes (`plasmashell`/`kwin_wayland` → `KDE`, `gnome-shell` → `GNOME`, `Hyprland` → `Hyprland`, `sway` → `sway`) with zero subprocesses. For `KdePlasma`, when `ColorScheme` is empty, derive `dark`/`light` from `[Colors:Window] BackgroundNormal` BT.709 luminance (`infer_theme_from_rgb_hex`). Verified live on `test-01`: bare-SSH `s2 appearance` reports `backend=linux/kde-plasma`, `background.image=/usr/share/wallpapers/cachyos-wallpapers/north.png`, `background.color=#202326`, `foreground.color=#fcfcfc`, `theme=dark`.
 - **Capability Handle:** `linux_display_subadapters` *(KDE Plasma 6 appearance facet)*
 - **Code & Test Anchor:**
-  - `crates/s2-adapter-linux/src/namespaces.rs`: `infer_desktop_from_process_names`, `detect_running_desktop_from_proc`, `infer_theme_from_rgb_hex`, `read_desktop_theme`
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `infer_desktop_from_process_names`, `detect_running_desktop_from_proc`
+  - `crates/s2-adapter-linux/src/desktop/kde.rs`: `KdePlasmaDesktop`, `infer_theme_from_rgb_hex`
   - Unit test: `passive_proc_desktop_inference_prevents_gsettings_shadowing_kde_plasma`
