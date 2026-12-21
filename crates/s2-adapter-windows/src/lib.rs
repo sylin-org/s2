@@ -36,7 +36,8 @@ use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 #[cfg(windows)]
 use s2_engine::{
     AudioCaptureInfo, AudioEncoderSession, DisplayCaptureSession, EncodedDisplayImage,
-    RawAudioChunk, RawDisplayImage, VideoEncoderSession,
+    HardwareAccel, MediaFileOpenOptions, MediaFileProbe, MediaFileReaderSession, RawAudioChunk,
+    RawDisplayImage, VideoEncodeOptions, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
@@ -225,13 +226,18 @@ impl PlatformAdapter for WindowsAdapter {
     }
 
     fn media_codecs(&self) -> Vec<String> {
-        let mut codecs = vec![
+        let mut codecs: Vec<String> = media::probe_windows_hw_h264_mfts()
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect();
+        codecs.extend([
             "windows/mf-h264".into(),
             "windows/mf-aac".into(),
+            "windows/mf-source-reader".into(),
             "windows/wic-decode".into(),
             "rust/fmp4-muxer".into(),
             "rust/wav".into(),
-        ];
+        ]);
         if media::is_ffmpeg_available() {
             codecs.push("ffmpeg/mp3".into());
         }
@@ -252,7 +258,31 @@ impl PlatformAdapter for WindowsAdapter {
         height: u32,
         fps: u32,
     ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
-        media::open_h264_encoder(width, height, fps)
+        self.open_h264_encoder_with_options(VideoEncodeOptions {
+            width,
+            height,
+            fps,
+            bitrate_kbps: None,
+            hw: HardwareAccel::Auto,
+        })
+    }
+
+    fn open_h264_encoder_with_options(
+        &self,
+        opts: VideoEncodeOptions,
+    ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
+        media::open_h264_encoder_with_options(opts)
+    }
+
+    fn probe_media_file(&self, path: &str) -> Result<MediaFileProbe, S2Error> {
+        media::probe_media_file(path)
+    }
+
+    fn open_media_file(
+        &self,
+        opts: MediaFileOpenOptions,
+    ) -> Result<Box<dyn MediaFileReaderSession>, S2Error> {
+        media::open_media_file(opts)
     }
 
     fn open_aac_encoder(

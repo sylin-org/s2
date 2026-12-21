@@ -12,9 +12,10 @@ pub mod watch;
 
 pub use adapter::{
     AudioEncoderSession, EncodedAudioChunk, EncodedVideoChunk, FixtureAdapter,
-    FixtureFleetProvider, FleetProvider, HostFacts, NoopFleetProvider, PlatformAdapter, S2Error,
-    VideoEncoderSession, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
-    enrich_machine_card_with_koi, evaluate_doctor,
+    FixtureFleetProvider, FleetProvider, HardwareAccel, HostFacts, MediaFileOpenOptions,
+    MediaFilePacket, MediaFileProbe, MediaFileReaderSession, NoopFleetProvider, PlatformAdapter,
+    S2Error, VideoEncodeOptions, VideoEncoderSession, assemble_machine_card, assemble_this_rollup,
+    capture_host_snapshot, enrich_machine_card_with_koi, evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
 pub use codec::{
@@ -48,9 +49,9 @@ pub use linq_parser::{
 pub use pipeline::{
     ActiveTapSummary, CanonicalPipelineSource, FILE_IMAGE_POLL_INTERVAL, MediaPipelineChunk,
     MediaPipelineHub, MediaPipelineSubscription, PipelineKey, PipelineSource, PipelineSpec,
-    SignalKind, decode_ppm_p6_bytes, decode_ppm_p6_file, default_pipeline_audio_gain,
-    default_pipeline_video_interval, normalize_file_path, stream_file_image_raw,
-    validate_pipeline_slots,
+    SignalKind, SignalSet, decode_ppm_p6_bytes, decode_ppm_p6_file, default_pipeline_audio_gain,
+    default_pipeline_video_interval, normalize_file_path, open_wav_media_reader, probe_wav_file,
+    stream_file_image_raw, validate_pipeline_slots,
 };
 pub use watch::{
     DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,

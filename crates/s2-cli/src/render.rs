@@ -1266,7 +1266,9 @@ fn format_pipeline_source(src: &PipelineSource) -> String {
             Some(k) => format!("screen.capture/{k}"),
             None => "screen.capture".to_owned(),
         },
-        PipelineSource::FileImage { path, .. } => path.clone(),
+        PipelineSource::FileImage { path, .. } | PipelineSource::FileMedia { path, .. } => {
+            path.clone()
+        }
         PipelineSource::Audio {
             device_key,
             direction,

@@ -4,7 +4,7 @@ use crate::display::{DisplayCaptureSubscription, DisplayStreamPacket};
 use crate::dsp::AnalyzedTapSubscription;
 pub use crate::linq_parser::parse_namespace_watch_query_str;
 use crate::linq_parser::{S2Command, namespace_collection_schema};
-use crate::pipeline::{PipelineSpec, stream_file_image_raw};
+use crate::pipeline::{PipelineSpec, stream_file_image_raw, stream_file_media_raw};
 use crate::{S2Engine, S2Response};
 use futures_core::Stream;
 use futures_util::{StreamExt, stream};
@@ -825,19 +825,32 @@ pub fn stream_display_raw(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
-    if let Some(ref pipeline) = spec.pipeline
-        && let Some((path, width, mode)) = pipeline.single_file_image()
-    {
-        let prefer_jpeg = pipeline.output.prefers_jpeg();
-        return stream_file_image_raw(
-            Arc::clone(engine.adapter()),
-            path.to_owned(),
-            width,
-            mode,
-            prefer_jpeg,
-            spec.take.or(pipeline.take),
-            spec.within.or(pipeline.within),
-        );
+    if let Some(ref pipeline) = spec.pipeline {
+        if let Some((path, width, mode)) = pipeline.single_file_image() {
+            let prefer_jpeg = pipeline.output.prefers_jpeg();
+            return stream_file_image_raw(
+                Arc::clone(engine.adapter()),
+                path.to_owned(),
+                width,
+                mode,
+                prefer_jpeg,
+                spec.take.or(pipeline.take),
+                spec.within.or(pipeline.within),
+            );
+        }
+        if let Some((path, width, mode, loop_media)) = pipeline.single_file_media_visual() {
+            let prefer_jpeg = pipeline.output.prefers_jpeg();
+            return stream_file_media_raw(
+                Arc::clone(engine.adapter()),
+                path.to_owned(),
+                width,
+                mode,
+                loop_media,
+                prefer_jpeg,
+                spec.take.or(pipeline.take),
+                spec.within.or(pipeline.within),
+            );
+        }
     }
 
     let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
@@ -2008,7 +2021,7 @@ pub fn stream_watch(
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
     if let Some(ref pipeline) = spec.pipeline {
-        if pipeline.single_file_image().is_some() {
+        if pipeline.single_file_image().is_some() || pipeline.single_file_media_visual().is_some() {
             return stream_display_capture(engine, spec);
         }
         let mime = pipeline.output.as_mime();

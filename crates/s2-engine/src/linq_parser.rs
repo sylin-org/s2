@@ -1,8 +1,8 @@
-use crate::adapter::S2Error;
+use crate::adapter::{HardwareAccel, S2Error};
 use crate::codec::{DecodedQuery, S2OutputFormat, WireFormat, codec_err_to_s2, s2_codec};
 use crate::pipeline::{
-    PipelineSource, PipelineSpec, default_pipeline_audio_gain, default_pipeline_video_interval,
-    validate_pipeline_slots,
+    PipelineSource, PipelineSpec, SignalSet, default_pipeline_audio_gain,
+    default_pipeline_video_interval, validate_pipeline_slots,
 };
 use crate::watch::{
     DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
@@ -2053,6 +2053,11 @@ fn normalize_kv_clause_name(low: &str) -> Option<&'static str> {
         "layout" | "--layout" => Some("layout"),
         "channels" | "--channels" => Some("channels"),
         "gain" | "--gain" => Some("gain"),
+        "hw" | "--hw" => Some("hw"),
+        "bitrate" | "--bitrate" => Some("bitrate"),
+        "audio" | "--audio" => Some("audio"),
+        "video" | "--video" => Some("video"),
+        "loop" | "--loop" => Some("loop"),
         _ => None,
     }
 }
@@ -2067,6 +2072,9 @@ fn normalize_kv_clause_value(clause: &str, raw: &str) -> String {
             .unwrap_or_else(|_| raw.to_owned()),
         "layout" | "channels" => AudioChannelLayout::parse_str(raw)
             .map(|l| l.as_str().to_owned())
+            .unwrap_or_else(|_| raw.to_owned()),
+        "hw" => HardwareAccel::parse_str(raw)
+            .map(|h| h.as_str().to_owned())
             .unwrap_or_else(|_| raw.to_owned()),
         _ => raw.to_owned(),
     }
@@ -2421,6 +2429,11 @@ fn is_query_clause_keyword(tok: &str) -> bool {
             | "--layout"
             | "--channels"
             | "--gain"
+            | "--hw"
+            | "--bitrate"
+            | "--audio"
+            | "--video"
+            | "--loop"
     )
 }
 
@@ -2534,35 +2547,64 @@ pub fn resolve_schema_column(
 // Typed Multi-Track Media Pipeline Parser (`+` / `and` / `file://` / `wav` / `mp4`)
 // ============================================================================
 
-/// Returns `true` when `tok` looks like a local image file path or `file://` URI.
-pub fn is_file_image_token(tok: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileSourceKind {
+    Image,
+    VideoMedia,
+    AudioMedia,
+}
+
+fn classify_file_extension(ext: &str) -> Option<FileSourceKind> {
+    match ext {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "mts" | "flv" | "wmv" | "ogv" => {
+            Some(FileSourceKind::VideoMedia)
+        }
+        "wav" | "wave" | "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" => {
+            Some(FileSourceKind::AudioMedia)
+        }
+        "png" | "jpg" | "jpeg" | "ppm" | "bmp" | "webp" | "gif" | "tif" | "tiff" => {
+            Some(FileSourceKind::Image)
+        }
+        _ => None,
+    }
+}
+
+fn classify_file_source(tok: &str) -> Option<FileSourceKind> {
     let trimmed = tok.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("file://")
+    let has_path_prefix = low.starts_with("file://")
         || low.starts_with("file:\\\\")
         || trimmed.starts_with("./")
         || trimmed.starts_with(".\\")
         || trimmed.starts_with("../")
         || trimmed.starts_with("..\\")
         || trimmed.starts_with('/')
-    {
-        return true;
+        || {
+            let bytes = trimmed.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        };
+
+    let filename = low.rsplit(['/', '\\']).next().unwrap_or(low.as_str());
+    let ext_kind = filename
+        .rsplit_once('.')
+        .and_then(|(_, ext)| classify_file_extension(ext));
+
+    if has_path_prefix {
+        Some(ext_kind.unwrap_or(FileSourceKind::Image))
+    } else {
+        ext_kind
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return true;
-    }
-    matches!(
-        low.rsplit_once('.').map(|(_, ext)| ext),
-        Some("jpg" | "jpeg" | "png" | "bmp" | "webp" | "ppm")
-    )
+}
+
+/// Returns `true` when `tok` looks like a local image/media file path or `file://` URI.
+pub fn is_file_image_token(tok: &str) -> bool {
+    classify_file_source(tok).is_some()
 }
 
 fn parse_audio_pipeline_source_token(tok: &str) -> Option<(Option<String>, AudioDirection)> {
@@ -2717,6 +2759,17 @@ fn has_gain_clause(tokens: &[String]) -> bool {
     })
 }
 
+fn has_pipeline_encode_clause(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        matches!(low.as_str(), "hw" | "--hw" | "bitrate" | "--bitrate")
+            || low.starts_with("hw=")
+            || low.starts_with("--hw=")
+            || low.starts_with("bitrate=")
+            || low.starts_with("--bitrate=")
+    })
+}
+
 fn should_parse_as_media_pipeline(tail: &[String]) -> bool {
     let Some(first) = tail.first() else {
         return false;
@@ -2726,6 +2779,9 @@ fn should_parse_as_media_pipeline(tail: &[String]) -> bool {
     }
     let explicit_fmt = scan_explicit_as_format(tail);
     if explicit_fmt.is_some_and(S2OutputFormat::is_media_stream) {
+        return true;
+    }
+    if parse_screen_pipeline_source_token(first).is_some() && has_pipeline_encode_clause(tail) {
         return true;
     }
     if parse_audio_pipeline_source_token(first).is_some() {
@@ -2769,6 +2825,75 @@ fn parse_gain_value(raw: &str) -> Result<f32, S2Error> {
     Ok(v)
 }
 
+fn parse_hw_accel_value(raw: &str) -> Result<HardwareAccel, S2Error> {
+    HardwareAccel::parse_str(raw).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Supported `hw` values: auto | on | off (e.g. `hw=auto`, `hw=on`, `hw=off`).".into(),
+    })
+}
+
+fn parse_bitrate_kbps_value(raw: &str) -> Result<u32, S2Error> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(S2Error::Parse {
+            message: "empty `bitrate` value".into(),
+            hint: "Specify kbps or Mbps (e.g. `bitrate=4000`, `bitrate=2500k`, `bitrate=2.5M`)."
+                .into(),
+        });
+    }
+    let (num_str, mult): (&str, f64) = if let Some(v) = s.strip_suffix("mbps") {
+        (v, 1000.0)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 1000.0)
+    } else if let Some(v) = s.strip_suffix("kbps") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix('k') {
+        (v, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let amount: f64 = num_str.trim().parse().map_err(|_| S2Error::Parse {
+        message: format!("invalid `bitrate` value `{raw}`"),
+        hint: "Specify kbps or Mbps (e.g. `bitrate=4000`, `bitrate=1500k`, `bitrate=2.5M`).".into(),
+    })?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return Err(S2Error::Parse {
+            message: format!("`bitrate` value `{raw}` must be strictly positive"),
+            hint: "Specify a positive bitrate between 64k and 100M (e.g. `bitrate=4M`).".into(),
+        });
+    }
+    let kbps = (amount * mult).round();
+    if !kbps.is_finite() {
+        return Err(S2Error::Parse {
+            message: format!("`bitrate` value `{raw}` is out of range"),
+            hint: "Specify a positive bitrate between 64k and 100M (e.g. `bitrate=4M`).".into(),
+        });
+    }
+    Ok((kbps.clamp(64.0, 100_000.0)) as u32)
+}
+
+fn parse_on_off_value(clause: &str, raw: &str) -> Result<bool, S2Error> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(S2Error::Parse {
+            message: format!("invalid `{clause}` value `{raw}`"),
+            hint: format!("Supported values for `{clause}`: on | off (e.g. `{clause}=off`)."),
+        }),
+    }
+}
+
+fn parse_bool_value(clause: &str, raw: &str) -> Result<bool, S2Error> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(S2Error::Parse {
+            message: format!("invalid `{clause}` value `{raw}`"),
+            hint: format!("Supported values for `{clause}`: true | false (e.g. `{clause}=true`)."),
+        }),
+    }
+}
+
 fn parse_take_value(raw: &str) -> Result<usize, S2Error> {
     raw.trim().parse::<usize>().map_err(|_| S2Error::Parse {
         message: format!("invalid `take` value `{raw}`"),
@@ -2785,54 +2910,200 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
     };
     let rest = &tokens[1..];
 
-    if is_file_image_token(head) {
-        let mut width: Option<u32> = None;
-        let mut mode = DisplayColorMode::Rgb;
-        let mut idx = 0usize;
-        while idx < rest.len() {
-            let tok = &rest[idx];
-            let low = tok.to_ascii_lowercase();
-            if matches!(low.as_str(), "width" | "--width") {
-                idx += 1;
-                let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
-                    message: format!("`{tok}` requires a pixel width value"),
-                    hint: "Example: `width=1280`.".into(),
-                })?;
-                width = Some(parse_display_width_value(val)?);
-                idx += 1;
-            } else if let Some(val) = tok
-                .strip_prefix("width=")
-                .or_else(|| tok.strip_prefix("--width="))
-            {
-                width = Some(parse_display_width_value(val)?);
-                idx += 1;
-            } else if matches!(low.as_str(), "mode" | "--mode") {
-                idx += 1;
-                let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
-                    message: format!("`{tok}` requires a color mode (`rgb` or `gray`)"),
-                    hint: "Example: `mode=gray`.".into(),
-                })?;
-                mode = parse_display_mode_value(val)?;
-                idx += 1;
-            } else if let Some(val) = tok
-                .strip_prefix("mode=")
-                .or_else(|| tok.strip_prefix("--mode="))
-            {
-                mode = parse_display_mode_value(val)?;
-                idx += 1;
-            } else {
-                return Err(S2Error::Parse {
-                    message: format!("unexpected token `{tok}` on image file track `{head}`"),
-                    hint: "Supported image file track options: `width=<32..=3840>`, `mode=rgb|gray`."
-                        .into(),
+    if let Some(file_kind) = classify_file_source(head) {
+        match file_kind {
+            FileSourceKind::Image => {
+                let mut width: Option<u32> = None;
+                let mut mode = DisplayColorMode::Rgb;
+                let mut idx = 0usize;
+                while idx < rest.len() {
+                    let tok = &rest[idx];
+                    let low = tok.to_ascii_lowercase();
+                    if matches!(low.as_str(), "width" | "--width") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires a pixel width value"),
+                            hint: "Example: `width=1280`.".into(),
+                        })?;
+                        width = Some(parse_display_width_value(val)?);
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("width=")
+                        .or_else(|| tok.strip_prefix("--width="))
+                    {
+                        width = Some(parse_display_width_value(val)?);
+                        idx += 1;
+                    } else if matches!(low.as_str(), "mode" | "--mode") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires a color mode (`rgb` or `gray`)"),
+                            hint: "Example: `mode=gray`.".into(),
+                        })?;
+                        mode = parse_display_mode_value(val)?;
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("mode=")
+                        .or_else(|| tok.strip_prefix("--mode="))
+                    {
+                        mode = parse_display_mode_value(val)?;
+                        idx += 1;
+                    } else {
+                        return Err(S2Error::Parse {
+                            message: format!("unexpected token `{tok}` on image file track `{head}`"),
+                            hint: "Supported image file track options: `width=<32..=3840>`, `mode=rgb|gray`."
+                                .into(),
+                        });
+                    }
+                }
+                return Ok(PipelineSource::FileImage {
+                    path: head.clone(),
+                    width,
+                    mode,
+                });
+            }
+            FileSourceKind::VideoMedia | FileSourceKind::AudioMedia => {
+                let signals = match file_kind {
+                    FileSourceKind::VideoMedia => SignalSet::AV,
+                    FileSourceKind::AudioMedia => SignalSet::AUDIO,
+                    FileSourceKind::Image => unreachable!(),
+                };
+                let mut width: Option<u32> = None;
+                let mut mode = DisplayColorMode::Rgb;
+                let mut video_enabled = signals.has_visual();
+                let mut audio_enabled = signals.has_audio();
+                let mut gain = default_pipeline_audio_gain();
+                let mut channels: Option<AudioChannelLayout> = None;
+                let mut loop_media = false;
+                let mut idx = 0usize;
+
+                while idx < rest.len() {
+                    let tok = &rest[idx];
+                    let low = tok.to_ascii_lowercase();
+                    if matches!(low.as_str(), "width" | "--width") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires a pixel width value"),
+                            hint: "Example: `width=1280`.".into(),
+                        })?;
+                        width = Some(parse_display_width_value(val)?);
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("width=")
+                        .or_else(|| tok.strip_prefix("--width="))
+                    {
+                        width = Some(parse_display_width_value(val)?);
+                        idx += 1;
+                    } else if matches!(low.as_str(), "mode" | "--mode") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires a color mode (`rgb` or `gray`)"),
+                            hint: "Example: `mode=gray`.".into(),
+                        })?;
+                        mode = parse_display_mode_value(val)?;
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("mode=")
+                        .or_else(|| tok.strip_prefix("--mode="))
+                    {
+                        mode = parse_display_mode_value(val)?;
+                        idx += 1;
+                    } else if matches!(low.as_str(), "audio" | "--audio") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires `on` or `off`"),
+                            hint: "Example: `audio=off`.".into(),
+                        })?;
+                        audio_enabled = parse_on_off_value("audio", val)?;
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("audio=")
+                        .or_else(|| tok.strip_prefix("--audio="))
+                    {
+                        audio_enabled = parse_on_off_value("audio", val)?;
+                        idx += 1;
+                    } else if matches!(low.as_str(), "video" | "--video") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires `on` or `off`"),
+                            hint: "Example: `video=off`.".into(),
+                        })?;
+                        video_enabled = parse_on_off_value("video", val)?;
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("video=")
+                        .or_else(|| tok.strip_prefix("--video="))
+                    {
+                        video_enabled = parse_on_off_value("video", val)?;
+                        idx += 1;
+                    } else if matches!(low.as_str(), "gain" | "--gain") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires a numeric gain value"),
+                            hint: "Example: `gain=0.8`.".into(),
+                        })?;
+                        gain = parse_gain_value(val)?;
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("gain=")
+                        .or_else(|| tok.strip_prefix("--gain="))
+                    {
+                        gain = parse_gain_value(val)?;
+                        idx += 1;
+                    } else if matches!(
+                        low.as_str(),
+                        "channels" | "--channels" | "layout" | "--layout"
+                    ) {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires an audio channel layout"),
+                            hint: "Example: `channels=stereo` or `channels=mono`.".into(),
+                        })?;
+                        channels = Some(parse_spectrum_layout_value(val)?);
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("channels=")
+                        .or_else(|| tok.strip_prefix("--channels="))
+                        .or_else(|| tok.strip_prefix("layout="))
+                        .or_else(|| tok.strip_prefix("--layout="))
+                    {
+                        channels = Some(parse_spectrum_layout_value(val)?);
+                        idx += 1;
+                    } else if matches!(low.as_str(), "loop" | "--loop") {
+                        idx += 1;
+                        let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                            message: format!("`{tok}` requires `true` or `false`"),
+                            hint: "Example: `loop=true`.".into(),
+                        })?;
+                        loop_media = parse_bool_value("loop", val)?;
+                        idx += 1;
+                    } else if let Some(val) = tok
+                        .strip_prefix("loop=")
+                        .or_else(|| tok.strip_prefix("--loop="))
+                    {
+                        loop_media = parse_bool_value("loop", val)?;
+                        idx += 1;
+                    } else {
+                        return Err(S2Error::Parse {
+                            message: format!("unexpected token `{tok}` on media file track `{head}`"),
+                            hint: "Supported media file track options: `width=`, `mode=rgb|gray`, `audio=on|off`, `video=on|off`, `gain=`, `channels=`, `loop=true|false`."
+                                .into(),
+                        });
+                    }
+                }
+
+                return Ok(PipelineSource::FileMedia {
+                    path: head.clone(),
+                    width,
+                    mode,
+                    video_enabled,
+                    audio_enabled,
+                    gain,
+                    channels,
+                    loop_media,
+                    signals,
                 });
             }
         }
-        return Ok(PipelineSource::FileImage {
-            path: head.clone(),
-            width,
-            mode,
-        });
     }
 
     if let Some((device_key, direction)) = parse_audio_pipeline_source_token(head) {
@@ -2923,7 +3194,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
 
     Err(S2Error::Parse {
         message: format!("unknown media pipeline source `{head}`"),
-        hint: "Valid pipeline sources: `screen.capture[/<id>]`, `audio[/playback|mic|recording][/<id>]`, or a local image path (`'.\\pic.jpg'`, `file://./pic.jpg`).".into(),
+        hint: "Valid pipeline sources: `screen.capture[/<id>]`, `audio[/playback|mic|recording][/<id>]`, or a local image/media file path (`'.\\pic.jpg'`, `'.\\clip.mkv'`, `'.\\song.wav'`).".into(),
     })
 }
 
@@ -2933,9 +3204,13 @@ fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> 
     let mut output: Option<S2OutputFormat> = None;
     let mut take: Option<usize> = None;
     let mut within: Option<Duration> = None;
+    let mut hw = HardwareAccel::Auto;
+    let mut bitrate_kbps: Option<u32> = None;
+    let mut pipeline_every: Option<Duration> = None;
 
     let mut depth = 0usize;
     let mut in_where = false;
+    let mut seen_as = false;
     let mut i = 0usize;
 
     while i < tokens.len() {
@@ -2989,6 +3264,7 @@ fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> 
                     hint: "Example: `as wav`, `as aac`, `as mp3`, `as mp4`, `as mjpeg`.".into(),
                 })?;
                 output = Some(S2OutputFormat::parse(val)?);
+                seen_as = true;
                 in_where = false;
                 i += 1;
                 continue;
@@ -2999,6 +3275,49 @@ fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> 
                 .or_else(|| tok.strip_prefix("format="))
             {
                 output = Some(S2OutputFormat::parse(val)?);
+                seen_as = true;
+                in_where = false;
+                i += 1;
+                continue;
+            }
+
+            if matches!(low.as_str(), "hw" | "--hw") {
+                i += 1;
+                let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires `auto`, `on`, or `off`"),
+                    hint: "Example: `hw=on` or `hw=off`.".into(),
+                })?;
+                hw = parse_hw_accel_value(val)?;
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if let Some(val) = tok
+                .strip_prefix("hw=")
+                .or_else(|| tok.strip_prefix("--hw="))
+            {
+                hw = parse_hw_accel_value(val)?;
+                in_where = false;
+                i += 1;
+                continue;
+            }
+
+            if matches!(low.as_str(), "bitrate" | "--bitrate") {
+                i += 1;
+                let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires a bitrate value"),
+                    hint: "Example: `bitrate=4M` or `bitrate=2500k`.".into(),
+                })?;
+                bitrate_kbps = Some(parse_bitrate_kbps_value(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if let Some(val) = tok
+                .strip_prefix("bitrate=")
+                .or_else(|| tok.strip_prefix("--bitrate="))
+            {
+                bitrate_kbps = Some(parse_bitrate_kbps_value(val)?);
                 in_where = false;
                 i += 1;
                 continue;
@@ -3047,6 +3366,35 @@ fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> 
                 continue;
             }
 
+            // Allow `every <dur>` anywhere (on screen track, after `+ audio/playback`, or after `as <format>`).
+            let current_is_screen = current_track
+                .first()
+                .is_some_and(|h| parse_screen_pipeline_source_token(h).is_some());
+            if (seen_as || !current_is_screen)
+                && matches!(low.as_str(), "every" | "--every" | "interval")
+            {
+                i += 1;
+                let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires a duration or frequency value"),
+                    hint: "Example: `every 30hz` or `every 500ms`.".into(),
+                })?;
+                pipeline_every = Some(parse_duration(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if (seen_as || !current_is_screen)
+                && let Some(val) = tok
+                    .strip_prefix("every=")
+                    .or_else(|| tok.strip_prefix("--every="))
+                    .or_else(|| tok.strip_prefix("interval="))
+            {
+                pipeline_every = Some(parse_duration(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+
             if low == "where" {
                 in_where = true;
             } else if is_query_clause_keyword(tok) {
@@ -3072,13 +3420,18 @@ fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> 
         sources.push(parse_single_pipeline_track(group)?);
     }
 
+    if let Some(every_dur) = pipeline_every {
+        for src in &mut sources {
+            if let PipelineSource::ScreenCapture { interval, .. } = src {
+                *interval = every_dur;
+            }
+        }
+    }
+
     let resolved_output = output.unwrap_or_else(|| {
         if sources.len() == 1 && matches!(sources[0], PipelineSource::FileImage { .. }) {
             S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)
-        } else if sources
-            .iter()
-            .all(|s| matches!(s, PipelineSource::Audio { .. }))
-        {
+        } else if sources.iter().all(|s| !s.signal_set().has_visual()) {
             S2OutputFormat::AudioWav
         } else {
             S2OutputFormat::VideoMp4
@@ -3090,6 +3443,8 @@ fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> 
         output: resolved_output,
         take,
         within,
+        hw,
+        bitrate_kbps,
     };
     validate_pipeline_slots(&pipeline)?;
     Ok(WatchSpec::for_pipeline(pipeline))
@@ -3144,6 +3499,34 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             pipeline.output = S2OutputFormat::parse(val)?;
             base_spec.output_format = Some(pipeline.output);
             idx += 1;
+        } else if matches!(low.as_str(), "hw" | "--hw") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires `auto`, `on`, or `off`"),
+                hint: "Example: `hw=on`.".into(),
+            })?;
+            pipeline.hw = parse_hw_accel_value(val)?;
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("hw=")
+            .or_else(|| tok.strip_prefix("--hw="))
+        {
+            pipeline.hw = parse_hw_accel_value(val)?;
+            idx += 1;
+        } else if matches!(low.as_str(), "bitrate" | "--bitrate") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a bitrate value"),
+                hint: "Example: `bitrate=4M`.".into(),
+            })?;
+            pipeline.bitrate_kbps = Some(parse_bitrate_kbps_value(val)?);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("bitrate=")
+            .or_else(|| tok.strip_prefix("--bitrate="))
+        {
+            pipeline.bitrate_kbps = Some(parse_bitrate_kbps_value(val)?);
+            idx += 1;
         } else if matches!(low.as_str(), "width" | "--width") {
             idx += 1;
             let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
@@ -3154,7 +3537,8 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             for src in &mut pipeline.sources {
                 match src {
                     PipelineSource::ScreenCapture { width, .. }
-                    | PipelineSource::FileImage { width, .. } => {
+                    | PipelineSource::FileImage { width, .. }
+                    | PipelineSource::FileMedia { width, .. } => {
                         if width.is_none() {
                             *width = Some(w);
                         }
@@ -3171,7 +3555,8 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             for src in &mut pipeline.sources {
                 match src {
                     PipelineSource::ScreenCapture { width, .. }
-                    | PipelineSource::FileImage { width, .. } => {
+                    | PipelineSource::FileImage { width, .. }
+                    | PipelineSource::FileMedia { width, .. } => {
                         if width.is_none() {
                             *width = Some(w);
                         }
@@ -3190,7 +3575,8 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             for src in &mut pipeline.sources {
                 match src {
                     PipelineSource::ScreenCapture { mode, .. }
-                    | PipelineSource::FileImage { mode, .. } => *mode = m,
+                    | PipelineSource::FileImage { mode, .. }
+                    | PipelineSource::FileMedia { mode, .. } => *mode = m,
                     PipelineSource::Audio { .. } => {}
                 }
             }
@@ -3203,7 +3589,8 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             for src in &mut pipeline.sources {
                 match src {
                     PipelineSource::ScreenCapture { mode, .. }
-                    | PipelineSource::FileImage { mode, .. } => *mode = m,
+                    | PipelineSource::FileImage { mode, .. }
+                    | PipelineSource::FileMedia { mode, .. } => *mode = m,
                     PipelineSource::Audio { .. } => {}
                 }
             }
@@ -3241,8 +3628,10 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             })?;
             let g = parse_gain_value(val)?;
             for src in &mut pipeline.sources {
-                if let PipelineSource::Audio { gain, .. } = src {
-                    *gain = g;
+                match src {
+                    PipelineSource::Audio { gain, .. }
+                    | PipelineSource::FileMedia { gain, .. } => *gain = g,
+                    _ => {}
                 }
             }
             idx += 1;
@@ -3252,8 +3641,10 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
         {
             let g = parse_gain_value(val)?;
             for src in &mut pipeline.sources {
-                if let PipelineSource::Audio { gain, .. } = src {
-                    *gain = g;
+                match src {
+                    PipelineSource::Audio { gain, .. }
+                    | PipelineSource::FileMedia { gain, .. } => *gain = g,
+                    _ => {}
                 }
             }
             idx += 1;
@@ -3265,8 +3656,10 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
             })?;
             let layout = parse_spectrum_layout_value(val)?;
             for src in &mut pipeline.sources {
-                if let PipelineSource::Audio { channels, .. } = src {
-                    *channels = Some(layout);
+                match src {
+                    PipelineSource::Audio { channels, .. }
+                    | PipelineSource::FileMedia { channels, .. } => *channels = Some(layout),
+                    _ => {}
                 }
             }
             idx += 1;
@@ -3278,8 +3671,82 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
         {
             let layout = parse_spectrum_layout_value(val)?;
             for src in &mut pipeline.sources {
-                if let PipelineSource::Audio { channels, .. } = src {
-                    *channels = Some(layout);
+                match src {
+                    PipelineSource::Audio { channels, .. }
+                    | PipelineSource::FileMedia { channels, .. } => *channels = Some(layout),
+                    _ => {}
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "audio" | "--audio") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires `on` or `off`"),
+                hint: "Example: `audio=off`.".into(),
+            })?;
+            let enabled = parse_on_off_value("audio", val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { audio_enabled, .. } = src {
+                    *audio_enabled = enabled;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("audio=")
+            .or_else(|| tok.strip_prefix("--audio="))
+        {
+            let enabled = parse_on_off_value("audio", val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { audio_enabled, .. } = src {
+                    *audio_enabled = enabled;
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "video" | "--video") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires `on` or `off`"),
+                hint: "Example: `video=off`.".into(),
+            })?;
+            let enabled = parse_on_off_value("video", val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { video_enabled, .. } = src {
+                    *video_enabled = enabled;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("video=")
+            .or_else(|| tok.strip_prefix("--video="))
+        {
+            let enabled = parse_on_off_value("video", val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { video_enabled, .. } = src {
+                    *video_enabled = enabled;
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "loop" | "--loop") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires `true` or `false`"),
+                hint: "Example: `loop=true`.".into(),
+            })?;
+            let enabled = parse_bool_value("loop", val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { loop_media, .. } = src {
+                    *loop_media = enabled;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("loop=")
+            .or_else(|| tok.strip_prefix("--loop="))
+        {
+            let enabled = parse_bool_value("loop", val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { loop_media, .. } = src {
+                    *loop_media = enabled;
                 }
             }
             idx += 1;
@@ -3323,7 +3790,7 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
         } else {
             return Err(S2Error::Parse {
                 message: format!("unexpected token `{tok}` in media pipeline query"),
-                hint: "Supported pipeline options: `width`, `mode`, `every`, `gain`, `channels`, `take`, `within`, `as <format>`.".into(),
+                hint: "Supported pipeline options: `width`, `mode`, `every`, `gain`, `channels`, `audio`, `video`, `loop`, `hw`, `bitrate`, `take`, `within`, `as <format>`.".into(),
             });
         }
     }

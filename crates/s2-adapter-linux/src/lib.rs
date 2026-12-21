@@ -21,8 +21,9 @@ use host::CpuStatSample;
 use media::LinuxMediaProbe;
 use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
 use s2_engine::{
-    AudioCaptureInfo, AudioEncoderSession, EncodedDisplayImage, HostFacts, PlatformAdapter,
-    RawAudioChunk, RawDisplayImage, S2Error, VideoEncoderSession,
+    AudioCaptureInfo, AudioEncoderSession, EncodedDisplayImage, HostFacts, MediaFileOpenOptions,
+    MediaFileProbe, MediaFileReaderSession, PlatformAdapter, RawAudioChunk, RawDisplayImage,
+    S2Error, VideoEncodeOptions, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
@@ -277,6 +278,27 @@ impl PlatformAdapter for LinuxAdapter {
         media::open_h264_encoder(&self.media_probe, &host, width, height, fps)
     }
 
+    fn open_h264_encoder_with_options(
+        &self,
+        opts: VideoEncodeOptions,
+    ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
+        let host = self.host_label();
+        media::open_h264_encoder_with_options(&self.media_probe, &host, opts)
+    }
+
+    fn probe_media_file(&self, path: &str) -> Result<MediaFileProbe, S2Error> {
+        let host = self.host_label();
+        media::probe_media_file(&self.media_probe, &host, path)
+    }
+
+    fn open_media_file(
+        &self,
+        opts: MediaFileOpenOptions,
+    ) -> Result<Box<dyn MediaFileReaderSession>, S2Error> {
+        let host = self.host_label();
+        media::open_media_file(&self.media_probe, &host, opts)
+    }
+
     fn open_aac_encoder(
         &self,
         sample_rate: u32,
@@ -327,6 +349,7 @@ mod tests {
         let adapter = LinuxAdapter::with_init_system(InitSystem::Systemd);
         let dyn_ref: &dyn PlatformAdapter = &adapter;
         let codecs = dyn_ref.media_codecs();
+        assert!(codecs.iter().any(|c| c == "rust/png-decode"));
         assert!(codecs.iter().any(|c| c == "rust/fmp4-muxer"));
         assert!(codecs.iter().any(|c| c == "rust/wav"));
     }

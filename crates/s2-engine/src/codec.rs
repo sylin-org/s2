@@ -136,6 +136,21 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             .kv("gain", &["--gain"])
             .clause_doc("gain", "Audio track linear gain multiplier (e.g. 0.0..=4.0, default 1.0).")
             .clause_value_hint("gain", "0.0..=4.0")
+            .kv("hw", &["--hw"])
+            .clause_doc("hw", "Hardware video encoder acceleration preference (auto, on, off).")
+            .clause_values("hw", &["auto", "on", "off"])
+            .kv("bitrate", &["--bitrate"])
+            .clause_doc("bitrate", "Target video encoder bitrate in kbps or Mbps (e.g. 4000, 2500k, 4M).")
+            .clause_value_hint("bitrate", "kbps|2M")
+            .kv("audio", &["--audio"])
+            .clause_doc("audio", "Enable or disable audio track on bundled file media sources.")
+            .clause_values("audio", &["on", "off"])
+            .kv("video", &["--video"])
+            .clause_doc("video", "Enable or disable video track on bundled file media sources.")
+            .clause_values("video", &["on", "off"])
+            .kv("loop", &["--loop"])
+            .clause_doc("loop", "Loop finite file media sources continuously.")
+            .clause_values("loop", &["true", "false"])
             .nested_query("having", &[])
             .clause_doc(
                 "having",
@@ -547,13 +562,16 @@ mod tests {
             Some(WireFormat::Cbor)
         );
         assert!(S2OutputFormat::parse("xml").is_err());
-        assert!(
-            s2_codec()
-                .codec()
-                .describe()
-                .clauses
-                .iter()
-                .any(|c| c.name == "gain")
-        );
+        for expected_clause in ["gain", "hw", "bitrate", "audio", "video", "loop"] {
+            assert!(
+                s2_codec()
+                    .codec()
+                    .describe()
+                    .clauses
+                    .iter()
+                    .any(|c| c.name == expected_clause),
+                "expected clause `{expected_clause}` to be registered"
+            );
+        }
     }
 }

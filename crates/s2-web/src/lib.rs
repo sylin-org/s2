@@ -522,7 +522,9 @@ fn build_watch_url(spec: &WatchSpec) -> String {
                     Some(id) => format!("screen.capture/{id}"),
                     None => "screen.capture".to_owned(),
                 },
-                PipelineSource::FileImage { path, .. } => path.clone(),
+                PipelineSource::FileImage { path, .. } | PipelineSource::FileMedia { path, .. } => {
+                    path.clone()
+                }
                 PipelineSource::Audio {
                     device_key,
                     direction,
@@ -2843,7 +2845,7 @@ fn build_multipart_display_response(
     let is_single_file = spec
         .pipeline
         .as_ref()
-        .is_some_and(|p| p.single_file_image().is_some());
+        .is_some_and(|p| p.single_file_image().is_some() || p.single_file_media_visual().is_some());
     if spec.display.is_none() && !is_single_file {
         return Err(ApiError::bad_request(
             "parse",
@@ -3153,7 +3155,7 @@ async fn dispatch_media_pipeline_response(
     )?;
 
     if pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
-        if pipeline.single_file_image().is_some() {
+        if pipeline.single_file_image().is_some() || pipeline.single_file_media_visual().is_some() {
             return build_multipart_display_response(
                 Arc::clone(&state.engine),
                 WatchSpec::for_pipeline(pipeline),
@@ -3340,6 +3342,8 @@ async fn watch_handler(
                 output,
                 take: params.take,
                 within: parsed_within,
+                hw: s2_engine::HardwareAccel::Auto,
+                bitrate_kbps: None,
             };
             let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
             return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
@@ -3428,6 +3432,8 @@ async fn watch_handler(
                         output,
                         take: params.take.or(s.take),
                         within: parsed_within.or(s.within),
+                        hw: s2_engine::HardwareAccel::Auto,
+                        bitrate_kbps: None,
                     };
                     let caller_ring =
                         resolve_caller_ring(&state.engine, connect_info, &headers).await;
@@ -3520,6 +3526,8 @@ async fn watch_handler(
             output: fmt,
             take: spec.take,
             within: spec.within,
+            hw: s2_engine::HardwareAccel::Auto,
+            bitrate_kbps: None,
         };
         let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
         return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
