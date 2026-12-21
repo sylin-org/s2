@@ -290,10 +290,68 @@ pub fn resolve_probe(cache: &Mutex<Option<CachedProbe>>) -> LinuxNamespaceProbe 
     fresh
 }
 
+/// Infers the active desktop environment from running process `comm` names when
+/// `XDG_CURRENT_DESKTOP` is absent (e.g., over bare SSH or inside a background `s2 serve` daemon).
+pub fn infer_desktop_from_process_names<'a>(
+    comms: impl IntoIterator<Item = &'a str>,
+) -> Option<&'static str> {
+    let mut found_kde = false;
+    let mut found_gnome = false;
+    let mut found_hypr = false;
+    let mut found_sway = false;
+
+    for raw in comms {
+        let name = raw.trim();
+        match name {
+            "plasmashell" | "kwin_wayland" | "kwin_wayland_wr" | "kwin_x11" | "startplasma-way" => {
+                found_kde = true;
+            }
+            "gnome-shell" => found_gnome = true,
+            "Hyprland" => found_hypr = true,
+            "sway" => found_sway = true,
+            _ => {}
+        }
+    }
+
+    if found_hypr {
+        Some("Hyprland")
+    } else if found_kde {
+        Some("KDE")
+    } else if found_gnome {
+        Some("GNOME")
+    } else if found_sway {
+        Some("sway")
+    } else {
+        None
+    }
+}
+
+fn detect_running_desktop_from_proc() -> Option<String> {
+    let entries = fs::read_dir("/proc").ok()?;
+    let mut comms = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                comms.push(trimmed.to_owned());
+            }
+        }
+    }
+    infer_desktop_from_process_names(comms.iter().map(String::as_str)).map(str::to_owned)
+}
+
 /// Fast, bounded live host probe for Wave-1 Linux namespaces.
 pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
     let (wayland_display, x11_display, _) = crate::display::detect_display_env();
-    let xdg_current_desktop = non_empty_env("XDG_CURRENT_DESKTOP");
+    let xdg_current_desktop =
+        non_empty_env("XDG_CURRENT_DESKTOP").or_else(detect_running_desktop_from_proc);
     let hyprland_signature = non_empty_env("HYPRLAND_INSTANCE_SIGNATURE");
 
     let has_pactl_devices = if command_in_path("pactl") {
@@ -2996,6 +3054,18 @@ fn kwriteconfig_tool() -> &'static str {
     }
 }
 
+fn infer_theme_from_rgb_hex(hex: &str) -> Option<&'static str> {
+    let clean = hex.trim().strip_prefix('#')?;
+    if clean.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()? as f64;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()? as f64;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()? as f64;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    Some(if luma < 128.0 { "dark" } else { "light" })
+}
+
 fn read_desktop_theme(backend: AppearanceBackend, fallback: &str) -> String {
     match backend {
         AppearanceBackend::GnomeGsettings => {
@@ -3031,6 +3101,25 @@ fn read_desktop_theme(backend: AppearanceBackend, fallback: &str) -> String {
                         "light".into()
                     };
                 }
+            }
+            // Plasma 6 often persists `ColorSchemeHash` without `ColorScheme`; derive light/dark
+            // directly from `[Colors:Window] BackgroundNormal` luminance.
+            if let Ok(out) = run_cmd_capture(
+                kreadconfig_tool(),
+                &[
+                    "--file",
+                    "kdeglobals",
+                    "--group",
+                    "Colors:Window",
+                    "--key",
+                    "BackgroundNormal",
+                ],
+                PROBE_TIMEOUT,
+            ) && out.success
+                && let Some(hex) = parse_kde_rgb_triplet(&String::from_utf8_lossy(&out.stdout))
+                && let Some(inferred) = infer_theme_from_rgb_hex(&hex)
+            {
+                return inferred.into();
             }
             fallback.to_owned()
         }
@@ -5107,5 +5196,39 @@ Source #21
             }
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn passive_proc_desktop_inference_prevents_gsettings_shadowing_kde_plasma() {
+        assert_eq!(
+            infer_desktop_from_process_names(["systemd", "kwin_wayland", "plasmashell"]),
+            Some("KDE")
+        );
+        assert_eq!(
+            infer_desktop_from_process_names(["systemd", "gnome-shell"]),
+            Some("GNOME")
+        );
+        assert_eq!(
+            infer_desktop_from_process_names(["systemd", "Hyprland"]),
+            Some("Hyprland")
+        );
+        assert_eq!(infer_desktop_from_process_names(["systemd", "sshd"]), None);
+
+        // On CachyOS KDE Plasma 6 with GTK/gsettings also installed, passive KDE inference
+        // must select `KdePlasma` even when `XDG_CURRENT_DESKTOP` is unset over bare SSH.
+        let probe = LinuxNamespaceProbe::from_signals(&ProbeSignals {
+            wayland_display: Some("wayland-1".into()),
+            xdg_current_desktop: infer_desktop_from_process_names(["kwin_wayland", "plasmashell"])
+                .map(str::to_owned),
+            has_gsettings: true,
+            has_kde_config: true,
+            ..ProbeSignals::default()
+        });
+        assert_eq!(probe.appearance, AppearanceBackend::KdePlasma);
+
+        // Plasma 6 `Colors:Window` BackgroundNormal luminance fallback
+        assert_eq!(infer_theme_from_rgb_hex("#202326"), Some("dark"));
+        assert_eq!(infer_theme_from_rgb_hex("#eff0f1"), Some("light"));
+        assert_eq!(infer_theme_from_rgb_hex("invalid"), None);
     }
 }
