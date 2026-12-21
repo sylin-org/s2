@@ -10,6 +10,16 @@
 
   const VIEWS = ["cards", "workbench", "connect", "ask", "settings", "about"];
 
+  const SUBLENSES = [
+    { id: "overview", label: "Overview" },
+    { id: "controls", label: "Controls", domain: "capabilities" },
+    { id: "devices", label: "Devices", domain: "devices" },
+    { id: "services", label: "Services", domain: "services" },
+    { id: "processes", label: "Processes", domain: "processes" },
+    { id: "sockets", label: "Sockets", domain: "sockets" },
+    { id: "diff", label: "Diff" }
+  ];
+
   // ---------------------------- Safe DOM Helpers ----------------------------
 
   const $ = (id) => document.getElementById(id);
@@ -319,6 +329,87 @@
         "stroke-width": "1.3",
         "stroke-linecap": "round"
       }));
+    } else if (kind === "audio") {
+      tone = "muted";
+      defaultTitle = "Audio";
+      svg.appendChild(svgEl("path", {
+        d: "M2.5 6.3H5.1L8.4 3.4V12.6L5.1 9.7H2.5V6.3Z",
+        stroke: "currentColor",
+        "stroke-width": "1.3",
+        "stroke-linejoin": "round"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M10.7 5.7C11.5 6.4 11.9 7.2 11.9 8C11.9 8.8 11.5 9.6 10.7 10.3M12.6 4.1C13.8 5.1 14.4 6.5 14.4 8C14.4 9.5 13.8 10.9 12.6 11.9",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linecap": "round"
+      }));
+    } else if (kind === "muted") {
+      tone = "warn";
+      defaultTitle = "Muted";
+      svg.appendChild(svgEl("path", {
+        d: "M2.5 6.3H5.1L8.4 3.4V12.6L5.1 9.7H2.5V6.3Z",
+        stroke: "currentColor",
+        "stroke-width": "1.3",
+        "stroke-linejoin": "round"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M10.6 6L14 9.4M14 6L10.6 9.4",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round"
+      }));
+    } else if (kind === "appearance") {
+      tone = "muted";
+      defaultTitle = "Appearance";
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "5.6",
+        stroke: "currentColor",
+        "stroke-width": "1.3"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M8 2.4V13.6C11.1 13.6 13.6 11.1 13.6 8C13.6 4.9 11.1 2.4 8 2.4Z",
+        fill: "currentColor",
+        "fill-opacity": "0.22"
+      }));
+    } else if (kind === "clock") {
+      tone = "muted";
+      defaultTitle = "Clock";
+      svg.appendChild(svgEl("circle", {
+        cx: "8",
+        cy: "8",
+        r: "5.7",
+        stroke: "currentColor",
+        "stroke-width": "1.3"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M8 4.8V8.2L10.4 9.6",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round"
+      }));
+    } else if (kind === "clipboard") {
+      tone = "muted";
+      defaultTitle = "Clipboard";
+      svg.appendChild(svgEl("rect", {
+        x: "3.2",
+        y: "3.4",
+        width: "9.6",
+        height: "10.6",
+        rx: "1.5",
+        stroke: "currentColor",
+        "stroke-width": "1.3"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M6 2.2H10V4.4H6V2.2Z",
+        fill: "var(--bg)",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linejoin": "round"
+      }));
     }
 
     const label = title || defaultTitle;
@@ -414,14 +505,18 @@
     lanPeers: [],
     lanAvailable: true,
     koi: null,
+    policyState: null, // { policy, read_only_clamp, caller_ring, policy_path }
+    policyError: null,
+    policyBusy: false,
 
     // Cards view state
     selectedMachine: "this", // "this" | "all" | "peer:<id>" | "uninstrumented:<name>"
     machineFilter: "",
     uninstrumentedOpen: false,
-    activeSublens: "overview", // overview | devices | services | processes | sockets | diff
-    peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, lastDiff, lastSnapshot }
+    activeSublens: "overview", // overview | controls | devices | services | processes | sockets | diff
+    peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, controls, lastDiff, lastSnapshot }
     thisLenses: new Map(), // domain -> response
+    thisControls: null, // { loading, error, capabilities, audio, playbackDevices, recordingDevices, appearance, clock, clipboardMimes, lastReceipt }
     thisSnapshot: null,
     thisDiff: null,
     fleetQueryOutput: null,
@@ -445,6 +540,35 @@
 
   let settingsCtrl = null;
   let toastTimer = null;
+
+  // Demand-activated Audio Spectrum Visualizer state (0% CPU while idle)
+  const spectrumState = {
+    es: null,
+    raf: null,
+    active: false,
+    bins: 24,
+    layout: "mono",
+    devicePath: "audio.spectrum",
+    current: [],
+    peaks: [],
+    left: [],
+    right: [],
+    leftPeaks: [],
+    rightPeaks: [],
+    channels: new Map(),
+    lastFrame: null,
+    lastFrameTs: 0,
+    lastRafTs: 0,
+    beatUntil: 0,
+    beatVisualOn: false,
+    canvas: null,
+    readoutEl: null,
+    panelEl: null,
+    stageEl: null,
+    dotEl: null,
+    statusEl: null,
+    toggleBtn: null
+  };
 
   // ---------------------------- Toast & Clipboard --------------------------
 
@@ -500,7 +624,7 @@
     );
     const wordEl = $("state-word");
 
-    if (state.sseSource) {
+    if (state.sseSource || spectrumState.active) {
       body.classList.add("runtime-working");
       wordEl.textContent = "Watching";
     } else if (state.activeFetches > 0) {
@@ -641,7 +765,8 @@
       apiJson("/api/this/card"),
       apiJson("/api/this/doctor"),
       apiJson("/api/lan/cards"),
-      apiJson("/api/koi")
+      apiJson("/api/koi"),
+      apiJson("/api/policy")
     ]);
 
     if (results[0].status === "fulfilled") state.manifest = results[0].value;
@@ -664,6 +789,13 @@
       state.koi = null;
     }
 
+    if (results[7].status === "fulfilled" && results[7].value && typeof results[7].value === "object") {
+      applyPolicyResponse(results[7].value);
+      state.policyError = null;
+    } else if (results[7].status === "rejected") {
+      state.policyError = results[7].reason?.error || null;
+    }
+
     const allFailed = results.every((r) => r.status === "rejected");
     state.offline = allFailed;
 
@@ -673,6 +805,7 @@
     renderWorkbenchRail();
     renderConnectView();
     renderDaemonSettings();
+    renderSettingsPolicy();
     renderAboutFacts();
 
     // Preload default schema for Workbench
@@ -687,6 +820,9 @@
 
   function navigate(viewName, updateHash = true) {
     const target = VIEWS.includes(viewName) ? viewName : "cards";
+    if (target !== "cards") {
+      stopSpectrum();
+    }
     state.view = target;
 
     for (const btn of document.querySelectorAll(".tabs .tab")) {
@@ -727,6 +863,9 @@
     }
     for (const sec of document.querySelectorAll(".settings-section")) {
       sec.hidden = sec.dataset.section !== sectionName;
+    }
+    if (sectionName === "policy") {
+      loadPolicyState();
     }
   }
 
@@ -951,6 +1090,7 @@
       "aria-current": state.selectedMachine === "all" ? "true" : undefined,
       on: {
         click: () => {
+          stopSpectrum();
           state.selectedMachine = "all";
           renderCardsRail();
           renderCardsPane();
@@ -1053,6 +1193,7 @@
           "aria-current": active ? "true" : undefined,
           on: {
             click: () => {
+              stopSpectrum();
               state.selectedMachine = key;
               renderCardsRail();
               renderCardsPane();
@@ -1120,6 +1261,7 @@
             "aria-current": active ? "true" : undefined,
             on: {
               click: () => {
+                stopSpectrum();
                 state.selectedMachine = key;
                 state.uninstrumentedOpen = true;
                 renderCardsRail();
@@ -1152,6 +1294,7 @@
         doctorError: null,
         rollup: null,
         lenses: new Map(),
+        controls: null,
         snapshot: null,
         diff: null
       });
@@ -1184,6 +1327,10 @@
 
   async function loadSublensData(machineKey, lens) {
     if (lens === "overview" || lens === "diff") return;
+    if (lens === "controls") {
+      await loadControlsData(machineKey, false);
+      return;
+    }
     if (machineKey === "this") {
       try {
         const resp = await apiJson(`/api/this/${encodeURIComponent(lens)}`);
@@ -1458,6 +1605,9 @@
   }
 
   function renderCardsPane() {
+    if (state.selectedMachine !== "this" || state.activeSublens !== "controls") {
+      stopSpectrum();
+    }
     const pane = $("cards-pane");
     clearNode(pane);
     const inner = el("div", { class: "pane-in" });
@@ -1697,17 +1847,8 @@
     ));
 
     // In-pane Sub-Lenses
-    const lenses = [
-      { id: "overview", label: "Overview" },
-      { id: "devices", label: "Devices" },
-      { id: "services", label: "Services" },
-      { id: "processes", label: "Processes" },
-      { id: "sockets", label: "Sockets" },
-      { id: "diff", label: "Diff" }
-    ];
-
     const segRow = el("div", { class: "seg-row", role: "tablist", "aria-label": "Machine lenses" });
-    for (const l of lenses) {
+    for (const l of SUBLENSES) {
       const active = state.activeSublens === l.id;
       segRow.appendChild(el("button", {
         class: `seg-btn${active ? " active" : ""}`,
@@ -1717,6 +1858,9 @@
         text: l.label,
         on: {
           click: () => {
+            if (l.id !== "controls") {
+              stopSpectrum();
+            }
             state.activeSublens = l.id;
             renderCardsPane();
             loadSublensData(state.selectedMachine, l.id);
@@ -1725,6 +1869,7 @@
       }));
     }
 
+    const activeLensDef = SUBLENSES.find((l) => l.id === state.activeSublens);
     const subBar = el("div", { class: "sublens-bar" },
       segRow,
       el("button", {
@@ -1735,7 +1880,7 @@
           click: () => {
             const cmd = state.activeSublens === "overview"
               ? (isThis ? "card" : `lan/${peerId} this`)
-              : prefixCmd(targetPrefix, state.activeSublens);
+              : prefixCmd(targetPrefix, activeLensDef?.domain || state.activeSublens);
             openWorkbenchAndRun(cmd);
           }
         }
@@ -1748,6 +1893,8 @@
 
     if (state.activeSublens === "overview") {
       renderOverviewSublens(lensBody, rollup, peerCard, targetPrefix);
+    } else if (state.activeSublens === "controls") {
+      renderControlsSublens(lensBody, state.selectedMachine, peerCard, targetPrefix);
     } else if (state.activeSublens === "diff") {
       const snap = isThis ? state.thisSnapshot : peerEntry?.snapshot;
       const diff = isThis ? state.thisDiff : peerEntry?.diff;
@@ -1885,6 +2032,1488 @@
         });
       })
     ));
+  }
+
+  // ---------------------------- Controls Sub-Tab (Auto-Rendered) -----------
+
+  function unwrapFleetResponse(resp) {
+    if (resp && resp.kind === "fleet_result") {
+      if (Array.isArray(resp.results) && resp.results.length > 0) {
+        return resp.results[0].response || null;
+      }
+      if (Array.isArray(resp.failures) && resp.failures.length > 0) {
+        throw { kind: "fleet", error: resp.failures[0].error || "Remote peer execution failed" };
+      }
+    }
+    return resp;
+  }
+
+  function quoteShellArg(raw) {
+    const s = String(raw ?? "");
+    if (!s || /[\s"'\\]/.test(s)) {
+      return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    }
+    return s;
+  }
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function normalizeHexColor(raw, fallback = "#1e1e2e") {
+    const s = String(raw || "").trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(s)) return s;
+    if (/^[0-9a-f]{6}$/.test(s)) return `#${s}`;
+    if (/^#[0-9a-f]{3}$/.test(s)) {
+      return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+    }
+    return fallback;
+  }
+
+  function getControlsSlot(machineKey) {
+    if (machineKey === "this") {
+      if (!state.thisControls) {
+        state.thisControls = {
+          loading: false,
+          loaded: false,
+          error: null,
+          capabilities: [],
+          audio: null,
+          playbackDevices: [],
+          recordingDevices: [],
+          appearance: null,
+          clock: null,
+          clipboardMimes: [],
+          lastReceipt: null
+        };
+      }
+      return state.thisControls;
+    }
+    const peerId = machineKey.slice(5);
+    const entry = getPeerEntry(peerId);
+    if (!entry.controls) {
+      entry.controls = {
+        loading: false,
+        loaded: false,
+        error: null,
+        capabilities: [],
+        audio: null,
+        playbackDevices: [],
+        recordingDevices: [],
+        appearance: null,
+        clock: null,
+        clipboardMimes: [],
+        lastReceipt: null
+      };
+    }
+    return entry.controls;
+  }
+
+  async function fetchNamespaceForMachine(machineKey, nsPath) {
+    if (machineKey === "this") {
+      return apiJson(`/api/this/ns/${nsPath}`);
+    }
+    const peerId = machineKey.slice(5);
+    const resp = await apiJson("/api/exec", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: `lan/${peerId} ${nsPath}` })
+    });
+    return unwrapFleetResponse(resp);
+  }
+
+  async function loadControlsData(machineKey, force = false) {
+    const slot = getControlsSlot(machineKey);
+    if (slot.loading) return;
+    if (slot.loaded && !force) return;
+
+    slot.loading = true;
+    slot.error = null;
+    if (state.selectedMachine === machineKey && state.activeSublens === "controls") {
+      renderCardsPane();
+    }
+
+    try {
+      const capResp = machineKey === "this"
+        ? await apiJson("/api/this/capabilities")
+        : unwrapFleetResponse(await apiJson("/api/exec", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cmd: `lan/${machineKey.slice(5)} capabilities` })
+          }));
+
+      const caps = Array.isArray(capResp?.rows) ? capResp.rows : [];
+      slot.capabilities = caps;
+      const capNames = new Set(caps.map((c) => String(c.namespace || "").toLowerCase()));
+      const hasPrefix = (prefix) => [...capNames].some((n) => n === prefix || n.startsWith(`${prefix}.`));
+
+      const tasks = [];
+      const addTask = (key, nsPath) => {
+        tasks.push(
+          fetchNamespaceForMachine(machineKey, nsPath)
+            .then((data) => ({ key, data }))
+            .catch(() => ({ key, data: null }))
+        );
+      };
+
+      if (hasPrefix("system.audio")) {
+        addTask("audio", "system.audio");
+        if (capNames.has("system.audio.devices.playback") || capNames.has("system.audio.devices")) {
+          addTask("playbackDevices", "system.audio.devices.playback");
+        }
+        if (capNames.has("system.audio.devices.recording") || capNames.has("system.audio.devices")) {
+          addTask("recordingDevices", "system.audio.devices.recording");
+        }
+      }
+      if (hasPrefix("system.appearance")) {
+        addTask("appearance", "system.appearance");
+      }
+      if (hasPrefix("system.clock")) {
+        addTask("clock", "system.clock");
+      }
+      if (hasPrefix("system.clipboard") && capNames.has("system.clipboard.mime")) {
+        addTask("clipboardMimes", "system.clipboard.mime");
+      }
+
+      const settled = await Promise.all(tasks);
+      const map = new Map(settled.map((item) => [item.key, item.data]));
+
+      slot.audio = map.get("audio") || null;
+      slot.playbackDevices = Array.isArray(map.get("playbackDevices")?.rows)
+        ? map.get("playbackDevices").rows
+        : [];
+      slot.recordingDevices = Array.isArray(map.get("recordingDevices")?.rows)
+        ? map.get("recordingDevices").rows
+        : [];
+      slot.appearance = map.get("appearance") || null;
+      slot.clock = map.get("clock") || null;
+      const mimeResp = map.get("clipboardMimes");
+      slot.clipboardMimes = Array.isArray(mimeResp?.rows)
+        ? mimeResp.rows
+        : (Array.isArray(mimeResp?.value?.entries) ? mimeResp.value.entries : []);
+      slot.loaded = true;
+    } catch (e) {
+      slot.error = e?.error || "Failed to load host capability controls";
+      slot.loaded = true;
+    } finally {
+      slot.loading = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "controls") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  async function executeControlMutation(machineKey, opts) {
+    const {
+      verb = "set",
+      nsPath,
+      value,
+      fit,
+      args = [],
+      isReadOnly = false,
+      refreshAfter = true
+    } = opts;
+    const slot = getControlsSlot(machineKey);
+    const dryRun = Boolean(isReadOnly);
+
+    try {
+      let resp;
+      if (machineKey === "this") {
+        const qs = dryRun ? "?dry_run=true" : "";
+        if (verb === "set") {
+          const payload = { dry_run: dryRun };
+          if (value !== undefined) payload.value = value;
+          if (fit !== undefined && fit !== "") payload.fit = fit;
+          if (args.length > 0) payload.args = args;
+          resp = await apiJson(`/api/this/ns/${nsPath}${qs}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+        } else {
+          resp = await apiJson(`/api/this/ns/${nsPath}${qs}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ args, dry_run: dryRun })
+          });
+        }
+      } else {
+        const peerId = machineKey.slice(5);
+        const parts = [`lan/${peerId}`, verb, nsPath];
+        if (value !== undefined) parts.push(quoteShellArg(value));
+        if (fit !== undefined && fit !== "") parts.push(quoteShellArg(fit));
+        for (const a of args) parts.push(quoteShellArg(a));
+        if (dryRun) parts.push("--dry-run");
+        const raw = await apiJson("/api/exec", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd: parts.join(" ") })
+        });
+        resp = unwrapFleetResponse(raw);
+      }
+
+      slot.lastReceipt = resp;
+      showToast(resp?.message || (dryRun ? `Dry-run planned for ${nsPath}` : `Updated ${nsPath}`));
+      if (state.selectedMachine === machineKey && state.activeSublens === "controls") {
+        renderCardsPane();
+      }
+      if (!dryRun && refreshAfter) {
+        await loadControlsData(machineKey, true);
+      }
+    } catch (e) {
+      showToast(e?.error || `Failed to ${verb} ${nsPath}`, true);
+    }
+  }
+
+  function renderAudioDeviceRows(title, dirNamespace, devices, machineKey, isReadOnly) {
+    if (!Array.isArray(devices) || devices.length === 0) return null;
+    const list = el("div", { class: "ctrl-dev-list" });
+    for (const dev of devices) {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(dev.volume ?? 0) * 100)));
+      const muted = Boolean(dev.muted);
+      const readout = el("span", { class: "ctrl-readout", text: `${pct}%` });
+      const slider = el("input", {
+        class: "ctrl-range",
+        type: "range",
+        min: "0",
+        max: "100",
+        step: "1",
+        value: String(pct),
+        "aria-label": `${dev.name || dev.id} volume`,
+        on: {
+          input: (ev) => { readout.textContent = `${ev.target.value}%`; },
+          change: (ev) => {
+            const level = Number((Number(ev.target.value) / 100).toFixed(2));
+            executeControlMutation(machineKey, {
+              verb: "set",
+              nsPath: `${dirNamespace}/${dev.id}.volume`,
+              value: level,
+              isReadOnly
+            });
+          }
+        }
+      });
+
+      const muteBtn = el("button", {
+        class: `ctrl-mute-btn${muted ? " is-muted" : ""}`,
+        type: "button",
+        "aria-pressed": String(muted),
+        title: muted ? "Unmute device" : "Mute device",
+        on: {
+          click: () => executeControlMutation(machineKey, {
+            verb: "set",
+            nsPath: `${dirNamespace}/${dev.id}.muted`,
+            value: !muted,
+            isReadOnly
+          })
+        }
+      },
+        buildMetaIcon(muted ? "muted" : "audio", { compact: true, title: muted ? "Muted" : "Active" }),
+        el("span", { text: muted ? "Muted" : "Mute" })
+      );
+
+      const metaParts = [dev.id];
+      if (dev.is_default) metaParts.push("default");
+      if (dev.connected === false) metaParts.push("disconnected");
+
+      list.appendChild(el("div", { class: "ctrl-dev-row" },
+        el("div", { class: "ctrl-dev-info" },
+          el("div", { class: "ctrl-dev-name" },
+            el("span", {
+              class: `status-dot ${dev.connected === false ? "muted" : dev.is_default ? "ok" : ""}`,
+              "aria-hidden": "true"
+            }),
+            el("span", { text: dev.name || dev.id })
+          ),
+          el("div", { class: "ctrl-dev-id", text: metaParts.join(" · ") })
+        ),
+        el("div", { class: "ctrl-dev-controls" }, slider, readout, muteBtn)
+      ));
+    }
+
+    return el("div", null,
+      el("div", { class: "ctrl-subhead", text: title }),
+      list
+    );
+  }
+
+  // ---------------------------- Live Night-Garden Audio Spectrum -----------
+
+  const SPECTRUM_BINS_OPTIONS = [3, 8, 16, 24, 32];
+  const SPECTRUM_LAYOUT_OPTIONS = ["mono", "stereo", "native"];
+  const SPECTRUM_CHANNEL_ORDER = ["fl", "fr", "fc", "lfe", "rl", "rr", "sl", "sr", "left", "right"];
+
+  function buildWaveformIcon() {
+    const svg = svgEl("svg", {
+      class: "spectrum-icon",
+      viewBox: "0 0 16 16",
+      fill: "none",
+      "aria-hidden": "true"
+    });
+    const bars = [
+      [2.5, 6.2, 9.8],
+      [5.25, 3.6, 12.4],
+      [8, 2.2, 13.8],
+      [10.75, 4.4, 11.6],
+      [13.5, 6.5, 9.5]
+    ];
+    for (const [x, y1, y2] of bars) {
+      svg.appendChild(svgEl("path", {
+        d: `M${x} ${y1}V${y2}`,
+        stroke: "currentColor",
+        "stroke-width": "1.5",
+        "stroke-linecap": "round"
+      }));
+    }
+    return svg;
+  }
+
+  function encodeSpectrumWatchPath(devicePath) {
+    return String(devicePath || "audio.spectrum")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+  }
+
+  function buildSpectrumSseUrl(absolute = false) {
+    const rel = `/api/watch/${encodeSpectrumWatchPath(spectrumState.devicePath)}?bins=${spectrumState.bins}&layout=${encodeURIComponent(spectrumState.layout)}&every=33ms`;
+    if (!absolute) return rel;
+    const koiBase = state.koi?.connected
+      ? safeHttpUrl(state.koi.s2_https_url).replace(/\/+$/, "")
+      : "";
+    return `${koiBase || window.location.origin}${rel}`;
+  }
+
+  function resetSpectrumBuffers() {
+    spectrumState.current = [];
+    spectrumState.peaks = [];
+    spectrumState.left = [];
+    spectrumState.right = [];
+    spectrumState.leftPeaks = [];
+    spectrumState.rightPeaks = [];
+    spectrumState.channels.clear();
+    spectrumState.lastFrame = null;
+    spectrumState.lastFrameTs = 0;
+    spectrumState.beatUntil = 0;
+    spectrumState.beatVisualOn = false;
+  }
+
+  function syncSpectrumUiState(statusLabel) {
+    const active = spectrumState.active;
+    const label = statusLabel || (active ? "live" : "idle");
+
+    if (spectrumState.panelEl) {
+      spectrumState.panelEl.classList.toggle("is-live", active);
+    }
+    if (spectrumState.stageEl) {
+      spectrumState.stageEl.classList.toggle("is-live", active);
+      if (!active) spectrumState.stageEl.classList.remove("is-beat");
+    }
+    if (spectrumState.dotEl) {
+      spectrumState.dotEl.className = `status-dot ${active ? "live" : label === "error" ? "crit" : "muted"}`;
+    }
+    if (spectrumState.statusEl) {
+      spectrumState.statusEl.textContent = label;
+    }
+    if (spectrumState.toggleBtn) {
+      spectrumState.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      spectrumState.toggleBtn.textContent = active ? "Stop" : "Visualize";
+      spectrumState.toggleBtn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function updateSpectrumReadout(frame) {
+    const host = spectrumState.readoutEl;
+    if (!host) return;
+    clearNode(host);
+
+    if (!spectrumState.active) {
+      host.appendChild(el("span", {
+        text: `Idle · 0% CPU · ${spectrumState.bins} bins · ${spectrumState.layout}`
+      }));
+      host.appendChild(el("span", {
+        class: "spectrum-readout-state",
+        text: "click Visualize to stream"
+      }));
+      return;
+    }
+
+    if (!frame) {
+      host.appendChild(el("span", {
+        text: `Connecting to /api/watch/${spectrumState.devicePath} · ${spectrumState.bins} bins · ${spectrumState.layout}`
+      }));
+      host.appendChild(el("span", { class: "spectrum-readout-state", text: "waiting" }));
+      return;
+    }
+
+    const rms = Number(frame.rms || 0);
+    const peak = Number(frame.peak || 0);
+    const centroid = Math.round(Number(frame.centroid_hz || 0));
+    const bins = Number(frame.bins || spectrumState.bins);
+    const layout = String(frame.layout || spectrumState.layout);
+    const playing = rms >= 0.002 || peak >= 0.005;
+
+    host.appendChild(el("span", {
+      text: `RMS ${rms.toFixed(2)} · PEAK ${peak.toFixed(2)} · CENTROID ${centroid} Hz · ${bins} bins · ${layout}`
+    }));
+    host.appendChild(el("span", {
+      class: `spectrum-readout-state${playing ? " playing" : ""}`,
+      text: playing ? "playing" : "silent"
+    }));
+  }
+
+  function lerpSpectrumBands(curArr, peakArr, targetArr, count, dt) {
+    while (curArr.length < count) curArr.push(0);
+    while (peakArr.length < count) peakArr.push(0);
+    if (curArr.length > count) curArr.length = count;
+    if (peakArr.length > count) peakArr.length = count;
+
+    const attack = dt > 0 ? (1 - Math.exp(-dt * 28)) : 1;
+    const decay = dt > 0 ? (1 - Math.exp(-dt * 9)) : 1;
+    const peakFall = dt > 0 ? dt * 0.42 : 0;
+
+    for (let i = 0; i < count; i += 1) {
+      const raw = Number(targetArr?.[i] || 0);
+      const target = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+      const prev = curArr[i] || 0;
+      const next = target >= prev
+        ? prev + (target - prev) * attack
+        : prev + (target - prev) * decay;
+      curArr[i] = next < 0.001 ? 0 : next;
+
+      const prevPeak = peakArr[i] || 0;
+      peakArr[i] = next >= prevPeak ? next : Math.max(next, prevPeak - peakFall);
+    }
+  }
+
+  function fillRoundedTopRect(ctx, x, y, w, h, radius) {
+    if (w <= 0 || h <= 0) return;
+    const r = Math.min(radius, w / 2, h);
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawSpectrumSeries(ctx, x, y, w, h, curArr, peakArr, opts = {}) {
+    const {
+      mirrored = false,
+      labels = null,
+      cornerLabel = "",
+      cornerAlign = "left"
+    } = opts;
+
+    const count = Math.max(1, curArr.length);
+    const labelReserve = labels ? 16 : 0;
+    const topReserve = cornerLabel ? 14 : 4;
+    const plotY = y + topReserve;
+    const plotH = Math.max(16, h - topReserve - labelReserve);
+    const gap = count <= 3 ? 14 : count <= 8 ? 6 : count <= 16 ? 4 : 3;
+    const maxBarW = count <= 3 ? 64 : 28;
+    const rawBarW = (w - gap * (count - 1)) / count;
+    const barW = Math.max(2, Math.min(maxBarW, rawBarW));
+    const totalW = count * barW + (count - 1) * gap;
+    const startX = x + (w - totalW) / 2;
+
+    if (cornerLabel) {
+      ctx.save();
+      ctx.font = "500 9.5px 'Cascadia Code', 'JetBrains Mono', ui-monospace, Consolas, monospace";
+      ctx.fillStyle = "rgba(161, 161, 170, 0.56)";
+      ctx.textBaseline = "top";
+      ctx.textAlign = cornerAlign === "right" ? "right" : "left";
+      ctx.fillText(cornerLabel, cornerAlign === "right" ? x + w - 2 : x + 2, y + 1);
+      ctx.restore();
+    }
+
+    const grad = ctx.createLinearGradient(0, plotY + plotH, 0, plotY);
+    grad.addColorStop(0, "rgba(251, 146, 60, 0.68)");
+    grad.addColorStop(0.55, "#fb923c");
+    grad.addColorStop(1, "#fbbf24");
+
+    for (let i = 0; i < count; i += 1) {
+      const idx = mirrored ? (count - 1 - i) : i;
+      const val = curArr[idx] || 0;
+      const pk = peakArr[idx] || 0;
+      const bx = startX + i * (barW + gap);
+
+      // Quiet baseline tick even at silence so bars read as tactile Night-Garden wells
+      ctx.fillStyle = "rgba(255, 255, 255, 0.05)";
+      ctx.fillRect(bx, plotY + plotH - 1.5, barW, 1.5);
+
+      if (val > 0.002) {
+        const bh = Math.max(2, val * plotH);
+        const by = plotY + plotH - bh;
+        ctx.fillStyle = grad;
+        fillRoundedTopRect(ctx, bx, by, barW, bh, Math.min(3, barW * 0.35));
+      }
+
+      if (pk > 0.015) {
+        const py = Math.max(plotY, plotY + plotH - pk * plotH - 2);
+        ctx.fillStyle = "rgba(253, 230, 138, 0.92)";
+        ctx.fillRect(bx, py, barW, 2);
+      }
+
+      if (labels && labels[idx]) {
+        ctx.save();
+        ctx.font = "500 9.5px 'Cascadia Code', 'JetBrains Mono', ui-monospace, Consolas, monospace";
+        ctx.fillStyle = "rgba(161, 161, 170, 0.72)";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(labels[idx], bx + barW / 2, y + h);
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawSpectrumCanvas(dt) {
+    const canvas = spectrumState.canvas;
+    if (!canvas || !canvas.isConnected) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 12 || rect.height < 12) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const w = rect.width;
+    const h = rect.height;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle horizontal hairline gridlines (-12 dB and -24 dB)
+    const padX = 4;
+    const padY = 4;
+    const innerW = w - padX * 2;
+    const innerH = h - padY * 2;
+
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
+    ctx.lineWidth = 1;
+    const gridLevels = [
+      { frac: 0.50, label: "-12 dB" },
+      { frac: 0.75, label: "-24 dB" }
+    ];
+    ctx.font = "400 9px 'Cascadia Code', 'JetBrains Mono', ui-monospace, Consolas, monospace";
+    ctx.fillStyle = "rgba(161, 161, 170, 0.34)";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "bottom";
+    for (const g of gridLevels) {
+      const gy = Math.round(padY + innerH * g.frac) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padX, gy);
+      ctx.lineTo(w - padX, gy);
+      ctx.stroke();
+      ctx.fillText(g.label, w - padX - 2, gy - 2);
+    }
+    ctx.restore();
+
+    const now = performance.now();
+    const frame = spectrumState.lastFrame;
+    const stale = !spectrumState.active || !frame || (now - spectrumState.lastFrameTs > 350);
+    const count = Math.max(1, Number(frame?.bins || spectrumState.bins || 24));
+    const layout = String(spectrumState.layout || "mono").toLowerCase();
+
+    // Sync beat visual pulse without DOM thrashing
+    const beatOn = spectrumState.active && now < spectrumState.beatUntil;
+    if (beatOn !== spectrumState.beatVisualOn) {
+      spectrumState.beatVisualOn = beatOn;
+      if (spectrumState.stageEl) spectrumState.stageEl.classList.toggle("is-beat", beatOn);
+      if (spectrumState.dotEl) {
+        spectrumState.dotEl.className = `status-dot ${beatOn ? "beat" : spectrumState.active ? "live" : "muted"}`;
+      }
+      if (spectrumState.statusEl && spectrumState.active) {
+        spectrumState.statusEl.textContent = beatOn ? "beat" : "live";
+      }
+    }
+
+    if (layout === "stereo") {
+      const chMap = frame?.channels && typeof frame.channels === "object" ? frame.channels : null;
+      const targetLeft = stale ? [] : (chMap?.left || chMap?.fl || frame?.bands || []);
+      const targetRight = stale ? [] : (chMap?.right || chMap?.fr || frame?.bands || []);
+      lerpSpectrumBands(spectrumState.left, spectrumState.leftPeaks, targetLeft, count, dt);
+      lerpSpectrumBands(spectrumState.right, spectrumState.rightPeaks, targetRight, count, dt);
+
+      const midX = w / 2;
+      const halfW = innerW / 2 - 6;
+
+      // Subtle center divider
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(midX) + 0.5, padY + 2);
+      ctx.lineTo(Math.round(midX) + 0.5, h - padY - 2);
+      ctx.stroke();
+      ctx.restore();
+
+      drawSpectrumSeries(ctx, padX, padY, halfW, innerH, spectrumState.left, spectrumState.leftPeaks, {
+        mirrored: true,
+        cornerLabel: "L",
+        cornerAlign: "left"
+      });
+      drawSpectrumSeries(ctx, midX + 6, padY, halfW, innerH, spectrumState.right, spectrumState.rightPeaks, {
+        mirrored: false,
+        cornerLabel: "R",
+        cornerAlign: "right"
+      });
+      return;
+    }
+
+    if (layout === "native") {
+      const chMap = frame?.channels && typeof frame.channels === "object" ? frame.channels : null;
+      const rawKeys = chMap ? Object.keys(chMap) : [];
+      const orderedKeys = [];
+      for (const k of SPECTRUM_CHANNEL_ORDER) {
+        if (rawKeys.includes(k)) orderedKeys.push(k);
+      }
+      for (const k of rawKeys) {
+        if (!orderedKeys.includes(k)) orderedKeys.push(k);
+      }
+
+      if (orderedKeys.length > 1) {
+        const gap = 8;
+        const panelW = (innerW - gap * (orderedKeys.length - 1)) / orderedKeys.length;
+        orderedKeys.forEach((chKey, idx) => {
+          let chBuf = spectrumState.channels.get(chKey);
+          if (!chBuf) {
+            chBuf = { current: [], peaks: [] };
+            spectrumState.channels.set(chKey, chBuf);
+          }
+          const target = stale ? [] : (chMap?.[chKey] || []);
+          lerpSpectrumBands(chBuf.current, chBuf.peaks, target, count, dt);
+
+          const px = padX + idx * (panelW + gap);
+          if (idx > 0) {
+            ctx.save();
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+            ctx.lineWidth = 1;
+            const divX = Math.round(px - gap / 2) + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(divX, padY + 2);
+            ctx.lineTo(divX, h - padY - 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          drawSpectrumSeries(ctx, px, padY, panelW, innerH, chBuf.current, chBuf.peaks, {
+            cornerLabel: chKey.toUpperCase(),
+            cornerAlign: "left"
+          });
+        });
+        return;
+      }
+    }
+
+    // Mono mode (or single-channel native fallback)
+    const targetBands = stale ? [] : (frame?.bands || []);
+    lerpSpectrumBands(spectrumState.current, spectrumState.peaks, targetBands, count, dt);
+    drawSpectrumSeries(ctx, padX, padY, innerW, innerH, spectrumState.current, spectrumState.peaks, {
+      labels: count === 3 ? ["BASS", "MID", "TREBLE"] : null
+    });
+  }
+
+  function spectrumTick(ts) {
+    if (!spectrumState.active) {
+      spectrumState.raf = null;
+      return;
+    }
+    const dt = spectrumState.lastRafTs ? Math.min(0.1, Math.max(0.001, (ts - spectrumState.lastRafTs) / 1000)) : 0.016;
+    spectrumState.lastRafTs = ts;
+    drawSpectrumCanvas(dt);
+    spectrumState.raf = requestAnimationFrame(spectrumTick);
+  }
+
+  function stopSpectrum(statusLabel = "idle") {
+    if (spectrumState.es) {
+      spectrumState.es.close();
+      spectrumState.es = null;
+    }
+    if (spectrumState.raf) {
+      cancelAnimationFrame(spectrumState.raf);
+      spectrumState.raf = null;
+    }
+    const wasActive = spectrumState.active;
+    spectrumState.active = false;
+    spectrumState.lastRafTs = 0;
+    resetSpectrumBuffers();
+
+    syncSpectrumUiState(statusLabel);
+    updateSpectrumReadout(null);
+    drawSpectrumCanvas(0);
+
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  function startSpectrum() {
+    if (spectrumState.es) {
+      spectrumState.es.close();
+      spectrumState.es = null;
+    }
+    if (spectrumState.raf) {
+      cancelAnimationFrame(spectrumState.raf);
+      spectrumState.raf = null;
+    }
+
+    resetSpectrumBuffers();
+    spectrumState.active = true;
+    spectrumState.lastRafTs = 0;
+
+    const url = buildSpectrumSseUrl(false);
+    const es = new EventSource(url);
+    spectrumState.es = es;
+
+    const onFrameEvent = (ev) => {
+      if (!spectrumState.active || spectrumState.es !== es) return;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      const frame = parsed?.row || parsed?.rows?.[0] || parsed;
+      if (!frame || typeof frame !== "object") return;
+      if (!Array.isArray(frame.bands) && !(frame.channels && typeof frame.channels === "object")) {
+        return;
+      }
+      spectrumState.lastFrame = frame;
+      spectrumState.lastFrameTs = performance.now();
+      if (frame.beat === true) {
+        spectrumState.beatUntil = spectrumState.lastFrameTs + 180;
+      }
+      updateSpectrumReadout(frame);
+    };
+
+    for (const evName of ["snapshot", "changed", "added", "message"]) {
+      es.addEventListener(evName, onFrameEvent);
+    }
+
+    es.addEventListener("s2_error", (ev) => {
+      let msg = "Audio spectrum stream denied or unavailable";
+      try {
+        const parsed = JSON.parse(ev.data);
+        msg = parsed?.error || parsed?.message || msg;
+      } catch (_) {
+        // Use fallback error message.
+      }
+      stopSpectrum("error");
+      showToast(msg, true);
+    });
+
+    es.addEventListener("done", () => {
+      if (spectrumState.es === es) stopSpectrum("idle");
+    });
+
+    es.onerror = () => {
+      if (spectrumState.active && spectrumState.es === es) {
+        stopSpectrum("error");
+        showToast("Audio spectrum stream disconnected", true);
+      }
+    };
+
+    syncSpectrumUiState("live");
+    updateSpectrumReadout(null);
+    updateLampAndRibbon();
+    spectrumState.raf = requestAnimationFrame(spectrumTick);
+  }
+
+  function buildAudioSpectrumPanel(slot) {
+    const sourceOptions = [
+      { value: "audio.spectrum", label: "Default playback" }
+    ];
+    for (const d of slot.playbackDevices || []) {
+      sourceOptions.push({
+        value: `audio.devices.playback/${d.id}.spectrum`,
+        label: `Out · ${d.name || d.id}`
+      });
+    }
+    for (const d of slot.recordingDevices || []) {
+      sourceOptions.push({
+        value: `audio.devices.recording/${d.id}.spectrum`,
+        label: `Mic · ${d.name || d.id}`
+      });
+    }
+    if (!sourceOptions.some((o) => o.value === spectrumState.devicePath)) {
+      spectrumState.devicePath = "audio.spectrum";
+    }
+
+    const dotEl = el("span", {
+      class: `status-dot ${spectrumState.active ? "live" : "muted"}`,
+      "aria-hidden": "true"
+    });
+    const statusEl = el("span", { text: spectrumState.active ? "live" : "idle" });
+
+    const sourceSelect = el("select", {
+      class: "ctrl-select spectrum-select",
+      "aria-label": "Spectrum audio source",
+      on: {
+        change: (ev) => {
+          spectrumState.devicePath = ev.target.value;
+          if (spectrumState.active) startSpectrum();
+          else updateSpectrumReadout(null);
+        }
+      }
+    },
+      sourceOptions.map((o) => el("option", {
+        value: o.value,
+        selected: o.value === spectrumState.devicePath ? true : undefined,
+        text: o.label
+      }))
+    );
+
+    const binsSelect = el("select", {
+      class: "ctrl-select spectrum-select-sm",
+      "aria-label": "Spectrum bins",
+      on: {
+        change: (ev) => {
+          spectrumState.bins = Number(ev.target.value) || 24;
+          if (spectrumState.active) {
+            startSpectrum();
+          } else {
+            resetSpectrumBuffers();
+            updateSpectrumReadout(null);
+            drawSpectrumCanvas(0);
+          }
+        }
+      }
+    },
+      SPECTRUM_BINS_OPTIONS.map((n) => el("option", {
+        value: String(n),
+        selected: n === spectrumState.bins ? true : undefined,
+        text: `${n} bins`
+      }))
+    );
+
+    const layoutSelect = el("select", {
+      class: "ctrl-select spectrum-select-sm",
+      "aria-label": "Spectrum channel layout",
+      on: {
+        change: (ev) => {
+          spectrumState.layout = ev.target.value || "mono";
+          if (spectrumState.active) {
+            startSpectrum();
+          } else {
+            resetSpectrumBuffers();
+            updateSpectrumReadout(null);
+            drawSpectrumCanvas(0);
+          }
+        }
+      }
+    },
+      SPECTRUM_LAYOUT_OPTIONS.map((mode) => el("option", {
+        value: mode,
+        selected: mode === spectrumState.layout ? true : undefined,
+        text: mode
+      }))
+    );
+
+    const toggleBtn = el("button", {
+      class: spectrumState.active ? "ghost-button sm" : "primary-button sm",
+      type: "button",
+      "aria-pressed": String(spectrumState.active),
+      text: spectrumState.active ? "Stop" : "Visualize",
+      on: {
+        click: () => {
+          if (spectrumState.active) stopSpectrum("idle");
+          else startSpectrum();
+        }
+      }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy SSE URL",
+      on: {
+        click: () => copyText(buildSpectrumSseUrl(true), "Copied SSE spectrum URL")
+      }
+    });
+
+    const canvas = el("canvas", {
+      class: "spectrum-canvas",
+      role: "img",
+      "aria-label": "Live audio spectrum visualizer"
+    });
+    const stageEl = el("div", {
+      class: `spectrum-stage${spectrumState.active ? " is-live" : ""}`
+    }, canvas);
+    const readoutEl = el("div", { class: "spectrum-readout" });
+
+    const panelEl = el("div", {
+      class: `spectrum-panel${spectrumState.active ? " is-live" : ""}`
+    },
+      el("div", { class: "spectrum-head" },
+        el("div", { class: "spectrum-title" },
+          buildWaveformIcon(),
+          el("span", { text: "Live Spectrum" }),
+          el("span", { class: "spectrum-status" }, dotEl, statusEl)
+        ),
+        el("div", { class: "spectrum-controls" },
+          sourceSelect,
+          binsSelect,
+          layoutSelect,
+          toggleBtn,
+          copyBtn
+        )
+      ),
+      stageEl,
+      readoutEl
+    );
+
+    spectrumState.panelEl = panelEl;
+    spectrumState.stageEl = stageEl;
+    spectrumState.canvas = canvas;
+    spectrumState.readoutEl = readoutEl;
+    spectrumState.dotEl = dotEl;
+    spectrumState.statusEl = statusEl;
+    spectrumState.toggleBtn = toggleBtn;
+
+    updateSpectrumReadout(spectrumState.active ? spectrumState.lastFrame : null);
+
+    // One-shot paint after DOM attachment when idle (zero recurring CPU)
+    if (!spectrumState.active) {
+      requestAnimationFrame(() => {
+        if (!spectrumState.active && spectrumState.canvas === canvas) {
+          drawSpectrumCanvas(0);
+        }
+      });
+    }
+
+    return panelEl;
+  }
+
+  function renderControlsSublens(container, machineKey, peerCard, targetPrefix) {
+    const isThis = machineKey === "this";
+    const isReadOnly = isThis
+      ? state.manifest?.mode === "ro"
+      : (state.manifest?.mode === "ro" || String(peerCard?.mode || "").toLowerCase() === "ro");
+
+    const slot = getControlsSlot(machineKey);
+    if (!slot.loaded && !slot.loading) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: `Discovering active capabilities for ${isThis ? "this host" : peerCard?.id || "peer"}…`
+      }));
+      loadControlsData(machineKey, false);
+      return;
+    }
+
+    if (slot.loading && !slot.loaded) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: "Loading host capability controls…"
+      }));
+      return;
+    }
+
+    if (slot.error) {
+      container.appendChild(el("div", { class: "error-strip", text: slot.error }));
+      return;
+    }
+
+    const caps = Array.isArray(slot.capabilities) ? slot.capabilities : [];
+    const capMap = new Map(caps.map((c) => [String(c.namespace || "").toLowerCase(), c]));
+    const hasCap = (ns) => capMap.has(ns);
+    const hasFamily = (prefix) => [...capMap.keys()].some((k) => k === prefix || k.startsWith(`${prefix}.`));
+    const backendFor = (prefix, fallbackData) => {
+      if (fallbackData?.backend) return fallbackData.backend;
+      const hit = caps.find((c) => {
+        const ns = String(c.namespace || "").toLowerCase();
+        return ns === prefix || ns.startsWith(`${prefix}.`);
+      });
+      return hit?.backend || "";
+    };
+
+    const stack = el("div", { class: "controls-stack" });
+
+    if (isReadOnly) {
+      stack.appendChild(el("div", { class: "controls-ro-banner", role: "status" },
+        buildMetaIcon("info", { compact: true, title: "Read-only mode" }),
+        el("span", { text: "Read-only mode — controls preview --dry-run plans" })
+      ));
+    }
+
+    let renderedCount = 0;
+
+    // 1. Audio (system.audio)
+    if (hasFamily("system.audio")) {
+      renderedCount += 1;
+      const audioEntries = slot.audio?.value?.entries || {};
+      const audioBody = el("div", { class: "ctrl-body" });
+
+      if (hasCap("system.audio.volume") || hasCap("system.audio.muted")) {
+        const masterPct = Math.max(0, Math.min(100, Math.round(Number(audioEntries.volume ?? 0) * 100)));
+        const masterMuted = Boolean(audioEntries.muted);
+        const masterReadout = el("span", { class: "ctrl-readout", text: `${masterPct}%` });
+        const sliderWrap = el("div", { class: "ctrl-slider-wrap" });
+
+        if (hasCap("system.audio.volume")) {
+          sliderWrap.appendChild(el("input", {
+            class: "ctrl-range",
+            type: "range",
+            min: "0",
+            max: "100",
+            step: "1",
+            value: String(masterPct),
+            "aria-label": "Master volume",
+            on: {
+              input: (ev) => { masterReadout.textContent = `${ev.target.value}%`; },
+              change: (ev) => {
+                const level = Number((Number(ev.target.value) / 100).toFixed(2));
+                executeControlMutation(machineKey, {
+                  verb: "set",
+                  nsPath: "system.audio.volume",
+                  value: level,
+                  isReadOnly
+                });
+              }
+            }
+          }));
+          sliderWrap.appendChild(masterReadout);
+        }
+
+        if (hasCap("system.audio.muted")) {
+          sliderWrap.appendChild(el("button", {
+            class: `ctrl-mute-btn${masterMuted ? " is-muted" : ""}`,
+            type: "button",
+            "aria-pressed": String(masterMuted),
+            on: {
+              click: () => executeControlMutation(machineKey, {
+                verb: "set",
+                nsPath: "system.audio.muted",
+                value: !masterMuted,
+                isReadOnly
+              })
+            }
+          },
+            buildMetaIcon(masterMuted ? "muted" : "audio", { compact: true, title: masterMuted ? "Muted" : "Unmuted" }),
+            el("span", { text: masterMuted ? "Muted" : "Mute" })
+          ));
+        }
+
+        audioBody.appendChild(el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: "Master volume" }),
+          sliderWrap
+        ));
+      }
+
+      if (hasCap("system.audio.device.playback") && slot.playbackDevices.length > 0) {
+        const currentPlayback = String(
+          audioEntries["device.playback"]
+          || slot.playbackDevices.find((d) => d.is_default)?.id
+          || slot.playbackDevices[0]?.id
+          || ""
+        );
+        const sel = el("select", {
+          class: "ctrl-select",
+          "aria-label": "Default playback device",
+          on: {
+            change: (ev) => executeControlMutation(machineKey, {
+              verb: "set",
+              nsPath: "system.audio.device.playback",
+              value: ev.target.value,
+              isReadOnly
+            })
+          }
+        },
+          slot.playbackDevices.map((d) => el("option", {
+            value: d.id,
+            selected: d.id === currentPlayback ? true : undefined,
+            text: `${d.name || d.id}${d.connected === false ? " (disconnected)" : ""}`
+          }))
+        );
+        audioBody.appendChild(el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: "Default playback" }),
+          el("div", { class: "ctrl-field" }, sel)
+        ));
+      }
+
+      if (hasCap("system.audio.device.recording") && slot.recordingDevices.length > 0) {
+        const currentRec = String(
+          audioEntries["device.recording"]
+          || slot.recordingDevices.find((d) => d.is_default)?.id
+          || slot.recordingDevices[0]?.id
+          || ""
+        );
+        const sel = el("select", {
+          class: "ctrl-select",
+          "aria-label": "Default recording device",
+          on: {
+            change: (ev) => executeControlMutation(machineKey, {
+              verb: "set",
+              nsPath: "system.audio.device.recording",
+              value: ev.target.value,
+              isReadOnly
+            })
+          }
+        },
+          slot.recordingDevices.map((d) => el("option", {
+            value: d.id,
+            selected: d.id === currentRec ? true : undefined,
+            text: `${d.name || d.id}${d.connected === false ? " (disconnected)" : ""}`
+          }))
+        );
+        audioBody.appendChild(el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: "Default recording" }),
+          el("div", { class: "ctrl-field" }, sel)
+        ));
+      }
+
+      const playbackList = renderAudioDeviceRows(
+        "Playback endpoints",
+        "audio.devices.playback",
+        slot.playbackDevices,
+        machineKey,
+        isReadOnly
+      );
+      if (playbackList) audioBody.appendChild(playbackList);
+
+      const recordingList = renderAudioDeviceRows(
+        "Recording endpoints",
+        "audio.devices.recording",
+        slot.recordingDevices,
+        machineKey,
+        isReadOnly
+      );
+      if (recordingList) audioBody.appendChild(recordingList);
+
+      if (isThis && hasCap("system.audio.spectrum")) {
+        audioBody.appendChild(buildAudioSpectrumPanel(slot));
+      } else if (spectrumState.active) {
+        stopSpectrum();
+      }
+
+      stack.appendChild(el("section", { class: "ctrl-card", "aria-label": "Audio controls" },
+        el("div", { class: "ctrl-head" },
+          el("div", { class: "ctrl-head-title" },
+            buildMetaIcon("audio", { compact: true, title: "Audio" }),
+            el("h3", { text: "Audio" }),
+            el("span", { class: "ctrl-backend", text: backendFor("system.audio", slot.audio) })
+          ),
+          el("div", { class: "ctrl-head-acts" },
+            el("button", {
+              class: "ghost-button sm",
+              type: "button",
+              text: "Refresh",
+              on: { click: () => loadControlsData(machineKey, true) }
+            })
+          )
+        ),
+        audioBody
+      ));
+    }
+
+    // 2. Appearance (system.appearance)
+    if (hasFamily("system.appearance")) {
+      renderedCount += 1;
+      const appEntries = slot.appearance?.value?.entries || {};
+      const appBody = el("div", { class: "ctrl-body" });
+
+      if (hasCap("system.appearance.theme")) {
+        const curTheme = String(appEntries.theme || "dark").toLowerCase();
+        const themeToggle = el("div", { class: "seg-row", role: "group", "aria-label": "Desktop theme" },
+          ["dark", "light"].map((mode) => el("button", {
+            class: `seg-btn${curTheme === mode ? " active" : ""}`,
+            type: "button",
+            "aria-pressed": String(curTheme === mode),
+            text: mode === "dark" ? "Dark" : "Light",
+            on: {
+              click: () => executeControlMutation(machineKey, {
+                verb: "set",
+                nsPath: "system.appearance.theme",
+                value: mode,
+                isReadOnly
+              })
+            }
+          }))
+        );
+        appBody.appendChild(el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: "Theme" }),
+          el("div", { class: "ctrl-field" }, themeToggle)
+        ));
+      }
+
+      if (hasCap("system.appearance.background.image")) {
+        const bgImg = appEntries["background.image"] ?? appEntries.background_image;
+        const initialPath = typeof bgImg === "object" && bgImg !== null
+          ? String(bgImg.value || "")
+          : String(bgImg || "");
+        const initialFit = typeof bgImg === "object" && bgImg !== null && bgImg.fit
+          ? String(bgImg.fit).toLowerCase()
+          : String(appEntries["background.fit"] ?? appEntries.background_fit ?? "cover").toLowerCase();
+
+        const pathInput = el("input", {
+          class: "ctrl-input",
+          type: "text",
+          value: initialPath,
+          placeholder: "/path/to/wallpaper.jpg",
+          autocomplete: "off",
+          spellcheck: "false",
+          "aria-label": "Background image path"
+        });
+        const fitSelect = el("select", {
+          class: "ctrl-select",
+          "aria-label": "Background image fit"
+        },
+          ["cover", "contain", "fill", "tile", "center", "span"].map((fitMode) => el("option", {
+            value: fitMode,
+            selected: fitMode === initialFit ? true : undefined,
+            text: fitMode
+          }))
+        );
+        const applyImgBtn = el("button", {
+          class: "primary-button sm",
+          type: "button",
+          text: isReadOnly ? "Preview" : "Apply",
+          on: {
+            click: () => {
+              const p = pathInput.value.trim();
+              if (!p) {
+                showToast("Enter a wallpaper image path first", true);
+                return;
+              }
+              executeControlMutation(machineKey, {
+                verb: "set",
+                nsPath: "system.appearance.background.image",
+                value: p,
+                fit: fitSelect.value,
+                isReadOnly
+              });
+            }
+          }
+        });
+
+        appBody.appendChild(el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: "Background image" }),
+          el("div", { class: "ctrl-field" }, pathInput, fitSelect, applyImgBtn)
+        ));
+      }
+
+      const buildColorControlRow = (label, nsPath, currentRaw, fallbackHex) => {
+        const hex = normalizeHexColor(currentRaw, fallbackHex);
+        const hexLabel = el("span", { class: "ctrl-color-hex", text: hex });
+        const colorInput = el("input", {
+          class: "ctrl-color-swatch",
+          type: "color",
+          value: hex,
+          "aria-label": label,
+          on: {
+            input: (ev) => { hexLabel.textContent = String(ev.target.value || hex).toLowerCase(); }
+          }
+        });
+        const applyBtn = el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          text: isReadOnly ? "Preview" : "Apply",
+          on: {
+            click: () => executeControlMutation(machineKey, {
+              verb: "set",
+              nsPath,
+              value: colorInput.value,
+              isReadOnly
+            })
+          }
+        });
+        return el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: label }),
+          el("div", { class: "ctrl-field" },
+            el("div", { class: "ctrl-color-wrap" }, colorInput, hexLabel, applyBtn)
+          )
+        );
+      };
+
+      if (hasCap("system.appearance.background.color")) {
+        appBody.appendChild(buildColorControlRow(
+          "Background color",
+          "system.appearance.background.color",
+          appEntries["background.color"] ?? appEntries.background_color,
+          "#000000"
+        ));
+      }
+
+      if (hasCap("system.appearance.foreground.color")) {
+        appBody.appendChild(buildColorControlRow(
+          "Foreground color",
+          "system.appearance.foreground.color",
+          appEntries["foreground.color"] ?? appEntries.foreground_color,
+          "#ffffff"
+        ));
+      }
+
+      stack.appendChild(el("section", { class: "ctrl-card", "aria-label": "Appearance controls" },
+        el("div", { class: "ctrl-head" },
+          el("div", { class: "ctrl-head-title" },
+            buildMetaIcon("appearance", { compact: true, title: "Appearance" }),
+            el("h3", { text: "Appearance" }),
+            el("span", { class: "ctrl-backend", text: backendFor("system.appearance", slot.appearance) })
+          )
+        ),
+        appBody
+      ));
+    }
+
+    // 3. Clock (system.clock)
+    if (hasFamily("system.clock")) {
+      renderedCount += 1;
+      const clockEntries = slot.clock?.value?.entries || {};
+      const clockBody = el("div", { class: "ctrl-body" });
+
+      const ntpSyncedVal = clockEntries["ntp.synced"] ?? clockEntries.ntp_synced;
+      const ntpServerVal = clockEntries["ntp.server"] ?? clockEntries.ntp_server;
+      const clockFacts = [
+        ["UTC", clockEntries.utc],
+        ["Local", clockEntries.local],
+        ["Timezone", clockEntries.timezone],
+        ["NTP Synced", ntpSyncedVal != null ? String(ntpSyncedVal) : "—"],
+        ["NTP Server", ntpServerVal]
+      ];
+
+      clockBody.appendChild(el("div", { class: "ctrl-kv-grid" },
+        clockFacts.map(([k, v]) => el("div", { class: "ctrl-kv-cell" },
+          el("div", { class: "ctrl-kv-k", text: k }),
+          el("div", { class: "ctrl-kv-v", text: formatCellValue(v) })
+        ))
+      ));
+
+      if (hasCap("system.clock.sync")) {
+        const ntpInput = el("input", {
+          class: "ctrl-input",
+          type: "text",
+          placeholder: String(ntpServerVal || "ntp.service.org (optional)"),
+          autocomplete: "off",
+          spellcheck: "false",
+          "aria-label": "Optional NTP server"
+        });
+        const syncBtn = el("button", {
+          class: "primary-button sm",
+          type: "button",
+          text: isReadOnly ? "Preview sync" : "Sync",
+          on: {
+            click: () => {
+              const server = ntpInput.value.trim();
+              executeControlMutation(machineKey, {
+                verb: "run",
+                nsPath: "system.clock.sync",
+                args: server ? [server] : [],
+                isReadOnly
+              });
+            }
+          }
+        });
+        clockBody.appendChild(el("div", { class: "ctrl-row" },
+          el("span", { class: "ctrl-label", text: "NTP resync" }),
+          el("div", { class: "ctrl-field" }, ntpInput, syncBtn)
+        ));
+      }
+
+      stack.appendChild(el("section", { class: "ctrl-card", "aria-label": "Clock controls" },
+        el("div", { class: "ctrl-head" },
+          el("div", { class: "ctrl-head-title" },
+            buildMetaIcon("clock", { compact: true, title: "Clock" }),
+            el("h3", { text: "Clock" }),
+            el("span", { class: "ctrl-backend", text: backendFor("system.clock", slot.clock) })
+          )
+        ),
+        clockBody
+      ));
+    }
+
+    // 4. Clipboard (system.clipboard)
+    if (hasFamily("system.clipboard")) {
+      renderedCount += 1;
+      const clipBody = el("div", { class: "ctrl-body" });
+      const mimes = Array.isArray(slot.clipboardMimes) ? slot.clipboardMimes : [];
+
+      if (mimes.length === 0) {
+        clipBody.appendChild(el("p", {
+          class: "muted-note",
+          style: { padding: "4px 0" },
+          text: "No active clipboard formats advertised."
+        }));
+      } else {
+        const rows = mimes.map((m) => ({
+          mime: m.mime,
+          kind: m.kind,
+          bytes: formatByteSize(m.bytes)
+        }));
+        clipBody.appendChild(renderExpandableTable(rows, {
+          caption: "Active clipboard MIME formats",
+          emptyMessage: "Clipboard is empty."
+        }));
+      }
+
+      const clipActs = el("div", { class: "ctrl-head-acts" },
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          text: "Refresh",
+          on: { click: () => loadControlsData(machineKey, true) }
+        })
+      );
+      if (hasCap("system.clipboard.clear")) {
+        clipActs.appendChild(el("button", {
+          class: "danger-button sm",
+          type: "button",
+          text: isReadOnly ? "Preview clear" : "Clear",
+          on: {
+            click: () => executeControlMutation(machineKey, {
+              verb: "run",
+              nsPath: "system.clipboard.clear",
+              args: [],
+              isReadOnly
+            })
+          }
+        }));
+      }
+
+      stack.appendChild(el("section", { class: "ctrl-card", "aria-label": "Clipboard controls" },
+        el("div", { class: "ctrl-head" },
+          el("div", { class: "ctrl-head-title" },
+            buildMetaIcon("clipboard", { compact: true, title: "Clipboard" }),
+            el("h3", { text: "Clipboard" }),
+            el("span", { class: "ctrl-backend", text: backendFor("system.clipboard", null) })
+          ),
+          clipActs
+        ),
+        clipBody
+      ));
+    }
+
+    if (renderedCount === 0) {
+      stack.appendChild(el("p", {
+        class: "muted-note",
+        text: "No active capability control families are advertised on this host."
+      }));
+    }
+
+    // Inline receipt strip right below the controls
+    if (slot.lastReceipt) {
+      stack.appendChild(renderNamespaceReceiptNode(slot.lastReceipt, targetPrefix, {
+        onDismiss: () => {
+          slot.lastReceipt = null;
+          renderCardsPane();
+        }
+      }));
+    }
+
+    container.appendChild(stack);
   }
 
   function renderUninstrumentedPane(container, machineName) {
@@ -2045,6 +3674,7 @@
         type: "button",
         on: {
           click: () => {
+            stopSpectrum();
             state.selectedMachine = `peer:${p.id}`;
             state.activeSublens = "overview";
             renderCardsRail();
@@ -2278,8 +3908,295 @@
     }
   }
 
+  function isNamespaceReceiptResponse(data) {
+    if (!data || typeof data !== "object") return false;
+    return data.kind === "namespace_receipt"
+      || (typeof data.namespace === "string" && typeof data.verb === "string" && typeof data.outcome === "string");
+  }
+
+  function isNamespaceReadResponse(data) {
+    if (!data || typeof data !== "object") return false;
+    return data.kind === "namespace_read"
+      || (typeof data.namespace === "string" && data.value !== undefined && data.value !== null && typeof data.value === "object");
+  }
+
+  function isDescribeNamespaceResponse(data) {
+    if (!data || typeof data !== "object") return false;
+    return data.kind === "describe_namespace"
+      || (typeof data.namespace === "string" && typeof data.value_type === "string" && typeof data.summary === "string" && data.value === undefined);
+  }
+
+  function formatDiffValue(val) {
+    if (val === null || val === undefined) return "—";
+    if (typeof val === "object") return JSON.stringify(val);
+    return String(val);
+  }
+
+  function formatValueTypeSpec(vt) {
+    if (!vt) return "—";
+    if (typeof vt === "string") return vt;
+    switch (vt.type) {
+      case "float":
+        return `float(${vt.min}..${vt.max})`;
+      case "enum":
+        return `enum(${(vt.values || []).join("|")})`;
+      case "ref":
+        return `ref(${vt.collection || ""})`;
+      case "collection":
+        return `collection<${vt.record_type || ""}>`;
+      default:
+        return vt.type || JSON.stringify(vt);
+    }
+  }
+
+  function renderNamespaceReadNode(report) {
+    const val = report.value || {};
+    const valType = String(val.type || "");
+    const metaSignals = el("span", { class: "meta-icon-group" },
+      report.access ? el("span", { class: "signal-inline", text: report.access }) : null,
+      report.sensitivity ? el("span", { class: "signal-inline", text: `· ${report.sensitivity}` }) : null,
+      report.backend ? el("span", { class: "ctrl-backend", text: `· ${report.backend}` }) : null
+    );
+
+    const body = el("div", { class: "ctrl-body" });
+
+    if (valType === "subtree" && val.entries && typeof val.entries === "object") {
+      const entries = Object.entries(val.entries);
+      if (entries.length === 0) {
+        body.appendChild(el("p", { class: "muted-note", style: { padding: "4px 0" }, text: "Empty subtree." }));
+      } else {
+        body.appendChild(el("div", { class: "ctrl-kv-grid" },
+          entries.map(([k, v]) => el("div", { class: "ctrl-kv-cell" },
+            el("div", { class: "ctrl-kv-k", text: k }),
+            el("div", { class: "ctrl-kv-v", text: formatCellValue(v) })
+          ))
+        ));
+      }
+    } else if (valType === "mime_list" && Array.isArray(val.entries)) {
+      const rows = val.entries.map((m) => ({
+        mime: m.mime,
+        kind: m.kind,
+        bytes: formatByteSize(m.bytes)
+      }));
+      body.appendChild(renderExpandableTable(rows, {
+        caption: `${report.namespace} MIME entries`,
+        emptyMessage: "No MIME entries."
+      }));
+    } else if (valType === "blob") {
+      body.appendChild(el("div", { class: "ctrl-kv-grid" },
+        el("div", { class: "ctrl-kv-cell" },
+          el("div", { class: "ctrl-kv-k", text: "MIME" }),
+          el("div", { class: "ctrl-kv-v", text: val.mime || "application/octet-stream" })
+        ),
+        el("div", { class: "ctrl-kv-cell" },
+          el("div", { class: "ctrl-kv-k", text: "Size" }),
+          el("div", { class: "ctrl-kv-v", text: formatByteSize(val.bytes) })
+        ),
+        el("div", { class: "ctrl-kv-cell" },
+          el("div", { class: "ctrl-kv-k", text: "Preview" }),
+          el("div", { class: "ctrl-kv-v", text: val.text || val.preview || "—" })
+        )
+      ));
+    } else if (valType === "color") {
+      const hex = String(val.value || "#000000");
+      body.appendChild(el("div", { class: "ctrl-kv-cell" },
+        el("div", { class: "ctrl-kv-k", text: "Color" }),
+        el("div", { class: "ctrl-kv-v" },
+          el("span", { class: "ns-color-chip" },
+            el("span", { class: "ns-color-dot", style: { background: normalizeHexColor(hex, "#000000") } }),
+            el("span", { text: hex })
+          )
+        )
+      ));
+    } else if (valType === "path") {
+      const cells = [
+        el("div", { class: "ctrl-kv-cell" },
+          el("div", { class: "ctrl-kv-k", text: "Path" }),
+          el("div", { class: "ctrl-kv-v", text: String(val.value ?? "—") })
+        )
+      ];
+      if (val.fit) {
+        cells.push(el("div", { class: "ctrl-kv-cell" },
+          el("div", { class: "ctrl-kv-k", text: "Fit" }),
+          el("div", { class: "ctrl-kv-v", text: String(val.fit) })
+        ));
+      }
+      body.appendChild(el("div", { class: "ctrl-kv-grid" }, cells));
+    } else if (valType === "null") {
+      body.appendChild(el("p", { class: "muted-note", style: { padding: "4px 0" }, text: "null" }));
+    } else {
+      body.appendChild(el("div", { class: "ctrl-kv-cell" },
+        el("div", { class: "ctrl-kv-k", text: valType || "value" }),
+        el("div", { class: "ctrl-kv-v", text: formatCellValue(val.value) })
+      ));
+    }
+
+    return el("article", { class: "ctrl-card" },
+      el("div", { class: "ctrl-head" },
+        el("div", { class: "ctrl-head-title" },
+          el("h3", { text: report.namespace || "namespace" }),
+          metaSignals
+        )
+      ),
+      body
+    );
+  }
+
+  function renderNamespaceReceiptNode(receipt, targetPrefix = "", opts = {}) {
+    const outcome = String(receipt.outcome || "planned");
+    const outcomeLow = outcome.toLowerCase();
+    const cardTone = outcomeLow === "applied"
+      ? "applied"
+      : (outcomeLow === "failed" || outcomeLow === "elevation_required" ? "failed" : "");
+    const signalTone = outcomeLow === "applied"
+      ? "ok"
+      : (outcomeLow === "failed" ? "crit" : "warn");
+    const signalIcon = outcomeLow === "applied"
+      ? "ok"
+      : (outcomeLow === "failed" ? "crit" : "info");
+
+    const headRight = el("div", { class: "ctrl-head-acts" },
+      buildCellSignal(
+        `${outcome}${receipt.dry_run ? " · dry-run" : ""}`,
+        signalTone,
+        signalIcon
+      ),
+      opts.onDismiss
+        ? el("button", {
+            class: "link-button",
+            type: "button",
+            text: "Dismiss",
+            on: { click: opts.onDismiss }
+          })
+        : null
+    );
+
+    const card = el("article", { class: `ns-receipt-card${cardTone ? ` ${cardTone}` : ""}` },
+      el("div", { class: "ns-receipt-head" },
+        el("div", { class: "ns-receipt-title" },
+          el("span", { text: `${receipt.verb || "set"} ${receipt.namespace || ""}`.trim() }),
+          receipt.backend
+            ? el("span", { class: "ctrl-backend", text: `${receipt.backend} · ${receipt.elapsed_ms ?? 0}ms` })
+            : null
+        ),
+        headRight
+      ),
+      receipt.message ? el("div", { class: "ns-receipt-msg" }, formatInlineCode(receipt.message)) : null
+    );
+
+    if (receipt.previous !== undefined || receipt.current !== undefined) {
+      card.appendChild(el("div", { class: "ns-diff-strip" },
+        el("span", { class: "ns-diff-prev", text: formatDiffValue(receipt.previous) }),
+        el("span", { class: "ns-diff-arrow", "aria-hidden": "true", text: "→" }),
+        el("span", { class: "ns-diff-curr", text: formatDiffValue(receipt.current) })
+      ));
+    }
+
+    if (receipt.native_action || receipt.inspect_cmd) {
+      card.appendChild(el("div", { class: "ns-receipt-foot" },
+        el("span", { text: receipt.native_action || "" }),
+        receipt.inspect_cmd
+          ? el("button", {
+              class: "ghost-button sm",
+              type: "button",
+              text: "Inspect in Workbench",
+              on: {
+                click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, stripS2Prefix(receipt.inspect_cmd)))
+              }
+            })
+          : null
+      ));
+    }
+
+    return card;
+  }
+
+  function renderDescribeNamespaceNode(desc, targetPrefix = "") {
+    const body = el("div", { class: "ctrl-body" });
+
+    if (desc.summary) {
+      body.appendChild(el("div", { class: "ns-receipt-msg" }, formatInlineCode(desc.summary)));
+    }
+
+    const facts = [
+      ["Value type", desc.value_type],
+      ["Access", desc.access],
+      ["Sensitivity", desc.sensitivity],
+      ["Monikers", desc.monikers || "—"],
+      ["Backend", desc.backend || "—"],
+      ["Elevation", desc.elevation_required ? "required" : "standard"]
+    ];
+    body.appendChild(el("div", { class: "ctrl-kv-grid" },
+      facts.map(([k, v]) => el("div", { class: "ctrl-kv-cell" },
+        el("div", { class: "ctrl-kv-k", text: k }),
+        el("div", { class: "ctrl-kv-v", text: formatCellValue(v) })
+      ))
+    ));
+
+    if (Array.isArray(desc.params) && desc.params.length > 0) {
+      body.appendChild(el("div", { class: "ctrl-subhead", text: "Parameters" }));
+      const paramRows = desc.params.map((p) => ({
+        pos: p.position,
+        name: p.name,
+        type: formatValueTypeSpec(p.value_type),
+        required: p.required ? "yes" : "no",
+        default: p.default ?? "—",
+        description: p.description || ""
+      }));
+      body.appendChild(renderExpandableTable(paramRows, {
+        caption: `${desc.namespace} parameters`
+      }));
+    }
+
+    if (Array.isArray(desc.item_properties) && desc.item_properties.length > 0) {
+      body.appendChild(el("div", { class: "ctrl-subhead", text: "Item properties" }));
+      const itemRows = desc.item_properties.map((ip) => ({
+        name: ip.name,
+        access: ip.access,
+        type: formatValueTypeSpec(ip.value_type),
+        description: ip.description || ""
+      }));
+      body.appendChild(renderExpandableTable(itemRows, {
+        caption: `${desc.namespace} item properties`
+      }));
+    }
+
+    if (desc.example) {
+      body.appendChild(el("div", { class: "ns-receipt-foot" },
+        el("span", { text: `Example: ${desc.example}` }),
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          text: "Run example",
+          on: {
+            click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, stripS2Prefix(desc.example)))
+          }
+        })
+      ));
+    }
+
+    return el("article", { class: "ctrl-card" },
+      el("div", { class: "ctrl-head" },
+        el("div", { class: "ctrl-head-title" },
+          el("h3", { text: desc.namespace || "namespace" }),
+          el("span", { class: "ctrl-backend", text: desc.kind || "descriptor" })
+        )
+      ),
+      body
+    );
+  }
+
   function summarizeExecResponse(data, ms) {
     if (!data || typeof data !== "object") return `${ms} ms`;
+    if (isNamespaceReceiptResponse(data)) {
+      return `${data.verb || "set"} ${data.namespace} · ${data.outcome || "ok"} (${data.dry_run ? "dry-run" : "live"}) · ${ms} ms`;
+    }
+    if (isNamespaceReadResponse(data)) {
+      return `${data.namespace} · ${data.value?.type || data.kind || "read"}${data.backend ? ` (${data.backend})` : ""} · ${ms} ms`;
+    }
+    if (isDescribeNamespaceResponse(data)) {
+      return `describe · ${data.namespace} (${data.access || "ro"}) · ${ms} ms`;
+    }
     switch (data.kind) {
       case "query_result":
         return `${data.domain} · ${data.count}/${data.total_unfiltered} rows · ${ms} ms`;
@@ -2309,6 +4226,15 @@
   function renderVisualExecResponse(data, targetPrefix = "") {
     if (!data || typeof data !== "object") {
       return el("pre", { class: "json-pre", text: JSON.stringify(data, null, 2) });
+    }
+    if (isNamespaceReceiptResponse(data)) {
+      return renderNamespaceReceiptNode(data, targetPrefix);
+    }
+    if (isNamespaceReadResponse(data)) {
+      return renderNamespaceReadNode(data);
+    }
+    if (isDescribeNamespaceResponse(data)) {
+      return renderDescribeNamespaceNode(data, targetPrefix);
     }
     switch (data.kind) {
       case "query_result":
@@ -2597,9 +4523,7 @@
     if (!settingsCtrl) return;
     const prefs = settingsCtrl.streams();
     const everyInput = $("watch-every");
-    const takeInput = $("watch-take");
     if (everyInput && !state.sseSource) everyInput.value = prefs.every;
-    if (takeInput && !state.sseSource) takeInput.value = String(prefs.maxFramesNum);
   }
 
   function toggleWatchPanel() {
@@ -2610,7 +4534,7 @@
     if (state.watchOpen) {
       // Infer domain from current query input if possible
       const raw = stripS2Prefix($("wb-input")?.value || "");
-      const m = raw.match(/^(?:this\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics)\b(.*)$/i);
+      const m = raw.match(/^(?:this\s+)?(?:watch\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics|audio\.spectrum)\b(.*)$/i);
       if (m) {
         $("watch-domain").value = m[1].toLowerCase();
         const rest = m[2].trim();
@@ -2662,11 +4586,14 @@
     $("watch-start-btn").disabled = true;
 
     const maxKeep = settingsCtrl ? settingsCtrl.streams().maxFramesNum : 200;
+    let frameCount = 0;
     const es = new EventSource(url);
     state.sseSource = es;
     updateLampAndRibbon();
 
     const appendFrame = (kind, raw) => {
+      frameCount += 1;
+      $("watch-status").textContent = `Streaming ${url} · ${frameCount.toLocaleString()} frames`;
       let parsed = null;
       try { parsed = JSON.parse(raw); } catch (_) { /* keep raw string */ }
 
@@ -3033,6 +4960,342 @@
     }
   }
 
+  // ---------------------------- Settings → Policy (Ghostlight-style) -------
+
+  const POLICY_POSTURES = [
+    { id: "local_only", label: "Local only" },
+    { id: "trusted_mesh", label: "Trusted mesh" },
+    { id: "open_lan_read", label: "Open LAN (read)" }
+  ];
+
+  const POLICY_RINGS = ["off", "local", "mesh", "lan"];
+  const POLICY_VERBS = [
+    { id: "read", label: "Read" },
+    { id: "stream", label: "Stream" },
+    { id: "write", label: "Write" },
+    { id: "run", label: "Run" }
+  ];
+
+  const POLICY_NAMESPACES = [
+    {
+      ns: "system.audio.spectrum",
+      desc: "Playback audio visualizer stream",
+      verbs: ["stream"]
+    },
+    {
+      ns: "system.audio.devices.recording",
+      desc: "Microphones & recording taps",
+      verbs: ["read", "stream", "write"]
+    },
+    {
+      ns: "system.clipboard",
+      desc: "Clipboard contents & MIME",
+      verbs: ["read", "stream", "write", "run"]
+    },
+    {
+      ns: "system.audio",
+      desc: "Master volume, mute & device switching",
+      verbs: ["read", "write"]
+    },
+    {
+      ns: "system.appearance",
+      desc: "Theme, wallpaper & colors",
+      verbs: ["read", "write"]
+    },
+    {
+      ns: "system.clock",
+      desc: "Time, timezone & NTP sync",
+      verbs: ["read", "run"]
+    },
+    {
+      ns: "system.power.reboot",
+      desc: "Host reboot action",
+      verbs: ["run"]
+    }
+  ];
+
+  function postureDisplayLabel(posture) {
+    const hit = POLICY_POSTURES.find((p) => p.id === String(posture || "").toLowerCase());
+    return hit ? hit.label : "Trusted mesh";
+  }
+
+  function applyPolicyResponse(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.policy && typeof data.policy === "object") {
+      state.policyState = {
+        policy: data.policy,
+        read_only_clamp: Boolean(data.read_only_clamp),
+        caller_ring: String(data.caller_ring || "local"),
+        policy_path: String(data.policy_path || "~/.s2/policy.json")
+      };
+    } else if (data.posture) {
+      state.policyState = {
+        ...(state.policyState || {
+          read_only_clamp: state.manifest?.mode === "ro",
+          caller_ring: "local",
+          policy_path: "~/.s2/policy.json"
+        }),
+        policy: data
+      };
+    }
+  }
+
+  function matchesPolicyPrefix(target, prefix) {
+    if (target === prefix) return true;
+    if (target.startsWith(prefix)) {
+      const ch = target[prefix.length];
+      return ch === "." || ch === "/";
+    }
+    return false;
+  }
+
+  function computeEffectiveCeiling(policy, namespace, verb, readOnlyClamp) {
+    if (readOnlyClamp && (verb === "write" || verb === "run")) {
+      return "off";
+    }
+    const rawLower = String(namespace || "").trim().toLowerCase();
+    const slashIdx = rawLower.indexOf("/");
+    const base = slashIdx === -1 ? rawLower : rawLower.slice(0, slashIdx);
+    const overrides = policy?.overrides || {};
+
+    let bestLen = -1;
+    let bestRing = null;
+
+    for (const [rawPrefix, rule] of Object.entries(overrides)) {
+      const ring = rule?.[verb];
+      if (!ring) continue;
+      const prefix = String(rawPrefix).trim().toLowerCase();
+      if (!prefix) continue;
+      const matched = prefix.includes("/")
+        ? matchesPolicyPrefix(rawLower, prefix)
+        : (matchesPolicyPrefix(base, prefix) || matchesPolicyPrefix(rawLower, prefix));
+      if (matched && prefix.length > bestLen) {
+        bestLen = prefix.length;
+        bestRing = String(ring).toLowerCase();
+      }
+    }
+
+    if (bestRing) return bestRing;
+    return String(policy?.defaults?.[verb] || "local").toLowerCase();
+  }
+
+  function hasExplicitOverride(policy, namespace, verb) {
+    const key = String(namespace || "").trim().toLowerCase();
+    const overrides = policy?.overrides || {};
+    for (const [rawPrefix, rule] of Object.entries(overrides)) {
+      if (String(rawPrefix).trim().toLowerCase() === key && rule?.[verb]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function loadPolicyState() {
+    try {
+      const resp = await apiJson("/api/policy");
+      applyPolicyResponse(resp);
+      state.policyError = null;
+    } catch (e) {
+      state.policyError = e?.error || "Unable to load capability policy";
+    }
+    renderSettingsPolicy();
+  }
+
+  async function updatePolicy(payload, toastMessage) {
+    if (state.policyBusy) return;
+    state.policyBusy = true;
+    renderSettingsPolicy();
+    try {
+      const resp = await apiJson("/api/policy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      applyPolicyResponse(resp);
+      state.policyError = null;
+      showToast(toastMessage);
+
+      // Invalidate local Controls & refresh Capabilities so exposure badges stay in sync
+      state.thisControls = null;
+      if (state.selectedMachine === "this" && state.activeSublens === "controls") {
+        loadControlsData("this", true);
+      }
+      apiJson("/api/this").then((rollup) => {
+        state.thisRollup = rollup;
+        renderAboutFacts();
+      }).catch(() => { /* ignore background refresh failure */ });
+    } catch (e) {
+      showToast(e?.error || "Failed to update capability policy", true);
+      await loadPolicyState();
+    } finally {
+      state.policyBusy = false;
+      renderSettingsPolicy();
+    }
+  }
+
+  function renderSettingsPolicy() {
+    const container = $("settings-policy-body");
+    const railState = $("settings-policy-state");
+
+    const ps = state.policyState;
+    const policy = ps?.policy || null;
+    const readOnlyClamp = Boolean(ps?.read_only_clamp);
+
+    if (railState) {
+      if (policy) {
+        const label = postureDisplayLabel(policy.posture);
+        const summary = readOnlyClamp ? `${label} · ro clamp` : label;
+        railState.textContent = summary;
+        railState.title = summary;
+      } else if (state.policyError) {
+        railState.textContent = "Unavailable";
+      }
+    }
+
+    if (!container) return;
+    clearNode(container);
+
+    if (!policy) {
+      if (state.policyError) {
+        container.appendChild(el("div", { class: "error-strip", text: state.policyError }));
+      } else {
+        container.appendChild(el("p", { class: "muted-note", text: "Loading capability policy…" }));
+      }
+      return;
+    }
+
+    const stack = el("div", { class: "policy-stack" });
+
+    // 1. Read-only clamp notice
+    if (readOnlyClamp) {
+      stack.appendChild(el("div", { class: "policy-notice", role: "status" },
+        buildMetaIcon("info", { compact: true, title: "Read-only clamp active" }),
+        el("span", null,
+          "Running with ",
+          el("code", { class: "inline-code", text: "--read-only" }),
+          " — HTTP ",
+          el("code", { class: "inline-code", text: "write" }),
+          " and ",
+          el("code", { class: "inline-code", text: "run" }),
+          " ceilings are clamped to ",
+          el("code", { class: "inline-code", text: "off" }),
+          " while ",
+          el("code", { class: "inline-code", text: "--dry-run" }),
+          " plans remain available."
+        )
+      ));
+    }
+
+    // 2. Posture segmented row
+    const currentPosture = String(policy.posture || "trusted_mesh").toLowerCase();
+    const postureRow = el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Posture" }),
+      el("span", { class: "settings-choices", role: "group", "aria-label": "Capability policy posture" },
+        POLICY_POSTURES.map((p) => {
+          const chosen = p.id === currentPosture;
+          return el("button", {
+            class: `choice${chosen ? " chosen" : ""}`,
+            type: "button",
+            disabled: state.policyBusy,
+            "aria-pressed": String(chosen),
+            text: p.label,
+            on: {
+              click: () => {
+                if (chosen) return;
+                updatePolicy({ posture: p.id }, `Policy posture set to ${p.label}`);
+              }
+            }
+          });
+        })
+      ),
+      el("span", { class: "settings-acts" })
+    );
+    stack.appendChild(postureRow);
+
+    // 3. Trust ring legend
+    stack.appendChild(el("div", { class: "policy-legend", "aria-label": "Trust ring legend" },
+      el("span", { class: "policy-legend-item" }, el("strong", { text: "off" }), " (disabled)"),
+      el("span", { class: "policy-legend-item" }, el("strong", { text: "local" }), " (localhost)"),
+      el("span", { class: "policy-legend-item" }, el("strong", { text: "mesh" }), " (verified Koi peers; collapses to local without Koi)"),
+      el("span", { class: "policy-legend-item" }, el("strong", { text: "lan" }), " (any subnet peer / IoT)")
+    ));
+
+    // 4. Per-namespace overrides table
+    const tbody = el("tbody");
+    for (const item of POLICY_NAMESPACES) {
+      const tr = el("tr", null,
+        el("td", null,
+          el("div", { class: "policy-ns", text: item.ns }),
+          el("div", { class: "policy-ns-desc", text: item.desc })
+        )
+      );
+
+      for (const verb of POLICY_VERBS) {
+        const td = el("td");
+        if (!item.verbs.includes(verb.id)) {
+          td.appendChild(el("span", { class: "policy-na", "aria-label": "Not applicable", text: "—" }));
+          tr.appendChild(td);
+          continue;
+        }
+
+        const effective = computeEffectiveCeiling(policy, item.ns, verb.id, readOnlyClamp);
+        const clamped = readOnlyClamp && (verb.id === "write" || verb.id === "run");
+        const overridden = hasExplicitOverride(policy, item.ns, verb.id);
+
+        const sel = el("select", {
+          class: `policy-select${overridden ? " is-override" : ""}`,
+          disabled: clamped || state.policyBusy,
+          dataset: { ring: effective },
+          title: clamped
+            ? `Clamped to off by --read-only`
+            : `${item.ns} · ${verb.id}: ${effective}${overridden ? " (explicit override)" : " (posture default)"}`,
+          "aria-label": `${item.ns} ${verb.label} trust ring`,
+          on: {
+            change: (ev) => {
+              const nextVal = ev.target.value;
+              updatePolicy(
+                { namespace: item.ns, [verb.id]: nextVal },
+                `Policy updated: ${item.ns} ${verb.id} → ${nextVal}`
+              );
+            }
+          }
+        },
+          POLICY_RINGS.map((ring) => el("option", {
+            value: ring,
+            selected: ring === effective ? true : undefined,
+            text: ring
+          }))
+        );
+
+        td.appendChild(sel);
+        tr.appendChild(td);
+      }
+
+      tbody.appendChild(tr);
+    }
+
+    const table = el("table", { class: "policy-table" },
+      el("caption", { class: "sr-only", text: "Per-namespace capability policy overrides" }),
+      el("thead", null,
+        el("tr", null,
+          el("th", { scope: "col", text: "Namespace" }),
+          POLICY_VERBS.map((v) => el("th", { scope: "col", text: v.label }))
+        )
+      ),
+      tbody
+    );
+
+    stack.appendChild(el("div", { class: "policy-table-wrap" }, table));
+
+    // 5. Footer with policy file path & caller ring
+    stack.appendChild(el("div", { class: "policy-foot" },
+      el("span", null, "Policy file: ", el("code", { text: ps.policy_path || "~/.s2/policy.json" })),
+      el("span", null, "Caller ring: ", el("code", { text: ps.caller_ring || "local" }))
+    ));
+
+    container.appendChild(stack);
+  }
+
   // ---------------------------- View 5: About & Holo Card ------------------
 
   function renderAboutFacts() {
@@ -3206,9 +5469,19 @@
       renderCardsRail();
     });
     $("cards-refresh")?.addEventListener("click", () => {
+      stopSpectrum();
       state.thisLenses.clear();
+      state.thisControls = null;
       state.peerCache.clear();
       bootstrap();
+    });
+
+    window.addEventListener("pagehide", () => stopSpectrum());
+    window.addEventListener("beforeunload", () => stopSpectrum());
+    window.addEventListener("resize", () => {
+      if (!spectrumState.active && spectrumState.canvas?.isConnected) {
+        drawSpectrumCanvas(0);
+      }
     });
 
     // Workbench controls

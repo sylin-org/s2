@@ -1,18 +1,25 @@
+use crate::dsp::{AudioCaptureInfo, RawAudioChunk};
 use crate::S2Response;
 use s2_spec::{
-    AdapterInfo, AnomalyFinding, AnomalySeverity, BusFamily, CardHealth, CardMode, CardTrust,
-    DeviceClass, DeviceExport, DeviceRecord, DoctorReport, ElevationLevel, HostSnapshot,
-    KoiSpaceSummary, MachineCard, MemoryMedium, MemoryPool, MetricSample, MutationReceipt,
-    PortForm, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom,
-    RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure,
-    ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus,
-    ServiceVerb, SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup, round_ratio,
+    AdapterInfo, AnomalyFinding, AnomalySeverity, AudioDeviceRecord, AudioDirection, BusFamily,
+    CardHealth, CardMode, CardTrust, ClipboardMimeEntry, DeviceClass, DeviceExport, DeviceRecord,
+    DoctorReport, ElevationLevel, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium,
+    MemoryPool, MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
+    NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
+    PolicyDenial, PortForm, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom,
+    RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency,
+    ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
+    ServiceStatus, ServiceVerb, SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup,
+    normalize_color_token, round_ratio, wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::sync::broadcast;
 
 #[derive(Debug, Error, Clone, Serialize, Deserialize)]
 pub enum S2Error {
@@ -26,11 +33,23 @@ pub enum S2Error {
         hint: String,
     },
 
-    #[error("unknown domain `{requested}` — available domains: this, card, lan, doctor, memory, storage, devices, services, processes, sockets, metrics (try `s2 describe`)")]
+    #[error("unknown domain `{requested}` — available domains: this, card, lan, doctor, capabilities, memory, storage, devices, services, processes, sockets, metrics (try `s2 describe`)")]
     UnknownDomain { requested: String },
 
     #[error("entity `{id}` not found in domain `{domain}`")]
     NotFound { domain: String, id: String },
+
+    #[error("capability `{namespace}` is unavailable on `{host}`: {reason}")]
+    CapabilityUnavailable {
+        namespace: String,
+        host: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        siblings: Vec<String>,
+    },
+
+    #[error("policy denied `{}` on `{}`: {} (hint: {})", .0.verb, .0.namespace, .0.message, .0.hint)]
+    PolicyDenied(Box<PolicyDenial>),
 
     #[error("adapter error: {0}")]
     Adapter(String),
@@ -79,6 +98,102 @@ pub trait PlatformAdapter: Send + Sync + 'static {
     fn wait_service_event(&self, timeout: Duration) -> bool {
         std::thread::sleep(timeout);
         false
+    }
+
+    /// Cold catalog of active Tier-0 `system.*` capability namespace descriptors on this host.
+    fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+        Vec::new()
+    }
+
+    /// Reads a capability namespace subtree, property, or slash-keyed collection item.
+    fn namespace_get(
+        &self,
+        path: &NamespacePath,
+        _mime_hint: Option<&str>,
+    ) -> Result<NamespaceReadReport, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: path.canonical.clone(),
+            host: self.info().adapter_id,
+            reason: "capability namespace is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Lists audio playback and recording endpoints backing `system.audio.devices*`.
+    fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.audio.devices".into(),
+            host: self.info().adapter_id,
+            reason: "audio device enumeration is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Lists MIME formats currently offered by the host clipboard (`system.clipboard.mime`).
+    fn namespace_clipboard_mimes(&self) -> Result<Vec<ClipboardMimeEntry>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.clipboard.mime".into(),
+            host: self.info().adapter_id,
+            reason: "clipboard MIME inspection is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Mutates a writable capability property or slash-keyed collection item property.
+    fn namespace_set(
+        &self,
+        path: &NamespacePath,
+        _args: &[String],
+        _blob: Option<(&str, &[u8])>,
+        _dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: path.canonical.clone(),
+            host: self.info().adapter_id,
+            reason: "capability mutation is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Invokes an executable capability action (e.g. `system.clock.sync`, `system.clipboard.clear`).
+    fn namespace_run(
+        &self,
+        path: &NamespacePath,
+        _args: &[String],
+        _dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: path.canonical.clone(),
+            host: self.info().adapter_id,
+            reason: "capability action is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Starts a demand-activated OS audio PCM capture thread feeding `tx` until `stop` becomes `true`.
+    fn start_audio_capture(
+        &self,
+        device_key: Option<&str>,
+        direction: AudioDirection,
+        _tx: broadcast::Sender<Arc<RawAudioChunk>>,
+        _stop: Arc<AtomicBool>,
+    ) -> Result<(AudioCaptureInfo, JoinHandle<()>), S2Error> {
+        let namespace = match (device_key, direction) {
+            (Some(id), AudioDirection::Playback) => {
+                format!("system.audio.devices.playback/{id}.spectrum")
+            }
+            (Some(id), AudioDirection::Recording) => {
+                format!("system.audio.devices.recording/{id}.spectrum")
+            }
+            (None, AudioDirection::Recording) => "system.audio.devices.recording".into(),
+            (None, AudioDirection::Playback) => "system.audio.spectrum".into(),
+        };
+        Err(S2Error::CapabilityUnavailable {
+            namespace,
+            host: self.info().adapter_id,
+            reason: "real-time audio spectrum capture is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
     }
 }
 
@@ -440,7 +555,28 @@ pub fn assemble_machine_card(
     let buses: BTreeSet<String> = storage.iter().map(|s| format!("{:?}", s.bus)).collect();
     let storage_buses = buses.into_iter().collect::<Vec<_>>().join(",");
     let init = infer_init_system(&info, &facts.os_family);
-    let caps = info.capabilities.join(",");
+    let mut cap_entries: Vec<String> = Vec::new();
+    let mut cap_seen: BTreeSet<String> = BTreeSet::new();
+    for c in &info.capabilities {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() && cap_seen.insert(trimmed.to_owned()) {
+            cap_entries.push(trimmed.to_owned());
+        }
+    }
+    let mut ns_roots: BTreeSet<String> = BTreeSet::new();
+    for desc in adapter.namespace_capabilities() {
+        if let Ok(parsed) = NamespacePath::parse(&desc.namespace)
+            && let Some(root) = parsed.top_level_namespace()
+        {
+            ns_roots.insert(root);
+        }
+    }
+    for root in ns_roots {
+        if cap_seen.insert(root.clone()) {
+            cap_entries.push(root);
+        }
+    }
+    let caps = cap_entries.join(",");
     let anomalies = doctor.anomaly_count as u64;
     let health = if anomalies == 0 {
         CardHealth::Ok
@@ -1065,6 +1201,1076 @@ impl PlatformAdapter for FixtureAdapter {
             inspect_native,
         })
     }
+
+    fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+        wave1_namespace_descriptors(
+            "fixture/wasapi",
+            "fixture/win32-dwm",
+            "fixture/win32-w32time",
+            "fixture/win32-clipboard",
+        )
+    }
+
+    fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
+        Ok(vec![
+            AudioDeviceRecord {
+                id: "speakers-realtek".into(),
+                native_id: "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}".into(),
+                name: "Speakers (Realtek USB Audio)".into(),
+                direction: AudioDirection::Playback,
+                is_default: true,
+                connected: true,
+                volume: 0.72,
+                muted: false,
+                channels: 2,
+                layout: "stereo".into(),
+                sample_rate_hz: 48_000,
+            },
+            AudioDeviceRecord {
+                id: "hdmi-display".into(),
+                native_id: "{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}".into(),
+                name: "AMD High Definition Audio Device (HDMI)".into(),
+                direction: AudioDirection::Playback,
+                is_default: false,
+                connected: true,
+                volume: 0.50,
+                muted: false,
+                channels: 6,
+                layout: "5.1".into(),
+                sample_rate_hz: 48_000,
+            },
+            AudioDeviceRecord {
+                id: "stereo-mix".into(),
+                native_id: "{0.0.0.00000000}.{33333333-3333-3333-3333-333333333333}".into(),
+                name: "Stereo Mix (Realtek Virtual)".into(),
+                direction: AudioDirection::Playback,
+                is_default: false,
+                connected: true,
+                volume: 0.65,
+                muted: false,
+                channels: 2,
+                layout: "stereo".into(),
+                sample_rate_hz: 48_000,
+            },
+            AudioDeviceRecord {
+                id: "usb-mic-shure".into(),
+                native_id: "{0.0.1.00000000}.{44444444-4444-4444-4444-444444444444}".into(),
+                name: "Shure MV7 USB Microphone".into(),
+                direction: AudioDirection::Recording,
+                is_default: true,
+                connected: true,
+                volume: 0.85,
+                muted: false,
+                channels: 1,
+                layout: "mono".into(),
+                sample_rate_hz: 48_000,
+            },
+            AudioDeviceRecord {
+                id: "webcam-mic".into(),
+                native_id: "{0.0.1.00000000}.{55555555-5555-5555-5555-555555555555}".into(),
+                name: "Logitech Brio Microphone".into(),
+                direction: AudioDirection::Recording,
+                is_default: false,
+                connected: false,
+                volume: 0.60,
+                muted: true,
+                channels: 2,
+                layout: "stereo".into(),
+                sample_rate_hz: 48_000,
+            },
+        ])
+    }
+
+    fn namespace_clipboard_mimes(&self) -> Result<Vec<ClipboardMimeEntry>, S2Error> {
+        Ok(vec![
+            ClipboardMimeEntry {
+                mime: "text/plain;charset=utf-8".into(),
+                kind: "text".into(),
+                bytes: 39,
+            },
+            ClipboardMimeEntry {
+                mime: "text/html".into(),
+                kind: "text".into(),
+                bytes: 72,
+            },
+            ClipboardMimeEntry {
+                mime: "image/png".into(),
+                kind: "image".into(),
+                bytes: 4096,
+            },
+        ])
+    }
+
+    fn namespace_get(
+        &self,
+        path: &NamespacePath,
+        mime_hint: Option<&str>,
+    ) -> Result<NamespaceReadReport, S2Error> {
+        // Slash-keyed collection items: `system.audio.devices[.playback|.recording]/<key>[.<member>]`
+        if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
+            && matches!(
+                col.as_str(),
+                "system.audio.devices"
+                    | "system.audio.devices.playback"
+                    | "system.audio.devices.recording"
+            )
+        {
+            let devices = self.namespace_audio_devices()?;
+            let dev = devices
+                .into_iter()
+                .find(|d| {
+                    let dir_ok = match col.as_str() {
+                        "system.audio.devices.playback" => d.direction == AudioDirection::Playback,
+                        "system.audio.devices.recording" => {
+                            d.direction == AudioDirection::Recording
+                        }
+                        _ => true,
+                    };
+                    dir_ok && d.id.eq_ignore_ascii_case(item_key)
+                })
+                .ok_or_else(|| S2Error::NotFound {
+                    domain: col.clone(),
+                    id: item_key.clone(),
+                })?;
+
+            return match path.member.as_deref() {
+                None => {
+                    let mut entries = BTreeMap::new();
+                    entries.insert("id".into(), serde_json::json!(dev.id));
+                    entries.insert("native_id".into(), serde_json::json!(dev.native_id));
+                    entries.insert("name".into(), serde_json::json!(dev.name));
+                    entries.insert("direction".into(), serde_json::json!(dev.direction));
+                    entries.insert("is_default".into(), serde_json::json!(dev.is_default));
+                    entries.insert("connected".into(), serde_json::json!(dev.connected));
+                    entries.insert("volume".into(), serde_json::json!(dev.volume));
+                    entries.insert("muted".into(), serde_json::json!(dev.muted));
+                    Ok(NamespaceReadReport {
+                        namespace: path.canonical.clone(),
+                        kind: NamespaceKind::Subtree,
+                        access: NamespaceAccess::Ro,
+                        sensitivity: NamespaceSensitivity::Public,
+                        backend: "fixture/wasapi".into(),
+                        value: NamespaceValue::Subtree { entries },
+                    })
+                }
+                Some("volume") => Ok(NamespaceReadReport {
+                    namespace: path.canonical.clone(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Rw,
+                    sensitivity: NamespaceSensitivity::Control,
+                    backend: "fixture/wasapi".into(),
+                    value: NamespaceValue::Float { value: dev.volume },
+                }),
+                Some("muted") => Ok(NamespaceReadReport {
+                    namespace: path.canonical.clone(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Rw,
+                    sensitivity: NamespaceSensitivity::Control,
+                    backend: "fixture/wasapi".into(),
+                    value: NamespaceValue::Bool { value: dev.muted },
+                }),
+                Some(other) => Err(S2Error::CapabilityUnavailable {
+                    namespace: path.canonical.clone(),
+                    host: "node-zero".into(),
+                    reason: format!(
+                        "audio device item `{item_key}` does not expose property `{other}` (supported: volume, muted)"
+                    ),
+                    siblings: Vec::new(),
+                }),
+            };
+        }
+
+        match path.canonical.as_str() {
+            "system.audio" => {
+                let mut entries = BTreeMap::new();
+                entries.insert("volume".into(), serde_json::json!(0.72));
+                entries.insert("muted".into(), serde_json::json!(false));
+                entries.insert(
+                    "device.playback".into(),
+                    serde_json::json!("speakers-realtek"),
+                );
+                entries.insert(
+                    "device.recording".into(),
+                    serde_json::json!("usb-mic-shure"),
+                );
+                entries.insert("devices_count".into(), serde_json::json!(5));
+                Ok(NamespaceReadReport {
+                    namespace: "system.audio".into(),
+                    kind: NamespaceKind::Subtree,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Control,
+                    backend: "fixture/wasapi".into(),
+                    value: NamespaceValue::Subtree { entries },
+                })
+            }
+            "system.audio.volume" => Ok(NamespaceReadReport {
+                namespace: "system.audio.volume".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/wasapi".into(),
+                value: NamespaceValue::Float { value: 0.72 },
+            }),
+            "system.audio.muted" => Ok(NamespaceReadReport {
+                namespace: "system.audio.muted".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/wasapi".into(),
+                value: NamespaceValue::Bool { value: false },
+            }),
+            "system.audio.device.playback" => Ok(NamespaceReadReport {
+                namespace: "system.audio.device.playback".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/wasapi".into(),
+                value: NamespaceValue::String {
+                    value: "speakers-realtek".into(),
+                },
+            }),
+            "system.audio.device.recording" => Ok(NamespaceReadReport {
+                namespace: "system.audio.device.recording".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/wasapi".into(),
+                value: NamespaceValue::String {
+                    value: "usb-mic-shure".into(),
+                },
+            }),
+            "system.appearance" => {
+                let mut entries = BTreeMap::new();
+                entries.insert("theme".into(), serde_json::json!("dark"));
+                entries.insert(
+                    "background.image".into(),
+                    serde_json::json!({"value": "C:\\Users\\leo\\Pictures\\wallpaper.jpg", "fit": "cover"}),
+                );
+                entries.insert("background.color".into(), serde_json::json!("#1e1e2e"));
+                entries.insert("foreground.color".into(), serde_json::json!("#cdd6f4"));
+                Ok(NamespaceReadReport {
+                    namespace: "system.appearance".into(),
+                    kind: NamespaceKind::Subtree,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Control,
+                    backend: "fixture/win32-dwm".into(),
+                    value: NamespaceValue::Subtree { entries },
+                })
+            }
+            "system.appearance.theme" => Ok(NamespaceReadReport {
+                namespace: "system.appearance.theme".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/win32-dwm".into(),
+                value: NamespaceValue::String {
+                    value: "dark".into(),
+                },
+            }),
+            "system.appearance.background.image" => Ok(NamespaceReadReport {
+                namespace: "system.appearance.background.image".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/win32-dwm".into(),
+                value: NamespaceValue::Path {
+                    value: "C:\\Users\\leo\\Pictures\\wallpaper.jpg".into(),
+                    fit: Some("cover".into()),
+                },
+            }),
+            "system.appearance.background.color" => Ok(NamespaceReadReport {
+                namespace: "system.appearance.background.color".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/win32-dwm".into(),
+                value: NamespaceValue::Color {
+                    value: "#1e1e2e".into(),
+                },
+            }),
+            "system.appearance.foreground.color" => Ok(NamespaceReadReport {
+                namespace: "system.appearance.foreground.color".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Control,
+                backend: "fixture/win32-dwm".into(),
+                value: NamespaceValue::Color {
+                    value: "#cdd6f4".into(),
+                },
+            }),
+            "system.clock" => {
+                let mut entries = BTreeMap::new();
+                entries.insert("utc".into(), serde_json::json!("2026-04-17T12:00:00Z"));
+                entries.insert(
+                    "local".into(),
+                    serde_json::json!("2026-04-17T08:00:00-04:00"),
+                );
+                entries.insert("timezone".into(), serde_json::json!("America/New_York"));
+                entries.insert("ntp.synced".into(), serde_json::json!(true));
+                entries.insert("ntp.server".into(), serde_json::json!("time.windows.com"));
+                Ok(NamespaceReadReport {
+                    namespace: "system.clock".into(),
+                    kind: NamespaceKind::Subtree,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Public,
+                    backend: "fixture/win32-w32time".into(),
+                    value: NamespaceValue::Subtree { entries },
+                })
+            }
+            "system.clock.utc" => Ok(NamespaceReadReport {
+                namespace: "system.clock.utc".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend: "fixture/win32-w32time".into(),
+                value: NamespaceValue::DateTime {
+                    value: "2026-04-17T12:00:00Z".into(),
+                },
+            }),
+            "system.clock.local" => Ok(NamespaceReadReport {
+                namespace: "system.clock.local".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend: "fixture/win32-w32time".into(),
+                value: NamespaceValue::DateTime {
+                    value: "2026-04-17T08:00:00-04:00".into(),
+                },
+            }),
+            "system.clock.timezone" => Ok(NamespaceReadReport {
+                namespace: "system.clock.timezone".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Privileged,
+                backend: "fixture/win32-w32time".into(),
+                value: NamespaceValue::String {
+                    value: "America/New_York".into(),
+                },
+            }),
+            "system.clock.ntp.synced" => Ok(NamespaceReadReport {
+                namespace: "system.clock.ntp.synced".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend: "fixture/win32-w32time".into(),
+                value: NamespaceValue::Bool { value: true },
+            }),
+            "system.clock.ntp.server" => Ok(NamespaceReadReport {
+                namespace: "system.clock.ntp.server".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend: "fixture/win32-w32time".into(),
+                value: NamespaceValue::String {
+                    value: "time.windows.com".into(),
+                },
+            }),
+            "system.clipboard" => {
+                let requested = mime_hint.unwrap_or("text/plain;charset=utf-8");
+                let low = requested.trim().to_ascii_lowercase();
+                if low == "image/png" {
+                    let raw_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+                    Ok(NamespaceReadReport {
+                        namespace: "system.clipboard".into(),
+                        kind: NamespaceKind::Property,
+                        access: NamespaceAccess::Rw,
+                        sensitivity: NamespaceSensitivity::Secret,
+                        backend: "fixture/win32-clipboard".into(),
+                        value: NamespaceValue::Blob {
+                            mime: "image/png".into(),
+                            bytes: 4096,
+                            text: None,
+                            preview: "<image/png, 4096 bytes>".into(),
+                            raw_bytes,
+                        },
+                    })
+                } else if low == "text/html" {
+                    let html = "<p><strong>S2 Semantic Substrate</strong> fixture clipboard payload</p>";
+                    Ok(NamespaceReadReport {
+                        namespace: "system.clipboard".into(),
+                        kind: NamespaceKind::Property,
+                        access: NamespaceAccess::Rw,
+                        sensitivity: NamespaceSensitivity::Secret,
+                        backend: "fixture/win32-clipboard".into(),
+                        value: NamespaceValue::Blob {
+                            mime: "text/html".into(),
+                            bytes: html.len() as u64,
+                            text: Some(html.into()),
+                            preview: html.into(),
+                            raw_bytes: html.as_bytes().to_vec(),
+                        },
+                    })
+                } else if low == "text/plain" || low == "text/plain;charset=utf-8" {
+                    let text = "S2 Semantic Substrate clipboard fixture";
+                    Ok(NamespaceReadReport {
+                        namespace: "system.clipboard".into(),
+                        kind: NamespaceKind::Property,
+                        access: NamespaceAccess::Rw,
+                        sensitivity: NamespaceSensitivity::Secret,
+                        backend: "fixture/win32-clipboard".into(),
+                        value: NamespaceValue::Blob {
+                            mime: "text/plain;charset=utf-8".into(),
+                            bytes: text.len() as u64,
+                            text: Some(text.into()),
+                            preview: text.into(),
+                            raw_bytes: text.as_bytes().to_vec(),
+                        },
+                    })
+                } else {
+                    Err(S2Error::NotFound {
+                        domain: "system.clipboard.mime".into(),
+                        id: requested.to_owned(),
+                    })
+                }
+            }
+            "system.clipboard.mime" => Ok(NamespaceReadReport {
+                namespace: "system.clipboard.mime".into(),
+                kind: NamespaceKind::Collection,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Secret,
+                backend: "fixture/win32-clipboard".into(),
+                value: NamespaceValue::MimeList {
+                    entries: self.namespace_clipboard_mimes()?,
+                },
+            }),
+            other => Err(S2Error::CapabilityUnavailable {
+                namespace: other.to_owned(),
+                host: "node-zero".into(),
+                reason: format!("capability `{other}` is not available on this host"),
+                siblings: Vec::new(),
+            }),
+        }
+    }
+
+    fn namespace_set(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        blob: Option<(&str, &[u8])>,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let outcome = if dry_run {
+            "planned_dry_run"
+        } else {
+            "applied"
+        };
+
+        // Slash-keyed audio device item property mutations
+        if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
+            && matches!(
+                col.as_str(),
+                "system.audio.devices"
+                    | "system.audio.devices.playback"
+                    | "system.audio.devices.recording"
+            )
+        {
+            let devices = self.namespace_audio_devices()?;
+            let dev = devices
+                .into_iter()
+                .find(|d| {
+                    let dir_ok = match col.as_str() {
+                        "system.audio.devices.playback" => d.direction == AudioDirection::Playback,
+                        "system.audio.devices.recording" => {
+                            d.direction == AudioDirection::Recording
+                        }
+                        _ => true,
+                    };
+                    dir_ok && d.id.eq_ignore_ascii_case(item_key)
+                })
+                .ok_or_else(|| S2Error::NotFound {
+                    domain: col.clone(),
+                    id: item_key.clone(),
+                })?;
+
+            let raw_val = args.first().ok_or_else(|| S2Error::Parse {
+                message: format!("missing value for `set {}`", path.canonical),
+                hint: format!("Example: `s2 set {} 0.5`", path.canonical),
+            })?;
+
+            return match path.member.as_deref() {
+                Some("volume") => {
+                    let level = parse_unit_float(&path.canonical, raw_val)?;
+                    Ok(NamespaceReceipt {
+                        namespace: path.canonical.clone(),
+                        verb: "set".into(),
+                        dry_run,
+                        outcome: outcome.into(),
+                        backend: "fixture/wasapi".into(),
+                        elevation_required: false,
+                        elapsed_ms: 1,
+                        previous: Some(serde_json::json!(dev.volume)),
+                        current: Some(serde_json::json!(level)),
+                        message: format!(
+                            "{} volume for `{}` ({}) -> {:.2}",
+                            if dry_run { "Dry-run plan: would set" } else { "Set" },
+                            dev.id,
+                            dev.name,
+                            level
+                        ),
+                        native_action: Some(format!(
+                            "IAudioEndpointVolume::SetMasterVolumeLevelScalar({}, {:.2})",
+                            dev.native_id, level
+                        )),
+                        inspect_cmd: Some(format!("s2 get {}", path.canonical)),
+                    })
+                }
+                Some("muted") => {
+                    let muted = parse_bool_token(&path.canonical, raw_val)?;
+                    Ok(NamespaceReceipt {
+                        namespace: path.canonical.clone(),
+                        verb: "set".into(),
+                        dry_run,
+                        outcome: outcome.into(),
+                        backend: "fixture/wasapi".into(),
+                        elevation_required: false,
+                        elapsed_ms: 1,
+                        previous: Some(serde_json::json!(dev.muted)),
+                        current: Some(serde_json::json!(muted)),
+                        message: format!(
+                            "{} mute state for `{}` ({}) -> {muted}",
+                            if dry_run { "Dry-run plan: would set" } else { "Set" },
+                            dev.id,
+                            dev.name
+                        ),
+                        native_action: Some(format!(
+                            "IAudioEndpointVolume::SetMute({}, {muted})",
+                            dev.native_id
+                        )),
+                        inspect_cmd: Some(format!("s2 get {}", path.canonical)),
+                    })
+                }
+                _ => Err(S2Error::CapabilityUnavailable {
+                    namespace: path.canonical.clone(),
+                    host: "node-zero".into(),
+                    reason: "only `.volume` and `.muted` are writable on audio device items".into(),
+                    siblings: Vec::new(),
+                }),
+            };
+        }
+
+        match path.canonical.as_str() {
+            "system.audio.volume" => {
+                let raw_val = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing float level for `system.audio.volume`".into(),
+                    hint: "Example: `s2 set audio.volume 0.5`".into(),
+                })?;
+                let level = parse_unit_float("system.audio.volume", raw_val)?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.audio.volume".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/wasapi".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!(0.72)),
+                    current: Some(serde_json::json!(level)),
+                    message: format!(
+                        "{} master audio volume -> {:.2}",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" },
+                        level
+                    ),
+                    native_action: Some(format!(
+                        "IAudioEndpointVolume::SetMasterVolumeLevelScalar(default, {level:.2})"
+                    )),
+                    inspect_cmd: Some("s2 get system.audio.volume".into()),
+                })
+            }
+            "system.audio.muted" => {
+                let raw_val = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing boolean for `system.audio.muted`".into(),
+                    hint: "Example: `s2 set audio.muted true`".into(),
+                })?;
+                let muted = parse_bool_token("system.audio.muted", raw_val)?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.audio.muted".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/wasapi".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!(false)),
+                    current: Some(serde_json::json!(muted)),
+                    message: format!(
+                        "{} master audio mute -> {muted}",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("IAudioEndpointVolume::SetMute(default, {muted})")),
+                    inspect_cmd: Some("s2 get system.audio.muted".into()),
+                })
+            }
+            "system.audio.device.playback" => {
+                let target = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing playback device id".into(),
+                    hint: "List IDs with `s2 audio.devices.playback select id,name`.".into(),
+                })?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.audio.device.playback".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/wasapi".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!("speakers-realtek")),
+                    current: Some(serde_json::json!(target)),
+                    message: format!(
+                        "{} default playback device -> `{target}`",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("IPolicyConfig::SetDefaultEndpoint({target}, eConsole)")),
+                    inspect_cmd: Some("s2 get system.audio.device.playback".into()),
+                })
+            }
+            "system.audio.device.recording" => {
+                let target = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing recording device id".into(),
+                    hint: "List IDs with `s2 audio.devices.recording select id,name`.".into(),
+                })?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.audio.device.recording".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/wasapi".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!("usb-mic-shure")),
+                    current: Some(serde_json::json!(target)),
+                    message: format!(
+                        "{} default recording device -> `{target}`",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("IPolicyConfig::SetDefaultEndpoint({target}, eCommunications)")),
+                    inspect_cmd: Some("s2 get system.audio.device.recording".into()),
+                })
+            }
+            "system.appearance.theme" => {
+                let raw_val = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing theme value for `system.appearance.theme`".into(),
+                    hint: "Valid values: `dark` | `light`.".into(),
+                })?;
+                let theme = raw_val.trim().to_ascii_lowercase();
+                if !matches!(theme.as_str(), "dark" | "light") {
+                    return Err(S2Error::Query {
+                        domain: "system.appearance.theme".into(),
+                        message: format!("invalid theme `{raw_val}`"),
+                        hint: "Valid values for `system.appearance.theme`: dark | light".into(),
+                    });
+                }
+                Ok(NamespaceReceipt {
+                    namespace: "system.appearance.theme".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-dwm".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!("dark")),
+                    current: Some(serde_json::json!(theme)),
+                    message: format!(
+                        "{} desktop theme -> `{theme}`",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("HKCU\\...\\Personalize AppsUseLightTheme={}", if theme == "light" { 1 } else { 0 })),
+                    inspect_cmd: Some("s2 get system.appearance.theme".into()),
+                })
+            }
+            "system.appearance.background.image" => {
+                let img_path = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing image path for `system.appearance.background.image`".into(),
+                    hint: "Example: `s2 set appearance.background.image wallpaper.jpg cover`".into(),
+                })?;
+                let fit = args
+                    .get(1)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "cover".to_owned());
+                if !matches!(
+                    fit.as_str(),
+                    "cover" | "contain" | "fill" | "tile" | "center" | "span"
+                ) {
+                    return Err(S2Error::Query {
+                        domain: "system.appearance.background.image".into(),
+                        message: format!("invalid wallpaper fit mode `{fit}`"),
+                        hint: "Valid fit values: cover | contain | fill | tile | center | span"
+                            .into(),
+                    });
+                }
+                Ok(NamespaceReceipt {
+                    namespace: "system.appearance.background.image".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-dwm".into(),
+                    elevation_required: false,
+                    elapsed_ms: 2,
+                    previous: Some(serde_json::json!({
+                        "value": "C:\\Users\\leo\\Pictures\\wallpaper.jpg",
+                        "fit": "cover"
+                    })),
+                    current: Some(serde_json::json!({
+                        "value": img_path,
+                        "fit": fit
+                    })),
+                    message: format!(
+                        "{} wallpaper image -> `{img_path}` (fit={fit})",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!(
+                        "SystemParametersInfoW(SPI_SETDESKWALLPAPER, `{img_path}`, fit={fit})"
+                    )),
+                    inspect_cmd: Some("s2 get system.appearance.background.image".into()),
+                })
+            }
+            "system.appearance.background.color" => {
+                let raw_color = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing color value for `system.appearance.background.color`".into(),
+                    hint: "Example: `s2 set appearance.background.color 1e1e2e`".into(),
+                })?;
+                let hex = normalize_color_token(raw_color).map_err(|msg| S2Error::Query {
+                    domain: "system.appearance.background.color".into(),
+                    message: msg,
+                    hint: "Pass 6-digit hex (`ffffff`), 3-digit hex (`fff`), or CSS color name (`slate`).".into(),
+                })?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.appearance.background.color".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-dwm".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!("#1e1e2e")),
+                    current: Some(serde_json::json!(hex)),
+                    message: format!(
+                        "{} desktop background color -> `{hex}`",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("SetSysColors(COLOR_DESKTOP, {hex})")),
+                    inspect_cmd: Some("s2 get system.appearance.background.color".into()),
+                })
+            }
+            "system.appearance.foreground.color" => {
+                let raw_color = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing color value for `system.appearance.foreground.color`".into(),
+                    hint: "Example: `s2 set appearance.foreground.color ffffff`".into(),
+                })?;
+                let hex = normalize_color_token(raw_color).map_err(|msg| S2Error::Query {
+                    domain: "system.appearance.foreground.color".into(),
+                    message: msg,
+                    hint: "Pass 6-digit hex (`ffffff`), 3-digit hex (`fff`), or CSS color name (`white`).".into(),
+                })?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.appearance.foreground.color".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-dwm".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!("#cdd6f4")),
+                    current: Some(serde_json::json!(hex)),
+                    message: format!(
+                        "{} desktop foreground color -> `{hex}`",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("DWM AccentColor={hex}")),
+                    inspect_cmd: Some("s2 get system.appearance.foreground.color".into()),
+                })
+            }
+            "system.clock.timezone" => {
+                let tz = args.first().ok_or_else(|| S2Error::Parse {
+                    message: "missing timezone value for `system.clock.timezone`".into(),
+                    hint: "Example: `s2 set clock.timezone UTC --dry-run`".into(),
+                })?;
+                Ok(NamespaceReceipt {
+                    namespace: "system.clock.timezone".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-w32time".into(),
+                    elevation_required: true,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!("America/New_York")),
+                    current: Some(serde_json::json!(tz)),
+                    message: format!(
+                        "{} host timezone -> `{tz}` (requires elevation)",
+                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                    ),
+                    native_action: Some(format!("SetDynamicTimeZoneInformation({tz})")),
+                    inspect_cmd: Some("s2 get system.clock.timezone".into()),
+                })
+            }
+            "system.clipboard" => {
+                let (mime, byte_len, preview) = if let Some((m, data)) = blob {
+                    let text_preview = std::str::from_utf8(data)
+                        .ok()
+                        .filter(|_| m.starts_with("text/") || m.contains("json"))
+                        .map(|s| s.chars().take(64).collect::<String>())
+                        .unwrap_or_else(|| format!("<{m}, {} bytes>", data.len()));
+                    (m.to_owned(), data.len() as u64, text_preview)
+                } else {
+                    let payload = args.first().ok_or_else(|| S2Error::Parse {
+                        message: "missing value or blob payload for `system.clipboard`".into(),
+                        hint: "Example: `s2 set clipboard \"hello\" [text/plain]`".into(),
+                    })?;
+                    let m = args
+                        .get(1)
+                        .cloned()
+                        .unwrap_or_else(|| "text/plain;charset=utf-8".into());
+                    (m, payload.len() as u64, payload.chars().take(64).collect())
+                };
+                Ok(NamespaceReceipt {
+                    namespace: "system.clipboard".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-clipboard".into(),
+                    elevation_required: false,
+                    elapsed_ms: 1,
+                    previous: Some(serde_json::json!({
+                        "mime": "text/plain;charset=utf-8",
+                        "bytes": 39
+                    })),
+                    current: Some(serde_json::json!({
+                        "mime": mime,
+                        "bytes": byte_len,
+                        "preview": preview
+                    })),
+                    message: format!(
+                        "{} clipboard payload ({mime}, {byte_len} bytes)",
+                        if dry_run { "Dry-run plan: would write" } else { "Wrote" }
+                    ),
+                    native_action: Some(format!("SetClipboardData({mime}, {byte_len} bytes)")),
+                    inspect_cmd: Some("s2 clipboard.mime".into()),
+                })
+            }
+            "system.clock.utc"
+            | "system.clock.local"
+            | "system.clock.ntp.synced"
+            | "system.clock.ntp.server"
+            | "system.clipboard.mime" => Err(S2Error::Query {
+                domain: path.canonical.clone(),
+                message: format!("capability `{}` is read-only (`access=ro`)", path.canonical),
+                hint: format!("Read it with `s2 get {}`.", path.canonical),
+            }),
+            other => Err(S2Error::CapabilityUnavailable {
+                namespace: other.to_owned(),
+                host: "node-zero".into(),
+                reason: format!("capability `{other}` is not writable on this host"),
+                siblings: Vec::new(),
+            }),
+        }
+    }
+
+    fn namespace_run(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let outcome = if dry_run {
+            "planned_dry_run"
+        } else {
+            "applied"
+        };
+        match path.canonical.as_str() {
+            "system.clock.sync" => {
+                let server = args
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("time.windows.com");
+                Ok(NamespaceReceipt {
+                    namespace: "system.clock.sync".into(),
+                    verb: "run".into(),
+                    dry_run,
+                    outcome: outcome.into(),
+                    backend: "fixture/win32-w32time".into(),
+                    elevation_required: true,
+                    elapsed_ms: if dry_run { 0 } else { 12 },
+                    previous: Some(serde_json::json!({
+                        "ntp.synced": true,
+                        "ntp.server": "time.windows.com"
+                    })),
+                    current: Some(serde_json::json!({
+                        "ntp.synced": true,
+                        "ntp.server": server
+                    })),
+                    message: format!(
+                        "{} NTP clock sync against `{server}` (requires elevation)",
+                        if dry_run {
+                            "Dry-run plan: would trigger"
+                        } else {
+                            "Triggered"
+                        }
+                    ),
+                    native_action: Some(format!(
+                        "w32tm /config /manualpeerlist:{server} /update && w32tm /resync /force"
+                    )),
+                    inspect_cmd: Some("s2 get system.clock".into()),
+                })
+            }
+            "system.clipboard.clear" => Ok(NamespaceReceipt {
+                namespace: "system.clipboard.clear".into(),
+                verb: "run".into(),
+                dry_run,
+                outcome: outcome.into(),
+                backend: "fixture/win32-clipboard".into(),
+                elevation_required: false,
+                elapsed_ms: 1,
+                previous: Some(serde_json::json!({"formats": 3})),
+                current: Some(serde_json::json!({"formats": 0})),
+                message: format!(
+                    "{} all clipboard formats",
+                    if dry_run {
+                        "Dry-run plan: would clear"
+                    } else {
+                        "Cleared"
+                    }
+                ),
+                native_action: Some("OpenClipboard + EmptyClipboard + CloseClipboard".into()),
+                inspect_cmd: Some("s2 clipboard.mime".into()),
+            }),
+            other => {
+                if self
+                    .namespace_capabilities()
+                    .iter()
+                    .any(|d| d.namespace.eq_ignore_ascii_case(other))
+                {
+                    Err(S2Error::Query {
+                        domain: other.to_owned(),
+                        message: format!("capability `{other}` is not an executable action (`access=exec`)"),
+                        hint: format!("Inspect it with `s2 describe {other}`."),
+                    })
+                } else {
+                    Err(S2Error::CapabilityUnavailable {
+                        namespace: other.to_owned(),
+                        host: "node-zero".into(),
+                        reason: format!("action `{other}` is not available on this host"),
+                        siblings: Vec::new(),
+                    })
+                }
+            }
+        }
+    }
+
+    fn start_audio_capture(
+        &self,
+        device_key: Option<&str>,
+        direction: AudioDirection,
+        tx: broadcast::Sender<Arc<RawAudioChunk>>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(AudioCaptureInfo, JoinHandle<()>), S2Error> {
+        let devices = self.namespace_audio_devices()?;
+        let matched = if let Some(key) = device_key {
+            devices
+                .into_iter()
+                .find(|d| d.direction == direction && d.id.eq_ignore_ascii_case(key))
+                .ok_or_else(|| S2Error::NotFound {
+                    domain: match direction {
+                        AudioDirection::Playback => "system.audio.devices.playback".into(),
+                        AudioDirection::Recording => "system.audio.devices.recording".into(),
+                    },
+                    id: key.to_owned(),
+                })?
+        } else {
+            devices
+                .into_iter()
+                .find(|d| d.direction == direction && d.is_default)
+                .ok_or_else(|| S2Error::NotFound {
+                    domain: "system.audio.devices".into(),
+                    id: direction.as_str().to_owned(),
+                })?
+        };
+
+        let sample_rate_hz = 48_000_u32;
+        let native_channels = 2_u8;
+        let device_id = matched.id;
+        let info = AudioCaptureInfo {
+            device_id: device_id.clone(),
+            sample_rate_hz,
+            native_channels,
+        };
+
+        let handle = std::thread::Builder::new()
+            .name(format!("s2-fixture-audio-{device_id}"))
+            .spawn(move || {
+                let frames_per_chunk = 512usize;
+                let sr = f64::from(sample_rate_hz);
+                let mut sample_index: u64 = 0;
+
+                while !stop.load(Ordering::Relaxed) {
+                    let mut samples = Vec::with_capacity(frames_per_chunk * usize::from(native_channels));
+                    for _ in 0..frames_per_chunk {
+                        let t = (sample_index as f64) / sr;
+                        // Periodic bass kick pulse every 0.40s (150 BPM) with sharp exponential decay
+                        let beat_phase = t % 0.40;
+                        let kick_env = if beat_phase < 0.08 {
+                            (-beat_phase * 28.0).exp()
+                        } else {
+                            0.0
+                        };
+                        let bass = (0.55 * kick_env)
+                            * ((2.0 * std::f64::consts::PI * 95.0 * t).sin()
+                                + 0.4 * (2.0 * std::f64::consts::PI * 140.0 * t).sin());
+                        let mid_l = 0.22 * (2.0 * std::f64::consts::PI * 660.0 * t).sin();
+                        let mid_r = 0.16 * (2.0 * std::f64::consts::PI * 990.0 * t).sin();
+                        let treble_l = 0.10 * (2.0 * std::f64::consts::PI * 4_500.0 * t).sin();
+                        let treble_r = 0.18 * (2.0 * std::f64::consts::PI * 7_600.0 * t).sin();
+
+                        let l = (bass + mid_l + treble_l).clamp(-1.0, 1.0) as f32;
+                        let r = (bass + mid_r + treble_r).clamp(-1.0, 1.0) as f32;
+                        samples.push(l);
+                        samples.push(r);
+                        sample_index = sample_index.wrapping_add(1);
+                    }
+
+                    let chunk = Arc::new(RawAudioChunk {
+                        device_id: device_id.clone(),
+                        sample_rate_hz,
+                        native_channels,
+                        samples,
+                    });
+                    if tx.send(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .map_err(|e| S2Error::Adapter(format!("failed to spawn fixture audio thread: {e}")))?;
+
+        Ok((info, handle))
+    }
+}
+
+fn parse_unit_float(ns: &str, raw: &str) -> Result<f64, S2Error> {
+    let val: f64 = raw.trim().parse().map_err(|_| S2Error::Query {
+        domain: ns.to_owned(),
+        message: format!("invalid float `{raw}` for `{ns}`"),
+        hint: "Expected a normalized float between 0.0 and 1.0 (e.g. `0.5`).".into(),
+    })?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(S2Error::Query {
+            domain: ns.to_owned(),
+            message: format!("value `{raw}` out of range for `{ns}`"),
+            hint: "Expected a float in `0.0..=1.0` (e.g. `0.0`, `0.5`, `1.0`).".into(),
+        });
+    }
+    Ok(val)
+}
+
+fn parse_bool_token(ns: &str, raw: &str) -> Result<bool, S2Error> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(S2Error::Query {
+            domain: ns.to_owned(),
+            message: format!("invalid boolean `{raw}` for `{ns}`"),
+            hint: "Expected `true` or `false`.".into(),
+        }),
+    }
 }
 
 /// Deterministic 3-node LAN fixture fleet provider for Gear-1 mDNS `lan cards` and Gear-2 `lan/<target>` tests.
@@ -1384,6 +2590,56 @@ impl PlatformAdapter for PeerFixtureAdapter {
             verb.as_str(),
             id
         )))
+    }
+
+    fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+        wave1_namespace_descriptors(
+            &format!("fixture-peer/{}/audio", self.card.os),
+            &format!("fixture-peer/{}/appearance", self.card.os),
+            &format!("fixture-peer/{}/clock", self.card.os),
+            &format!("fixture-peer/{}/clipboard", self.card.os),
+        )
+    }
+
+    fn namespace_get(
+        &self,
+        path: &NamespacePath,
+        mime_hint: Option<&str>,
+    ) -> Result<NamespaceReadReport, S2Error> {
+        let mut report = FixtureAdapter.namespace_get(path, mime_hint)?;
+        report.backend = format!("fixture-peer/{}", self.card.os);
+        Ok(report)
+    }
+
+    fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
+        FixtureAdapter.namespace_audio_devices()
+    }
+
+    fn namespace_clipboard_mimes(&self) -> Result<Vec<ClipboardMimeEntry>, S2Error> {
+        FixtureAdapter.namespace_clipboard_mimes()
+    }
+
+    fn namespace_set(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        blob: Option<(&str, &[u8])>,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let mut receipt = FixtureAdapter.namespace_set(path, args, blob, dry_run)?;
+        receipt.backend = format!("fixture-peer/{}", self.card.os);
+        Ok(receipt)
+    }
+
+    fn namespace_run(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let mut receipt = FixtureAdapter.namespace_run(path, args, dry_run)?;
+        receipt.backend = format!("fixture-peer/{}", self.card.os);
+        Ok(receipt)
     }
 }
 

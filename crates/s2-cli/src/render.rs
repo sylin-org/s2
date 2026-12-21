@@ -1,11 +1,12 @@
 use s2_engine::{
     AskResponse, BatchMode, FleetHostFailure, FleetHostResponse, HelpGuide, S2Error, S2Response,
-    WatchSpec, schema_for_domain,
+    WatchSpec, namespace_collection_schema, schema_for_domain,
 };
 use s2_spec::{
     AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor,
-    ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt, ReceiptOutcome,
-    S2StreamEvent, SubstrateOverview, ThisRollup,
+    ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt, NamespaceDescriptor,
+    NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome, S2StreamEvent,
+    SubstrateOverview, ThisRollup,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,7 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::Help(guide) => render_help(guide),
         S2Response::DescribeOverview(ov) => render_describe_overview(ov),
         S2Response::DescribeDomain(desc) => render_describe_domain(desc),
+        S2Response::DescribeNamespace(desc) => render_describe_namespace(desc),
         S2Response::Ask(ask) => render_ask(ask),
         S2Response::HostRollup(rollup) => render_host_rollup(rollup),
         S2Response::Card(card) => render_card(card),
@@ -53,6 +55,8 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::ScalarCount { domain, count } => format!("COUNT ({domain}): {count}"),
         S2Response::ScalarExists { domain, exists } => format!("EXISTS ({domain}): {exists}"),
         S2Response::Mutation(receipt) => render_mutation(receipt),
+        S2Response::NamespaceRead(report) => render_namespace_read(report),
+        S2Response::NamespaceReceipt(receipt) => render_namespace_receipt(receipt),
         S2Response::Batch { mode, results } => render_batch(*mode, results),
         S2Response::WatchRequired(spec) => render_watch_summary(spec),
     }
@@ -105,6 +109,37 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 "id": id,
                 "hint": format!("List entities with `s2 {domain}` or inspect schema with `s2 describe {domain}`."),
             }),
+            S2Error::CapabilityUnavailable {
+                namespace,
+                host,
+                reason,
+                siblings,
+            } => json!({
+                "error": format!("capability `{namespace}` is unavailable on `{host}`: {reason}"),
+                "kind": "capability_unavailable",
+                "namespace": namespace,
+                "host": host,
+                "reason": reason,
+                "siblings": siblings,
+                "hint": if siblings.is_empty() {
+                    "Run `s2 capabilities` to list active host capabilities.".to_owned()
+                } else {
+                    format!(
+                        "Available siblings: {}. Inspect one with `s2 describe {}` or run `s2 capabilities`.",
+                        siblings.join(", "),
+                        siblings[0]
+                    )
+                },
+            }),
+            S2Error::PolicyDenied(denial) => json!({
+                "error": denial.message,
+                "kind": "policy_denied",
+                "namespace": denial.namespace,
+                "verb": denial.verb,
+                "required_ring": denial.required_ring,
+                "caller_ring": denial.caller_ring,
+                "hint": denial.hint,
+            }),
             S2Error::Adapter(msg) => json!({
                 "error": msg,
                 "kind": "adapter",
@@ -128,6 +163,36 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
             ),
             S2Error::NotFound { domain, id } => format!(
                 "error: entity `{id}` not found in domain `{domain}`\nhint : run `s2 {domain}` to list available entities"
+            ),
+            S2Error::CapabilityUnavailable {
+                namespace,
+                host,
+                reason,
+                siblings,
+            } => {
+                if siblings.is_empty() {
+                    format!(
+                        "error: capability `{namespace}` unavailable on `{host}`: {reason}\n\
+                         hint : run `s2 capabilities` to list active host capabilities or `s2 describe` for domains"
+                    )
+                } else {
+                    let first = &siblings[0];
+                    format!(
+                        "error: capability `{namespace}` unavailable on `{host}`: {reason}\n\
+                         available siblings: {}\n\
+                         hint : inspect a sibling with `s2 describe {first}` or run `s2 capabilities`",
+                        siblings.join(", ")
+                    )
+                }
+            }
+            S2Error::PolicyDenied(denial) => format!(
+                "error: policy denied `{}` on `{}`: {} (required: {}, caller: {})\nhint : {}",
+                denial.verb,
+                denial.namespace,
+                denial.message,
+                denial.required_ring,
+                denial.caller_ring,
+                denial.hint
             ),
             S2Error::Adapter(msg) => format!("error: {msg}"),
         }
@@ -226,7 +291,7 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
-        "  flags     : --json (deterministic JSON / NDJSON), --compact (single-line JSON)"
+        "  flags     : --json (deterministic JSON / NDJSON), --compact (single-line JSON), --in <path>, --out <path>, --raw"
     );
 
     if !guide.examples.is_empty() {
@@ -1019,6 +1084,11 @@ fn query_result_next_line(domain: &str, rows: &[Value]) -> String {
         } else {
             format_next(&["s2 lan/all doctor", "s2 watch lan"])
         }
+    } else if domain == "capabilities" {
+        format_next(&["s2 describe <namespace>", "s2 describe", "s2 this"])
+    } else if domain.starts_with("system.") {
+        let desc_cmd = format!("s2 describe {domain}");
+        format_next(&[&desc_cmd, "s2 capabilities"])
     } else {
         let desc_cmd = format!("s2 describe {domain}");
         let watch_cmd = format!("s2 watch {domain}");
@@ -1287,6 +1357,28 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "unit",
             "detail",
         ]),
+        "capabilities" => Some(&[
+            "namespace",
+            "monikers",
+            "kind",
+            "access",
+            "exposure",
+            "value_type",
+            "backend",
+            "summary",
+        ]),
+        "system.audio.devices"
+        | "system.audio.devices.playback"
+        | "system.audio.devices.recording" => Some(&[
+            "id",
+            "name",
+            "direction",
+            "is_default",
+            "connected",
+            "volume",
+            "muted",
+        ]),
+        "system.clipboard.mime" => Some(&["mime", "kind", "bytes"]),
         _ => None,
     }
 }
@@ -1294,8 +1386,286 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
 fn schema_column_order(domain: &str) -> Vec<String> {
     CanonicalDomain::parse(domain)
         .and_then(schema_for_domain)
+        .or_else(|| namespace_collection_schema(domain))
         .map(|s| s.columns.iter().map(|c| c.path.join(".")).collect())
         .unwrap_or_default()
+}
+
+fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "CAPABILITY: {} ({}, {}, sensitivity={}, backend={})",
+        desc.namespace,
+        desc.kind.as_str(),
+        desc.access.as_str(),
+        desc.sensitivity.as_str(),
+        desc.backend
+    );
+    if !desc.monikers.is_empty() {
+        let _ = writeln!(out, "  monikers  : {}", desc.monikers);
+    }
+    let _ = writeln!(out, "  type      : {}", desc.value_type);
+    let _ = writeln!(out, "  elevation : {}", yes_no(desc.elevation_required));
+    let _ = writeln!(out, "  summary   : {}", desc.summary);
+    let _ = writeln!(out, "  example   : {}", desc.example);
+
+    if !desc.params.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "PARAMETERS ({}):", desc.params.len());
+        let headers = ["POS", "NAME", "TYPE", "REQ", "DESCRIPTION"];
+        let right_align = [true, false, false, false, false];
+        let rows: Vec<Vec<String>> = desc
+            .params
+            .iter()
+            .map(|p| {
+                let req = match (p.required, p.default.as_deref()) {
+                    (true, _) => "required".to_owned(),
+                    (false, Some(d)) => format!("optional (default={d})"),
+                    (false, None) => "optional".to_owned(),
+                };
+                vec![
+                    p.position.to_string(),
+                    p.name.clone(),
+                    p.value_type.label(),
+                    req,
+                    clean_single_line(&p.description),
+                ]
+            })
+            .collect();
+        out.push_str(&render_table(&headers, &rows, &right_align));
+        out.push('\n');
+    }
+
+    if !desc.item_properties.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "ITEM PROPERTIES (/<key>.<member>):");
+        let headers = ["MEMBER", "TYPE", "ACCESS", "DESCRIPTION"];
+        let right_align = [false, false, false, false];
+        let rows: Vec<Vec<String>> = desc
+            .item_properties
+            .iter()
+            .map(|ip| {
+                vec![
+                    format!(".{}", ip.name),
+                    ip.value_type.label(),
+                    ip.access.as_str().to_owned(),
+                    clean_single_line(&ip.description),
+                ]
+            })
+            .collect();
+        out.push_str(&render_table(&headers, &rows, &right_align));
+        out.push('\n');
+    }
+
+    let mut out = trim_trailing_newline(out);
+    out.push_str("\n\n");
+    let example = desc.example.trim();
+    let next_line = if !example.is_empty() {
+        format_next(&[example, "s2 capabilities", "s2 describe"])
+    } else {
+        let get_cmd = format!("s2 get {}", desc.namespace);
+        format_next(&[&get_cmd, "s2 capabilities", "s2 describe"])
+    };
+    out.push_str(&next_line);
+    out
+}
+
+fn is_text_blob_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || base == "application/json"
+        || base.ends_with("+json")
+        || base.ends_with("+xml")
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1_073_741_824 {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_namespace_read(report: &NamespaceReadReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} ({}, {}, backend={})",
+        report.namespace,
+        report.kind.as_str(),
+        report.access.as_str(),
+        report.backend
+    );
+
+    let desc_cmd = format!("s2 describe {}", report.namespace);
+    let next_line = match &report.value {
+        NamespaceValue::Float { value } => {
+            let _ = writeln!(out, "  value : {value}");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::Bool { value } => {
+            let _ = writeln!(out, "  value : {value}");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::String { value } => {
+            let _ = writeln!(out, "  value : {value}");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::Color { value } => {
+            let _ = writeln!(out, "  color : {value}");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::Path { value, fit } => {
+            let _ = writeln!(out, "  path  : {value}");
+            if let Some(f) = fit {
+                let _ = writeln!(out, "  fit   : {f}");
+            }
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::DateTime { value } => {
+            let _ = writeln!(out, "  time  : {value}");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::MimeList { entries } => {
+            if entries.is_empty() {
+                let _ = writeln!(out, "  (empty)");
+            } else {
+                let headers = ["MIME", "KIND", "BYTES"];
+                let right_align = [false, false, true];
+                let rows: Vec<Vec<String>> = entries
+                    .iter()
+                    .map(|e| vec![e.mime.clone(), e.kind.clone(), e.bytes.to_string()])
+                    .collect();
+                out.push_str(&render_table(&headers, &rows, &right_align));
+                out.push('\n');
+            }
+            format_next(&["s2 get clipboard <mime>", "s2 get clipboard --out <file>"])
+        }
+        NamespaceValue::Blob {
+            mime,
+            bytes,
+            text,
+            preview,
+            ..
+        } => {
+            if is_text_blob_mime(mime)
+                && let Some(content) = text.as_deref()
+            {
+                let _ = writeln!(out, "  mime    : {mime}");
+                let _ = writeln!(out, "  bytes   : {} ({bytes} B)", format_byte_size(*bytes));
+                if content.contains('\n') {
+                    let _ = writeln!(out, "  value   :");
+                    for line in content.lines() {
+                        let _ = writeln!(out, "    {line}");
+                    }
+                } else {
+                    let _ = writeln!(out, "  value   : {content}");
+                }
+                if report.namespace == "system.clipboard" {
+                    format_next(&["s2 get clipboard.mime", "s2 get clipboard --raw"])
+                } else {
+                    format_next(&[&desc_cmd, "s2 capabilities"])
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  mime    : {mime} ({}) — use --out <file> or --raw",
+                    format_byte_size(*bytes)
+                );
+                let _ = writeln!(out, "  bytes   : {bytes}");
+                let _ = writeln!(out, "  preview : {preview}");
+                format_next(&["s2 get clipboard --out <file>", "s2 get clipboard.mime"])
+            }
+        }
+        NamespaceValue::Subtree { entries } => {
+            if entries.is_empty() {
+                let _ = writeln!(out, "  (empty)");
+            } else {
+                let key_width = entries
+                    .keys()
+                    .map(|k| k.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(8);
+                for (k, v) in entries {
+                    let _ = writeln!(out, "  {k:<key_width$} : {}", format_scalar_value(v));
+                }
+            }
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::Null => {
+            let _ = writeln!(out, "  value : null");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+    };
+
+    let mut out = trim_trailing_newline(out);
+    out.push_str("\n\n");
+    out.push_str(&next_line);
+    out
+}
+
+fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
+    let mut out = String::new();
+    let mode_tag = if receipt.dry_run { "DRY-RUN" } else { "LIVE" };
+    let _ = writeln!(
+        out,
+        "NAMESPACE RECEIPT: {} {} [{mode_tag}]",
+        receipt.namespace, receipt.verb
+    );
+    let _ = writeln!(
+        out,
+        "  outcome   : {} (backend={}, elevation_required={}, elapsed={}ms)",
+        receipt.outcome, receipt.backend, receipt.elevation_required, receipt.elapsed_ms
+    );
+    let _ = writeln!(out, "  message   : {}", receipt.message);
+    if let Some(ref prev) = receipt.previous {
+        let _ = writeln!(out, "  previous  : {}", format_scalar_value(prev));
+    }
+    if let Some(ref curr) = receipt.current {
+        let _ = writeln!(out, "  current   : {}", format_scalar_value(curr));
+    }
+    if let Some(ref act) = receipt.native_action {
+        let _ = writeln!(out, "  native    : {act}");
+    }
+    if let Some(ref cmd) = receipt.inspect_cmd {
+        let _ = writeln!(out, "  inspect   : {cmd}");
+    }
+
+    let desc_cmd = format!("s2 describe {}", receipt.namespace);
+    let inspect = receipt
+        .inspect_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_line = if receipt.dry_run {
+        match inspect {
+            Some(cmd) => format_next(&["drop --dry-run to apply", cmd, &desc_cmd]),
+            None => format_next(&["drop --dry-run to apply", &desc_cmd]),
+        }
+    } else {
+        match inspect {
+            Some(cmd) => format_next(&[cmd, &desc_cmd, "s2 capabilities"]),
+            None => format_next(&[&desc_cmd, "s2 capabilities"]),
+        }
+    };
+    let mut out = trim_trailing_newline(out);
+    out.push_str("\n\n");
+    out.push_str(&next_line);
+    out
 }
 
 fn choose_table_columns(
@@ -2374,5 +2744,76 @@ mod tests {
             &render_response(&S2Response::Mutation(live_receipt)),
             "next: s2 service Spooler  |  s2 watch services Spooler  |  s2 doctor",
         );
+    }
+
+    #[test]
+    fn renders_namespace_blobs_subtrees_receipts_descriptors_and_unavailable_errors() {
+        let engine = fixture_engine();
+
+        // 1. Text blob (`s2 get clipboard`)
+        let text_clip = render_response(&engine.execute_str("get clipboard").unwrap());
+        assert!(text_clip.contains("system.clipboard"));
+        assert!(text_clip.contains("text/plain;charset=utf-8"));
+        assert!(text_clip.contains("S2 Semantic Substrate clipboard fixture"));
+        assert!(!text_clip.contains('\x1b'));
+        assert!(!text_clip.ends_with('\n'));
+        assert_eq!(
+            text_clip.lines().last(),
+            Some("next: s2 get clipboard.mime  |  s2 get clipboard --raw")
+        );
+
+        // 2. Binary blob (`s2 get clipboard image/png`)
+        let bin_clip = render_response(&engine.execute_str("get clipboard image/png").unwrap());
+        assert!(bin_clip.contains("image/png (4.0 KiB) — use --out <file> or --raw"));
+        assert!(bin_clip.contains("bytes   : 4096"));
+        assert!(bin_clip.contains("preview : <image/png, 4096 bytes>"));
+        assert!(!bin_clip.contains('\x1b'));
+        assert_eq!(
+            bin_clip.lines().last(),
+            Some("next: s2 get clipboard --out <file>  |  s2 get clipboard.mime")
+        );
+
+        // 3. Subtree (`s2 get audio`)
+        let subtree = render_response(&engine.execute_str("get audio").unwrap());
+        assert!(subtree.contains("system.audio (subtree"));
+        assert!(!subtree.contains('\x1b'));
+        assert_eq!(
+            subtree.lines().last(),
+            Some("next: s2 describe system.audio  |  s2 capabilities")
+        );
+
+        // 4. Namespace receipt (`s2 set audio.volume 0.5 --dry-run`)
+        let receipt = render_response(&engine.execute_str("set audio.volume 0.5 --dry-run").unwrap());
+        assert!(receipt.contains("NAMESPACE RECEIPT: system.audio.volume set [DRY-RUN]"));
+        assert!(receipt.contains("planned_dry_run"));
+        assert!(!receipt.contains('\x1b'));
+        assert_eq!(
+            receipt.lines().last(),
+            Some("next: drop --dry-run to apply  |  s2 get system.audio.volume  |  s2 describe system.audio.volume")
+        );
+
+        // 5. Describe namespace (`s2 describe audio.devices.playback`)
+        let desc = render_response(&engine.execute_str("describe audio.devices.playback").unwrap());
+        assert!(desc.contains("CAPABILITY: system.audio.devices.playback"));
+        assert!(desc.contains("ITEM PROPERTIES (/<key>.<member>):"));
+        assert!(desc.contains(".volume"));
+        assert!(!desc.contains('\x1b'));
+        assert!(desc.lines().last().unwrap().starts_with("next: "));
+
+        // 6. CapabilityUnavailable error prints error + available siblings + actionable hint
+        let unavail = S2Error::CapabilityUnavailable {
+            namespace: "system.audio.eq".into(),
+            host: "node-zero".into(),
+            reason: "equalizer control is not exposed by this host".into(),
+            siblings: vec![
+                "system.audio.volume".into(),
+                "system.audio.muted".into(),
+            ],
+        };
+        let rendered_err = render_error(&unavail, false, false);
+        assert!(rendered_err.contains("error: capability `system.audio.eq` unavailable on `node-zero`"));
+        assert!(rendered_err.contains("available siblings: system.audio.volume, system.audio.muted"));
+        assert!(rendered_err.contains("hint : inspect a sibling with `s2 describe system.audio.volume` or run `s2 capabilities`"));
+        assert!(!rendered_err.contains('\x1b'));
     }
 }

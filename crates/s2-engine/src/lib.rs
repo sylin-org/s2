@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod ask;
+pub mod dsp;
 pub mod linq_parser;
 pub mod watch;
 
@@ -11,21 +12,31 @@ pub use adapter::{
     enrich_machine_card_with_koi, evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
-pub use linq_parser::{
-    BatchMode, DomainQuery, HavingClause, S2Command, parse_command_str, parse_domain_query_str,
-    parse_duration, parse_tokens, parse_watch_query_str, resolve_schema_column, schema_for_domain,
-    tokenize_command_str, valid_fields_hint,
+pub use dsp::{
+    AudioCaptureInfo, AudioTapHub, AudioTapSubscription, BeatDetector, FFT_SIZE, RawAudioChunk,
+    SpectrumProcessor, TapKey, compute_spectral_summary, fft_512_magnitudes, quantize_magnitudes,
 };
-pub use watch::{WatchSpec, default_watch_interval, stream_watch};
+pub use linq_parser::{
+    BatchMode, DomainQuery, HavingClause, S2Command, looks_like_namespace_token,
+    namespace_collection_schema, parse_command_str, parse_domain_query_str, parse_duration,
+    parse_spectrum_watch_query_str, parse_tokens, parse_watch_query_str, resolve_schema_column,
+    schema_for_domain, tokenize_command_str, valid_fields_hint,
+};
+pub use watch::{
+    SpectrumWatchTarget, WatchSpec, default_spectrum_interval, default_watch_interval,
+    stream_audio_spectrum, stream_watch,
+};
 
 use futures_core::Stream;
-use linqr::entity::Queryable;
+use linqr::entity::{Queryable, Schema};
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
 use s2_spec::{
-    AdapterInfo, Archetype, CanonicalDomain, CardMode, DoctorReport, DomainDescriptor,
-    ExplainReport, ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary, MachineCard,
-    MutationReceipt, ReceiptOutcome, S2StreamEvent, ServiceStatus, SocketState, SubstrateOverview,
-    ThisRollup, describe_domain, describe_overview,
+    AdapterInfo, Archetype, AudioDirection, CanonicalDomain, CapabilityPolicy, CardMode,
+    DoctorReport, DomainDescriptor, ExplainReport, ExplainStep, HostDiff, HostSnapshot,
+    KoiRouteInfo, KoiSpaceSummary, MachineCard, MutationReceipt, NamespaceCapabilityRow,
+    NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
+    PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SocketState, SubstrateOverview,
+    ThisRollup, TrustRing, describe_domain, describe_overview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,7 +44,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Generous default limits so unfiltered collection queries (`s2 services`, `s2 processes`)
 /// do not silently truncate unless the caller explicitly specifies `take`.
@@ -77,6 +88,7 @@ pub enum S2Response {
     Help(HelpGuide),
     DescribeOverview(SubstrateOverview),
     DescribeDomain(DomainDescriptor),
+    DescribeNamespace(NamespaceDescriptor),
     Ask(AskResponse),
     HostRollup(ThisRollup),
     Card(MachineCard),
@@ -113,6 +125,8 @@ pub enum S2Response {
         exists: bool,
     },
     Mutation(MutationReceipt),
+    NamespaceRead(NamespaceReadReport),
+    NamespaceReceipt(NamespaceReceipt),
     Batch {
         mode: BatchMode,
         results: Vec<S2Response>,
@@ -124,6 +138,8 @@ pub enum S2Response {
 pub struct S2Engine {
     adapter: Arc<dyn PlatformAdapter>,
     fleet: Arc<dyn FleetProvider>,
+    policy: Arc<RwLock<CapabilityPolicy>>,
+    audio_tap_hub: Arc<AudioTapHub>,
 }
 
 impl S2Engine {
@@ -135,7 +151,20 @@ impl S2Engine {
         adapter: Arc<dyn PlatformAdapter>,
         fleet: Arc<dyn FleetProvider>,
     ) -> Self {
-        Self { adapter, fleet }
+        Self::with_fleet_and_policy(adapter, fleet, CapabilityPolicy::default())
+    }
+
+    pub fn with_fleet_and_policy(
+        adapter: Arc<dyn PlatformAdapter>,
+        fleet: Arc<dyn FleetProvider>,
+        policy: CapabilityPolicy,
+    ) -> Self {
+        Self {
+            adapter,
+            fleet,
+            policy: Arc::new(RwLock::new(policy)),
+            audio_tap_hub: Arc::new(AudioTapHub::new()),
+        }
     }
 
     pub fn adapter(&self) -> &Arc<dyn PlatformAdapter> {
@@ -144,6 +173,45 @@ impl S2Engine {
 
     pub fn fleet(&self) -> &Arc<dyn FleetProvider> {
         &self.fleet
+    }
+
+    /// Returns a cloned snapshot of the active 4-ring [`CapabilityPolicy`].
+    pub fn policy(&self) -> CapabilityPolicy {
+        self.policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Atomically replaces the active 4-ring [`CapabilityPolicy`].
+    pub fn set_policy(&self, policy: CapabilityPolicy) {
+        let mut guard = self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = policy;
+    }
+
+    /// Evaluates `namespace` + `verb` against the active [`CapabilityPolicy`] for `caller`.
+    pub fn check_policy(
+        &self,
+        namespace: &str,
+        verb: PolicyVerb,
+        caller: TrustRing,
+        read_only_clamp: bool,
+    ) -> Result<(), S2Error> {
+        let guard = self
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .check(namespace, verb, caller, read_only_clamp)
+            .map_err(|d| S2Error::PolicyDenied(Box::new(d)))
+    }
+
+    /// Returns the demand-activated shared [`AudioTapHub`] backing `watch audio.spectrum`.
+    pub fn audio_tap_hub(&self) -> &Arc<AudioTapHub> {
+        &self.audio_tap_hub
     }
 
     /// Cold, zero-hardware-I/O adapter identity and caller privilege level.
@@ -167,6 +235,7 @@ impl S2Engine {
                 "card".into(),
                 "lan".into(),
                 "doctor".into(),
+                "capabilities".into(),
                 "memory".into(),
                 "storage".into(),
                 "devices".into(),
@@ -195,6 +264,7 @@ impl S2Engine {
                 "not".into(),
             ],
             verbs: vec![
+                "get <ns> [linq_clauses... | mime] | set <ns> <val...> [--dry-run] | run <ns> [args...] [--dry-run]".into(),
                 "service <id> start|stop|restart|enable|disable [--dry-run]".into(),
                 "explain <service-or-route>".into(),
                 "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
@@ -232,6 +302,49 @@ impl S2Engine {
         describe_domain(domain, &info)
     }
 
+    /// Cold descriptor for a single Tier-0 `system.*` capability namespace path.
+    pub fn describe_namespace(&self, path: &NamespacePath) -> Result<NamespaceDescriptor, S2Error> {
+        let lookup_key = path.collection.as_deref().unwrap_or(&path.canonical);
+        let caps = self.adapter.namespace_capabilities();
+        if let Some(mut desc) = caps
+            .into_iter()
+            .find(|d| d.namespace.eq_ignore_ascii_case(lookup_key))
+        {
+            if desc.exposure.is_empty() {
+                let policy = self.policy();
+                desc.exposure = policy.effective_exposure_summary(
+                    &desc.namespace,
+                    desc.access,
+                    desc.kind == NamespaceKind::Stream,
+                    false,
+                );
+            }
+            return Ok(desc);
+        }
+        Err(self.enrich_capability_unavailable(S2Error::CapabilityUnavailable {
+            namespace: path.canonical.clone(),
+            host: self.host_label(),
+            reason: format!("capability `{}` is not registered on this host", path.canonical),
+            siblings: Vec::new(),
+        }))
+    }
+
+    /// Mutates a capability namespace using a raw MIME-typed byte payload (used by CLI `--in` and HTTP `PUT`).
+    pub fn execute_namespace_set_blob(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        mime: &str,
+        bytes: &[u8],
+        dry_run: bool,
+    ) -> Result<S2Response, S2Error> {
+        self.validate_namespace_ref_arg(path, args)?;
+        self.adapter
+            .namespace_set(path, args, Some((mime, bytes)), dry_run)
+            .map(S2Response::NamespaceReceipt)
+            .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
     /// Cold natural-language intent resolver mapping goals to exact CLI and Web invocations.
     pub fn ask(&self, query: &str) -> AskResponse {
         let info = self.adapter.info();
@@ -256,6 +369,9 @@ impl S2Engine {
             S2Command::Help => Ok(S2Response::Help(self.help())),
             S2Command::DescribeOverview => Ok(S2Response::DescribeOverview(self.describe_overview())),
             S2Command::DescribeDomain(d) => Ok(S2Response::DescribeDomain(self.describe_domain(d))),
+            S2Command::DescribeNamespace(path) => {
+                Ok(S2Response::DescribeNamespace(self.describe_namespace(&path)?))
+            }
             S2Command::Ask(q) => Ok(S2Response::Ask(self.ask(&q))),
             S2Command::HostRollup => {
                 let rollup = assemble_this_rollup(self.adapter.as_ref())?;
@@ -280,6 +396,22 @@ impl S2Engine {
                 self.enrich_receipt_horizontal_routes(&id, &mut receipt);
                 Ok(S2Response::Mutation(receipt))
             }
+            S2Command::NamespaceGet {
+                path,
+                mime_hint,
+                query,
+                details,
+            } => self.execute_namespace_get(&path, mime_hint.as_deref(), query, details),
+            S2Command::NamespaceSet {
+                path,
+                args,
+                dry_run,
+            } => self.execute_namespace_set(&path, &args, dry_run),
+            S2Command::NamespaceRun {
+                path,
+                args,
+                dry_run,
+            } => self.execute_namespace_run(&path, &args, dry_run),
             S2Command::Watch(spec) => Ok(S2Response::WatchRequired(spec)),
             S2Command::Query(dq) => self.execute_domain_query(dq),
             S2Command::Batch { mode, clauses } => self.execute_batch(mode, clauses),
@@ -1070,6 +1202,48 @@ impl S2Engine {
                 )
             }
             CanonicalDomain::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            CanonicalDomain::Capabilities => {
+                let policy = self.policy();
+                let mut rows: Vec<NamespaceCapabilityRow> = self
+                    .adapter
+                    .namespace_capabilities()
+                    .iter()
+                    .map(|desc| {
+                        let mut row = desc.to_capability_row();
+                        if row.exposure.is_empty() {
+                            row.exposure = policy.effective_exposure_summary(
+                                &desc.namespace,
+                                desc.access,
+                                desc.kind == NamespaceKind::Stream,
+                                false,
+                            );
+                        }
+                        row
+                    })
+                    .collect();
+                if let Some(k) = point_key {
+                    let normalized = NamespacePath::parse(k)
+                        .map(|p| p.canonical)
+                        .unwrap_or_else(|_| k.to_owned());
+                    rows.retain(|r| {
+                        r.namespace.eq_ignore_ascii_case(&normalized)
+                            || r.namespace.eq_ignore_ascii_case(k)
+                    });
+                    if rows.is_empty() {
+                        return Err(S2Error::NotFound {
+                            domain: "capabilities".into(),
+                            id: k.to_owned(),
+                        });
+                    }
+                }
+                finish_wire_query(
+                    domain,
+                    Archetype::topology_and_bindings,
+                    &rows,
+                    query,
+                    details,
+                )
+            }
             CanonicalDomain::Memory => {
                 let mut rows = self.adapter.memory_pools()?;
                 if let Some(k) = point_key {
@@ -1245,6 +1419,242 @@ impl S2Engine {
                     details,
                 )
             }
+        }
+    }
+
+    fn host_label(&self) -> String {
+        self.adapter
+            .host_facts()
+            .map(|f| f.hostname)
+            .unwrap_or_else(|_| self.adapter.info().adapter_id)
+    }
+
+    fn execute_namespace_get(
+        &self,
+        path: &NamespacePath,
+        mime_hint: Option<&str>,
+        query: Option<WireQuery>,
+        details: bool,
+    ) -> Result<S2Response, S2Error> {
+        if path.item_key.is_none() {
+            match path.canonical.as_str() {
+                "system.audio.devices" => {
+                    let rows = self
+                        .adapter
+                        .namespace_audio_devices()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::AudioDeviceRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                "system.audio.devices.playback" => {
+                    let rows: Vec<_> = self
+                        .adapter
+                        .namespace_audio_devices()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?
+                        .into_iter()
+                        .filter(|d| d.direction == AudioDirection::Playback)
+                        .collect();
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::AudioDeviceRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                "system.audio.devices.recording" => {
+                    let rows: Vec<_> = self
+                        .adapter
+                        .namespace_audio_devices()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?
+                        .into_iter()
+                        .filter(|d| d.direction == AudioDirection::Recording)
+                        .collect();
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::AudioDeviceRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                "system.clipboard.mime" => {
+                    let rows = self
+                        .adapter
+                        .namespace_clipboard_mimes()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::ClipboardMimeEntry::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        self.adapter
+            .namespace_get(path, mime_hint)
+            .map(S2Response::NamespaceRead)
+            .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn execute_namespace_set(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<S2Response, S2Error> {
+        self.validate_namespace_ref_arg(path, args)?;
+        self.adapter
+            .namespace_set(path, args, None, dry_run)
+            .map(S2Response::NamespaceReceipt)
+            .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn execute_namespace_run(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<S2Response, S2Error> {
+        self.adapter
+            .namespace_run(path, args, dry_run)
+            .map(S2Response::NamespaceReceipt)
+            .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn validate_namespace_ref_arg(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+    ) -> Result<(), S2Error> {
+        let Some(target_id) = args.first() else {
+            return Ok(());
+        };
+        let ref_collection: Option<String> = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace.eq_ignore_ascii_case(&path.canonical))
+            .and_then(|d| {
+                d.value_type
+                    .strip_prefix("ref(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(ToOwned::to_owned)
+            });
+        let Some(collection) = ref_collection else {
+            return Ok(());
+        };
+
+        if matches!(
+            collection.as_str(),
+            "system.audio.devices"
+                | "system.audio.devices.playback"
+                | "system.audio.devices.recording"
+        ) && let Ok(devices) = self.adapter.namespace_audio_devices()
+        {
+            let matching_dir: Vec<_> = devices
+                .into_iter()
+                .filter(|d| match collection.as_str() {
+                    "system.audio.devices.playback" => d.direction == AudioDirection::Playback,
+                    "system.audio.devices.recording" => d.direction == AudioDirection::Recording,
+                    _ => true,
+                })
+                .collect();
+            if !matching_dir
+                .iter()
+                .any(|d| d.id.eq_ignore_ascii_case(target_id))
+            {
+                let valid: Vec<&str> = matching_dir.iter().map(|d| d.id.as_str()).collect();
+                let hint = if valid.is_empty() {
+                    format!("No active devices available in `{collection}`.")
+                } else {
+                    format!(
+                        "Valid `{collection}` IDs: {} (inspect with `s2 {collection}`).",
+                        valid.join(", ")
+                    )
+                };
+                return Err(S2Error::Query {
+                    domain: path.canonical.clone(),
+                    message: format!(
+                        "unknown reference ID `{target_id}` for `{}`",
+                        path.canonical
+                    ),
+                    hint,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn enrich_capability_unavailable(&self, err: S2Error) -> S2Error {
+        let S2Error::CapabilityUnavailable {
+            namespace,
+            host,
+            reason,
+            mut siblings,
+        } = err
+        else {
+            return err;
+        };
+
+        if siblings.is_empty() {
+            let caps = self.adapter.namespace_capabilities();
+            let parent_prefix = NamespacePath::parse(&namespace)
+                .map(|p| p.parent_prefix())
+                .unwrap_or_else(|_| match namespace.rsplit_once('.') {
+                    Some((p, _)) => p.to_owned(),
+                    None => namespace.clone(),
+                });
+            let prefix_dot = format!("{parent_prefix}.");
+
+            let mut found: BTreeSet<String> = caps
+                .iter()
+                .filter(|d| {
+                    !d.namespace.eq_ignore_ascii_case(&namespace)
+                        && (d.namespace.eq_ignore_ascii_case(&parent_prefix)
+                            || d.namespace
+                                .to_ascii_lowercase()
+                                .starts_with(&prefix_dot.to_ascii_lowercase()))
+                })
+                .map(|d| d.namespace.clone())
+                .collect();
+
+            if found.is_empty() {
+                for d in &caps {
+                    if let Ok(parsed) = NamespacePath::parse(&d.namespace)
+                        && let Some(root) = parsed.top_level_namespace()
+                    {
+                        found.insert(root);
+                    }
+                }
+            }
+            siblings = found.into_iter().collect();
+        }
+
+        let resolved_host = if host.trim().is_empty() {
+            self.host_label()
+        } else {
+            host
+        };
+
+        S2Error::CapabilityUnavailable {
+            namespace,
+            host: resolved_host,
+            reason,
+            siblings,
         }
     }
 }
@@ -1442,16 +1852,27 @@ fn finish_wire_query<T: Queryable>(
     query: WireQuery,
     details: bool,
 ) -> Result<S2Response, S2Error> {
-    let domain_name = domain.name();
+    let schema = schema_for_domain(domain).unwrap_or_else(T::schema);
+    finish_typed_wire_query(domain.name(), archetype.as_str(), schema, rows, query, details)
+}
+
+fn finish_typed_wire_query<T: Queryable>(
+    domain_name: &str,
+    archetype_label: &str,
+    schema: &'static Schema,
+    rows: &[T],
+    query: WireQuery,
+    details: bool,
+) -> Result<S2Response, S2Error> {
     let total_unfiltered = rows.len();
     let wire_resp = query
         .answer_sync(rows, None, DEFAULT_WIRE_LIMITS)
-        .map_err(|e| map_wire_error(domain, domain_name, e))?;
+        .map_err(|e| map_schema_wire_error(schema, domain_name, e))?;
 
     match wire_resp {
         WireResponse::Rows(out_rows) => Ok(S2Response::QueryResult {
             domain: domain_name.to_owned(),
-            archetype: archetype.as_str().to_owned(),
+            archetype: archetype_label.to_owned(),
             count: out_rows.len(),
             total_unfiltered,
             rows: out_rows,
@@ -1468,7 +1889,7 @@ fn finish_wire_query<T: Queryable>(
         }),
         WireResponse::Summary(map) => Ok(S2Response::QueryResult {
             domain: domain_name.to_owned(),
-            archetype: archetype.as_str().to_owned(),
+            archetype: archetype_label.to_owned(),
             count: 1,
             total_unfiltered,
             rows: vec![Value::Object(map)],
@@ -1477,13 +1898,43 @@ fn finish_wire_query<T: Queryable>(
         }),
         WireResponse::Groups(out_rows) => Ok(S2Response::QueryResult {
             domain: domain_name.to_owned(),
-            archetype: archetype.as_str().to_owned(),
+            archetype: archetype_label.to_owned(),
             count: out_rows.len(),
             total_unfiltered,
             rows: out_rows,
             details,
             applied_wire_query: query,
         }),
+    }
+}
+
+fn map_schema_wire_error<E: std::fmt::Display>(
+    schema: &'static Schema,
+    domain_label: &str,
+    err: WireExecError<E>,
+) -> S2Error {
+    match err {
+        WireExecError::Wire(we) => {
+            let hint = match &we {
+                WireError::UnknownField(_) => {
+                    format!(
+                        "Valid fields for `{domain_label}`: {}",
+                        valid_fields_hint(schema)
+                    )
+                }
+                _ => format!("Run `s2 describe {domain_label}` to inspect field types and enum values."),
+            };
+            S2Error::Query {
+                domain: domain_label.to_owned(),
+                message: we.to_string(),
+                hint,
+            }
+        }
+        WireExecError::Source(se) => S2Error::Query {
+            domain: domain_label.to_owned(),
+            message: se.to_string(),
+            hint: format!("Run `s2 describe {domain_label}` for supported query syntax."),
+        },
     }
 }
 
@@ -1943,6 +2394,7 @@ mod tests {
             within: Some(Duration::from_millis(80)),
             interval: Duration::from_millis(25),
             no_initial: false,
+            spectrum: None,
         };
         let mem_events: Vec<_> = engine
             .watch(spec_short)
@@ -2091,6 +2543,7 @@ mod tests {
             within: Some(Duration::from_secs(2)),
             interval: Duration::from_millis(20),
             no_initial: true,
+            spectrum: None,
         };
         let events: Vec<_> = engine
             .watch(spec)
@@ -3122,5 +3575,727 @@ mod tests {
             }
             other => panic!("expected Mutation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn capabilities_linqr_filtering_and_machine_card_namespace_caps() {
+        let engine = fixture_engine();
+
+        // Full LinqR query over `capabilities` (and `this capabilities`)
+        match engine
+            .execute_str("capabilities where namespace startswith system.audio and access=rw select namespace,value_type")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                ..
+            } => {
+                assert_eq!(domain, "capabilities");
+                assert_eq!(count, 4);
+                let namespaces: Vec<&str> = rows
+                    .iter()
+                    .filter_map(|r| r.get("namespace").and_then(Value::as_str))
+                    .collect();
+                assert!(namespaces.contains(&"system.audio.volume"));
+                assert!(namespaces.contains(&"system.audio.muted"));
+                assert!(namespaces.contains(&"system.audio.device.playback"));
+                assert!(namespaces.contains(&"system.audio.device.recording"));
+            }
+            other => panic!("expected QueryResult for capabilities, got {other:?}"),
+        }
+
+        match engine.execute_str("this capabilities where sensitivity=secret count").unwrap() {
+            S2Response::ScalarCount { domain, count } => {
+                assert_eq!(domain, "capabilities");
+                assert_eq!(count, 3);
+            }
+            other => panic!("expected ScalarCount, got {other:?}"),
+        }
+
+        // MachineCard.caps appends deduplicated top-level system.* namespaces within mDNS budget
+        match engine.execute_str("card").unwrap() {
+            S2Response::Card(card) => {
+                assert!(card.caps.contains("system.audio"));
+                assert!(card.caps.contains("system.appearance"));
+                assert!(card.caps.contains("system.clock"));
+                assert!(card.caps.contains("system.clipboard"));
+                let txt = card.to_mdns_txt();
+                let encoded_bytes: usize = txt.iter().map(|(k, v)| 1 + k.len() + 1 + v.len()).sum();
+                assert!(
+                    encoded_bytes <= 400,
+                    "MachineCard mDNS TXT exceeded budget: {encoded_bytes} bytes"
+                );
+            }
+            other => panic!("expected Card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tier0_namespaces_get_set_run_describe_and_collections() {
+        let engine = fixture_engine();
+
+        // 1. Subtree + scalar reads (bare moniker, `get`, `this get`)
+        match engine.execute_str("audio").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.audio");
+                assert_eq!(rep.kind, s2_spec::NamespaceKind::Subtree);
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+        match engine.execute_str("this get audio.volume").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.audio.volume");
+                assert_eq!(rep.value, s2_spec::NamespaceValue::Float { value: 0.72 });
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 2. Collection LinqR queries including singular `system.audio.device`
+        match engine.execute_str("system.audio.device select id,name").unwrap() {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                ..
+            } => {
+                assert_eq!(domain, "system.audio.devices");
+                assert_eq!(count, 5);
+                assert!(rows.iter().all(|r| r.get("id").is_some() && r.get("name").is_some()));
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        match engine
+            .execute_str("get audio.devices.playback where connected select id,volume")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                ..
+            } => {
+                assert_eq!(domain, "system.audio.devices.playback");
+                assert_eq!(count, 3);
+                assert!(rows.iter().any(|r| r.get("id") == Some(&json!("stereo-mix"))));
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 3. Slash-keyed & bracket-sugar collection item reads and mutations
+        match engine
+            .execute_str("get audio.devices.playback/stereo-mix.volume")
+            .unwrap()
+        {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(
+                    rep.namespace,
+                    "system.audio.devices.playback/stereo-mix.volume"
+                );
+                assert_eq!(rep.value, s2_spec::NamespaceValue::Float { value: 0.65 });
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+        match engine
+            .execute_str("set audio.devices.playback[stereo-mix].volume 0.45 --dry-run")
+            .unwrap()
+        {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(
+                    rec.namespace,
+                    "system.audio.devices.playback/stereo-mix.volume"
+                );
+                assert_eq!(rec.verb, "set");
+                assert!(rec.dry_run);
+                assert_eq!(rec.outcome, "planned_dry_run");
+                assert_eq!(rec.current, Some(json!(0.45)));
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+
+        // 4. Live Ref validation on `system.audio.device.playback`
+        let bad_ref = engine
+            .execute_str("set audio.device.playback ghost-speaker")
+            .unwrap_err();
+        match bad_ref {
+            S2Error::Query { domain, hint, .. } => {
+                assert_eq!(domain, "system.audio.device.playback");
+                assert!(hint.contains("speakers-realtek"));
+                assert!(hint.contains("stereo-mix"));
+            }
+            other => panic!("expected Query Ref validation error, got {other:?}"),
+        }
+        match engine
+            .execute_str("this set audio.device.playback stereo-mix --dry-run")
+            .unwrap()
+        {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(rec.namespace, "system.audio.device.playback");
+                assert_eq!(rec.current, Some(json!("stereo-mix")));
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+
+        // 5. Appearance wallpaper + fit & shell-safe color normalization
+        match engine
+            .execute_str("set appearance.background.image foo.jpg cover")
+            .unwrap()
+        {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(rec.namespace, "system.appearance.background.image");
+                assert_eq!(rec.outcome, "applied");
+                assert_eq!(rec.current, Some(json!({"value": "foo.jpg", "fit": "cover"})));
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+        match engine
+            .execute_str("set appearance.foreground.color ffffff")
+            .unwrap()
+        {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(rec.namespace, "system.appearance.foreground.color");
+                assert_eq!(rec.current, Some(json!("#ffffff")));
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+
+        // 6. Clock action with dry-run & elevation_required
+        match engine
+            .execute_str("run clock.sync ntp.service.org --dry-run")
+            .unwrap()
+        {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(rec.namespace, "system.clock.sync");
+                assert_eq!(rec.verb, "run");
+                assert!(rec.dry_run);
+                assert!(rec.elevation_required);
+                assert_eq!(rec.outcome, "planned_dry_run");
+                assert_eq!(
+                    rec.current,
+                    Some(json!({"ntp.synced": true, "ntp.server": "ntp.service.org"}))
+                );
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+
+        // 7. Clipboard MIME collection, MIME-hinted read, blob write, and clear action
+        match engine
+            .execute_str("clipboard.mime where kind=image select mime,bytes")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                ..
+            } => {
+                assert_eq!(domain, "system.clipboard.mime");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0].get("mime"), Some(&json!("image/png")));
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        match engine.execute_str("get clip image/png").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.clipboard");
+                assert_eq!(rep.sensitivity, s2_spec::NamespaceSensitivity::Secret);
+                match rep.value {
+                    s2_spec::NamespaceValue::Blob {
+                        mime,
+                        bytes,
+                        raw_bytes,
+                        ..
+                    } => {
+                        assert_eq!(mime, "image/png");
+                        assert_eq!(bytes, 4096);
+                        assert!(!raw_bytes.is_empty());
+                    }
+                    other => panic!("expected Blob, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+        let clip_path = NamespacePath::parse("clip").unwrap();
+        match engine
+            .execute_namespace_set_blob(&clip_path, &[], "image/png", &[1, 2, 3, 4], true)
+            .unwrap()
+        {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(rec.namespace, "system.clipboard");
+                assert!(rec.dry_run);
+                assert_eq!(rec.current.unwrap().get("mime"), Some(&json!("image/png")));
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+        match engine.execute_str("run clipboard.clear").unwrap() {
+            S2Response::NamespaceReceipt(rec) => {
+                assert_eq!(rec.namespace, "system.clipboard.clear");
+                assert_eq!(rec.outcome, "applied");
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+
+        // 8. Cold `describe <ns>` for monikers and full paths
+        match engine.execute_str("describe audio").unwrap() {
+            S2Response::DescribeNamespace(desc) => {
+                assert_eq!(desc.namespace, "system.audio");
+                assert_eq!(desc.monikers, "audio");
+            }
+            other => panic!("expected DescribeNamespace, got {other:?}"),
+        }
+        match engine
+            .execute_str("describe system.appearance.background.image")
+            .unwrap()
+        {
+            S2Response::DescribeNamespace(desc) => {
+                assert_eq!(desc.namespace, "system.appearance.background.image");
+                assert_eq!(desc.params.len(), 2);
+                assert_eq!(desc.params[1].name, "fit");
+                assert_eq!(desc.params[1].default.as_deref(), Some("cover"));
+            }
+            other => panic!("expected DescribeNamespace, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capability_unavailable_enriches_siblings_and_fleet_routes_namespaces() {
+        let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+
+        // Sibling degradation within `system.audio`
+        let err = engine.execute_str("get audio.equalizer").unwrap_err();
+        match err {
+            S2Error::CapabilityUnavailable {
+                namespace,
+                siblings,
+                ..
+            } => {
+                assert_eq!(namespace, "system.audio.equalizer");
+                assert!(siblings.contains(&"system.audio.volume".to_owned()));
+                assert!(siblings.contains(&"system.audio.muted".to_owned()));
+            }
+            other => panic!("expected CapabilityUnavailable, got {other:?}"),
+        }
+
+        // Unimplemented Wave-2 subsystem (`power.battery`) falls back to active top-level roots
+        let err = engine.execute_str("get power.battery").unwrap_err();
+        match err {
+            S2Error::CapabilityUnavailable {
+                namespace,
+                siblings,
+                ..
+            } => {
+                assert_eq!(namespace, "system.power.battery");
+                assert!(siblings.contains(&"system.audio".to_owned()));
+                assert!(siblings.contains(&"system.clock".to_owned()));
+            }
+            other => panic!("expected CapabilityUnavailable, got {other:?}"),
+        }
+
+        // Fleet routing for `lan/all get clock` and `lan/test-01 set audio.volume 0.5 --dry-run`
+        match engine.execute_str("lan/all get clock").unwrap() {
+            S2Response::FleetResult {
+                queried_hosts,
+                failures,
+                results,
+                ..
+            } => {
+                assert_eq!(queried_hosts.len(), 3);
+                assert!(failures.is_empty());
+                assert_eq!(results.len(), 3);
+                assert!(matches!(results[0].response, S2Response::NamespaceRead(_)));
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+        match engine
+            .execute_str("lan/test-01 set audio.volume 0.5 --dry-run")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                queried_hosts,
+                failures,
+                results,
+                ..
+            } => {
+                assert_eq!(queried_hosts, vec!["test-01"]);
+                assert!(failures.is_empty());
+                assert!(matches!(
+                    results[0].response,
+                    S2Response::NamespaceReceipt(_)
+                ));
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        // Cold `ask` intents cover audio, appearance, clock, clipboard, capabilities, spectrum, policy
+        let ask_audio = engine.ask("change microphone playback volume");
+        assert!(ask_audio.matches.iter().any(|m| m.cli.contains("audio")));
+        let ask_clip = engine.ask("clipboard mime formats");
+        assert!(ask_clip.matches.iter().any(|m| m.cli.contains("clipboard")));
+        let ask_spec = engine.ask("audio spectrum visualizer frequency bands");
+        assert!(ask_spec
+            .matches
+            .iter()
+            .any(|m| m.cli.contains("audio.spectrum")));
+        let ask_policy = engine.ask("trust ring capability policy exposure");
+        assert!(ask_policy
+            .matches
+            .iter()
+            .any(|m| m.cli.contains("exposure")));
+    }
+
+    #[test]
+    fn pure_rust_fft_separates_100hz_bass_from_8khz_treble() {
+        let sr = 48_000_u32;
+        let mut bass_samples = Vec::with_capacity(FFT_SIZE);
+        let mut treble_samples = Vec::with_capacity(FFT_SIZE);
+        for i in 0..FFT_SIZE {
+            let t = (i as f64) / f64::from(sr);
+            bass_samples.push((0.85 * (2.0 * std::f64::consts::PI * 100.0 * t).sin()) as f32);
+            treble_samples.push((0.85 * (2.0 * std::f64::consts::PI * 8_000.0 * t).sin()) as f32);
+        }
+
+        let bass_mags = fft_512_magnitudes(&bass_samples);
+        let (b_bass, _b_mid, b_treble, b_centroid) = compute_spectral_summary(&bass_mags, sr);
+        assert!(b_bass > 0.80, "expected strong 100Hz bass, got {b_bass}");
+        assert!(b_treble < 0.05, "expected near-zero treble for 100Hz sine, got {b_treble}");
+        assert!(
+            (60..=220).contains(&b_centroid),
+            "expected centroid near 100Hz, got {b_centroid}"
+        );
+        let bass_bands3 = quantize_magnitudes(&bass_mags, sr, 3);
+        assert_eq!(bass_bands3.len(), 3);
+        assert!(bass_bands3[0] > 0.80 && bass_bands3[2] < 0.05);
+
+        let treble_mags = fft_512_magnitudes(&treble_samples);
+        let (t_bass, t_mid, t_treble, t_centroid) = compute_spectral_summary(&treble_mags, sr);
+        assert!(t_treble > 0.80, "expected strong 8kHz treble, got {t_treble}");
+        assert!(t_bass < 0.05, "expected near-zero bass for 8kHz sine, got {t_bass}");
+        assert!(t_mid < 0.05, "expected near-zero mid for 8kHz sine, got {t_mid}");
+        assert!(
+            (7_200..=8_800).contains(&t_centroid),
+            "expected centroid near 8000Hz, got {t_centroid}"
+        );
+        let treble_bands3 = quantize_magnitudes(&treble_mags, sr, 3);
+        assert!(treble_bands3[2] > 0.80 && treble_bands3[0] < 0.05);
+    }
+
+    #[test]
+    fn beat_detector_triggers_on_onset_and_respects_refractory_cooldown() {
+        let mut detector = BeatDetector::new();
+        // Quiet ambient floor
+        assert!(!detector.update_at(0.03, 0.02, 1000));
+        assert!(!detector.update_at(0.04, 0.02, 1033));
+        assert!(!detector.update_at(0.03, 0.02, 1066));
+
+        // Sharp bass kick onset -> triggers beat
+        assert!(detector.update_at(0.78, 0.42, 1100));
+
+        // Immediate follow-up frames inside ~180ms cooldown must NOT re-trigger
+        assert!(!detector.update_at(0.85, 0.45, 1116));
+        assert!(!detector.update_at(0.82, 0.44, 1200));
+
+        // Drop back to ambient floor, then another onset after cooldown (>180ms) triggers cleanly
+        assert!(!detector.update_at(0.05, 0.03, 1250));
+        assert!(!detector.update_at(0.04, 0.03, 1290));
+        assert!(detector.update_at(0.80, 0.40, 1340));
+    }
+
+    #[test]
+    fn spectrum_processor_handles_layouts_downmix_and_all_bin_counts() {
+        use s2_spec::{AudioChannelLayout, SpectrumOptions};
+
+        let sr = 48_000_u32;
+        // 6-channel (5.1) interleaved chunk: strong 120Hz on FL/LFE, strong 6kHz on FR
+        let mut samples_51 = Vec::with_capacity(FFT_SIZE * 6);
+        for i in 0..FFT_SIZE {
+            let t = (i as f64) / f64::from(sr);
+            let fl = (0.8 * (2.0 * std::f64::consts::PI * 120.0 * t).sin()) as f32;
+            let fr = (0.8 * (2.0 * std::f64::consts::PI * 6_000.0 * t).sin()) as f32;
+            let fc = 0.0_f32;
+            let lfe = (0.6 * (2.0 * std::f64::consts::PI * 80.0 * t).sin()) as f32;
+            let rl = fl * 0.3;
+            let rr = fr * 0.3;
+            samples_51.extend_from_slice(&[fl, fr, fc, lfe, rl, rr]);
+        }
+        let chunk = RawAudioChunk {
+            device_id: "hdmi-display".into(),
+            sample_rate_hz: sr,
+            native_channels: 6,
+            samples: samples_51,
+        };
+
+        for bins in [3u8, 8, 16, 24, 32] {
+            // Mono downmix
+            let mut mono_proc = SpectrumProcessor::new(SpectrumOptions {
+                layout: AudioChannelLayout::Mono,
+                bins,
+            });
+            let mono = mono_proc.push_chunk_at(&chunk, 1000);
+            assert_eq!(mono.layout, "mono");
+            assert_eq!(mono.bins, bins);
+            assert_eq!(mono.bands.len(), usize::from(bins));
+            assert_eq!(mono.channels.len(), 1);
+            assert!(mono.channels.contains_key("mono"));
+            assert!(mono.rms > 0.05);
+
+            // Stereo downmix from 5.1 preserves L bass vs R treble separation
+            let mut stereo_proc = SpectrumProcessor::new(SpectrumOptions {
+                layout: AudioChannelLayout::Stereo,
+                bins,
+            });
+            let stereo = stereo_proc.push_chunk_at(&chunk, 1000);
+            assert_eq!(stereo.layout, "stereo");
+            assert_eq!(stereo.channels.len(), 2);
+            let left = stereo.channels.get("left").expect("left channel");
+            let right = stereo.channels.get("right").expect("right channel");
+            assert_eq!(left.len(), usize::from(bins));
+            assert_eq!(right.len(), usize::from(bins));
+            let n_bins = usize::from(bins);
+            let third = (n_bins / 3).max(1);
+            let left_low = left[..third].iter().copied().fold(0.0_f64, f64::max);
+            let right_low = right[..third].iter().copied().fold(0.0_f64, f64::max);
+            let left_high = left[n_bins - third..]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            let right_high = right[n_bins - third..]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            assert!(
+                left_low > right_low + 0.5,
+                "expected stronger low bands on left ({left_low}) vs right ({right_low}) for bins={bins}"
+            );
+            assert!(
+                right_high > left_high + 0.5,
+                "expected stronger high bands on right ({right_high}) vs left ({left_high}) for bins={bins}"
+            );
+        }
+
+        // Native 5.1 layout preserves all 6 named surround channels
+        let mut s51_proc = SpectrumProcessor::new(SpectrumOptions {
+            layout: AudioChannelLayout::Native,
+            bins: 16,
+        });
+        let f51 = s51_proc.push_chunk_at(&chunk, 1000);
+        assert_eq!(f51.layout, "5.1");
+        assert_eq!(f51.channels.len(), 6);
+        for ch in ["fl", "fr", "fc", "lfe", "rl", "rr"] {
+            assert_eq!(f51.channels.get(ch).map(Vec::len), Some(16));
+        }
+    }
+
+    #[test]
+    fn audio_tap_hub_shares_single_tap_and_stops_on_last_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingAudioAdapter {
+            starts: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+        }
+
+        impl PlatformAdapter for CountingAudioAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(
+                &self,
+            ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, point_key: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+                FixtureAdapter.services(point_key)
+            }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn start_audio_capture(
+                &self,
+                _device_key: Option<&str>,
+                _direction: AudioDirection,
+                tx: tokio::sync::broadcast::Sender<Arc<RawAudioChunk>>,
+                stop: Arc<AtomicBool>,
+            ) -> Result<(AudioCaptureInfo, std::thread::JoinHandle<()>), S2Error> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                let stops = Arc::clone(&self.stops);
+                let info = AudioCaptureInfo {
+                    device_id: "counting-spk".into(),
+                    sample_rate_hz: 48_000,
+                    native_channels: 2,
+                };
+                let handle = std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let _ = tx.send(Arc::new(RawAudioChunk {
+                            device_id: "counting-spk".into(),
+                            sample_rate_hz: 48_000,
+                            native_channels: 2,
+                            samples: vec![0.1; FFT_SIZE * 2],
+                        }));
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    stops.fetch_add(1, Ordering::SeqCst);
+                });
+                Ok((info, handle))
+            }
+        }
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let adapter: Arc<dyn PlatformAdapter> = Arc::new(CountingAudioAdapter {
+            starts: Arc::clone(&starts),
+            stops: Arc::clone(&stops),
+        });
+        let hub = AudioTapHub::new();
+
+        assert_eq!(hub.active_tap_count(), 0);
+
+        let sub1 = hub.subscribe(&adapter, None, AudioDirection::Playback).unwrap();
+        let sub2 = hub.subscribe(&adapter, None, AudioDirection::Playback).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "expected ONE shared OS tap");
+        assert_eq!(hub.active_tap_count(), 1);
+        assert_eq!(sub1.shared_subscriber_count(), 2);
+
+        drop(sub1);
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "tap must stay alive while sub2 exists");
+        assert_eq!(hub.active_tap_count(), 1);
+
+        drop(sub2);
+        assert_eq!(hub.active_tap_count(), 0);
+        // Capture thread should observe stop flag and exit promptly
+        for _ in 0..40 {
+            if stops.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "capture thread must stop automatically after last subscriber drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_audio_spectrum_end_to_end_and_policy_exposure() {
+        use futures_util::StreamExt;
+        use s2_spec::AudioChannelLayout;
+
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+
+        // Verify `s2 capabilities` populates live policy exposure & includes system.audio.spectrum
+        match engine.execute_str("capabilities").unwrap() {
+            S2Response::QueryResult { rows, .. } => {
+                let spec_row = rows
+                    .iter()
+                    .find(|r| r["namespace"] == "system.audio.spectrum")
+                    .expect("system.audio.spectrum capability row");
+                assert_eq!(spec_row["kind"], "stream");
+                assert_eq!(spec_row["exposure"], "stream:mesh");
+
+                let clip_row = rows
+                    .iter()
+                    .find(|r| r["namespace"] == "system.clipboard")
+                    .expect("system.clipboard capability row");
+                assert_eq!(clip_row["exposure"], "r:local w:local");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // Verify S2Engine::check_policy enforcement
+        assert!(engine
+            .check_policy("system.audio.spectrum", PolicyVerb::Stream, TrustRing::Mesh, false)
+            .is_ok());
+        assert!(matches!(
+            engine.check_policy("system.audio.spectrum", PolicyVerb::Stream, TrustRing::Lan, false),
+            Err(S2Error::PolicyDenied(_))
+        ));
+
+        // Parse & run end-to-end watch audio.spectrum with bins=8 layout=stereo where rms gt 0.01 take 3 every 20ms
+        let cmd = parse_command_str(
+            "watch audio.spectrum bins=8 layout=stereo where rms gt 0.01 take 3 every 20ms",
+        )
+        .unwrap();
+        let spec = match cmd {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch command, got {other:?}"),
+        };
+        let target = spec.spectrum.as_ref().expect("spectrum watch target");
+        assert_eq!(target.options.bins, 8);
+        assert_eq!(target.options.layout, AudioChannelLayout::Stereo);
+        assert_eq!(spec.take, Some(3));
+
+        let mut stream = engine.watch(spec);
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item.unwrap());
+        }
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].domain, "system.audio.spectrum");
+        assert_eq!(events[0].event, s2_spec::StreamEventKind::snapshot);
+        assert_eq!(events[1].event, s2_spec::StreamEventKind::changed);
+        for ev in &events {
+            assert_eq!(ev.row["bins"], 8);
+            assert_eq!(ev.row["layout"], "stereo");
+            assert_eq!(ev.row["bands"].as_array().unwrap().len(), 8);
+            let ch = ev.row["channels"].as_object().unwrap();
+            assert_eq!(ch["left"].as_array().unwrap().len(), 8);
+            assert_eq!(ch["right"].as_array().unwrap().len(), 8);
+            assert!(ev.row["rms"].as_f64().unwrap() > 0.01);
+        }
+        drop(stream);
+        assert_eq!(engine.audio_tap_hub().active_tap_count(), 0);
+
+        // Verify per-device recording spectrum watch & `select bands,peak,beat` projection
+        let rec_cmd = parse_command_str(
+            "watch audio.devices.recording/usb-mic-shure.spectrum bins=16 select bands,peak,beat take 2 every 15ms",
+        )
+        .unwrap();
+        let rec_spec = match rec_cmd {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch command, got {other:?}"),
+        };
+        let rec_target = rec_spec.spectrum.as_ref().unwrap();
+        assert_eq!(rec_target.device_key.as_deref(), Some("usb-mic-shure"));
+        assert_eq!(rec_target.direction, AudioDirection::Recording);
+        assert_eq!(
+            rec_target.policy_namespace(),
+            "system.audio.devices.recording/usb-mic-shure.spectrum"
+        );
+
+        let mut rec_stream = engine.watch(rec_spec);
+        let mut rec_events = Vec::new();
+        while let Some(item) = rec_stream.next().await {
+            rec_events.push(item.unwrap());
+        }
+        assert_eq!(rec_events.len(), 2);
+        let obj = rec_events[0].row.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj["bands"].as_array().unwrap().len(), 16);
+        assert!(obj.contains_key("peak"));
+        assert!(obj.contains_key("beat"));
     }
 }

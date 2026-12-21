@@ -41,7 +41,7 @@
   }
 
   function describeStreams(s) {
-    return `Every ${s.every} · max ${s.maxFrames} frames`;
+    return `Every ${s.every} · keep ${s.maxFrames} rows`;
   }
 
   function create({ document: doc = globalThis.document, storage = null, onStreamChange = null } = {}) {

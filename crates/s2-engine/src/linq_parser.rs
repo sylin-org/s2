@@ -1,10 +1,14 @@
 use crate::adapter::S2Error;
-use crate::watch::{WatchSpec, default_watch_interval, serde_domain};
+use crate::watch::{
+    SpectrumWatchTarget, WatchSpec, default_spectrum_interval, default_watch_interval, serde_domain,
+};
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr_wire::{WireFilter, WireOp, WireQuery, WireSort, WireSortDir, WireTerminal};
 use s2_spec::{
-    CanonicalDomain, DeviceExport, DeviceRecord, MachineCard, MemoryPool, MetricSample,
-    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    AudioChannelLayout, AudioDeviceRecord, AudioDirection, AudioSpectrumFrame, CanonicalDomain,
+    ClipboardMimeEntry, DeviceExport, DeviceRecord, MachineCard, MemoryPool, MetricSample,
+    NamespaceCapabilityRow, NamespacePath, ProcessRecord, ServiceDependency, ServiceRecord,
+    ServiceVerb, SocketBinding, SpectrumOptions, StorageVolume, is_namespace_moniker,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +46,7 @@ pub enum S2Command {
     Help,
     DescribeOverview,
     DescribeDomain(#[serde(with = "serde_domain")] CanonicalDomain),
+    DescribeNamespace(NamespacePath),
     Ask(String),
     Batch {
         mode: BatchMode,
@@ -67,6 +72,25 @@ pub enum S2Command {
         verb: ServiceVerb,
         dry_run: bool,
     },
+    NamespaceGet {
+        path: NamespacePath,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        mime_hint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        query: Option<WireQuery>,
+        #[serde(default)]
+        details: bool,
+    },
+    NamespaceSet {
+        path: NamespacePath,
+        args: Vec<String>,
+        dry_run: bool,
+    },
+    NamespaceRun {
+        path: NamespacePath,
+        args: Vec<String>,
+        dry_run: bool,
+    },
     Watch(WatchSpec),
     Query(DomainQuery),
 }
@@ -75,6 +99,7 @@ pub enum S2Command {
 pub fn schema_for_domain(domain: CanonicalDomain) -> Option<&'static Schema> {
     match domain {
         CanonicalDomain::Lan => Some(MachineCard::schema()),
+        CanonicalDomain::Capabilities => Some(NamespaceCapabilityRow::schema()),
         CanonicalDomain::Memory => Some(MemoryPool::schema()),
         CanonicalDomain::Storage => Some(StorageVolume::schema()),
         CanonicalDomain::Devices => Some(DeviceRecord::schema()),
@@ -84,6 +109,29 @@ pub fn schema_for_domain(domain: CanonicalDomain) -> Option<&'static Schema> {
         CanonicalDomain::Metrics => Some(MetricSample::schema()),
         CanonicalDomain::This | CanonicalDomain::Card | CanonicalDomain::Doctor => None,
     }
+}
+
+/// Returns the LinqR entity schema for queryable Tier-0 namespace collections.
+pub fn namespace_collection_schema(canonical: &str) -> Option<&'static Schema> {
+    match canonical {
+        "system.audio.devices"
+        | "system.audio.devices.playback"
+        | "system.audio.devices.recording" => Some(AudioDeviceRecord::schema()),
+        "system.clipboard.mime" => Some(ClipboardMimeEntry::schema()),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `token` looks like a capability namespace path (contains `.`, `/`, `[`)
+/// or is a registered Tier-0 moniker (`audio`, `appearance`, `clock`/`time`, `clipboard`/`clip`,
+/// `power`, `display`/`displays`, `network`/`net`, `notify`).
+pub fn looks_like_namespace_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    !trimmed.is_empty()
+        && (trimmed.contains('.')
+            || trimmed.contains('/')
+            || trimmed.contains('[')
+            || is_namespace_moniker(trimmed))
 }
 
 /// Formats valid field names for a schema into a compact error hint.
@@ -414,16 +462,31 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         });
     }
 
-    // Cold discovery: `describe [domain]`
+    // Cold discovery: `describe [domain|namespace]`
     if matches!(head.as_str(), "describe" | "schema") {
         if tail.is_empty() {
             return Ok(S2Command::DescribeOverview);
         }
         let target = &tail[0];
+        if looks_like_namespace_token(target) {
+            let path = parse_namespace_path(target)?;
+            return Ok(S2Command::DescribeNamespace(path));
+        }
         let domain = CanonicalDomain::parse(target).ok_or_else(|| S2Error::UnknownDomain {
             requested: target.clone(),
         })?;
         return Ok(S2Command::DescribeDomain(domain));
+    }
+
+    // Tier-0 Capability Namespace Verbs: `get <ns> ...`, `set <ns> ...`, `run <ns> ...`
+    if head == "get" {
+        return parse_namespace_get(tail);
+    }
+    if head == "set" {
+        return parse_namespace_set(tail);
+    }
+    if head == "run" {
+        return parse_namespace_run(tail);
     }
 
     // Cold intent resolution: `ask ...`
@@ -443,19 +506,53 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return Ok(S2Command::Explain(target));
     }
 
-    // Reactive watch: `[this] watch <domain> ...`
+    // Reactive watch: `[this] watch <domain|audio.spectrum> ...`
     if head == "watch" {
         let Some(dom_tok) = tail.first() else {
             return Err(S2Error::Parse {
-                message: "`watch` requires a target domain".into(),
-                hint: "Try `s2 watch services take 5 within 10s` (watchable: lan, services, processes, sockets, memory, storage, devices, metrics).".into(),
+                message: "`watch` requires a target domain or stream namespace".into(),
+                hint: "Try `s2 watch services take 5 within 10s` or `s2 watch audio.spectrum bins=24 layout=mono`.".into(),
             });
         };
+        if looks_like_namespace_token(dom_tok) {
+            let ns_path = parse_namespace_path(dom_tok)?;
+            if let Some((device_key, direction)) = resolve_spectrum_watch_target(&ns_path)? {
+                return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
+                    .map(S2Command::Watch);
+            }
+            return Err(S2Error::Query {
+                domain: ns_path.canonical.clone(),
+                message: format!("namespace `{}` does not support `watch` streams", ns_path.canonical),
+                hint: "Streamable audio namespaces: `audio.spectrum`, `audio.devices.playback/<id>.spectrum`, `audio.devices.recording/<id>.spectrum`.".into(),
+            });
+        }
         let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
             requested: dom_tok.clone(),
         })?;
         let watch_tail = strip_lan_cards_subnoun(domain, &tail[1..]);
         return parse_watch_clauses(domain, watch_tail).map(S2Command::Watch);
+    }
+
+    // Bare Tier-0 Capability Namespace: `<ns> [linq_clauses... | mime_hint | describe | watch ...]`
+    if looks_like_namespace_token(&slice[0]) {
+        let path = parse_namespace_path(&slice[0])?;
+        if tail.len() == 1
+            && matches!(
+                tail[0].to_ascii_lowercase().as_str(),
+                "describe" | "schema"
+            )
+        {
+            return Ok(S2Command::DescribeNamespace(path));
+        }
+        if tail
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
+            && let Some((device_key, direction)) = resolve_spectrum_watch_target(&path)?
+        {
+            return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
+                .map(S2Command::Watch);
+        }
+        return parse_namespace_get_tail(path, tail);
     }
 
     // Resolve domain
@@ -510,6 +607,236 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         }
         _ => parse_domain_query(domain, effective_tail).map(S2Command::Query),
     }
+}
+
+fn parse_namespace_path(raw: &str) -> Result<NamespacePath, S2Error> {
+    NamespacePath::parse(raw).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, power, display, network/net, notify).".into(),
+    })
+}
+
+fn parse_namespace_get(tail: &[String]) -> Result<S2Command, S2Error> {
+    let Some(raw_ns) = tail.first() else {
+        return Err(S2Error::Parse {
+            message: "`get` requires a capability namespace path".into(),
+            hint: "Try `s2 get audio.volume`, `s2 get clock`, or `s2 capabilities`.".into(),
+        });
+    };
+    let path = parse_namespace_path(raw_ns)?;
+    parse_namespace_get_tail(path, &tail[1..])
+}
+
+fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Command, S2Error> {
+    if tail.is_empty() {
+        return Ok(S2Command::NamespaceGet {
+            path,
+            mime_hint: None,
+            query: None,
+            details: false,
+        });
+    }
+
+    // Typed namespace collections support full Shell-Native LINQ clauses.
+    if path.item_key.is_none()
+        && let Some(schema) = namespace_collection_schema(&path.canonical)
+    {
+        let (wire_query, details) = parse_schema_query_clauses(schema, &path.canonical, tail)?;
+        return Ok(S2Command::NamespaceGet {
+            path,
+            mime_hint: None,
+            query: Some(wire_query),
+            details,
+        });
+    }
+
+    // Scalar/subtree/blob namespace reads accept optional `details` and/or a MIME hint.
+    let mut details = false;
+    let mut mime_hint: Option<String> = None;
+    let mut idx = 0usize;
+
+    while idx < tail.len() {
+        let tok = &tail[idx];
+        let low = tok.to_ascii_lowercase();
+        if matches!(low.as_str(), "details" | "--details") {
+            details = true;
+            idx += 1;
+        } else if low == "--mime" {
+            idx += 1;
+            let val = tail.get(idx).ok_or_else(|| S2Error::Parse {
+                message: "`--mime` requires a media type value".into(),
+                hint: "Example: `s2 get clipboard --mime image/png`.".into(),
+            })?;
+            mime_hint = Some(val.clone());
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("--mime=")
+            .or_else(|| tok.strip_prefix("mime="))
+        {
+            if val.trim().is_empty() {
+                return Err(S2Error::Parse {
+                    message: "empty MIME hint value".into(),
+                    hint: "Example: `s2 get clipboard image/png`.".into(),
+                });
+            }
+            mime_hint = Some(val.trim().to_owned());
+            idx += 1;
+        } else if mime_hint.is_none() && !tok.starts_with('-') {
+            mime_hint = Some(tok.clone());
+            idx += 1;
+        } else {
+            return Err(S2Error::Parse {
+                message: format!("unexpected token `{tok}` for `get {}`", path.canonical),
+                hint: format!("Inspect usage with `s2 describe {}`.", path.canonical),
+            });
+        }
+    }
+
+    Ok(S2Command::NamespaceGet {
+        path,
+        mime_hint,
+        query: None,
+        details,
+    })
+}
+
+fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error> {
+    let Some(raw_ns) = tail.first() else {
+        return Err(S2Error::Parse {
+            message: "`set` requires a capability namespace path and value".into(),
+            hint: "Example: `s2 set audio.volume 0.5` or `s2 set appearance.theme dark`.".into(),
+        });
+    };
+    let path = parse_namespace_path(raw_ns)?;
+    let mut dry_run = false;
+    let mut args = Vec::new();
+    for tok in &tail[1..] {
+        if is_dry_run_flag(tok) {
+            dry_run = true;
+        } else {
+            args.push(tok.clone());
+        }
+    }
+    if args.is_empty() {
+        return Err(S2Error::Parse {
+            message: format!("`set {}` requires at least one value argument", path.canonical),
+            hint: format!("Inspect parameters with `s2 describe {}`.", path.canonical),
+        });
+    }
+    Ok(S2Command::NamespaceSet {
+        path,
+        args,
+        dry_run,
+    })
+}
+
+fn parse_namespace_run(tail: &[String]) -> Result<S2Command, S2Error> {
+    let Some(raw_ns) = tail.first() else {
+        return Err(S2Error::Parse {
+            message: "`run` requires an executable capability action path".into(),
+            hint: "Example: `s2 run clock.sync ntp.service.org --dry-run` or `s2 run clipboard.clear`.".into(),
+        });
+    };
+    let path = parse_namespace_path(raw_ns)?;
+    let mut dry_run = false;
+    let mut args = Vec::new();
+    for tok in &tail[1..] {
+        if is_dry_run_flag(tok) {
+            dry_run = true;
+        } else {
+            args.push(tok.clone());
+        }
+    }
+    Ok(S2Command::NamespaceRun {
+        path,
+        args,
+        dry_run,
+    })
+}
+
+fn parse_schema_query_clauses(
+    schema: &'static Schema,
+    label: &str,
+    tokens: &[String],
+) -> Result<(WireQuery, bool), S2Error> {
+    let mut details = false;
+    let mut filters: Vec<WireFilter> = Vec::new();
+    let mut order_by: Vec<WireSort> = Vec::new();
+    let mut select: Option<Vec<String>> = None;
+    let mut skip: Option<usize> = None;
+    let mut take: Option<usize> = None;
+    let mut terminal: Option<WireTerminal> = None;
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let kw = tokens[idx].to_ascii_lowercase();
+        match kw.as_str() {
+            "details" | "--details" => {
+                details = true;
+                idx += 1;
+            }
+            "where" => {
+                idx += 1;
+                let (f, next_idx) = parse_where_clause(tokens, idx, schema, label)?;
+                filters.push(f);
+                idx = next_idx;
+            }
+            "orderby" | "order_by" | "sortby" | "sort_by" => {
+                idx += 1;
+                let (sorts, next_idx) = parse_orderby_clause(tokens, idx, schema, label)?;
+                order_by.extend(sorts);
+                idx = next_idx;
+            }
+            "skip" | "offset" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &kw)?;
+                skip = Some(n);
+                idx += 1;
+            }
+            "take" | "limit" | "top" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &kw)?;
+                take = Some(n);
+                idx += 1;
+            }
+            "select" | "fields" => {
+                idx += 1;
+                let (fields, next_idx) = parse_select_fields(tokens, idx, schema, label)?;
+                select = Some(fields);
+                idx = next_idx;
+            }
+            "count" => {
+                terminal = Some(WireTerminal::Count);
+                idx += 1;
+            }
+            "exists" => {
+                terminal = Some(WireTerminal::Exists);
+                idx += 1;
+            }
+            other => {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{other}` in `{label}` query"),
+                    hint: format!(
+                        "Supported clauses: `[where <expr>] [orderby <field> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]` (fields: {}).",
+                        valid_fields_hint(schema)
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok((
+        WireQuery {
+            filter: combine_and(filters),
+            order_by,
+            select,
+            skip,
+            take,
+            terminal,
+            ..WireQuery::default()
+        },
+        details,
+    ))
 }
 
 fn strip_lan_cards_subnoun(domain: CanonicalDomain, tail: &[String]) -> &[String] {
@@ -602,6 +929,239 @@ fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Erro
     Ok(None)
 }
 
+/// Parses a spectrum watch query string for a spectrum namespace target (e.g. from Web `/api/watch`).
+pub fn parse_spectrum_watch_query_str(
+    target_path: &str,
+    query_str: &str,
+) -> Result<WatchSpec, S2Error> {
+    let ns_path = parse_namespace_path(target_path)?;
+    let Some((device_key, direction)) = resolve_spectrum_watch_target(&ns_path)? else {
+        return Err(S2Error::Query {
+            domain: ns_path.canonical,
+            message: "target namespace is not an audio spectrum stream".into(),
+            hint: "Use `audio.spectrum`, `audio.devices.playback/<id>.spectrum`, or `audio.devices.recording/<id>.spectrum`.".into(),
+        });
+    };
+    let tokens = tokenize_command_str(query_str)?;
+    parse_spectrum_watch_clauses(device_key, direction, &tokens)
+}
+
+fn resolve_spectrum_watch_target(
+    path: &NamespacePath,
+) -> Result<Option<(Option<String>, AudioDirection)>, S2Error> {
+    if path.item_key.is_none() && path.canonical == "system.audio.spectrum" {
+        return Ok(Some((None, AudioDirection::Playback)));
+    }
+    if let (Some(col), Some(item_key), Some(member)) =
+        (&path.collection, &path.item_key, &path.member)
+        && member == "spectrum"
+    {
+        return match col.as_str() {
+            "system.audio.devices.playback" | "system.audio.devices" => {
+                Ok(Some((Some(item_key.clone()), AudioDirection::Playback)))
+            }
+            "system.audio.devices.recording" => {
+                Ok(Some((Some(item_key.clone()), AudioDirection::Recording)))
+            }
+            _ => Ok(None),
+        };
+    }
+    Ok(None)
+}
+
+fn parse_spectrum_bins_value(raw: &str) -> Result<u8, S2Error> {
+    let parsed: u8 = raw.trim().parse().map_err(|_| S2Error::Parse {
+        message: format!("invalid spectrum `bins` value `{raw}`"),
+        hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `bins=24`).".into(),
+    })?;
+    SpectrumOptions::validate_bins(parsed).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `bins=24`).".into(),
+    })
+}
+
+fn parse_spectrum_layout_value(raw: &str) -> Result<AudioChannelLayout, S2Error> {
+    AudioChannelLayout::parse_str(raw).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `layout=stereo`).".into(),
+    })
+}
+
+fn parse_spectrum_select_fields(
+    tokens: &[String],
+    mut idx: usize,
+    schema: &'static Schema,
+    domain: &str,
+) -> Result<(Vec<String>, usize), S2Error> {
+    let mut fields = Vec::new();
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let low = tok.to_ascii_lowercase();
+        if is_query_clause_keyword(tok)
+            || low.starts_with("bins=")
+            || low.starts_with("--bins=")
+            || low.starts_with("layout=")
+            || low.starts_with("--layout=")
+            || matches!(low.as_str(), "--bins" | "--layout")
+        {
+            break;
+        }
+        for part in tok.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canonical = if trimmed.eq_ignore_ascii_case("bands") {
+                "bands".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("channels") {
+                "channels".to_owned()
+            } else {
+                resolve_schema_column(schema, domain, trimmed)?.0
+            };
+            if !fields.contains(&canonical) {
+                fields.push(canonical);
+            }
+        }
+        idx += 1;
+    }
+
+    if fields.is_empty() {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: "`select` requires at least one field name".into(),
+            hint: format!(
+                "Valid fields for `{domain}`: bands, channels, {}",
+                valid_fields_hint(schema)
+            ),
+        });
+    }
+    Ok((fields, idx))
+}
+
+fn parse_spectrum_watch_clauses(
+    device_key: Option<String>,
+    direction: AudioDirection,
+    tokens: &[String],
+) -> Result<WatchSpec, S2Error> {
+    let schema = AudioSpectrumFrame::schema();
+    let domain_label = "system.audio.spectrum";
+    let mut options = SpectrumOptions::default();
+    let mut wire_query = WireQuery::default();
+    let mut take: Option<usize> = None;
+    let mut within: Option<Duration> = None;
+    let mut interval = default_spectrum_interval();
+    let mut no_initial = false;
+    let mut filters: Vec<WireFilter> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let low = tok.to_ascii_lowercase();
+
+        if let Some(val) = low
+            .strip_prefix("bins=")
+            .or_else(|| low.strip_prefix("--bins="))
+        {
+            options.bins = parse_spectrum_bins_value(val)?;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = low
+            .strip_prefix("layout=")
+            .or_else(|| low.strip_prefix("--layout="))
+        {
+            options.layout = parse_spectrum_layout_value(val)?;
+            idx += 1;
+            continue;
+        }
+
+        match low.as_str() {
+            "bins" | "--bins" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: "`bins` requires a value (3, 8, 16, 24, or 32)".into(),
+                    hint: "Example: `bins=24` or `bins 16`.".into(),
+                })?;
+                options.bins = parse_spectrum_bins_value(raw)?;
+                idx += 1;
+            }
+            "layout" | "--layout" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: "`layout` requires a value (mono, stereo, quad, 5.1, 7.1, native)".into(),
+                    hint: "Example: `layout=stereo` or `layout 5.1`.".into(),
+                })?;
+                options.layout = parse_spectrum_layout_value(raw)?;
+                idx += 1;
+            }
+            "where" => {
+                idx += 1;
+                let (filter, next_idx) = parse_where_clause(tokens, idx, schema, domain_label)?;
+                filters.push(filter);
+                idx = next_idx;
+            }
+            "select" | "fields" => {
+                idx += 1;
+                let (fields, next_idx) =
+                    parse_spectrum_select_fields(tokens, idx, schema, domain_label)?;
+                wire_query.select = Some(fields);
+                idx = next_idx;
+            }
+            "take" | "limit" | "top" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &low)?;
+                take = Some(n);
+                idx += 1;
+            }
+            "within" | "timeout" | "for" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{low}` requires a duration argument"),
+                    hint: "Example: `within 5s` or `within 500ms`.".into(),
+                })?;
+                within = Some(parse_duration(raw)?);
+                idx += 1;
+            }
+            "every" | "interval" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{low}` requires a duration argument"),
+                    hint: "Example: `every 33ms` or `every 50ms`.".into(),
+                })?;
+                interval = parse_duration(raw)?;
+                idx += 1;
+            }
+            "--no-initial" | "no-initial" | "no_initial" | "--changes-only" | "changes-only"
+            | "changes_only" => {
+                no_initial = true;
+                idx += 1;
+            }
+            other => {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{other}` in `watch audio.spectrum`"),
+                    hint: "Supported clauses: `[bins=3|8|16|24|32] [layout=mono|stereo|quad|5.1|7.1|native] [where <expr>] [select <f1,f2>] [every <dur>] [take <n>] [within <dur>]`.".into(),
+                });
+            }
+        }
+    }
+
+    wire_query.filter = combine_and(filters);
+    Ok(WatchSpec {
+        domain: CanonicalDomain::Capabilities,
+        point_key: None,
+        wire_query,
+        take,
+        within,
+        interval,
+        no_initial,
+        spectrum: Some(SpectrumWatchTarget {
+            device_key,
+            direction,
+            options,
+        }),
+    })
+}
+
 fn ensure_watchable_domain(domain: CanonicalDomain) -> Result<&'static Schema, S2Error> {
     schema_for_domain(domain).ok_or_else(|| S2Error::Query {
         domain: domain.name().to_owned(),
@@ -623,6 +1183,7 @@ fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<Wat
         within: None,
         interval: default_watch_interval(),
         no_initial: false,
+        spectrum: None,
     };
 
     let mut idx = 0usize;

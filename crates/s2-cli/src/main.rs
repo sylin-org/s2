@@ -7,10 +7,12 @@ use futures_util::StreamExt;
 use s2_engine::{PlatformAdapter, S2Engine, S2Response, WatchSpec, assemble_machine_card};
 use s2_fleet::http_client;
 use s2_fleet::{KoiRegistrar, MdnsAdvertiser, MdnsFleetProvider};
-use s2_spec::{CardMode, KoiSpaceSummary};
+use s2_spec::{CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue};
 use s2_web::ServeOptions;
-use std::io::{self, ErrorKind, Write};
+use serde_json::json;
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +38,8 @@ fn native_engine_with_koi(enable_koi: bool) -> S2Engine {
     } else {
         MdnsFleetProvider::new().with_koi_url(None)
     };
-    S2Engine::with_fleet(native_adapter(), Arc::new(fleet))
+    let policy = CapabilityPolicy::load_or_default();
+    S2Engine::with_fleet_and_policy(native_adapter(), Arc::new(fleet), policy)
 }
 
 fn native_engine() -> S2Engine {
@@ -46,10 +49,13 @@ fn native_engine() -> S2Engine {
 const DEFAULT_SERVE_PORT: u16 = 7722;
 const MDNS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CliOptions {
     json: bool,
     compact: bool,
+    out_path: Option<String>,
+    in_path: Option<String>,
+    raw: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,17 +180,75 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
     }
 }
 
-/// Parses global CLI formatting flags (`--json`, `--compact`) anywhere in `argv` and
-/// dispatches either `s2 serve ...` or an `S2Engine` token invocation.
+/// Parses global CLI formatting and blob I/O flags (`--json`, `--compact`, `--out`, `--in`, `--raw`)
+/// anywhere in `argv` and dispatches `s2 serve`, `s2 launch`, `s2 mcp`, or an `S2Engine` invocation.
 fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (String, Option<String>)> {
     let mut opts = CliOptions::default();
     let mut tokens = Vec::with_capacity(raw_args.len());
 
-    for arg in raw_args {
-        match arg.as_str() {
-            "--json" => opts.json = true,
-            "--compact" => opts.compact = true,
-            _ => tokens.push(arg.clone()),
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        if arg == "--json" {
+            opts.json = true;
+            i += 1;
+        } else if arg == "--compact" {
+            opts.compact = true;
+            i += 1;
+        } else if arg == "--raw" {
+            opts.raw = true;
+            i += 1;
+        } else if arg == "--out" {
+            let Some(val) = raw_args.get(i + 1) else {
+                return Err((
+                    "missing value for `--out`".into(),
+                    Some("Example: `s2 get clipboard image/png --out shot.png`".into()),
+                ));
+            };
+            if val.is_empty() {
+                return Err((
+                    "empty value for `--out`".into(),
+                    Some("Example: `s2 get clipboard image/png --out shot.png`".into()),
+                ));
+            }
+            opts.out_path = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            if val.is_empty() {
+                return Err((
+                    "empty value for `--out=`".into(),
+                    Some("Example: `s2 get clipboard image/png --out=shot.png`".into()),
+                ));
+            }
+            opts.out_path = Some(val.to_owned());
+            i += 1;
+        } else if arg == "--in" {
+            let Some(val) = raw_args.get(i + 1) else {
+                return Err((
+                    "missing value for `--in`".into(),
+                    Some("Example: `s2 set clipboard --in shot.png` or `--in -` for stdin".into()),
+                ));
+            };
+            if val.is_empty() {
+                return Err((
+                    "empty value for `--in`".into(),
+                    Some("Example: `s2 set clipboard --in shot.png` or `--in -` for stdin".into()),
+                ));
+            }
+            opts.in_path = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--in=") {
+            if val.is_empty() {
+                return Err((
+                    "empty value for `--in=`".into(),
+                    Some("Example: `s2 set clipboard --in=shot.png` or `--in=-` for stdin".into()),
+                ));
+            }
+            opts.in_path = Some(val.to_owned());
+            i += 1;
+        } else {
+            tokens.push(raw_args[i].clone());
+            i += 1;
         }
     }
 
@@ -800,6 +864,234 @@ fn parse_port(raw: &str) -> Result<u16, (String, Option<String>)> {
     })
 }
 
+fn infer_mime_from_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("bmp") => "image/bmp",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("tiff" | "tif") => "image/tiff",
+        Some("html" | "htm") => "text/html",
+        Some("json") => "application/json",
+        Some("txt" | "md") => "text/plain",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_auto_blob_file_extension(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "bmp"
+                | "gif"
+                | "webp"
+                | "svg"
+                | "pdf"
+                | "ico"
+                | "tiff"
+                | "tif"
+        )
+    )
+}
+
+fn looks_like_mime(s: &str) -> bool {
+    let base = s.split(';').next().unwrap_or(s).trim();
+    let Some((ty, sub)) = base.split_once('/') else {
+        return false;
+    };
+    if ty.is_empty() || sub.is_empty() || sub.contains('/') {
+        return false;
+    }
+    ty.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && sub
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+}
+
+fn path_to_file_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("file://") {
+        return trimmed.to_owned();
+    }
+    let resolved =
+        std::fs::canonicalize(trimmed).unwrap_or_else(|_| Path::new(trimmed).to_path_buf());
+    let mut normalized = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
+        return format!("file://{unc}");
+    }
+    if let Some(stripped) = normalized.strip_prefix("//?/") {
+        normalized = stripped.to_owned();
+    }
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+fn parse_clipboard_set_tokens(tokens: &[String]) -> Option<(NamespacePath, Vec<String>, bool)> {
+    let mut slice = tokens;
+    if let Some(first) = slice.first()
+        && first.eq_ignore_ascii_case("this")
+    {
+        slice = &slice[1..];
+    }
+    if slice.len() < 2 || !slice[0].eq_ignore_ascii_case("set") {
+        return None;
+    }
+    if slice
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("then") || t.eq_ignore_ascii_case("also"))
+    {
+        return None;
+    }
+    let path = NamespacePath::parse(&slice[1]).ok()?;
+    if path.canonical != "system.clipboard" {
+        return None;
+    }
+    let mut dry_run = false;
+    let mut args = Vec::new();
+    for tok in &slice[2..] {
+        if tok.eq_ignore_ascii_case("--dry-run") || tok.eq_ignore_ascii_case("--dryrun") {
+            dry_run = true;
+        } else {
+            args.push(tok.clone());
+        }
+    }
+    Some((path, args, dry_run))
+}
+
+fn read_input_bytes(source: &str) -> io::Result<Vec<u8>> {
+    if source == "-" {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        std::fs::read(source)
+    }
+}
+
+/// Attempts smart MIME-agnostic blob input handling for `set system.clipboard`.
+///
+/// Returns `Some(Ok(resp))` or `Some(Err((msg, hint)))` when intercepted, or `None` to fall back
+/// to normal `engine.execute_tokens(tokens)`.
+fn try_execute_clipboard_set(
+    engine: &S2Engine,
+    tokens: &[String],
+    opts: &CliOptions,
+) -> Option<Result<S2Response, (String, Option<String>)>> {
+    let (path, args, dry_run) = parse_clipboard_set_tokens(tokens)?;
+
+    // Case 1: `--in <path>` or `args[0] == "-"` (stdin).
+    if let Some(ref in_path) = opts.in_path {
+        let bytes = match read_input_bytes(in_path) {
+            Ok(b) => b,
+            Err(err) => {
+                return Some(Err((
+                    format!("failed to read input `{in_path}`: {err}"),
+                    Some("Verify the file exists and is readable, or pass `--in -` for stdin.".into()),
+                )));
+            }
+        };
+        let mime = args
+            .first()
+            .filter(|a| looks_like_mime(a))
+            .cloned()
+            .unwrap_or_else(|| infer_mime_from_path(in_path).to_owned());
+        return Some(
+            engine
+                .execute_namespace_set_blob(&path, &[], &mime, &bytes, dry_run)
+                .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
+        );
+    }
+
+    if args.first().map(String::as_str) == Some("-") {
+        let bytes = match read_input_bytes("-") {
+            Ok(b) => b,
+            Err(err) => {
+                return Some(Err((
+                    format!("failed to read stdin: {err}"),
+                    Some("Pipe input via stdin, e.g. `cat img.png | s2 set clipboard - image/png`.".into()),
+                )));
+            }
+        };
+        let mime = args
+            .get(1)
+            .filter(|a| looks_like_mime(a))
+            .cloned()
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        return Some(
+            engine
+                .execute_namespace_set_blob(&path, &[], &mime, &bytes, dry_run)
+                .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
+        );
+    }
+
+    // Case 2: No `--in`, and args is `[file_or_text]` or `[file_or_text, explicit_mime]`.
+    if args.len() == 1 || args.len() == 2 {
+        let first = &args[0];
+        let explicit_mime = args.get(1).map(String::as_str);
+
+        if explicit_mime.is_some_and(|m| m.eq_ignore_ascii_case("text/plain")) {
+            return None;
+        }
+
+        if explicit_mime.is_some_and(|m| m.eq_ignore_ascii_case("text/uri-list")) {
+            let uri = path_to_file_uri(first);
+            return Some(
+                engine
+                    .execute_namespace_set_blob(&path, &[], "text/uri-list", uri.as_bytes(), dry_run)
+                    .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
+            );
+        }
+
+        let is_file = Path::new(first).is_file();
+        let should_read_file = is_file
+            && match explicit_mime {
+                None => is_auto_blob_file_extension(first),
+                Some(_) => true,
+            };
+
+        if should_read_file {
+            let bytes = match std::fs::read(first) {
+                Ok(b) => b,
+                Err(err) => {
+                    return Some(Err((
+                        format!("failed to read file `{first}`: {err}"),
+                        Some("Verify the file exists and is readable.".into()),
+                    )));
+                }
+            };
+            let mime = explicit_mime
+                .map(str::to_owned)
+                .unwrap_or_else(|| infer_mime_from_path(first).to_owned());
+            return Some(
+                engine
+                    .execute_namespace_set_blob(&path, &[], &mime, &bytes, dry_run)
+                    .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
+            );
+        }
+    }
+
+    None
+}
+
 async fn execute_and_emit<W: Write, E: Write>(
     engine: &Arc<S2Engine>,
     tokens: &[String],
@@ -807,6 +1099,21 @@ async fn execute_and_emit<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
+    if let Some(intercepted) = try_execute_clipboard_set(engine.as_ref(), tokens, &opts) {
+        return match intercepted {
+            Ok(resp) => emit_response(engine, resp, &opts, stdout, stderr).await,
+            Err((msg, Some(hint))) => {
+                let formatted = render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
+                let _ = writeln!(stderr, "{formatted}");
+                ExitCode::FAILURE
+            }
+            Err((already_rendered, None)) => {
+                let _ = writeln!(stderr, "{already_rendered}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let response = match engine.execute_tokens(tokens) {
         Ok(resp) => resp,
         Err(err) => {
@@ -816,7 +1123,7 @@ async fn execute_and_emit<W: Write, E: Write>(
         }
     };
 
-    emit_response(engine, response, opts, stdout, stderr).await
+    emit_response(engine, response, &opts, stdout, stderr).await
 }
 
 fn contains_watch(resp: &S2Response) -> bool {
@@ -830,7 +1137,7 @@ fn contains_watch(resp: &S2Response) -> bool {
 async fn emit_response<W: Write, E: Write>(
     engine: &Arc<S2Engine>,
     response: S2Response,
-    opts: CliOptions,
+    opts: &CliOptions,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
@@ -861,6 +1168,72 @@ async fn emit_response<W: Write, E: Write>(
             }
             ExitCode::SUCCESS
         }
+        S2Response::NamespaceRead(ref report)
+            if (opts.out_path.is_some() || opts.raw)
+                && matches!(report.value, NamespaceValue::Blob { .. }) =>
+        {
+            if let NamespaceValue::Blob {
+                ref mime,
+                ref text,
+                ref raw_bytes,
+                ..
+            } = report.value
+            {
+                let payload: &[u8] = if !raw_bytes.is_empty() {
+                    raw_bytes.as_slice()
+                } else if let Some(t) = text.as_deref() {
+                    t.as_bytes()
+                } else {
+                    &[]
+                };
+
+                if let Some(ref dest) = opts.out_path {
+                    if let Err(err) = std::fs::write(dest, payload) {
+                        let formatted = render::render_cli_error(
+                            &format!("failed to write blob to `{dest}`: {err}"),
+                            Some("Verify the destination directory exists and is writable."),
+                            opts.json,
+                            opts.compact,
+                        );
+                        let _ = writeln!(stderr, "{formatted}");
+                        return ExitCode::FAILURE;
+                    }
+                    let receipt = if opts.json {
+                        json!({
+                            "kind": "blob_written",
+                            "namespace": report.namespace,
+                            "mime": mime,
+                            "bytes": payload.len(),
+                            "path": dest,
+                        })
+                        .to_string()
+                    } else {
+                        format!("wrote {} B ({mime}) -> {dest}", payload.len())
+                    };
+                    let _ = write_and_flush(stdout, &receipt);
+                    return ExitCode::SUCCESS;
+                }
+
+                if opts.raw {
+                    if let Err(err) = stdout.write_all(payload) {
+                        if err.kind() != ErrorKind::BrokenPipe {
+                            let formatted = render::render_cli_error(
+                                &format!("failed to write raw blob to stdout: {err}"),
+                                None,
+                                opts.json,
+                                opts.compact,
+                            );
+                            let _ = writeln!(stderr, "{formatted}");
+                            return ExitCode::FAILURE;
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    let _ = stdout.flush();
+                    return ExitCode::SUCCESS;
+                }
+            }
+            ExitCode::SUCCESS
+        }
         other => {
             let rendered = if opts.json {
                 render::render_json(&other, opts.compact)
@@ -876,7 +1249,7 @@ async fn emit_response<W: Write, E: Write>(
 async fn stream_watch_ndjson<W: Write, E: Write>(
     engine: &Arc<S2Engine>,
     spec: WatchSpec,
-    opts: CliOptions,
+    opts: &CliOptions,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
@@ -935,7 +1308,10 @@ mod tests {
             opts,
             CliOptions {
                 json: true,
-                compact: true
+                compact: true,
+                out_path: None,
+                in_path: None,
+                raw: false,
             }
         );
         assert_eq!(
@@ -1078,6 +1454,7 @@ mod tests {
             CliOptions {
                 json: true,
                 compact: true,
+                ..CliOptions::default()
             },
             &mut out,
             &mut err,
@@ -1100,6 +1477,7 @@ mod tests {
             CliOptions {
                 json: true,
                 compact: true,
+                ..CliOptions::default()
             },
             &mut out,
             &mut err,
@@ -1153,6 +1531,7 @@ mod tests {
             CliOptions {
                 json: true,
                 compact: true,
+                ..CliOptions::default()
             },
             &mut out,
             &mut err,
@@ -1168,5 +1547,240 @@ mod tests {
         let step2_ev: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(step2_ev["domain"], "services");
         assert_eq!(step2_ev["event"], "snapshot");
+    }
+
+    #[test]
+    fn parses_blob_io_flags_anywhere_in_argv() {
+        let (opts, action) = parse_cli_args(&args(&[
+            "get",
+            "clipboard",
+            "--out",
+            "clip.png",
+            "image/png",
+            "--raw",
+        ]))
+        .unwrap();
+        assert_eq!(opts.out_path.as_deref(), Some("clip.png"));
+        assert!(opts.raw);
+        assert_eq!(opts.in_path, None);
+        assert_eq!(
+            action,
+            CliAction::Execute {
+                tokens: args(&["get", "clipboard", "image/png"])
+            }
+        );
+
+        let (opts_eq, action_eq) = parse_cli_args(&args(&[
+            "--in=shot.png",
+            "set",
+            "clipboard",
+            "--out=out.bin",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(opts_eq.in_path.as_deref(), Some("shot.png"));
+        assert_eq!(opts_eq.out_path.as_deref(), Some("out.bin"));
+        assert!(opts_eq.json);
+        assert_eq!(
+            action_eq,
+            CliAction::Execute {
+                tokens: args(&["set", "clipboard"])
+            }
+        );
+
+        assert!(parse_cli_args(&args(&["get", "clipboard", "--out"])).is_err());
+        assert!(parse_cli_args(&args(&["get", "clipboard", "--out="])).is_err());
+        assert!(parse_cli_args(&args(&["set", "clipboard", "--in"])).is_err());
+        assert!(parse_cli_args(&args(&["set", "clipboard", "--in="])).is_err());
+    }
+
+    #[test]
+    fn infers_mime_from_file_extensions() {
+        assert_eq!(infer_mime_from_path("a.jpg"), "image/jpeg");
+        assert_eq!(infer_mime_from_path("PHOTO.JPEG"), "image/jpeg");
+        assert_eq!(infer_mime_from_path("shot.png"), "image/png");
+        assert_eq!(infer_mime_from_path("icon.bmp"), "image/bmp");
+        assert_eq!(infer_mime_from_path("anim.gif"), "image/gif");
+        assert_eq!(infer_mime_from_path("pic.webp"), "image/webp");
+        assert_eq!(infer_mime_from_path("logo.svg"), "image/svg+xml");
+        assert_eq!(infer_mime_from_path("page.html"), "text/html");
+        assert_eq!(infer_mime_from_path("data.json"), "application/json");
+        assert_eq!(infer_mime_from_path("notes.md"), "text/plain");
+        assert_eq!(infer_mime_from_path("doc.pdf"), "application/pdf");
+        assert_eq!(infer_mime_from_path("unknown.xyz"), "application/octet-stream");
+        assert_eq!(infer_mime_from_path("-"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
+        let engine = fixture_engine();
+        let tmp_dir = std::env::temp_dir().join(format!("s2_cli_blob_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // 1. `s2 get clipboard --out <temp_file>` writes default fixture bytes cleanly
+        let out_txt = tmp_dir.join("clip_out.txt");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "clipboard"]),
+            CliOptions {
+                out_path: Some(out_txt.to_string_lossy().into_owned()),
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let written = std::fs::read_to_string(&out_txt).unwrap();
+        assert_eq!(written, "S2 Semantic Substrate clipboard fixture");
+        let receipt_line = String::from_utf8(out).unwrap();
+        assert!(receipt_line.contains("wrote 39 B (text/plain;charset=utf-8) -> "));
+
+        // 2. `s2 get clipboard image/png --out <temp_png> --json` writes PNG bytes & JSON receipt
+        let out_png = tmp_dir.join("clip_out.png");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "clipboard", "image/png"]),
+            CliOptions {
+                json: true,
+                out_path: Some(out_png.to_string_lossy().into_owned()),
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let png_bytes = std::fs::read(&out_png).unwrap();
+        assert_eq!(png_bytes, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        let receipt_json: Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+        assert_eq!(receipt_json["kind"], "blob_written");
+        assert_eq!(receipt_json["mime"], "image/png");
+        assert_eq!(receipt_json["bytes"], 8);
+
+        // 3. `s2 get clipboard image/png --raw` streams raw bytes without trailing newline
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "clipboard", "image/png"]),
+            CliOptions {
+                raw: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(out, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+
+        // 4. `s2 set clipboard <temp_jpg> --dry-run` infers image/jpeg and returns planned_dry_run
+        let temp_jpg = tmp_dir.join("sample.jpg");
+        std::fs::write(&temp_jpg, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+        let temp_jpg_str = temp_jpg.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["set", "clipboard", &temp_jpg_str, "--dry-run"]),
+            CliOptions {
+                json: true,
+                compact: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let set_json: Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+        assert_eq!(set_json["kind"], "namespace_receipt");
+        assert_eq!(set_json["namespace"], "system.clipboard");
+        assert_eq!(set_json["outcome"], "planned_dry_run");
+        assert_eq!(set_json["current"]["mime"], "image/jpeg");
+        assert_eq!(set_json["current"]["bytes"], 6);
+
+        // 5. `s2 set clipboard <temp_jpg> text/uri-list --dry-run` canonicalizes into file:/// URI
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["set", "clipboard", &temp_jpg_str, "text/uri-list", "--dry-run"]),
+            CliOptions {
+                json: true,
+                compact: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let uri_json: Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+        assert_eq!(uri_json["outcome"], "planned_dry_run");
+        assert_eq!(uri_json["current"]["mime"], "text/uri-list");
+        assert!(
+            uri_json["current"]["preview"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("file:///")
+        );
+
+        // 6. `s2 set clipboard --in <temp_jpg> --dry-run` reads bytes & infers image/jpeg
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["set", "clipboard", "--dry-run"]),
+            CliOptions {
+                json: true,
+                compact: true,
+                in_path: Some(temp_jpg_str.clone()),
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let in_json: Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+        assert_eq!(in_json["outcome"], "planned_dry_run");
+        assert_eq!(in_json["current"]["mime"], "image/jpeg");
+        assert_eq!(in_json["current"]["bytes"], 6);
+
+        // 7. `s2 get audio.devices.playback select id,name` renders clean table
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "audio.devices.playback", "select", "id,name"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let table = String::from_utf8(out).unwrap();
+        assert!(table.contains("SYSTEM.AUDIO.DEVICES.PLAYBACK"));
+        assert!(table.contains("id"));
+        assert!(table.contains("name"));
+        assert!(table.contains("rows: "));
+        assert!(!table.contains('\x1b'));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

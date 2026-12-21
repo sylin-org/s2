@@ -5,6 +5,7 @@ pub mod host;
 pub mod identity;
 pub mod memory;
 pub mod metrics;
+pub mod namespaces;
 pub mod processes;
 pub mod services;
 pub mod sockets;
@@ -13,18 +14,27 @@ pub mod storage;
 pub use identity::InitSystem;
 
 use host::CpuStatSample;
-use s2_engine::{HostFacts, PlatformAdapter, S2Error};
+use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
+use s2_engine::{AudioCaptureInfo, HostFacts, PlatformAdapter, RawAudioChunk, S2Error};
 use s2_spec::{
-    AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
-    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
+    MemoryPool, MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath,
+    NamespaceReadReport, NamespaceReceipt, ProcessRecord, ServiceDependency, ServiceRecord,
+    ServiceVerb, SocketBinding, StorageVolume,
 };
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+use tokio::sync::broadcast;
 
 /// Native `#![forbid(unsafe_code)]` Linux adapter backed by `/proc`, `/sys` (PCI/USB/DRM/net/block),
 /// and dual `systemd` / `OpenRC` service management.
 pub struct LinuxAdapter {
     init_system: InitSystem,
     cpu_sample: Mutex<Option<CpuStatSample>>,
+    ns_cache: Mutex<Option<CachedProbe>>,
+    tty_appearance: Mutex<TtyAppearanceState>,
 }
 
 impl LinuxAdapter {
@@ -38,12 +48,35 @@ impl LinuxAdapter {
         Self {
             init_system,
             cpu_sample: Mutex::new(None),
+            ns_cache: Mutex::new(None),
+            tty_appearance: Mutex::new(TtyAppearanceState::default()),
+        }
+    }
+
+    /// Creates a Linux adapter pinned to both an explicit `InitSystem` and a deterministic
+    /// [`LinuxNamespaceProbe`] (useful in unit tests and synthetic environments).
+    pub fn with_namespace_probe(init_system: InitSystem, probe: LinuxNamespaceProbe) -> Self {
+        Self {
+            init_system,
+            cpu_sample: Mutex::new(None),
+            ns_cache: Mutex::new(Some(CachedProbe {
+                probe,
+                pinned: true,
+                captured_at: Instant::now(),
+            })),
+            tty_appearance: Mutex::new(TtyAppearanceState::default()),
         }
     }
 
     /// Returns the detected init system flavor.
     pub fn init_system(&self) -> InitSystem {
         self.init_system
+    }
+
+    fn host_label(&self) -> String {
+        self.host_facts()
+            .map(|f| f.hostname)
+            .unwrap_or_else(|_| self.info().adapter_id)
     }
 }
 
@@ -107,6 +140,69 @@ impl PlatformAdapter for LinuxAdapter {
     ) -> Result<MutationReceipt, S2Error> {
         let elevated = self.info().elevation.is_privileged();
         services::execute_service_verb(self.init_system, id, verb, dry_run, elevated)
+    }
+
+    fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+        namespaces::namespace_capabilities(&self.ns_cache)
+    }
+
+    fn namespace_get(
+        &self,
+        path: &NamespacePath,
+        mime_hint: Option<&str>,
+    ) -> Result<NamespaceReadReport, S2Error> {
+        let host = self.host_label();
+        namespaces::namespace_get(&self.ns_cache, &self.tty_appearance, &host, path, mime_hint)
+    }
+
+    fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
+        let host = self.host_label();
+        namespaces::namespace_audio_devices(&self.ns_cache, &host)
+    }
+
+    fn namespace_clipboard_mimes(&self) -> Result<Vec<ClipboardMimeEntry>, S2Error> {
+        let host = self.host_label();
+        namespaces::namespace_clipboard_mimes(&self.ns_cache, &host)
+    }
+
+    fn namespace_set(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        blob: Option<(&str, &[u8])>,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let host = self.host_label();
+        namespaces::namespace_set(
+            &self.ns_cache,
+            &self.tty_appearance,
+            &host,
+            path,
+            args,
+            blob,
+            dry_run,
+        )
+    }
+
+    fn namespace_run(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let host = self.host_label();
+        namespaces::namespace_run(&self.ns_cache, &host, path, args, dry_run)
+    }
+
+    fn start_audio_capture(
+        &self,
+        device_key: Option<&str>,
+        direction: AudioDirection,
+        tx: broadcast::Sender<Arc<RawAudioChunk>>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(AudioCaptureInfo, JoinHandle<()>), S2Error> {
+        let host = self.host_label();
+        namespaces::start_audio_capture(&self.ns_cache, &host, device_key, direction, tx, stop)
     }
 }
 

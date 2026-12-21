@@ -1,17 +1,22 @@
 use crate::adapter::S2Error;
+use crate::dsp::AnalyzedTapSubscription;
 use crate::S2Engine;
 use futures_core::Stream;
 use futures_util::stream;
 use linqr::entity::Queryable;
 use linqr_stream::Feed;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery};
-use s2_spec::{CanonicalDomain, S2StreamEvent, StreamEventKind};
+use s2_spec::{
+    AudioDirection, AudioSpectrumFrame, CanonicalDomain, NamespaceKind, S2StreamEvent,
+    SpectrumOptions, StreamEventKind,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 const WATCH_LIMITS: WireLimits = WireLimits {
     default_take: 5_000,
@@ -20,6 +25,10 @@ const WATCH_LIMITS: WireLimits = WireLimits {
 
 pub fn default_watch_interval() -> Duration {
     Duration::from_millis(500)
+}
+
+pub fn default_spectrum_interval() -> Duration {
+    Duration::from_millis(33)
 }
 
 pub(crate) mod serde_domain {
@@ -65,6 +74,32 @@ mod opt_duration_ms {
     }
 }
 
+/// Target audio device/direction and FFT options for `watch audio.spectrum` streams.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpectrumWatchTarget {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub device_key: Option<String>,
+    pub direction: AudioDirection,
+    #[serde(default)]
+    pub options: SpectrumOptions,
+}
+
+impl SpectrumWatchTarget {
+    /// Returns the canonical policy namespace evaluated for this spectrum stream target.
+    pub fn policy_namespace(&self) -> String {
+        match (&self.device_key, self.direction) {
+            (Some(id), AudioDirection::Playback) => {
+                format!("system.audio.devices.playback/{id}.spectrum")
+            }
+            (Some(id), AudioDirection::Recording) => {
+                format!("system.audio.devices.recording/{id}.spectrum")
+            }
+            (None, AudioDirection::Recording) => "system.audio.devices.recording".into(),
+            (None, AudioDirection::Playback) => "system.audio.spectrum".into(),
+        }
+    }
+}
+
 /// Declarative reactive stream specification parsed from `s2 [this] watch <domain> ...`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WatchSpec {
@@ -82,6 +117,8 @@ pub struct WatchSpec {
     pub interval: Duration,
     #[serde(default)]
     pub no_initial: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub spectrum: Option<SpectrumWatchTarget>,
 }
 
 impl WatchSpec {
@@ -94,6 +131,20 @@ impl WatchSpec {
             within: None,
             interval: default_watch_interval(),
             no_initial: false,
+            spectrum: None,
+        }
+    }
+
+    pub fn for_spectrum(target: SpectrumWatchTarget) -> Self {
+        Self {
+            domain: CanonicalDomain::Capabilities,
+            point_key: None,
+            wire_query: WireQuery::default(),
+            take: None,
+            within: None,
+            interval: default_spectrum_interval(),
+            no_initial: false,
+            spectrum: Some(target),
         }
     }
 }
@@ -117,7 +168,7 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn extract_row_key(row: &Value) -> String {
-    match row.get("id") {
+    match row.get("id").or_else(|| row.get("namespace")) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(other) => other.to_string(),
@@ -187,12 +238,17 @@ where
         ..WireQuery::default()
     };
 
-    let mut injected_id = false;
+    let key_col = if T::schema().columns.iter().any(|c| c.path == ["id"]) {
+        "id"
+    } else {
+        "namespace"
+    };
+    let mut injected_key = false;
     if let Some(ref mut sel) = effective.select
-        && !sel.iter().any(|f| f == "id")
+        && !sel.iter().any(|f| f == key_col)
     {
-        sel.push("id".to_owned());
-        injected_id = true;
+        sel.push(key_col.to_owned());
+        injected_key = true;
     }
 
     let values = effective
@@ -203,10 +259,10 @@ where
     let mut keyed = Vec::with_capacity(values.len());
     for mut val in values {
         let key = extract_row_key(&val);
-        if injected_id
+        if injected_key
             && let Some(obj) = val.as_object_mut()
         {
-            obj.remove("id");
+            obj.remove(key_col);
         }
         keyed.push((key, val));
     }
@@ -323,6 +379,37 @@ async fn fetch_and_eval_tick(
             };
             eval_feed_snapshot(filtered, &spec.wire_query, domain_name).await
         }
+        CanonicalDomain::Capabilities => {
+            let policy = engine.policy();
+            let rows: Vec<s2_spec::NamespaceCapabilityRow> = tokio::task::spawn_blocking(move || {
+                adapter
+                    .namespace_capabilities()
+                    .iter()
+                    .map(|desc| {
+                        let mut row = desc.to_capability_row();
+                        if row.exposure.is_empty() {
+                            row.exposure = policy.effective_exposure_summary(
+                                &desc.namespace,
+                                desc.access,
+                                desc.kind == NamespaceKind::Stream,
+                                false,
+                            );
+                        }
+                        row
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| S2Error::Adapter(format!("watch task join error: {e}")))?;
+            let filtered = if let Some(ref k) = point_key {
+                rows.into_iter()
+                    .filter(|r| r.namespace.eq_ignore_ascii_case(k))
+                    .collect()
+            } else {
+                rows
+            };
+            eval_feed_snapshot(filtered, &spec.wire_query, domain_name).await
+        }
         CanonicalDomain::This | CanonicalDomain::Card | CanonicalDomain::Doctor => Err(S2Error::Query {
             domain: domain_name.to_owned(),
             message: format!("domain `{domain_name}` does not support reactive watch streams"),
@@ -332,12 +419,184 @@ async fn fetch_and_eval_tick(
     }
 }
 
+fn project_spectrum_frame(
+    frame: &AudioSpectrumFrame,
+    wire_query: &WireQuery,
+) -> Result<Option<Value>, S2Error> {
+    if wire_query.filter.is_some() {
+        let filter_query = WireQuery {
+            filter: wire_query.filter.clone(),
+            ..WireQuery::default()
+        };
+        let scalar = vec![frame.to_scalar()];
+        let matched = filter_query
+            .execute_sync(&scalar, None, WATCH_LIMITS)
+            .map_err(|e| map_wire_exec_err("system.audio.spectrum", e))?;
+        if matched.is_empty() {
+            return Ok(None);
+        }
+    }
+
+    let mut val = serde_json::to_value(frame)
+        .map_err(|e| S2Error::Adapter(format!("failed to serialize spectrum frame: {e}")))?;
+
+    if let Some(ref select_fields) = wire_query.select
+        && let Some(obj) = val.as_object_mut()
+    {
+        let mut projected = serde_json::Map::with_capacity(select_fields.len());
+        for field in select_fields {
+            if let Some(v) = obj.get(field) {
+                projected.insert(field.clone(), v.clone());
+            }
+        }
+        val = Value::Object(projected);
+    }
+
+    Ok(Some(val))
+}
+
+struct SpectrumWatchState {
+    sub: Option<AnalyzedTapSubscription>,
+    options: SpectrumOptions,
+    spec: WatchSpec,
+    seq: u64,
+    emitted: usize,
+    last_emit: Option<tokio::time::Instant>,
+    deadline: Option<tokio::time::Instant>,
+    pending_err: Option<S2Error>,
+    done: bool,
+}
+
+/// Starts a demand-activated FFT audio spectrum stream backed by [`crate::dsp::AudioTapHub`].
+///
+/// Uses the hub's shared upstream FFT analyzer so concurrent subscribers requesting different
+/// `(layout, bins)` and `LinqR` filters pay O(1) FFT cost.
+pub fn stream_audio_spectrum(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
+    let target = match spec.spectrum.clone() {
+        Some(t) => t,
+        None => {
+            return Box::pin(stream::once(async {
+                Err(S2Error::Parse {
+                    message: "missing audio spectrum target in watch specification".into(),
+                    hint: "Try `s2 watch audio.spectrum bins=24 layout=mono`.".into(),
+                })
+            }));
+        }
+    };
+
+    let (sub, pending_err) = match engine.audio_tap_hub().subscribe_analyzed(
+        engine.adapter(),
+        target.device_key.as_deref(),
+        target.direction,
+    ) {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    let init = SpectrumWatchState {
+        sub,
+        options: target.options,
+        spec,
+        seq: 0,
+        emitted: 0,
+        last_emit: None,
+        deadline,
+        pending_err,
+        done: false,
+    };
+
+    Box::pin(stream::unfold(init, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        if let Some(err) = st.pending_err.take() {
+            st.done = true;
+            return Some((Err(err), st));
+        }
+
+        let cadence = st.spec.interval.max(Duration::from_millis(5));
+
+        loop {
+            if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                return None;
+            }
+            if let Some(dl) = st.deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return None;
+            }
+
+            let sub = st.sub.as_mut()?;
+
+            let recv_outcome = if let Some(dl) = st.deadline {
+                match tokio::time::timeout_at(dl, sub.rx.recv()).await {
+                    Ok(res) => res,
+                    Err(_) => return None,
+                }
+            } else {
+                sub.rx.recv().await
+            };
+
+            let analyzed = match recv_outcome {
+                Ok(a) => a,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            };
+
+            let now = tokio::time::Instant::now();
+            if let Some(prev) = st.last_emit
+                && now.duration_since(prev) < cadence
+            {
+                continue;
+            }
+
+            let frame = analyzed.project(st.options);
+
+            let row = match project_spectrum_frame(&frame, &st.spec.wire_query) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(e) => {
+                    st.done = true;
+                    st.sub = None;
+                    return Some((Err(e), st));
+                }
+            };
+
+            st.last_emit = Some(now);
+            st.seq += 1;
+            st.emitted += 1;
+            let event = if st.seq == 1 {
+                StreamEventKind::snapshot
+            } else {
+                StreamEventKind::changed
+            };
+            let ev = S2StreamEvent {
+                seq: st.seq,
+                timestamp_ms: frame.ts_ms,
+                domain: "system.audio.spectrum".to_owned(),
+                event,
+                key: frame.device_id,
+                changed_fields: Vec::new(),
+                row,
+            };
+            return Some((Ok(ev), st));
+        }
+    }))
+}
+
 /// Starts a reactive stream over `spec.domain`, filtering each snapshot through `linqr_stream::Feed`
 /// and diffing keyed rows across ticks to emit `snapshot`, `added`, `changed`, and `removed` events.
 pub fn stream_watch(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    if spec.spectrum.is_some() {
+        return stream_audio_spectrum(engine, spec);
+    }
     let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
     let init = WatchState {
         engine,

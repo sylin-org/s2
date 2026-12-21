@@ -156,6 +156,16 @@ Adapters (`L`, `W`) never format strings or invent JSON keys:
 * **Shell-Enabled Agents:** Invoke `s2` directly in `bash` or `pwsh` with zero upfront schema tax.
 * **Sandboxed / GUI Agents (`s2 mcp` — Implemented & Live-Verified):** `crates/s2-cli/src/mcp.rs` ships a newline-delimited JSON-RPC 2.0 MCP server over `stdin`/`stdout` (`initialize`, `ping`, `tools/list`, `tools/call`) exposing **strictly two tools**—`s2_discover` (wrapping cold zero-I/O `help`, `describe`, and `ask`) and `s2_exec` (executing Shell-Native LINQ queries, `doctor` audits, `--dry-run` mutation plans, or typed `WireQuery` ASTs—total schema `<250 tokens`), delivering the entire cross-OS plane at ~1/30th the context cost of traditional multi-tool MCP servers.
 
+### 4.8 Tier-0 Capability Namespace Tree, Authorized Monikers & MIME-Agnostic Control Plane
+Beyond read-heavy telemetry collections (`memory`, `storage`, `devices`, `services`, `processes`, `sockets`, `metrics`), $S^2$ unifies cross-OS host controls under a strict hierarchical namespace tree discoverable via `s2 capabilities` (aliases `caps`, `ns`) and `s2 describe <ns>`:
+
+* **Dot = Namespace Hierarchy, Slash = Collection Instance Key:** Canonical capabilities live under `system.*` (e.g., `system.audio.volume`, `system.appearance.background.image`). Collection item addressing uses a shell-proof slash (`audio.devices.playback/stereo-mix.volume`), while bracket sugar (`audio.devices.playback[stereo-mix].volume`) normalizes to the identical canonical `NamespacePath` for runbooks, Workbench, and MCP callers. Bare singular `audio.device` maps to `system.audio.devices` while preserving `audio.device.playback` / `audio.device.recording` active-default references.
+* **8 Tier-0 Namespaces & Authorized Short Monikers:**
+  * **Wave 1:** `system.audio` (`audio`), `system.appearance` (`appearance`), `system.clock` (`clock`, `time`), `system.clipboard` (`clipboard`, `clip`).
+  * **Wave 2 (reserved in moniker table from Day 1):** `system.power` (`power`), `system.display` (`display`, `displays`), `system.network` (`network`, `net`), `system.notify` (`notify`).
+* **Uniform Verb Triad & Typed Degradation:** `get <ns>` (or bare `<ns>`), `set <ns> <arg0> [arg1...] [--dry-run]`, and `run <ns> [arg0...] [--dry-run]` share live `Ref` validation, shell-safe color normalization (`ffffff` / `#fff` / CSS names → `#rrggbb`), transactional `NamespaceReceipt` responses, and automatic sibling enrichment on `CapabilityUnavailable` errors. Typed collections (`system.audio.devices*`, `system.clipboard.mime`) run through the full `LinqR` query engine.
+* **MIME-Agnostic Clipboard (`sensitivity: secret`):** `system.clipboard` treats host clipboard payloads uniformly as MIME-typed blobs (`text/plain;charset=utf-8`, `text/html`, `image/png`, files, binary), paired with `system.clipboard.mime` format inspection and `system.clipboard.clear`. Active top-level `system.*` roots are advertised compactly on `MachineCard.caps` for zero-TCP LAN capability awareness.
+
 ---
 
 ## 5. Red-Team Audit: Hard Questions & Architectural Answers

@@ -338,6 +338,86 @@ const CATALOG: &[CatalogEntry] = &[
         ],
     },
     CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "List and filter active Tier-0 `system.*` capability namespaces, monikers, access modes, and OS backends",
+        cli: "s2 capabilities",
+        web: "GET /api/this/capabilities",
+        keywords: &[
+            "capabilities", "capability", "caps", "ns", "namespace", "namespaces", "monikers",
+            "control", "controls", "available", "supported", "system",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Inspect audio volume, mute state, playback/recording devices, or set per-device volume",
+        cli: "s2 audio.devices select id,name,direction,volume,muted",
+        web: "POST /api/exec {\"cmd\":\"audio.devices select id,name,direction,volume,muted\"}",
+        keywords: &[
+            "audio", "volume", "sound", "mute", "muted", "unmute", "speaker", "speakers",
+            "headphones", "headset", "mic", "microphone", "playback", "recording", "wasapi",
+            "pipewire", "pulseaudio",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Read or update desktop theme (dark/light), wallpaper image + fit, background color, or foreground color",
+        cli: "s2 set appearance.theme dark",
+        web: "POST /api/exec {\"cmd\":\"appearance\"}",
+        keywords: &[
+            "appearance", "theme", "dark", "light", "wallpaper", "background", "foreground",
+            "color", "accent", "desktop", "cover", "contain",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: true,
+        intent: "Inspect UTC/local clock, timezone, NTP sync status, or trigger NTP clock synchronization",
+        cli: "s2 clock",
+        web: "POST /api/exec {\"cmd\":\"clock\"}",
+        keywords: &[
+            "clock", "time", "utc", "local", "timezone", "tz", "ntp", "sync", "chrony",
+            "w32time", "timesyncd", "date",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Inspect clipboard MIME formats, read/write MIME-agnostic text or binary blobs, or clear clipboard",
+        cli: "s2 clipboard.mime",
+        web: "POST /api/exec {\"cmd\":\"clipboard.mime\"}",
+        keywords: &[
+            "clipboard", "clip", "mime", "copy", "paste", "clear", "blob", "png", "image",
+            "text", "secret",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Stream real-time FFT audio spectrum frequency bands, RMS/peak levels, centroid, and beat detection",
+        cli: "s2 watch audio.spectrum bins=24 layout=mono every 33ms",
+        web: "GET /api/watch/audio.spectrum?bins=24&layout=mono&every=33ms",
+        keywords: &[
+            "spectrum", "audio", "fft", "visualizer", "visualiser", "frequency", "frequencies",
+            "bands", "bins", "bass", "mid", "treble", "beat", "rms", "peak", "centroid",
+            "equalizer", "eq", "stereo", "surround", "watch", "stream",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Inspect 4-ring capability authorization policy and live trust exposure (`off` | `local` | `mesh` | `lan`)",
+        cli: "s2 capabilities select namespace,access,exposure",
+        web: "GET /api/this/capabilities?q=select%20namespace,access,exposure",
+        keywords: &[
+            "policy", "policies", "ring", "rings", "trust", "exposure", "permission",
+            "permissions", "acl", "posture", "security", "local", "mesh", "lan", "off",
+            "capabilities", "privacy", "clamp",
+        ],
+    },
+    CatalogEntry {
         domain: "services",
         requires_elevation: false,
         intent: "Stream live reactive events as services, processes, or sockets change state",
@@ -382,6 +462,25 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         }
         "certmesh" | "verified" | "trust" => &["verified", "trust", "certmesh", "koi", "lan"],
         "koi" => &["koi", "certmesh", "route", "explain", "verified"],
+        "volume" | "sound" | "mute" | "unmute" | "speaker" | "speakers" | "mic" | "microphone"
+        | "headset" | "headphones" => &["audio", "volume", "playback", "recording", "muted"],
+        "wallpaper" | "theme" | "dark" | "light" | "color" | "accent" | "background"
+        | "foreground" => &["appearance", "theme", "wallpaper", "background", "foreground", "color"],
+        "clock" | "time" | "timezone" | "tz" | "ntp" | "sync" => {
+            &["clock", "time", "timezone", "ntp", "sync"]
+        }
+        "clipboard" | "clip" | "copy" | "paste" | "mime" => {
+            &["clipboard", "clip", "mime", "blob", "clear"]
+        }
+        "caps" | "capability" | "capabilities" | "namespace" | "namespaces" => {
+            &["capabilities", "namespace", "monikers", "caps"]
+        }
+        "spectrum" | "fft" | "visualizer" | "visualiser" | "equalizer" | "eq" | "bands"
+        | "bass" | "treble" | "beat" => {
+            &["spectrum", "fft", "visualizer", "bands", "audio", "watch", "stream"]
+        }
+        "policy" | "policies" | "permission" | "permissions" | "acl" | "posture" | "ring"
+        | "rings" | "privacy" => &["policy", "exposure", "ring", "trust", "capabilities"],
         _ => &[],
     }
 }

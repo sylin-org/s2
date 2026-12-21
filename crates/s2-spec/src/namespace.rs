@@ -1,0 +1,1426 @@
+use linqr::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Authorized Tier-0 short monikers mapping to canonical `system.*` namespaces.
+///
+/// Includes Wave 1 (`audio`, `appearance`, `clock`/`time`, `clipboard`/`clip`) and
+/// Wave 2 (`power`, `display`/`displays`, `network`/`net`, `notify`) so moniker
+/// expansion is uniform from Day 1.
+pub const TIER0_MONIKERS: &[(&str, &str)] = &[
+    ("audio", "system.audio"),
+    ("appearance", "system.appearance"),
+    ("clock", "system.clock"),
+    ("time", "system.clock"),
+    ("clipboard", "system.clipboard"),
+    ("clip", "system.clipboard"),
+    ("power", "system.power"),
+    ("display", "system.display"),
+    ("displays", "system.display"),
+    ("network", "system.network"),
+    ("net", "system.network"),
+    ("notify", "system.notify"),
+];
+
+/// Expands a Tier-0 moniker head token (e.g. `"audio"`, `"clip"`, `"time"`) into its
+/// canonical `system.*` namespace prefix.
+pub fn expand_namespace_moniker(head: &str) -> Option<&'static str> {
+    let low = head.trim().to_ascii_lowercase();
+    TIER0_MONIKERS
+        .iter()
+        .find(|(moniker, _)| *moniker == low)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// Returns `true` when `token` matches a registered Tier-0 namespace moniker.
+pub fn is_namespace_moniker(token: &str) -> bool {
+    expand_namespace_moniker(token).is_some()
+}
+
+/// Returns all authorized monikers registered for a canonical root namespace
+/// (e.g. `"system.clock"` -> `&["clock", "time"]`).
+pub fn monikers_for_namespace(canonical_root: &str) -> Vec<&'static str> {
+    let low = canonical_root.trim().to_ascii_lowercase();
+    TIER0_MONIKERS
+        .iter()
+        .filter(|(_, canonical)| *canonical == low)
+        .map(|(moniker, _)| *moniker)
+        .collect()
+}
+
+/// Parsed, normalized capability namespace path.
+///
+/// Dots separate namespace hierarchy (`system.audio.devices.playback`), while a slash
+/// separates a collection instance key (`system.audio.devices.playback/stereo-mix.volume`).
+/// Bracket sugar (`audio.devices.playback[stereo-mix].volume`) is accepted on input and
+/// normalized into canonical slash form.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NamespacePath {
+    pub canonical: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub item_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub member: Option<String>,
+}
+
+impl fmt::Display for NamespacePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical)
+    }
+}
+
+fn is_valid_ns_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_item_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.chars().any(char::is_whitespace)
+        && !key.contains(['/', '[', ']', '\\'])
+}
+
+fn normalize_namespace_segments(raw_ns: &str) -> Result<String, String> {
+    if raw_ns.is_empty() {
+        return Err("empty namespace path".into());
+    }
+    if raw_ns.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "namespace path `{raw_ns}` must not contain whitespace"
+        ));
+    }
+
+    let raw_segments: Vec<&str> = raw_ns.split('.').collect();
+    if raw_segments.iter().any(|s| !is_valid_ns_segment(s)) {
+        return Err(format!(
+            "invalid namespace path `{raw_ns}`: segments must be non-empty alphanumeric, `_`, or `-`"
+        ));
+    }
+
+    let lowered: Vec<String> = raw_segments
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let expanded: String = if lowered[0] == "system" {
+        if lowered.len() < 2 {
+            return Err(
+                "namespace path `system` must specify a subsystem (e.g. `system.audio`, `system.clock`)"
+                    .into(),
+            );
+        }
+        lowered.join(".")
+    } else if let Some(prefix) = expand_namespace_moniker(&lowered[0]) {
+        if lowered.len() == 1 {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}.{}", lowered[1..].join("."))
+        }
+    } else {
+        return Err(format!(
+            "unknown namespace root `{}` in `{raw_ns}` (expected `system.*` or a Tier-0 moniker: audio, appearance, clock/time, clipboard/clip, power, display/displays, network/net, notify)",
+            lowered[0]
+        ));
+    };
+
+    // Map bare singular `system.audio.device` (when NOT followed by `.playback`/`.recording`)
+    // to the `system.audio.devices` collection.
+    if expanded == "system.audio.device" {
+        Ok("system.audio.devices".to_owned())
+    } else {
+        Ok(expanded)
+    }
+}
+
+impl NamespacePath {
+    /// Parses a canonical `system.*` path, Tier-0 moniker path, slash-keyed instance path,
+    /// or bracket-sugar instance path into a normalized [`NamespacePath`].
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty namespace path".into());
+        }
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "namespace path `{trimmed}` must not contain whitespace"
+            ));
+        }
+
+        let has_slash = trimmed.contains('/');
+        let has_bracket = trimmed.contains('[') || trimmed.contains(']');
+        if has_slash && has_bracket {
+            return Err(format!(
+                "invalid namespace path `{trimmed}`: do not mix `/` and `[...]` item selectors"
+            ));
+        }
+
+        if has_bracket {
+            let Some((lhs, after_open)) = trimmed.split_once('[') else {
+                return Err(format!(
+                    "invalid namespace path `{trimmed}`: unmatched `]`"
+                ));
+            };
+            let Some((raw_key, after_close)) = after_open.split_once(']') else {
+                return Err(format!(
+                    "invalid namespace path `{trimmed}`: unclosed `[` selector"
+                ));
+            };
+            if after_close.contains(['[', ']']) {
+                return Err(format!(
+                    "invalid namespace path `{trimmed}`: multiple `[...]` selectors are not supported"
+                ));
+            }
+            if !is_valid_item_key(raw_key) {
+                return Err(format!(
+                    "invalid item key `{raw_key}` in `{trimmed}`"
+                ));
+            }
+
+            let collection = normalize_namespace_segments(lhs)?;
+            let item_key = raw_key.to_owned();
+            let member = if after_close.is_empty() {
+                None
+            } else if let Some(rest) = after_close.strip_prefix('.') {
+                let parts: Vec<&str> = rest.split('.').collect();
+                if parts.iter().any(|p| !is_valid_ns_segment(p)) {
+                    return Err(format!(
+                        "invalid item member `{rest}` in `{trimmed}`"
+                    ));
+                }
+                Some(rest.to_ascii_lowercase())
+            } else {
+                return Err(format!(
+                    "invalid suffix `{after_close}` after `]` in `{trimmed}` (expected `.member`)"
+                ));
+            };
+
+            let canonical = match &member {
+                Some(m) => format!("{collection}/{item_key}.{m}"),
+                None => format!("{collection}/{item_key}"),
+            };
+            return Ok(Self {
+                canonical,
+                collection: Some(collection),
+                item_key: Some(item_key),
+                member,
+            });
+        }
+
+        if has_slash {
+            let (lhs, rhs) = trimmed
+                .split_once('/')
+                .ok_or_else(|| format!("invalid slash path `{trimmed}`"))?;
+            if rhs.is_empty() || rhs.contains('/') {
+                return Err(format!(
+                    "invalid slash item selector in `{trimmed}`: expected `<collection>/<item_key>[.<member>]`"
+                ));
+            }
+
+            let collection = normalize_namespace_segments(lhs)?;
+            let (raw_key, member) = if let Some((k, rest)) = rhs.split_once('.') {
+                let parts: Vec<&str> = rest.split('.').collect();
+                if parts.iter().any(|p| !is_valid_ns_segment(p)) {
+                    return Err(format!(
+                        "invalid item member `{rest}` in `{trimmed}`"
+                    ));
+                }
+                (k, Some(rest.to_ascii_lowercase()))
+            } else {
+                (rhs, None)
+            };
+
+            if !is_valid_item_key(raw_key) {
+                return Err(format!(
+                    "invalid item key `{raw_key}` in `{trimmed}`"
+                ));
+            }
+
+            let item_key = raw_key.to_owned();
+            let canonical = match &member {
+                Some(m) => format!("{collection}/{item_key}.{m}"),
+                None => format!("{collection}/{item_key}"),
+            };
+            return Ok(Self {
+                canonical,
+                collection: Some(collection),
+                item_key: Some(item_key),
+                member,
+            });
+        }
+
+        let canonical = normalize_namespace_segments(trimmed)?;
+        Ok(Self {
+            canonical,
+            collection: None,
+            item_key: None,
+            member: None,
+        })
+    }
+
+    /// Returns the parent namespace prefix used for sibling capability hints.
+    pub fn parent_prefix(&self) -> String {
+        if let Some(ref col) = self.collection {
+            return col.clone();
+        }
+        match self.canonical.rsplit_once('.') {
+            Some((parent, _)) => parent.to_owned(),
+            None => self.canonical.clone(),
+        }
+    }
+
+    /// Returns the top-level `system.<subsystem>` prefix (e.g. `"system.audio"`).
+    pub fn top_level_namespace(&self) -> Option<String> {
+        let base = self.collection.as_deref().unwrap_or(&self.canonical);
+        let mut parts = base.split('.');
+        let root = parts.next()?;
+        let sub = parts.next()?;
+        Some(format!("{root}.{sub}"))
+    }
+
+    /// Returns `true` when this path targets a specific collection item (`/<key>` or `/<key>.<member>`).
+    pub fn is_collection_item(&self) -> bool {
+        self.item_key.is_some()
+    }
+}
+
+/// Normalizes shell-safe color tokens (`#ffffff`, `ffffff`, `fff`, `#fff`, or common CSS names)
+/// into canonical lowercase `#rrggbb`.
+pub fn normalize_color_token(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err("empty color token (expected hex like `ffffff` or named color like `white`)".into());
+    }
+
+    let named = match norm.as_str() {
+        "white" => Some("#ffffff"),
+        "black" => Some("#000000"),
+        "red" => Some("#ff0000"),
+        "green" => Some("#008000"),
+        "blue" => Some("#0000ff"),
+        "copper" => Some("#b87333"),
+        "slate" => Some("#708090"),
+        "amber" => Some("#ffbf00"),
+        "teal" => Some("#008080"),
+        "gray" | "grey" => Some("#808080"),
+        "cyan" => Some("#00ffff"),
+        "magenta" => Some("#ff00ff"),
+        "yellow" => Some("#ffff00"),
+        "orange" => Some("#ffa500"),
+        "purple" => Some("#800080"),
+        "silver" => Some("#c0c0c0"),
+        "navy" => Some("#000080"),
+        _ => None,
+    };
+    if let Some(hex) = named {
+        return Ok(hex.to_owned());
+    }
+
+    let hex = norm.strip_prefix('#').unwrap_or(&norm);
+    if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let b = hex.as_bytes();
+        let r = b[0] as char;
+        let g = b[1] as char;
+        let bl = b[2] as char;
+        return Ok(format!("#{r}{r}{g}{g}{bl}{bl}"));
+    }
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(format!("#{hex}"));
+    }
+
+    Err(format!(
+        "invalid color `{raw}`: expected 6-digit hex (`ffffff` / `#ffffff`), 3-digit hex (`fff` / `#fff`), or a named color (white, black, red, green, blue, copper, slate, amber, teal, gray)"
+    ))
+}
+
+// ============================================================================
+// Capability Namespace Metadata & Typed Models
+// ============================================================================
+
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum NamespaceKind {
+    Subtree,
+    Property,
+    Collection,
+    Action,
+    Stream,
+}
+
+impl NamespaceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Subtree => "subtree",
+            Self::Property => "property",
+            Self::Collection => "collection",
+            Self::Action => "action",
+            Self::Stream => "stream",
+        }
+    }
+}
+
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum NamespaceAccess {
+    Ro,
+    Rw,
+    Exec,
+}
+
+impl NamespaceAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ro => "ro",
+            Self::Rw => "rw",
+            Self::Exec => "exec",
+        }
+    }
+}
+
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum NamespaceSensitivity {
+    Public,
+    Control,
+    Privileged,
+    Secret,
+}
+
+impl NamespaceSensitivity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Control => "control",
+            Self::Privileged => "privileged",
+            Self::Secret => "secret",
+        }
+    }
+}
+
+/// Typed value schema for capability properties, action parameters, and collection item members.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ValueType {
+    Float { min: f64, max: f64 },
+    Bool,
+    String,
+    Color,
+    Path,
+    DateTime,
+    Host,
+    Enum { values: Vec<String> },
+    Ref { collection: String },
+    MimeBlob,
+    MimeList,
+    Collection { record_type: String },
+    Stream { record_type: String },
+    Subtree,
+    Action,
+}
+
+impl ValueType {
+    /// Compact human-readable type label displayed in `s2 capabilities` and `s2 describe <ns>`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Float { min, max } => format!("float({min}..{max})"),
+            Self::Bool => "bool".into(),
+            Self::String => "string".into(),
+            Self::Color => "color(#rrggbb)".into(),
+            Self::Path => "path".into(),
+            Self::DateTime => "datetime".into(),
+            Self::Host => "host".into(),
+            Self::Enum { values } => format!("enum({})", values.join("|")),
+            Self::Ref { collection } => format!("ref({collection})"),
+            Self::MimeBlob => "mime_blob".into(),
+            Self::MimeList => "mime_list".into(),
+            Self::Collection { record_type } => format!("collection<{record_type}>"),
+            Self::Stream { record_type } => format!("stream<{record_type}>"),
+            Self::Subtree => "subtree".into(),
+            Self::Action => "action".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamSpec {
+    pub position: usize,
+    pub name: String,
+    pub value_type: ValueType,
+    pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub default: Option<String>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemPropertySpec {
+    pub name: String,
+    pub access: NamespaceAccess,
+    pub value_type: ValueType,
+    pub description: String,
+}
+
+/// Flat `LinqR`-queryable row representation of a [`NamespaceDescriptor`] backing `s2 capabilities`.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceCapabilityRow {
+    #[linqr(key)]
+    pub namespace: String,
+    pub monikers: String,
+    pub kind: NamespaceKind,
+    pub access: NamespaceAccess,
+    pub sensitivity: NamespaceSensitivity,
+    #[serde(default)]
+    pub exposure: String,
+    pub value_type: String,
+    pub backend: String,
+    pub summary: String,
+    pub elevation_required: bool,
+    pub example: String,
+}
+
+/// Full cold descriptor for a host capability namespace node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceDescriptor {
+    pub namespace: String,
+    pub monikers: String,
+    pub kind: NamespaceKind,
+    pub access: NamespaceAccess,
+    pub sensitivity: NamespaceSensitivity,
+    #[serde(default)]
+    pub exposure: String,
+    pub value_type: String,
+    pub backend: String,
+    pub summary: String,
+    pub elevation_required: bool,
+    pub example: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub params: Vec<ParamSpec>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub item_properties: Vec<ItemPropertySpec>,
+}
+
+impl NamespaceDescriptor {
+    /// Projects this descriptor into its flat `LinqR` [`NamespaceCapabilityRow`].
+    pub fn to_capability_row(&self) -> NamespaceCapabilityRow {
+        NamespaceCapabilityRow {
+            namespace: self.namespace.clone(),
+            monikers: self.monikers.clone(),
+            kind: self.kind,
+            access: self.access,
+            sensitivity: self.sensitivity,
+            exposure: self.exposure.clone(),
+            value_type: self.value_type.clone(),
+            backend: self.backend.clone(),
+            summary: self.summary.clone(),
+            elevation_required: self.elevation_required,
+            example: self.example.clone(),
+        }
+    }
+}
+
+impl From<&NamespaceDescriptor> for NamespaceCapabilityRow {
+    fn from(value: &NamespaceDescriptor) -> Self {
+        value.to_capability_row()
+    }
+}
+
+// ============================================================================
+// Typed Collection Records: Audio & Clipboard MIME
+// ============================================================================
+
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDirection {
+    Playback,
+    Recording,
+}
+
+impl AudioDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Playback => "playback",
+            Self::Recording => "recording",
+        }
+    }
+}
+
+fn default_audio_channels() -> u8 {
+    2
+}
+
+fn default_audio_layout() -> String {
+    "stereo".to_owned()
+}
+
+fn default_audio_sample_rate_hz() -> u32 {
+    48_000
+}
+
+/// Typed audio endpoint record backing `system.audio.devices[.playback|.recording]`.
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioDeviceRecord {
+    pub id: String,
+    pub native_id: String,
+    pub name: String,
+    pub direction: AudioDirection,
+    pub is_default: bool,
+    pub connected: bool,
+    pub volume: f64,
+    pub muted: bool,
+    #[serde(default = "default_audio_channels")]
+    pub channels: u8,
+    #[serde(default = "default_audio_layout")]
+    pub layout: String,
+    #[serde(default = "default_audio_sample_rate_hz")]
+    pub sample_rate_hz: u32,
+}
+
+const GENERIC_CHANNEL_LABELS: [&str; 32] = [
+    "ch0", "ch1", "ch2", "ch3", "ch4", "ch5", "ch6", "ch7", "ch8", "ch9", "ch10", "ch11", "ch12",
+    "ch13", "ch14", "ch15", "ch16", "ch17", "ch18", "ch19", "ch20", "ch21", "ch22", "ch23",
+    "ch24", "ch25", "ch26", "ch27", "ch28", "ch29", "ch30", "ch31",
+];
+
+/// Requested channel mixing layout for `system.audio.spectrum` streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioChannelLayout {
+    #[default]
+    #[serde(rename = "mono")]
+    Mono,
+    #[serde(rename = "stereo")]
+    Stereo,
+    #[serde(rename = "quad")]
+    Quad,
+    #[serde(rename = "5.1")]
+    Surround51,
+    #[serde(rename = "7.1")]
+    Surround71,
+    #[serde(rename = "native")]
+    Native,
+}
+
+impl AudioChannelLayout {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Mono => "mono",
+            Self::Stereo => "stereo",
+            Self::Quad => "quad",
+            Self::Surround51 => "5.1",
+            Self::Surround71 => "7.1",
+            Self::Native => "native",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mono" | "1.0" => Ok(Self::Mono),
+            "stereo" | "2.0" => Ok(Self::Stereo),
+            "quad" | "4.0" => Ok(Self::Quad),
+            "5.1" | "surround51" | "5_1" => Ok(Self::Surround51),
+            "7.1" | "surround71" | "7_1" => Ok(Self::Surround71),
+            "native" => Ok(Self::Native),
+            other => Err(format!(
+                "invalid audio channel layout `{other}` (expected: mono | stereo | quad | 5.1 | 7.1 | native)"
+            )),
+        }
+    }
+
+    pub fn channel_count(self) -> Option<usize> {
+        match self {
+            Self::Mono => Some(1),
+            Self::Stereo => Some(2),
+            Self::Quad => Some(4),
+            Self::Surround51 => Some(6),
+            Self::Surround71 => Some(8),
+            Self::Native => None,
+        }
+    }
+
+    pub fn labels_for_count(n: usize) -> Vec<&'static str> {
+        match n {
+            0 => Vec::new(),
+            1 => vec!["mono"],
+            2 => vec!["left", "right"],
+            4 => vec!["fl", "fr", "rl", "rr"],
+            6 => vec!["fl", "fr", "fc", "lfe", "rl", "rr"],
+            8 => vec!["fl", "fr", "fc", "lfe", "rl", "rr", "sl", "sr"],
+            other => (0..other)
+                .map(|i| GENERIC_CHANNEL_LABELS.get(i).copied().unwrap_or("ch"))
+                .collect(),
+        }
+    }
+
+    pub fn from_channel_count(n: u8) -> Self {
+        match n {
+            1 => Self::Mono,
+            2 => Self::Stereo,
+            4 => Self::Quad,
+            6 => Self::Surround51,
+            8 => Self::Surround71,
+            _ => Self::Native,
+        }
+    }
+}
+
+impl fmt::Display for AudioChannelLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-subscriber FFT spectrum configuration (`layout` + quantized perceptual `bins`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpectrumOptions {
+    #[serde(default)]
+    pub layout: AudioChannelLayout,
+    #[serde(default = "default_spectrum_bins")]
+    pub bins: u8,
+}
+
+fn default_spectrum_bins() -> u8 {
+    24
+}
+
+impl Default for SpectrumOptions {
+    fn default() -> Self {
+        Self {
+            layout: AudioChannelLayout::Mono,
+            bins: 24,
+        }
+    }
+}
+
+impl SpectrumOptions {
+    /// Validates a requested FFT bin count (`3 | 8 | 16 | 24 | 32`).
+    pub fn validate_bins(n: u8) -> Result<u8, String> {
+        match n {
+            3 | 8 | 16 | 24 | 32 => Ok(n),
+            other => Err(format!(
+                "unsupported spectrum bin count `{other}` (supported: 3, 8, 16, 24, 32)"
+            )),
+        }
+    }
+}
+
+/// `LinqR`-queryable scalar projection of [`AudioSpectrumFrame`] used for `where` filtering.
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioSpectrumScalar {
+    #[linqr(key)]
+    pub device_id: String,
+    pub ts_ms: u64,
+    pub layout: String,
+    pub bins: u8,
+    pub rms: f64,
+    pub peak: f64,
+    pub bass: f64,
+    pub mid: f64,
+    pub treble: f64,
+    pub centroid_hz: u32,
+    pub beat: bool,
+}
+
+/// Real-time FFT spectrum frame emitted on `system.audio.spectrum` reactive streams.
+///
+/// Scalar fields are filterable via `LinqR` (`AudioSpectrumFrame::schema()` / `to_scalar()`),
+/// while `bands` and per-channel `channels` are always present in JSON and selectable via `select`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioSpectrumFrame {
+    pub device_id: String,
+    pub ts_ms: u64,
+    pub layout: String,
+    pub bins: u8,
+    pub bands: Vec<f64>,
+    #[serde(default)]
+    pub channels: BTreeMap<String, Vec<f64>>,
+    pub rms: f64,
+    pub peak: f64,
+    pub bass: f64,
+    pub mid: f64,
+    pub treble: f64,
+    pub centroid_hz: u32,
+    pub beat: bool,
+}
+
+impl AudioSpectrumFrame {
+    /// Returns the `LinqR` entity schema for scalar spectrum predicates.
+    pub fn schema() -> &'static linqr::entity::Schema {
+        AudioSpectrumScalar::schema()
+    }
+
+    /// Projects this frame into its `LinqR`-queryable scalar row.
+    pub fn to_scalar(&self) -> AudioSpectrumScalar {
+        AudioSpectrumScalar {
+            device_id: self.device_id.clone(),
+            ts_ms: self.ts_ms,
+            layout: self.layout.clone(),
+            bins: self.bins,
+            rms: self.rms,
+            peak: self.peak,
+            bass: self.bass,
+            mid: self.mid,
+            treble: self.treble,
+            centroid_hz: self.centroid_hz,
+            beat: self.beat,
+        }
+    }
+}
+
+/// Single available clipboard format entry backing `system.clipboard.mime`.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardMimeEntry {
+    #[linqr(key)]
+    pub mime: String,
+    pub kind: String,
+    pub bytes: u64,
+}
+
+// ============================================================================
+// Namespace Read Report & Mutation/Action Receipt
+// ============================================================================
+
+/// Tagged value payload returned by `s2 get <ns>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NamespaceValue {
+    Float {
+        value: f64,
+    },
+    Bool {
+        value: bool,
+    },
+    String {
+        value: String,
+    },
+    Color {
+        value: String,
+    },
+    Path {
+        value: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        fit: Option<String>,
+    },
+    DateTime {
+        value: String,
+    },
+    MimeList {
+        entries: Vec<ClipboardMimeEntry>,
+    },
+    Blob {
+        mime: String,
+        bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        text: Option<String>,
+        preview: String,
+        #[serde(skip)]
+        raw_bytes: Vec<u8>,
+    },
+    Subtree {
+        entries: BTreeMap<String, serde_json::Value>,
+    },
+    Null,
+}
+
+/// Structured report returned by reading a capability namespace node or collection item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceReadReport {
+    pub namespace: String,
+    pub kind: NamespaceKind,
+    pub access: NamespaceAccess,
+    pub sensitivity: NamespaceSensitivity,
+    pub backend: String,
+    pub value: NamespaceValue,
+}
+
+/// Transactional receipt returned by `s2 set <ns> ...` and `s2 run <ns> ...`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceReceipt {
+    pub namespace: String,
+    pub verb: String,
+    pub dry_run: bool,
+    pub outcome: String,
+    pub backend: String,
+    pub elevation_required: bool,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub previous: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub current: Option<serde_json::Value>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub native_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub inspect_cmd: Option<String>,
+}
+
+// ============================================================================
+// Canonical Wave-1 Capability Catalog Builder
+// ============================================================================
+
+/// Builds the canonical Wave-1 Tier-0 capability descriptors (`system.audio.*`,
+/// `system.appearance.*`, `system.clock.*`, `system.clipboard.*`) using per-subsystem
+/// backend labels supplied by the host adapter.
+pub fn wave1_namespace_descriptors(
+    audio_backend: &str,
+    appearance_backend: &str,
+    clock_backend: &str,
+    clipboard_backend: &str,
+) -> Vec<NamespaceDescriptor> {
+    let audio_item_props = vec![
+        ItemPropertySpec {
+            name: "volume".into(),
+            access: NamespaceAccess::Rw,
+            value_type: ValueType::Float { min: 0.0, max: 1.0 },
+            description: "Per-device endpoint scalar volume (0.0..=1.0)".into(),
+        },
+        ItemPropertySpec {
+            name: "muted".into(),
+            access: NamespaceAccess::Rw,
+            value_type: ValueType::Bool,
+            description: "Per-device endpoint mute state".into(),
+        },
+    ];
+
+    let fit_enum = ValueType::Enum {
+        values: vec![
+            "cover".into(),
+            "contain".into(),
+            "fill".into(),
+            "tile".into(),
+            "center".into(),
+            "span".into(),
+        ],
+    };
+
+    vec![
+        // ---- system.audio ----
+        NamespaceDescriptor {
+            namespace: "system.audio".into(),
+            monikers: "audio".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Subtree.label(),
+            backend: audio_backend.into(),
+            summary: "Default audio volume, mute state, and playback/recording device endpoints.".into(),
+            elevation_required: false,
+            example: "s2 audio".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.volume".into(),
+            monikers: "audio.volume".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Float { min: 0.0, max: 1.0 }.label(),
+            backend: audio_backend.into(),
+            summary: "Master volume level of the default playback endpoint (0.0..=1.0).".into(),
+            elevation_required: false,
+            example: "s2 set audio.volume 0.5".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "level".into(),
+                value_type: ValueType::Float { min: 0.0, max: 1.0 },
+                required: true,
+                default: None,
+                description: "Normalized volume level between 0.0 and 1.0".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.muted".into(),
+            monikers: "audio.muted".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Bool.label(),
+            backend: audio_backend.into(),
+            summary: "Mute state of the default playback endpoint.".into(),
+            elevation_required: false,
+            example: "s2 set audio.muted true".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "muted".into(),
+                value_type: ValueType::Bool,
+                required: true,
+                default: None,
+                description: "Boolean mute flag (true | false)".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.devices".into(),
+            monikers: "audio.devices,audio.device".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Collection {
+                record_type: "AudioDeviceRecord".into(),
+            }
+            .label(),
+            backend: audio_backend.into(),
+            summary: "All playback and recording audio endpoints queryable via Shell-Native LINQ.".into(),
+            elevation_required: false,
+            example: "s2 audio.devices select id,name,direction,is_default".into(),
+            params: Vec::new(),
+            item_properties: audio_item_props.clone(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.devices.playback".into(),
+            monikers: "audio.devices.playback".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Collection {
+                record_type: "AudioDeviceRecord".into(),
+            }
+            .label(),
+            backend: audio_backend.into(),
+            summary: "Playback audio endpoints with slash-keyed `.volume` and `.muted` item control.".into(),
+            elevation_required: false,
+            example: "s2 set audio.devices.playback/stereo-mix.volume 0.5".into(),
+            params: Vec::new(),
+            item_properties: audio_item_props.clone(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.devices.recording".into(),
+            monikers: "audio.devices.recording".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Collection {
+                record_type: "AudioDeviceRecord".into(),
+            }
+            .label(),
+            backend: audio_backend.into(),
+            summary: "Recording (microphone/input) audio endpoints with slash-keyed `.volume` and `.muted` item control.".into(),
+            elevation_required: false,
+            example: "s2 audio.devices.recording where connected".into(),
+            params: Vec::new(),
+            item_properties: audio_item_props,
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.device.playback".into(),
+            monikers: "audio.device.playback".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Ref {
+                collection: "system.audio.devices.playback".into(),
+            }
+            .label(),
+            backend: audio_backend.into(),
+            summary: "Active default playback device ID referencing `system.audio.devices.playback`.".into(),
+            elevation_required: false,
+            example: "s2 set audio.device.playback speakers-realtek".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "device_id".into(),
+                value_type: ValueType::Ref {
+                    collection: "system.audio.devices.playback".into(),
+                },
+                required: true,
+                default: None,
+                description: "Playback device ID from `system.audio.devices.playback`".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.device.recording".into(),
+            monikers: "audio.device.recording".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Ref {
+                collection: "system.audio.devices.recording".into(),
+            }
+            .label(),
+            backend: audio_backend.into(),
+            summary: "Active default recording device ID referencing `system.audio.devices.recording`.".into(),
+            elevation_required: false,
+            example: "s2 set audio.device.recording usb-mic-shure".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "device_id".into(),
+                value_type: ValueType::Ref {
+                    collection: "system.audio.devices.recording".into(),
+                },
+                required: true,
+                default: None,
+                description: "Recording device ID from `system.audio.devices.recording`".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.audio.spectrum".into(),
+            monikers: "audio.spectrum".into(),
+            kind: NamespaceKind::Stream,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Stream {
+                record_type: "AudioSpectrumFrame".into(),
+            }
+            .label(),
+            backend: audio_backend.into(),
+            summary: "Real-time FFT audio spectrum bands, RMS/peak energy, frequency centroid, and beat onset stream.".into(),
+            elevation_required: false,
+            example: "s2 watch audio.spectrum bins=24 layout=mono every 33ms".into(),
+            params: vec![
+                ParamSpec {
+                    position: 0,
+                    name: "bins".into(),
+                    value_type: ValueType::Enum {
+                        values: vec![
+                            "3".into(),
+                            "8".into(),
+                            "16".into(),
+                            "24".into(),
+                            "32".into(),
+                        ],
+                    },
+                    required: false,
+                    default: Some("24".into()),
+                    description: "Log-spaced perceptual FFT frequency bin count (3 | 8 | 16 | 24 | 32)".into(),
+                },
+                ParamSpec {
+                    position: 1,
+                    name: "layout".into(),
+                    value_type: ValueType::Enum {
+                        values: vec![
+                            "mono".into(),
+                            "stereo".into(),
+                            "quad".into(),
+                            "5.1".into(),
+                            "7.1".into(),
+                            "native".into(),
+                        ],
+                    },
+                    required: false,
+                    default: Some("mono".into()),
+                    description: "Channel mixing layout (mono | stereo | quad | 5.1 | 7.1 | native)".into(),
+                },
+            ],
+            item_properties: Vec::new(),
+        },
+        // ---- system.appearance ----
+        NamespaceDescriptor {
+            namespace: "system.appearance".into(),
+            monikers: "appearance".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Subtree.label(),
+            backend: appearance_backend.into(),
+            summary: "Desktop color theme, wallpaper image, background color, and foreground/accent color.".into(),
+            elevation_required: false,
+            example: "s2 appearance".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.appearance.theme".into(),
+            monikers: "appearance.theme".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Enum {
+                values: vec!["dark".into(), "light".into()],
+            }
+            .label(),
+            backend: appearance_backend.into(),
+            summary: "Desktop UI color scheme preference (`dark` | `light`).".into(),
+            elevation_required: false,
+            example: "s2 set appearance.theme dark".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "theme".into(),
+                value_type: ValueType::Enum {
+                    values: vec!["dark".into(), "light".into()],
+                },
+                required: true,
+                default: None,
+                description: "Preferred color theme (`dark` | `light`)".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.appearance.background.image".into(),
+            monikers: "appearance.background.image".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Path.label(),
+            backend: appearance_backend.into(),
+            summary: "Desktop wallpaper image path with optional fit mode (default: `cover`).".into(),
+            elevation_required: false,
+            example: "s2 set appearance.background.image wallpaper.jpg cover".into(),
+            params: vec![
+                ParamSpec {
+                    position: 0,
+                    name: "path".into(),
+                    value_type: ValueType::Path,
+                    required: true,
+                    default: None,
+                    description: "Filesystem path to the wallpaper image".into(),
+                },
+                ParamSpec {
+                    position: 1,
+                    name: "fit".into(),
+                    value_type: fit_enum,
+                    required: false,
+                    default: Some("cover".into()),
+                    description: "Scaling fit mode (`cover` | `contain` | `fill` | `tile` | `center` | `span`)".into(),
+                },
+            ],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.appearance.background.color".into(),
+            monikers: "appearance.background.color".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Color.label(),
+            backend: appearance_backend.into(),
+            summary: "Desktop solid background color (shell-safe hex or CSS name normalized to `#rrggbb`).".into(),
+            elevation_required: false,
+            example: "s2 set appearance.background.color 1e1e2e".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "color".into(),
+                value_type: ValueType::Color,
+                required: true,
+                default: None,
+                description: "Hex (`ffffff`, `#fff`) or CSS color name (`slate`, `black`)".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.appearance.foreground.color".into(),
+            monikers: "appearance.foreground.color".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Control,
+            exposure: String::new(),
+            value_type: ValueType::Color.label(),
+            backend: appearance_backend.into(),
+            summary: "Desktop foreground/accent color (shell-safe hex or CSS name normalized to `#rrggbb`).".into(),
+            elevation_required: false,
+            example: "s2 set appearance.foreground.color ffffff".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "color".into(),
+                value_type: ValueType::Color,
+                required: true,
+                default: None,
+                description: "Hex (`ffffff`, `#fff`) or CSS color name (`white`, `copper`)".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        // ---- system.clock ----
+        NamespaceDescriptor {
+            namespace: "system.clock".into(),
+            monikers: "clock,time".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Subtree.label(),
+            backend: clock_backend.into(),
+            summary: "Host UTC/local timestamps, timezone, and NTP synchronization status.".into(),
+            elevation_required: false,
+            example: "s2 clock".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clock.utc".into(),
+            monikers: "clock.utc,time.utc".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::DateTime.label(),
+            backend: clock_backend.into(),
+            summary: "Current host wall-clock time in ISO-8601 UTC.".into(),
+            elevation_required: false,
+            example: "s2 clock.utc".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clock.local".into(),
+            monikers: "clock.local,time.local".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::DateTime.label(),
+            backend: clock_backend.into(),
+            summary: "Current host local wall-clock time with timezone offset.".into(),
+            elevation_required: false,
+            example: "s2 clock.local".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clock.timezone".into(),
+            monikers: "clock.timezone,time.timezone".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Privileged,
+            exposure: String::new(),
+            value_type: ValueType::String.label(),
+            backend: clock_backend.into(),
+            summary: "Configured host timezone identifier (IANA or OS timezone name).".into(),
+            elevation_required: true,
+            example: "s2 set clock.timezone UTC --dry-run".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "timezone".into(),
+                value_type: ValueType::String,
+                required: true,
+                default: None,
+                description: "Target timezone identifier (e.g. `UTC`, `America/New_York`)".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clock.ntp.synced".into(),
+            monikers: "clock.ntp.synced,time.ntp.synced".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Bool.label(),
+            backend: clock_backend.into(),
+            summary: "Whether the host clock is currently synchronized with an NTP source.".into(),
+            elevation_required: false,
+            example: "s2 clock.ntp.synced".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clock.ntp.server".into(),
+            monikers: "clock.ntp.server,time.ntp.server".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::String.label(),
+            backend: clock_backend.into(),
+            summary: "Configured or active upstream NTP peer server.".into(),
+            elevation_required: false,
+            example: "s2 clock.ntp.server".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clock.sync".into(),
+            monikers: "clock.sync,time.sync".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Privileged,
+            exposure: String::new(),
+            value_type: ValueType::Action.label(),
+            backend: clock_backend.into(),
+            summary: "Trigger an immediate NTP clock resynchronization (optionally against a specific server).".into(),
+            elevation_required: true,
+            example: "s2 run clock.sync ntp.service.org --dry-run".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "server".into(),
+                value_type: ValueType::Host,
+                required: false,
+                default: None,
+                description: "Optional NTP server hostname or IP address".into(),
+            }],
+            item_properties: Vec::new(),
+        },
+        // ---- system.clipboard ----
+        NamespaceDescriptor {
+            namespace: "system.clipboard".into(),
+            monikers: "clipboard,clip".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Secret,
+            exposure: String::new(),
+            value_type: ValueType::MimeBlob.label(),
+            backend: clipboard_backend.into(),
+            summary: "MIME-agnostic host clipboard payload (text, HTML, PNG/images, files, or binary blobs).".into(),
+            elevation_required: false,
+            example: "s2 get clipboard".into(),
+            params: vec![
+                ParamSpec {
+                    position: 0,
+                    name: "value_or_path".into(),
+                    value_type: ValueType::MimeBlob,
+                    required: false,
+                    default: None,
+                    description: "Inline value, file path, or streamed blob payload".into(),
+                },
+                ParamSpec {
+                    position: 1,
+                    name: "mime".into(),
+                    value_type: ValueType::String,
+                    required: false,
+                    default: Some("text/plain;charset=utf-8".into()),
+                    description: "Explicit MIME media type override (e.g. `text/plain`, `image/png`)".into(),
+                },
+            ],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clipboard.mime".into(),
+            monikers: "clipboard.mime,clip.mime".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            exposure: String::new(),
+            value_type: ValueType::MimeList.label(),
+            backend: clipboard_backend.into(),
+            summary: "Available MIME formats currently offered by the host clipboard.".into(),
+            elevation_required: false,
+            example: "s2 clipboard.mime".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.clipboard.clear".into(),
+            monikers: "clipboard.clear,clip.clear".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Secret,
+            exposure: String::new(),
+            value_type: ValueType::Action.label(),
+            backend: clipboard_backend.into(),
+            summary: "Clear all formats currently stored on the host clipboard.".into(),
+            elevation_required: false,
+            example: "s2 run clipboard.clear".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+    ]
+}

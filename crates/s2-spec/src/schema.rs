@@ -2,6 +2,7 @@ use crate::domains::{
     AdapterInfo, Archetype, DeviceExport, DeviceRecord, MachineCard, MemoryPool, MetricSample,
     ProcessRecord, ServiceDependency, ServiceRecord, SocketBinding, StorageVolume,
 };
+use crate::namespace::NamespaceCapabilityRow;
 use linqr::entity::{ColType, ColumnDef, Queryable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,6 +91,7 @@ pub enum CanonicalDomain {
     Card,
     Lan,
     Doctor,
+    Capabilities,
     Memory,
     Storage,
     Devices,
@@ -105,6 +107,7 @@ impl CanonicalDomain {
         Self::Card,
         Self::Lan,
         Self::Doctor,
+        Self::Capabilities,
         Self::Memory,
         Self::Storage,
         Self::Devices,
@@ -120,6 +123,7 @@ impl CanonicalDomain {
             "card" | "spec" => Some(Self::Card),
             "lan" | "cards" | "fleet" | "peers" | "nodes" => Some(Self::Lan),
             "doctor" | "anomalies" | "health" | "audit" | "wtf" => Some(Self::Doctor),
+            "capabilities" | "capability" | "caps" | "ns" => Some(Self::Capabilities),
             "memory" | "mem" | "ram" | "vram" | "pools" | "memory_pools" => Some(Self::Memory),
             "storage" | "disk" | "disks" | "volume" | "volumes" | "fs" => Some(Self::Storage),
             "devices" | "device" | "dev" | "hardware" | "hw" | "pci" | "usb" | "gpu" | "gpus" => {
@@ -127,9 +131,7 @@ impl CanonicalDomain {
             }
             "services" | "service" | "svc" | "daemon" | "daemons" | "scm" => Some(Self::Services),
             "processes" | "process" | "proc" | "procs" | "ps" | "tasks" => Some(Self::Processes),
-            "sockets" | "socket" | "ports" | "port" | "net" | "network" | "listeners" => {
-                Some(Self::Sockets)
-            }
+            "sockets" | "socket" | "ports" | "port" | "listeners" => Some(Self::Sockets),
             "metrics" | "metric" | "signals" | "telemetry" | "cpu" | "load" => Some(Self::Metrics),
             _ => None,
         }
@@ -141,6 +143,7 @@ impl CanonicalDomain {
             Self::Card => "card",
             Self::Lan => "lan",
             Self::Doctor => "doctor",
+            Self::Capabilities => "capabilities",
             Self::Memory => "memory",
             Self::Storage => "storage",
             Self::Devices => "devices",
@@ -157,12 +160,13 @@ impl CanonicalDomain {
             Self::Card => &["spec"],
             Self::Lan => &["cards", "fleet", "peers", "nodes"],
             Self::Doctor => &["health", "anomalies", "audit"],
+            Self::Capabilities => &["capability", "caps", "ns"],
             Self::Memory => &["mem", "ram", "vram", "pools"],
             Self::Storage => &["volume", "volumes", "disk", "disks"],
             Self::Devices => &["device", "hardware", "hw", "gpu"],
             Self::Services => &["service", "svc", "scm"],
             Self::Processes => &["process", "proc", "ps"],
-            Self::Sockets => &["socket", "port", "ports", "net"],
+            Self::Sockets => &["socket", "port", "ports", "listeners"],
             Self::Metrics => &["metric", "signals", "cpu"],
         }
     }
@@ -206,7 +210,7 @@ fn build_fields<T: Queryable>(
                 .map(|v| (*v).to_owned())
                 .collect();
             FieldDescriptor {
-                is_key: name == "id",
+                is_key: name == "id" || name == "namespace",
                 ty: format_col_type(col),
                 nullable: col.nullable,
                 synthetic,
@@ -397,6 +401,73 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
             }],
             json_schema: serde_json::json!({"type": "object", "title": "DoctorReport"}),
         },
+        CanonicalDomain::Capabilities => {
+            let fields = build_fields::<NamespaceCapabilityRow>(|name| match name {
+                "namespace" => (false, "Canonical dot-separated `system.*` namespace path (O(1) key)"),
+                "monikers" => (false, "Comma-joined authorized short monikers (e.g. `audio`, `clock,time`, `clipboard,clip`)"),
+                "kind" => (false, "Node kind (`subtree` | `property` | `collection` | `action` | `stream`)"),
+                "access" => (false, "Access mode (`ro` | `rw` | `exec`)"),
+                "sensitivity" => (false, "Security sensitivity tier (`public` | `control` | `privileged` | `secret`)"),
+                "exposure" => (false, "Effective 4-ring policy exposure summary (e.g. `r:mesh w:local`, `stream:mesh`)"),
+                "value_type" => (false, "Human-readable value or parameter type signature"),
+                "backend" => (false, "Resolved OS backend handle backing this capability"),
+                "summary" => (false, "Concise semantic description of the capability"),
+                "elevation_required" => (false, "True when mutating or invoking this capability requires elevated privileges"),
+                "example" => (false, "Canonical CLI usage example"),
+                _ => (false, "Capability namespace attribute"),
+            });
+            DomainDescriptor {
+                domain: "capabilities".into(),
+                aliases: domain.aliases().iter().map(|s| (*s).into()).collect(),
+                archetype: "Capability Namespace Catalog".into(),
+                summary: "Cold, queryable catalog of active Tier-0 `system.*` host capability namespaces, authorized monikers, types, sensitivity tiers, and OS backends.".into(),
+                adapter: adapter.adapter_id.clone(),
+                elevation_state: elev,
+                active_capabilities: adapter.capabilities.clone(),
+                supports_point_lookup: true,
+                supports_watch: false,
+                fields,
+                sub_collections: Vec::new(),
+                verbs: vec![
+                    VerbDescriptor {
+                        verb: "get".into(),
+                        supports_dry_run: false,
+                        convergence_watch: String::new(),
+                        description: "Read a capability namespace subtree, property, collection, or slash-keyed item.".into(),
+                    },
+                    VerbDescriptor {
+                        verb: "set".into(),
+                        supports_dry_run: true,
+                        convergence_watch: String::new(),
+                        description: "Mutate a writable (`access=rw`) capability property or collection item property.".into(),
+                    },
+                    VerbDescriptor {
+                        verb: "run".into(),
+                        supports_dry_run: true,
+                        convergence_watch: String::new(),
+                        description: "Invoke an executable (`access=exec`) capability action (e.g. `clock.sync`, `clipboard.clear`).".into(),
+                    },
+                ],
+                examples: vec![
+                    ExampleDescriptor {
+                        intent: "List all active host capability namespaces".into(),
+                        cli: "s2 capabilities".into(),
+                        web: "GET /api/this/capabilities".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Filter writable capabilities under `system.audio`".into(),
+                        cli: "s2 capabilities where namespace startswith system.audio and access=rw".into(),
+                        web: "GET /api/this/capabilities?q=where%20namespace%20startswith%20system.audio%20and%20access=rw".into(),
+                    },
+                    ExampleDescriptor {
+                        intent: "Inspect full parameter schema for a single capability".into(),
+                        cli: "s2 describe appearance.background.image".into(),
+                        web: "POST /api/exec {\"cmd\":\"describe appearance.background.image\"}".into(),
+                    },
+                ],
+                json_schema: linqr_wire::entity_json_schema::<NamespaceCapabilityRow>(None),
+            }
+        }
         CanonicalDomain::Memory => {
             let fields = build_fields::<MemoryPool>(|name| match name {
                 "id" => (false, "Stable pool key (dram-system, commit-system, vram-gpu-0, shared-gpu-0)"),

@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use axum::Json;
-use axum::extract::{Path, Query, State, rejection::JsonRejection};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Path, Query, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -10,14 +11,18 @@ use futures_util::StreamExt;
 use linqr_wire::WireQuery;
 use s2_engine::{
     S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str,
-    parse_domain_query_str, parse_duration, parse_watch_query_str,
+    parse_domain_query_str, parse_duration, parse_spectrum_watch_query_str, parse_watch_query_str,
 };
-use s2_spec::{CanonicalDomain, StreamEventKind};
+use s2_spec::{
+    AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, KoiSpaceSummary,
+    NamespacePath, NamespaceRule, NamespaceValue, PolicyDenial, PolicyPosture, PolicyVerb,
+    SpectrumOptions, StreamEventKind, TrustRing,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,16 +69,24 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api/this", get(this_handler))
         .route("/api/this/card", get(card_handler))
         .route("/api/this/doctor", get(doctor_handler))
+        .route("/api/this/capabilities", get(capabilities_handler))
+        .route(
+            "/api/this/ns/{*path}",
+            get(namespace_get_handler)
+                .put(namespace_put_handler)
+                .post(namespace_post_handler),
+        )
         .route("/api/this/{domain}", get(domain_query_handler))
         .route("/api/this/{domain}/{key}", get(domain_point_lookup_handler))
         .route("/api/lan", get(lan_query_handler))
         .route("/api/lan/cards", get(lan_query_handler))
         .route("/api/lan/{target}/exec", post(lan_exec_handler))
         .route("/api/koi", get(koi_handler))
+        .route("/api/policy", get(policy_get_handler).put(policy_put_handler))
         .route("/api/explain/{target}", get(explain_handler))
         .route("/api/exec", post(exec_handler))
         .route("/api/query/{domain}", post(wire_query_handler))
-        .route("/api/watch/{domain}", get(watch_handler))
+        .route("/api/watch/{*domain}", get(watch_handler))
         .route("/mcp", post(mcp_handler))
         .with_state(state)
 }
@@ -101,7 +114,12 @@ pub async fn serve_with_options(
         info.elevation,
     );
 
-    axum::serve(listener, build_router_with_options(engine, opts)).await
+    let app = build_router_with_options(engine, opts);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 // ============================================================================
@@ -114,123 +132,162 @@ struct ErrorBody {
     kind: &'static str,
     hint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_ring: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_ring: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     available_domains: Option<Vec<&'static str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     watch_url: Option<String>,
 }
 
+impl ErrorBody {
+    fn simple(kind: &'static str, error: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            kind,
+            hint: hint.into(),
+            namespace: None,
+            verb: None,
+            required_ring: None,
+            caller_ring: None,
+            available_domains: None,
+            watch_url: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
-    body: ErrorBody,
+    body: Box<ErrorBody>,
 }
 
 impl ApiError {
+    fn new(status: StatusCode, body: ErrorBody) -> Self {
+        Self {
+            status,
+            body: Box::new(body),
+        }
+    }
+
     fn from_s2(err: S2Error) -> Self {
         match err {
-            S2Error::Parse { message, hint } => Self {
-                status: StatusCode::BAD_REQUEST,
-                body: ErrorBody {
-                    error: message,
-                    kind: "parse",
-                    hint,
-                    available_domains: None,
-                    watch_url: None,
-                },
-            },
+            S2Error::Parse { message, hint } => {
+                Self::new(StatusCode::BAD_REQUEST, ErrorBody::simple("parse", message, hint))
+            }
             S2Error::Query {
                 domain,
                 message,
                 hint,
-            } => Self {
-                status: StatusCode::BAD_REQUEST,
-                body: ErrorBody {
-                    error: format!("query error on `{domain}`: {message}"),
-                    kind: "query",
+            } => Self::new(
+                StatusCode::BAD_REQUEST,
+                ErrorBody::simple(
+                    "query",
+                    format!("query error on `{domain}`: {message}"),
                     hint,
-                    available_domains: None,
-                    watch_url: None,
-                },
-            },
-            S2Error::UnknownDomain { requested } => Self {
-                status: StatusCode::NOT_FOUND,
-                body: ErrorBody {
-                    error: format!("unknown domain `{requested}`"),
-                    kind: "unknown_domain",
-                    hint: "Inspect GET /api/describe for all available domains and aliases.".into(),
-                    available_domains: Some(all_canonical_domain_names()),
-                    watch_url: None,
-                },
-            },
-            S2Error::NotFound { domain, id } => Self {
-                status: StatusCode::NOT_FOUND,
-                body: ErrorBody {
-                    error: format!("entity `{id}` not found in domain `{domain}`"),
-                    kind: "not_found",
-                    hint: format!(
+                ),
+            ),
+            S2Error::UnknownDomain { requested } => {
+                let mut body = ErrorBody::simple(
+                    "unknown_domain",
+                    format!("unknown domain `{requested}`"),
+                    "Inspect GET /api/describe for all available domains and aliases.",
+                );
+                body.available_domains = Some(all_canonical_domain_names());
+                Self::new(StatusCode::NOT_FOUND, body)
+            }
+            S2Error::NotFound { domain, id } => Self::new(
+                StatusCode::NOT_FOUND,
+                ErrorBody::simple(
+                    "not_found",
+                    format!("entity `{id}` not found in domain `{domain}`"),
+                    format!(
                         "List entities via GET /api/this/{domain} or inspect schema via GET /api/describe/{domain}."
                     ),
+                ),
+            ),
+            S2Error::CapabilityUnavailable {
+                namespace,
+                host,
+                reason,
+                siblings,
+            } => Self::new(
+                StatusCode::NOT_IMPLEMENTED,
+                ErrorBody::simple(
+                    "capability_unavailable",
+                    format!("capability `{namespace}` is unavailable on `{host}`: {reason}"),
+                    if siblings.is_empty() {
+                        "List active capabilities via GET /api/this/capabilities.".into()
+                    } else {
+                        format!("Available sibling capabilities: {}", siblings.join(", "))
+                    },
+                ),
+            ),
+            S2Error::PolicyDenied(denial) => Self::new(
+                StatusCode::FORBIDDEN,
+                ErrorBody {
+                    error: denial.message,
+                    kind: "policy_denied",
+                    hint: denial.hint,
+                    namespace: Some(denial.namespace),
+                    verb: Some(denial.verb),
+                    required_ring: Some(denial.required_ring),
+                    caller_ring: Some(denial.caller_ring),
                     available_domains: None,
                     watch_url: None,
                 },
-            },
-            S2Error::Adapter(msg) => Self {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                body: ErrorBody {
-                    error: msg,
-                    kind: "adapter",
-                    hint: "Check host adapter availability or caller elevation via GET /api/this."
-                        .into(),
-                    available_domains: None,
-                    watch_url: None,
-                },
-            },
+            ),
+            S2Error::Adapter(msg) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorBody::simple(
+                    "adapter",
+                    msg,
+                    "Check host adapter availability or caller elevation via GET /api/this.",
+                ),
+            ),
         }
     }
 
+    fn policy_denied(denial: PolicyDenial) -> Self {
+        Self::from_s2(S2Error::PolicyDenied(Box::new(denial)))
+    }
+
     fn bad_request(kind: &'static str, error: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            body: ErrorBody {
-                error: error.into(),
-                kind,
-                hint: hint.into(),
-                available_domains: None,
-                watch_url: None,
-            },
-        }
+        Self::new(StatusCode::BAD_REQUEST, ErrorBody::simple(kind, error, hint))
     }
 
     fn watch_required(spec: &WatchSpec) -> Self {
         let url = build_watch_url(spec);
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            body: ErrorBody {
-                error: format!(
-                    "watch commands for `{}` require a streaming Server-Sent Events (SSE) endpoint",
-                    spec.domain.name()
-                ),
-                kind: "watch_required",
-                hint: format!("Open an SSE stream at GET {url}"),
-                available_domains: None,
-                watch_url: Some(url),
-            },
-        }
+        let target_label = if let Some(ref sp) = spec.spectrum {
+            sp.policy_namespace()
+        } else {
+            spec.domain.name().to_owned()
+        };
+        let mut body = ErrorBody::simple(
+            "watch_required",
+            format!(
+                "watch commands for `{target_label}` require a streaming Server-Sent Events (SSE) endpoint"
+            ),
+            format!("Open an SSE stream at GET {url}"),
+        );
+        body.watch_url = Some(url);
+        Self::new(StatusCode::BAD_REQUEST, body)
     }
 
     fn read_only() -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            body: ErrorBody {
-                error: "mutations are disabled in read-only telemetry mode (use --dry-run to plan)"
-                    .into(),
-                kind: "read_only",
-                hint: "Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only."
-                    .into(),
-                available_domains: None,
-                watch_url: None,
-            },
-        }
+        Self::new(
+            StatusCode::FORBIDDEN,
+            ErrorBody::simple(
+                "read_only",
+                "mutations are disabled in read-only telemetry mode (use --dry-run to plan)",
+                "Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
+            ),
+        )
     }
 
     fn from_json_rejection(rej: JsonRejection, hint: impl Into<String>) -> Self {
@@ -240,7 +297,9 @@ impl ApiError {
 
 fn command_contains_mutation(cmd: &S2Command) -> bool {
     match cmd {
-        S2Command::ServiceAction { dry_run: false, .. } => true,
+        S2Command::ServiceAction { dry_run: false, .. }
+        | S2Command::NamespaceSet { dry_run: false, .. }
+        | S2Command::NamespaceRun { dry_run: false, .. } => true,
         S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
         S2Command::FleetExec { inner_cmd, .. } => {
             parse_command_str(inner_cmd).is_ok_and(|inner| command_contains_mutation(&inner))
@@ -316,6 +375,22 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Compiled LinqR #[rules] anomaly & policy audit across all host domains",
         ),
         (
+            "GET /api/this/capabilities",
+            "List active Tier-0 system.* capability descriptors on this host (supports ?q=<shell-linq>)",
+        ),
+        (
+            "GET /api/this/ns/{path}",
+            "Read a capability namespace (e.g. audio.volume, clock, audio.devices.playback?q=...); Accept: <mime> or ?raw=1 streams raw blob bytes (`system.clipboard` payload is secret-scoped to loopback; `system.clipboard.mime` metadata is always accessible)",
+        ),
+        (
+            "PUT /api/this/ns/{path}",
+            "Mutate a capability property via JSON {\"value\":...,\"args\":[...],\"dry_run\":bool} or raw MIME Content-Type (e.g. image/png, image/jpeg, text/plain) with ?dry_run=true; enforces --read-only",
+        ),
+        (
+            "POST /api/this/ns/{path}",
+            "Invoke a capability action (e.g. clock.sync, clipboard.clear) with optional JSON {\"args\":[...],\"dry_run\":bool} or ?dry_run=true; enforces --read-only",
+        ),
+        (
             "GET /api/this/{domain}",
             "Query domain via ?q=<shell-native-linq> OR individual ?where=&having=&orderby=&skip=&take=&select=",
         ),
@@ -340,6 +415,14 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Opportunistic horizontal Koi space summary (space name, verified & uninstrumented peers, local MeshHttps routes)",
         ),
         (
+            "GET /api/policy",
+            "Inspect active 4-ring capability trust policy, read-only clamp status, caller trust ring, and policy file path",
+        ),
+        (
+            "PUT /api/policy",
+            "Update capability trust policy posture or per-namespace overrides (strictly loopback Local callers only; persists to ~/.s2/policy.json)",
+        ),
+        (
             "GET /api/explain/{target}",
             "Full-stack horizontal (Koi) + vertical (S²) causal explanation for a service, route, or port",
         ),
@@ -350,6 +433,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         (
             "POST /api/query/{domain}",
             "Direct linqr-wire WireQuery JSON AST execution against a domain",
+        ),
+        (
+            "GET /api/watch/audio.spectrum",
+            "Live FFT audio spectrum Server-Sent Events stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&q=...; enforces Stream capability policy)",
         ),
         (
             "GET /api/watch/{domain}",
@@ -364,25 +451,45 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
 
 fn build_watch_url(spec: &WatchSpec) -> String {
     let mut parts = Vec::new();
-    if let Some(ref key) = spec.point_key {
-        parts.push(format!("key={}", percent_encode_query_component(key)));
-    }
+    let base_target = if let Some(ref sp) = spec.spectrum {
+        parts.push(format!("bins={}", sp.options.bins));
+        parts.push(format!("layout={}", sp.options.layout.as_str()));
+        if spec.interval != s2_engine::default_spectrum_interval() {
+            parts.push(format!("every={}ms", spec.interval.as_millis()));
+        }
+        match (&sp.device_key, sp.direction) {
+            (Some(id), AudioDirection::Playback) => {
+                format!("audio.devices.playback/{id}.spectrum")
+            }
+            (Some(id), AudioDirection::Recording) => {
+                format!("audio.devices.recording/{id}.spectrum")
+            }
+            (None, AudioDirection::Recording) => "audio.devices.recording".into(),
+            (None, AudioDirection::Playback) => "audio.spectrum".into(),
+        }
+    } else {
+        if let Some(ref key) = spec.point_key {
+            parts.push(format!("key={}", percent_encode_query_component(key)));
+        }
+        if spec.interval != s2_engine::default_watch_interval() {
+            parts.push(format!("every={}ms", spec.interval.as_millis()));
+        }
+        spec.domain.name().to_owned()
+    };
+
     if let Some(take) = spec.take {
         parts.push(format!("take={take}"));
     }
     if let Some(within) = spec.within {
         parts.push(format!("within={}ms", within.as_millis()));
     }
-    if spec.interval != s2_engine::default_watch_interval() {
-        parts.push(format!("every={}ms", spec.interval.as_millis()));
-    }
     if spec.no_initial {
         parts.push("no_initial=true".into());
     }
     if parts.is_empty() {
-        format!("/api/watch/{}", spec.domain.name())
+        format!("/api/watch/{base_target}")
     } else {
-        format!("/api/watch/{}?{}", spec.domain.name(), parts.join("&"))
+        format!("/api/watch/{base_target}?{}", parts.join("&"))
     }
 }
 
@@ -605,6 +712,636 @@ async fn doctor_handler(State(state): State<AppState>) -> Result<impl IntoRespon
     Ok(Json(resp))
 }
 
+async fn capabilities_handler(
+    State(state): State<AppState>,
+    Query(params): Query<DomainQueryParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let linq = params.to_linq_string();
+    let dq = parse_domain_query_str(CanonicalDomain::Capabilities, &linq)?;
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        eng.execute_command(S2Command::Query(dq))
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NamespaceGetParams {
+    q: Option<String>,
+    #[serde(rename = "where")]
+    where_clause: Option<String>,
+    having: Option<String>,
+    orderby: Option<String>,
+    skip: Option<usize>,
+    take: Option<usize>,
+    select: Option<String>,
+    count: Option<bool>,
+    exists: Option<bool>,
+    details: Option<bool>,
+    mime: Option<String>,
+    raw: Option<String>,
+}
+
+impl NamespaceGetParams {
+    fn to_linq_string(&self) -> String {
+        let dqp = DomainQueryParams {
+            q: self.q.clone(),
+            where_clause: self.where_clause.clone(),
+            having: self.having.clone(),
+            orderby: self.orderby.clone(),
+            skip: self.skip,
+            take: self.take,
+            select: self.select.clone(),
+            count: self.count,
+            exists: self.exists,
+            details: self.details,
+        };
+        dqp.to_linq_string()
+    }
+
+    fn wants_raw_flag(&self) -> bool {
+        self.raw.as_deref().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NamespaceMutateParams {
+    dry_run: Option<bool>,
+}
+
+fn parse_namespace_path_api(raw: &str) -> Result<NamespacePath, ApiError> {
+    let cleaned = raw.trim().trim_start_matches('/');
+    NamespacePath::parse(cleaned).map_err(|message| {
+        ApiError::from_s2(S2Error::Parse {
+            message,
+            hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip).".into(),
+        })
+    })
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn parse_ip_header_token(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .or_else(|_| trimmed.parse::<SocketAddr>().map(|sa| sa.ip()))
+        .ok()
+        .map(normalize_ip)
+}
+
+fn extract_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next()
+        && let Some(ip) = parse_ip_header_token(first)
+    {
+        return Some(ip);
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Some(ip) = parse_ip_header_token(xri)
+    {
+        return Some(ip);
+    }
+    None
+}
+
+fn extract_host_without_port(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let host = if let Some(after_open) = lower.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        lower.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_owned())
+    }
+}
+
+fn effective_caller_ip(peer_ip: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+    let peer = peer_ip.map(normalize_ip);
+    let peer_is_loopback = peer.is_none_or(|ip| ip.is_loopback());
+    if peer_is_loopback
+        && let Some(forwarded) = extract_forwarded_ip(headers)
+    {
+        return Some(forwarded);
+    }
+    peer
+}
+
+/// Optional peer socket address extractor compatible with both `into_make_service_with_connect_info`
+/// and `tower::ServiceExt::oneshot` unit tests (where no `ConnectInfo` extension is present).
+struct MaybeConnectInfo(Option<SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for MaybeConnectInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        Ok(Self(addr))
+    }
+}
+
+/// Classifies an incoming HTTP caller into one of the 4 S² capability trust rings (`Local`, `Mesh`, `Lan`).
+///
+/// - Loopback peers (or `None` in unit tests) with no forwarded non-loopback IP map to [`TrustRing::Local`].
+/// - Only loopback (or `None` test) connections may honor `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`,
+///   preventing untrusted direct LAN callers from spoofing proxy headers.
+/// - When Koi is connected, callers whose effective IP matches a known Koi peer address or arrive via a
+///   loopback-proxied Koi HTTPS route (`X-Forwarded-Proto: https` + `Host: *.{koi.suffix}`) map to [`TrustRing::Mesh`].
+/// - Otherwise non-loopback callers map to [`TrustRing::Lan`].
+fn classify_caller_ring(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    koi: &KoiSpaceSummary,
+) -> TrustRing {
+    let peer = peer_ip.map(normalize_ip);
+    let peer_is_loopback = peer.is_none_or(|ip| ip.is_loopback());
+    let Some(effective_ip) = effective_caller_ip(peer_ip, headers) else {
+        return TrustRing::Local;
+    };
+
+    if effective_ip.is_loopback() {
+        return TrustRing::Local;
+    }
+
+    if koi.connected {
+        let ip_str = effective_ip.to_string();
+        let matches_koi_peer = koi
+            .uninstrumented_machines
+            .iter()
+            .any(|p| p.address.trim() == ip_str)
+            || koi.verified_machines.iter().any(|m| m.trim() == ip_str);
+
+        let is_koi_https_proxy = peer_is_loopback
+            && headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+            && extract_host_without_port(headers).is_some_and(|host| {
+                let suffix = koi.suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+                let matches_suffix =
+                    !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")));
+                let matches_route = koi
+                    .local_routes
+                    .iter()
+                    .any(|r| !r.fqdn.is_empty() && r.fqdn.eq_ignore_ascii_case(&host));
+                matches_suffix || matches_route
+            });
+
+        if matches_koi_peer || is_koi_https_proxy {
+            return TrustRing::Mesh;
+        }
+    }
+
+    TrustRing::Lan
+}
+
+async fn resolve_caller_ring(
+    engine: &Arc<S2Engine>,
+    connect_info: MaybeConnectInfo,
+    headers: &HeaderMap,
+) -> TrustRing {
+    let peer_ip = connect_info.0.map(|addr| addr.ip());
+    if effective_caller_ip(peer_ip, headers).is_none_or(|ip| ip.is_loopback()) {
+        return TrustRing::Local;
+    }
+    let eng = Arc::clone(engine);
+    let koi = tokio::task::spawn_blocking(move || eng.koi_space_summary())
+        .await
+        .unwrap_or_default();
+    classify_caller_ring(peer_ip, headers, &koi)
+}
+
+fn watch_policy_target(spec: &WatchSpec) -> String {
+    if let Some(ref sp) = spec.spectrum {
+        sp.policy_namespace()
+    } else {
+        format!("system.telemetry.{}", spec.domain.name())
+    }
+}
+
+fn check_command_policy(
+    engine: &S2Engine,
+    cmd: &S2Command,
+    caller_ring: TrustRing,
+    read_only: bool,
+) -> Result<(), S2Error> {
+    match cmd {
+        S2Command::NamespaceGet { path, .. } => {
+            engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
+        }
+        S2Command::NamespaceSet { path, dry_run, .. } => {
+            if *dry_run {
+                engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
+            } else {
+                engine.check_policy(&path.canonical, PolicyVerb::Write, caller_ring, false)
+            }
+        }
+        S2Command::NamespaceRun { path, dry_run, .. } => {
+            if *dry_run {
+                engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
+            } else {
+                engine.check_policy(&path.canonical, PolicyVerb::Run, caller_ring, false)
+            }
+        }
+        S2Command::Watch(spec) => {
+            let target = watch_policy_target(spec);
+            engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
+        }
+        S2Command::Batch { clauses, .. } => {
+            for clause in clauses {
+                check_command_policy(engine, clause, caller_ring, read_only)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Inspects `Accept`, `?mime=`, and `?raw=` to determine the MIME hint to pass to the adapter
+/// and whether a `NamespaceValue::Blob` should be streamed as raw binary bytes instead of JSON.
+fn negotiate_namespace_mime(
+    accept_header: Option<&str>,
+    query_mime: Option<&str>,
+    raw_flag: bool,
+) -> (Option<String>, bool) {
+    let explicit_query_mime = query_mime
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut json_q: Option<f32> = None;
+    let mut best_raw: Option<(String, f32)> = None;
+
+    if let Some(raw_accept) = accept_header {
+        for part in raw_accept.split(',') {
+            let mut segments = part.split(';');
+            let media = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+            if media.is_empty() {
+                continue;
+            }
+            let mut q = 1.0f32;
+            for param in segments {
+                let p = param.trim();
+                if let Some(val) = p
+                    .strip_prefix("q=")
+                    .or_else(|| p.strip_prefix("Q="))
+                    && let Ok(parsed) = val.trim().parse::<f32>()
+                {
+                    q = parsed;
+                }
+            }
+            if q <= 0.0 {
+                continue;
+            }
+            if media == "application/json" || media.ends_with("+json") {
+                json_q = Some(json_q.map_or(q, |cur| cur.max(q)));
+            } else if media != "*/*" && !media.ends_with("/*") {
+                match &best_raw {
+                    Some((_, cur_q)) if *cur_q >= q => {}
+                    _ => best_raw = Some((media, q)),
+                }
+            }
+        }
+    }
+
+    let accept_wants_raw = match (&best_raw, json_q) {
+        (Some((_, rq)), Some(jq)) => *rq > jq,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    let wants_raw = raw_flag || accept_wants_raw;
+    let accept_mime = if accept_wants_raw {
+        best_raw.and_then(|(m, _)| {
+            if m == "application/octet-stream" {
+                None
+            } else {
+                Some(m)
+            }
+        })
+    } else {
+        None
+    };
+
+    let mime_hint = explicit_query_mime.or(accept_mime);
+    (mime_hint, wants_raw)
+}
+
+fn json_scalar_to_arg(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+async fn namespace_get_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    Path(raw_path): Path<String>,
+    Query(params): Query<NamespaceGetParams>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let parsed_path = parse_namespace_path_api(&raw_path)?;
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    state.engine.check_policy(
+        &parsed_path.canonical,
+        PolicyVerb::Read,
+        caller_ring,
+        state.opts.read_only,
+    )?;
+
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let (mime_hint, wants_raw) =
+        negotiate_namespace_mime(accept, params.mime.as_deref(), params.wants_raw_flag());
+
+    let linq = params.to_linq_string();
+    let cmd = if !linq.is_empty() {
+        parse_command_str(&format!("get {} {linq}", parsed_path.canonical))?
+    } else {
+        S2Command::NamespaceGet {
+            path: parsed_path,
+            mime_hint,
+            query: None,
+            details: params.details.unwrap_or(false),
+        }
+    };
+
+    let resp = run_engine_blocking(state.engine, move |eng| eng.execute_command(cmd)).await?;
+
+    if wants_raw
+        && let S2Response::NamespaceRead(report) = &resp
+        && let NamespaceValue::Blob {
+            mime, raw_bytes, ..
+        } = &report.value
+    {
+        let mut http_resp = Response::new(Body::from(raw_bytes.clone()));
+        if let Ok(ct) = header::HeaderValue::from_str(mime) {
+            http_resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        return Ok(http_resp);
+    }
+
+    Ok(Json(resp).into_response())
+}
+
+async fn namespace_put_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    Path(raw_path): Path<String>,
+    Query(query): Query<NamespaceMutateParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let parsed_path = parse_namespace_path_api(&raw_path)?;
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+
+    let raw_ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let ct_mime = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let is_json = ct_mime.is_empty() || ct_mime == "application/json" || ct_mime.ends_with("+json");
+
+    if !is_json {
+        let dry_run = query.dry_run.unwrap_or(false);
+        if dry_run {
+            state.engine.check_policy(
+                &parsed_path.canonical,
+                PolicyVerb::Read,
+                caller_ring,
+                state.opts.read_only,
+            )?;
+        } else {
+            state.engine.check_policy(
+                &parsed_path.canonical,
+                PolicyVerb::Write,
+                caller_ring,
+                false,
+            )?;
+            if state.opts.read_only {
+                return Err(ApiError::read_only());
+            }
+        }
+        let body_vec = body.to_vec();
+        let resp = run_engine_blocking(state.engine, move |eng| {
+            eng.execute_namespace_set_blob(&parsed_path, &[], &ct_mime, &body_vec, dry_run)
+        })
+        .await?;
+        return Ok(Json(resp));
+    }
+
+    let val: Value = serde_json::from_slice(&body).map_err(|e| {
+        ApiError::bad_request(
+            "parse",
+            format!("invalid JSON body for PUT /api/this/ns/{}: {e}", parsed_path.canonical),
+            "Send JSON {\"value\": ..., \"args\": [...], \"dry_run\": false} or set a raw MIME Content-Type (e.g. image/png, text/plain).",
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(ApiError::bad_request(
+            "parse",
+            "PUT /api/this/ns/{path} expects a JSON object when Content-Type is application/json",
+            "Example: {\"value\": 0.5} or {\"value\": \"wallpaper.jpg\", \"fit\": \"cover\"}.",
+        ));
+    };
+
+    let dry_run = query.dry_run.unwrap_or(false)
+        || obj
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if dry_run {
+        state.engine.check_policy(
+            &parsed_path.canonical,
+            PolicyVerb::Read,
+            caller_ring,
+            state.opts.read_only,
+        )?;
+    } else {
+        state.engine.check_policy(
+            &parsed_path.canonical,
+            PolicyVerb::Write,
+            caller_ring,
+            false,
+        )?;
+        if state.opts.read_only {
+            return Err(ApiError::read_only());
+        }
+    }
+
+    let mut args: Vec<String> = Vec::new();
+    if let Some(v) = obj.get("value")
+        && let Some(s) = json_scalar_to_arg(v)
+    {
+        args.push(s);
+    }
+    if let Some(fit) = obj
+        .get("fit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push(fit.to_owned());
+    }
+    if let Some(extra) = obj.get("args") {
+        let Some(arr) = extra.as_array() else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`args` field must be a JSON array",
+                "Example: {\"args\": [\"0.5\"], \"dry_run\": true}.",
+            ));
+        };
+        for item in arr {
+            if let Some(s) = json_scalar_to_arg(item) {
+                args.push(s);
+            }
+        }
+    }
+
+    if args.is_empty() {
+        return Err(ApiError::bad_request(
+            "parse",
+            format!(
+                "missing `value` or `args` for PUT /api/this/ns/{}",
+                parsed_path.canonical
+            ),
+            "Send JSON {\"value\": ...} or {\"args\": [...]}.",
+        ));
+    }
+
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        eng.execute_command(S2Command::NamespaceSet {
+            path: parsed_path,
+            args,
+            dry_run,
+        })
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn namespace_post_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    Path(raw_path): Path<String>,
+    Query(query): Query<NamespaceMutateParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let parsed_path = parse_namespace_path_api(&raw_path)?;
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+
+    let mut args: Vec<String> = Vec::new();
+    let mut body_dry_run = false;
+
+    if !body.is_empty() && !body.iter().all(u8::is_ascii_whitespace) {
+        let val: Value = serde_json::from_slice(&body).map_err(|e| {
+            ApiError::bad_request(
+                "parse",
+                format!(
+                    "invalid JSON body for POST /api/this/ns/{}: {e}",
+                    parsed_path.canonical
+                ),
+                "Send optional JSON {\"args\": [...], \"dry_run\": true} or an empty body.",
+            )
+        })?;
+        let Some(obj) = val.as_object() else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "POST /api/this/ns/{path} expects a JSON object or empty body",
+                "Example: {\"args\": [\"ntp.service.org\"], \"dry_run\": true}.",
+            ));
+        };
+        body_dry_run = obj
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(extra) = obj.get("args") {
+            let Some(arr) = extra.as_array() else {
+                return Err(ApiError::bad_request(
+                    "parse",
+                    "`args` field must be a JSON array",
+                    "Example: {\"args\": [\"ntp.service.org\"]}.",
+                ));
+            };
+            for item in arr {
+                if let Some(s) = json_scalar_to_arg(item) {
+                    args.push(s);
+                }
+            }
+        }
+    }
+
+    let dry_run = query.dry_run.unwrap_or(false) || body_dry_run;
+    if dry_run {
+        state.engine.check_policy(
+            &parsed_path.canonical,
+            PolicyVerb::Read,
+            caller_ring,
+            state.opts.read_only,
+        )?;
+    } else {
+        state.engine.check_policy(
+            &parsed_path.canonical,
+            PolicyVerb::Run,
+            caller_ring,
+            false,
+        )?;
+        if state.opts.read_only {
+            return Err(ApiError::read_only());
+        }
+    }
+
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        eng.execute_command(S2Command::NamespaceRun {
+            path: parsed_path,
+            args,
+            dry_run,
+        })
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct DomainQueryParams {
     q: Option<String>,
@@ -788,6 +1525,241 @@ async fn koi_handler(State(state): State<AppState>) -> Result<impl IntoResponse,
     Ok(Json(summary))
 }
 
+#[derive(Debug, Serialize)]
+struct PolicyResponse {
+    policy: CapabilityPolicy,
+    read_only_clamp: bool,
+    caller_ring: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+fn policy_path_string() -> Option<String> {
+    CapabilityPolicy::default_policy_path().map(|p| p.to_string_lossy().into_owned())
+}
+
+fn persist_policy_best_effort(policy: &CapabilityPolicy) -> Option<String> {
+    #[cfg(test)]
+    {
+        let _ = policy;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if std::env::var_os("S2_NO_PERSIST_POLICY").is_some() {
+            return None;
+        }
+        policy.save_default().err()
+    }
+}
+
+fn apply_policy_verb_field(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    verb: PolicyVerb,
+    rule: &mut NamespaceRule,
+) -> Result<(), ApiError> {
+    let Some(val) = obj.get(field) else {
+        return Ok(());
+    };
+    match val {
+        Value::Null => {
+            rule.set_verb(verb, None);
+            Ok(())
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("inherit")
+                || trimmed.eq_ignore_ascii_case("reset")
+            {
+                rule.set_verb(verb, None);
+                return Ok(());
+            }
+            let ring = TrustRing::parse_str(trimmed).ok_or_else(|| {
+                ApiError::bad_request(
+                    "parse",
+                    format!("invalid trust ring `{trimmed}` for `{field}`"),
+                    "Supported trust rings: `off`, `local`, `mesh`, `lan`, or `default` (to clear override).",
+                )
+            })?;
+            rule.set_verb(verb, Some(ring));
+            Ok(())
+        }
+        _ => Err(ApiError::bad_request(
+            "parse",
+            format!("`{field}` must be a string trust ring or null"),
+            "Supported trust rings: `off`, `local`, `mesh`, `lan`, or `default`.",
+        )),
+    }
+}
+
+async fn policy_get_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    Ok(Json(PolicyResponse {
+        policy: state.engine.policy(),
+        read_only_clamp: state.opts.read_only,
+        caller_ring: caller_ring.as_str(),
+        policy_path: policy_path_string(),
+        warning: None,
+    }))
+}
+
+async fn policy_put_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    if caller_ring != TrustRing::Local {
+        return Err(ApiError::policy_denied(PolicyDenial {
+            namespace: "system.policy".into(),
+            verb: PolicyVerb::Write.as_str().into(),
+            required_ring: TrustRing::Local.as_str().into(),
+            caller_ring: caller_ring.as_str().into(),
+            message: format!(
+                "caller in `{}` ring is not permitted to modify host capability policy (local loopback only)",
+                caller_ring.as_str()
+            ),
+            hint: "Modify capability policy from localhost/127.0.0.1 (local console or CLI)."
+                .into(),
+        }));
+    }
+
+    let Json(val) = payload.map_err(|rej| {
+        ApiError::from_json_rejection(
+            rej,
+            "Send JSON {\"posture\": \"trusted_mesh\"}, {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}, or {\"policy\": {...}}.",
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(ApiError::bad_request(
+            "parse",
+            "PUT /api/policy expects a JSON object",
+            "Send {\"posture\": ...}, {\"namespace\": ..., \"stream\": ...}, or {\"policy\": {...}}.",
+        ));
+    };
+
+    let mut next = state.engine.policy();
+    let mut touched = false;
+
+    if let Some(full_policy_val) = obj.get("policy") {
+        let parsed: CapabilityPolicy =
+            serde_json::from_value(full_policy_val.clone()).map_err(|e| {
+                ApiError::bad_request(
+                    "parse",
+                    format!("invalid `policy` payload: {e}"),
+                    "Inspect the expected schema via GET /api/policy.",
+                )
+            })?;
+        next = parsed;
+        touched = true;
+    }
+
+    if let Some(posture_val) = obj.get("posture") {
+        let Some(posture_str) = posture_val.as_str() else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`posture` must be a string",
+                "Supported postures: `local_only`, `trusted_mesh`, `open_lan_read`.",
+            ));
+        };
+        let posture = PolicyPosture::parse_str(posture_str).ok_or_else(|| {
+            ApiError::bad_request(
+                "parse",
+                format!("unknown policy posture `{posture_str}`"),
+                "Supported postures: `local_only`, `trusted_mesh`, `open_lan_read`.",
+            )
+        })?;
+        let preset = CapabilityPolicy::for_posture(posture);
+        next.posture = preset.posture;
+        next.defaults = preset.defaults;
+        if obj
+            .get("reset_overrides")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            next.overrides = preset.overrides;
+        }
+        touched = true;
+    }
+
+    if let Some(defaults_val) = obj.get("defaults") {
+        let Some(defaults_obj) = defaults_val.as_object() else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`defaults` must be a JSON object",
+                "Example: {\"defaults\": {\"read\": \"mesh\", \"stream\": \"mesh\"}}.",
+            ));
+        };
+        apply_policy_verb_field(defaults_obj, "read", PolicyVerb::Read, &mut next.defaults)?;
+        apply_policy_verb_field(
+            defaults_obj,
+            "stream",
+            PolicyVerb::Stream,
+            &mut next.defaults,
+        )?;
+        apply_policy_verb_field(defaults_obj, "write", PolicyVerb::Write, &mut next.defaults)?;
+        apply_policy_verb_field(defaults_obj, "run", PolicyVerb::Run, &mut next.defaults)?;
+        touched = true;
+    }
+
+    if let Some(ns_val) = obj.get("namespace") {
+        let Some(raw_ns) = ns_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`namespace` must be a non-empty string",
+                "Example: {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}.",
+            ));
+        };
+        let canonical_ns = NamespacePath::parse(raw_ns)
+            .map(|p| p.canonical)
+            .unwrap_or_else(|_| raw_ns.to_ascii_lowercase());
+        let mut rule = next
+            .overrides
+            .get(&canonical_ns)
+            .cloned()
+            .unwrap_or_default();
+        apply_policy_verb_field(obj, "read", PolicyVerb::Read, &mut rule)?;
+        apply_policy_verb_field(obj, "stream", PolicyVerb::Stream, &mut rule)?;
+        apply_policy_verb_field(obj, "write", PolicyVerb::Write, &mut rule)?;
+        apply_policy_verb_field(obj, "run", PolicyVerb::Run, &mut rule)?;
+        if rule == NamespaceRule::default() {
+            next.overrides.remove(&canonical_ns);
+        } else {
+            next.overrides.insert(canonical_ns, rule);
+        }
+        touched = true;
+    }
+
+    if !touched {
+        return Err(ApiError::bad_request(
+            "parse",
+            "PUT /api/policy requires at least one of `posture`, `namespace`, `defaults`, or `policy`",
+            "Example: {\"posture\": \"trusted_mesh\"} or {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}.",
+        ));
+    }
+
+    state.engine.set_policy(next.clone());
+    let warning = persist_policy_best_effort(&next);
+
+    Ok(Json(PolicyResponse {
+        policy: next,
+        read_only_clamp: state.opts.read_only,
+        caller_ring: caller_ring.as_str(),
+        policy_path: policy_path_string(),
+        warning,
+    }))
+}
+
 async fn explain_handler(
     State(state): State<AppState>,
     Path(target): Path<String>,
@@ -810,8 +1782,11 @@ struct WireExecPayload {
 
 async fn exec_handler(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
     let Json(val) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
             rej,
@@ -836,6 +1811,12 @@ async fn exec_handler(
             ));
         };
         let parsed = parse_command_str(cmd_str)?;
+        check_command_policy(
+            state.engine.as_ref(),
+            &parsed,
+            caller_ring,
+            state.opts.read_only,
+        )?;
         if state.opts.read_only && command_contains_mutation(&parsed) {
             return Err(ApiError::read_only());
         }
@@ -901,6 +1882,8 @@ struct WatchQueryParams {
     every: Option<String>,
     no_initial: Option<bool>,
     changes_only: Option<bool>,
+    bins: Option<u8>,
+    layout: Option<String>,
 }
 
 impl WatchQueryParams {
@@ -943,18 +1926,50 @@ fn stream_event_kind_str(kind: StreamEventKind) -> &'static str {
 
 async fn watch_handler(
     State(state): State<AppState>,
-    Path(domain): Path<String>,
+    connect_info: MaybeConnectInfo,
+    Path(raw_domain): Path<String>,
     Query(params): Query<WatchQueryParams>,
-) -> Result<impl IntoResponse, ApiError> {
-    let canonical = parse_domain_or_404(&domain)?;
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let target_raw = raw_domain.trim().trim_start_matches('/');
     let base_q = params.base_watch_query();
-    let mut spec = parse_watch_query_str(canonical, &base_q)?;
 
-    if let Some(ref k) = params.key
-        && !k.trim().is_empty()
-    {
-        spec.point_key = Some(k.trim().to_owned());
-    }
+    let mut spec = if let Some(canonical) = CanonicalDomain::parse(target_raw) {
+        let mut s = parse_watch_query_str(canonical, &base_q)?;
+        if let Some(ref k) = params.key
+            && !k.trim().is_empty()
+        {
+            s.point_key = Some(k.trim().to_owned());
+        }
+        s
+    } else if target_raw.contains('.') || target_raw.contains('/') || target_raw.contains('[') {
+        let mut s = parse_spectrum_watch_query_str(target_raw, &base_q)?;
+        if let Some(ref mut sp) = s.spectrum {
+            if let Some(bins) = params.bins {
+                sp.options.bins = SpectrumOptions::validate_bins(bins).map_err(|message| {
+                    ApiError::from_s2(S2Error::Parse {
+                        message,
+                        hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `?bins=24`).".into(),
+                    })
+                })?;
+            }
+            if let Some(ref layout) = params.layout
+                && !layout.trim().is_empty()
+            {
+                sp.options.layout = AudioChannelLayout::parse_str(layout).map_err(|message| {
+                    ApiError::from_s2(S2Error::Parse {
+                        message,
+                        hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `?layout=stereo`).".into(),
+                    })
+                })?;
+            }
+        }
+        s
+    } else {
+        let canonical = parse_domain_or_404(target_raw)?;
+        parse_watch_query_str(canonical, &base_q)?
+    };
+
     if let Some(take) = params.take {
         spec.take = Some(take);
     }
@@ -972,6 +1987,16 @@ async fn watch_handler(
         spec.no_initial =
             params.no_initial.unwrap_or(false) || params.changes_only.unwrap_or(false);
     }
+
+    // Enforce Stream capability policy BEFORE opening any audio tap or polling loop.
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let policy_target = watch_policy_target(&spec);
+    state.engine.check_policy(
+        &policy_target,
+        PolicyVerb::Stream,
+        caller_ring,
+        state.opts.read_only,
+    )?;
 
     let raw_stream = state.engine.watch(spec);
     let sse_stream = raw_stream
@@ -995,8 +2020,18 @@ async fn watch_handler(
                 .data(r#"{"reason":"complete"}"#))
         }));
 
-    Ok(Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+    let mut response = Sse::new(sse_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    Ok(response)
 }
 
 // ============================================================================
@@ -1013,11 +2048,17 @@ const MCP_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const MCP_ERR_INVALID_PARAMS: i64 = -32602;
 const MCP_ERR_INTERNAL: i64 = -32603;
 
-async fn mcp_handler(State(state): State<AppState>, body: String) -> Response {
+async fn mcp_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
     let engine = state.engine;
     let opts = state.opts;
     let outcome = tokio::task::spawn_blocking(move || {
-        handle_mcp_jsonrpc(engine.as_ref(), opts, &body)
+        handle_mcp_jsonrpc(engine.as_ref(), opts, caller_ring, &body)
     })
     .await;
 
@@ -1034,7 +2075,12 @@ async fn mcp_handler(State(state): State<AppState>, body: String) -> Response {
     }
 }
 
-fn handle_mcp_jsonrpc(engine: &S2Engine, opts: ServeOptions, raw: &str) -> Option<Value> {
+fn handle_mcp_jsonrpc(
+    engine: &S2Engine,
+    opts: ServeOptions,
+    caller_ring: TrustRing,
+    raw: &str,
+) -> Option<Value> {
     let val: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(err) => {
@@ -1097,7 +2143,7 @@ fn handle_mcp_jsonrpc(engine: &S2Engine, opts: ServeOptions, raw: &str) -> Optio
         }
         "ping" => Some(mcp_jsonrpc_result(id, json!({}))),
         "tools/list" => Some(mcp_jsonrpc_result(id, mcp_tools_list_payload())),
-        "tools/call" => Some(handle_mcp_tools_call(engine, opts, id, params)),
+        "tools/call" => Some(handle_mcp_tools_call(engine, opts, caller_ring, id, params)),
         _ => Some(mcp_jsonrpc_error(
             id,
             MCP_ERR_METHOD_NOT_FOUND,
@@ -1164,6 +2210,7 @@ fn mcp_tools_list_payload() -> Value {
 fn handle_mcp_tools_call(
     engine: &S2Engine,
     opts: ServeOptions,
+    caller_ring: TrustRing,
     id: Value,
     params: Option<&Value>,
 ) -> Value {
@@ -1199,7 +2246,7 @@ fn handle_mcp_tools_call(
 
     let result = match name {
         "s2_discover" => call_mcp_s2_discover(engine, args),
-        "s2_exec" => call_mcp_s2_exec(engine, opts, args),
+        "s2_exec" => call_mcp_s2_exec(engine, opts, caller_ring, args),
         _ => mcp_tool_error(&format!(
             "unknown tool `{name}`; available tools: s2_discover, s2_exec"
         )),
@@ -1258,6 +2305,7 @@ fn call_mcp_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>
 fn call_mcp_s2_exec(
     engine: &S2Engine,
     opts: ServeOptions,
+    caller_ring: TrustRing,
     args: &serde_json::Map<String, Value>,
 ) -> Value {
     let cmd = args
@@ -1271,6 +2319,9 @@ fn call_mcp_s2_exec(
             Ok(c) => c,
             Err(err) => return mcp_tool_s2_error(&err),
         };
+        if let Err(err) = check_command_policy(engine, &parsed, caller_ring, opts.read_only) {
+            return mcp_tool_s2_error(&err);
+        }
         if opts.read_only && command_contains_mutation(&parsed) {
             return mcp_tool_error(
                 "mutations are disabled in read-only telemetry mode (use --dry-run to plan). Hint: Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
@@ -1390,6 +2441,33 @@ fn mcp_tool_s2_error(err: &S2Error) -> Value {
             "id": id,
             "hint": format!("List entities with s2_exec(cmd=\"{domain}\") or inspect schema via s2_discover(mode=\"describe\", domain=\"{domain}\")."),
         }),
+        S2Error::CapabilityUnavailable {
+            namespace,
+            host,
+            reason,
+            siblings,
+        } => json!({
+            "error": format!("capability `{namespace}` is unavailable on `{host}`: {reason}"),
+            "kind": "capability_unavailable",
+            "namespace": namespace,
+            "host": host,
+            "reason": reason,
+            "siblings": siblings,
+            "hint": if siblings.is_empty() {
+                "Inspect active capabilities via s2_exec(cmd=\"capabilities\").".to_owned()
+            } else {
+                format!("Available sibling capabilities: {}", siblings.join(", "))
+            },
+        }),
+        S2Error::PolicyDenied(denial) => json!({
+            "error": denial.message,
+            "kind": "policy_denied",
+            "namespace": denial.namespace,
+            "verb": denial.verb,
+            "required_ring": denial.required_ring,
+            "caller_ring": denial.caller_ring,
+            "hint": denial.hint,
+        }),
         S2Error::Adapter(msg) => json!({
             "error": msg,
             "kind": "adapter",
@@ -1473,7 +2551,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let app = build_router_with_options(engine, opts);
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         TestServer { addr, handle }
     }
@@ -2477,5 +3559,589 @@ mod tests {
                 .unwrap();
         assert_eq!(dry_payload["kind"], "mutation");
         assert_eq!(dry_payload["dry_run"], true);
+    }
+
+    #[tokio::test]
+    async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
+        let srv_rw = spawn_fixture_server().await;
+        let srv_ro = spawn_server(
+            Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+            ServeOptions { read_only: true },
+        )
+        .await;
+
+        // 0. Root discovery manifest advertises the namespace endpoints
+        let root_res = http_request(
+            srv_rw.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"]["GET /api/this/capabilities"].is_string());
+        assert!(
+            manifest["endpoints"]["GET /api/this/ns/{path}"]
+                .as_str()
+                .unwrap()
+                .contains("secret-scoped")
+        );
+        assert!(manifest["endpoints"]["PUT /api/this/ns/{path}"].is_string());
+        assert!(manifest["endpoints"]["POST /api/this/ns/{path}"].is_string());
+
+        // 1. GET /api/this/capabilities returns Wave-1 descriptors
+        let caps_res = http_request(srv_rw.addr, "GET", "/api/this/capabilities", &[], None).await;
+        assert_eq!(caps_res.status, 200);
+        let caps_v: Value = serde_json::from_str(&caps_res.body).unwrap();
+        assert_eq!(caps_v["kind"], "query_result");
+        assert_eq!(caps_v["domain"], "capabilities");
+        let cap_names: Vec<&str> = caps_v["rows"]
+            .as_array()
+            .expect("capabilities rows")
+            .iter()
+            .filter_map(|r| r["namespace"].as_str())
+            .collect();
+        for expected in [
+            "system.audio.volume",
+            "system.appearance.theme",
+            "system.clock.sync",
+            "system.clipboard.mime",
+        ] {
+            assert!(
+                cap_names.contains(&expected),
+                "expected `{expected}` in /api/this/capabilities, got: {cap_names:?}"
+            );
+        }
+
+        // Filtered capabilities query via ?q=
+        let caps_filt = http_request(
+            srv_rw.addr,
+            "GET",
+            "/api/this/capabilities?q=where%20access=exec%20select%20namespace",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(caps_filt.status, 200);
+        let caps_filt_v: Value = serde_json::from_str(&caps_filt.body).unwrap();
+        assert!(caps_filt_v["count"].as_u64().unwrap() >= 2);
+
+        // 2. GET /api/this/ns/audio.volume returns NamespaceRead (moniker expansion)
+        let vol_res =
+            http_request(srv_rw.addr, "GET", "/api/this/ns/audio.volume", &[], None).await;
+        assert_eq!(vol_res.status, 200);
+        assert!(vol_res.body.contains("\"kind\":\"namespace_read\""));
+        let vol_v: Value = serde_json::from_str(&vol_res.body).unwrap();
+        assert_eq!(vol_v["namespace"], "system.audio.volume");
+        assert_eq!(vol_v["value"]["type"], "float");
+        assert_eq!(vol_v["value"]["value"], 0.72);
+
+        // 3. GET /api/this/ns/audio.devices.playback?q=select%20id,name returns filtered QueryResult
+        let devs_res = http_request(
+            srv_rw.addr,
+            "GET",
+            "/api/this/ns/audio.devices.playback?q=select%20id,name",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(devs_res.status, 200);
+        let devs_v: Value = serde_json::from_str(&devs_res.body).unwrap();
+        assert_eq!(devs_v["kind"], "query_result");
+        assert_eq!(devs_v["domain"], "system.audio.devices.playback");
+        let rows = devs_v["rows"].as_array().expect("playback rows");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].as_object().unwrap().len(), 2);
+        assert!(rows[0]["id"].is_string());
+        assert!(rows[0]["name"].is_string());
+
+        // 4. GET /api/this/ns/clipboard with Accept: text/plain returns raw bytes with Content-Type: text/plain...
+        let clip_raw = http_request(
+            srv_rw.addr,
+            "GET",
+            "/api/this/ns/clipboard",
+            &[("Accept", "text/plain")],
+            None,
+        )
+        .await;
+        assert_eq!(clip_raw.status, 200);
+        assert!(
+            clip_raw
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("text/plain")),
+            "expected text/plain Content-Type, got: {:?}",
+            clip_raw.headers
+        );
+        assert_eq!(clip_raw.body, "S2 Semantic Substrate clipboard fixture");
+
+        // GET /api/this/ns/clipboard with Accept: image/png returns raw PNG magic bytes
+        let clip_png = http_request(
+            srv_rw.addr,
+            "GET",
+            "/api/this/ns/clipboard",
+            &[("Accept", "image/png")],
+            None,
+        )
+        .await;
+        assert_eq!(clip_png.status, 200);
+        assert_eq!(
+            clip_png.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert!(clip_png.body_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        // GET /api/this/ns/clipboard with Accept: */* returns JSON NamespaceRead
+        let clip_json = http_request(
+            srv_rw.addr,
+            "GET",
+            "/api/this/ns/clipboard",
+            &[("Accept", "*/*")],
+            None,
+        )
+        .await;
+        assert_eq!(clip_json.status, 200);
+        assert!(clip_json.body.contains("\"kind\":\"namespace_read\""));
+        let clip_json_v: Value = serde_json::from_str(&clip_json.body).unwrap();
+        assert_eq!(clip_json_v["namespace"], "system.clipboard");
+        assert_eq!(clip_json_v["value"]["type"], "blob");
+
+        // 5. PUT /api/this/ns/clipboard with Content-Type: image/jpeg + ?dry_run=true succeeds in --read-only mode
+        let fake_jpeg = "\x01\x02fake-jpeg-bytes";
+        let put_dry = http_request(
+            srv_ro.addr,
+            "PUT",
+            "/api/this/ns/clipboard?dry_run=true",
+            &[("Content-Type", "image/jpeg")],
+            Some(fake_jpeg),
+        )
+        .await;
+        assert_eq!(put_dry.status, 200, "body: {}", put_dry.body);
+        let put_dry_v: Value = serde_json::from_str(&put_dry.body).unwrap();
+        assert_eq!(put_dry_v["kind"], "namespace_receipt");
+        assert_eq!(put_dry_v["namespace"], "system.clipboard");
+        assert_eq!(put_dry_v["dry_run"], true);
+        assert_eq!(put_dry_v["outcome"], "planned_dry_run");
+        assert_eq!(put_dry_v["current"]["mime"], "image/jpeg");
+
+        // Live PUT without dry_run in --read-only mode returns 403
+        let put_live_ro = http_request(
+            srv_ro.addr,
+            "PUT",
+            "/api/this/ns/clipboard",
+            &[("Content-Type", "image/jpeg")],
+            Some(fake_jpeg),
+        )
+        .await;
+        assert_eq!(put_live_ro.status, 403);
+        let put_ro_v: Value = serde_json::from_str(&put_live_ro.body).unwrap();
+        assert_eq!(put_ro_v["kind"], "read_only");
+
+        // Live JSON PUT in rw mode works (incl. slash-keyed item & fit field)
+        let put_vol = http_request(
+            srv_rw.addr,
+            "PUT",
+            "/api/this/ns/audio.devices.playback/stereo-mix.volume",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"value":0.42}"#),
+        )
+        .await;
+        assert_eq!(put_vol.status, 200, "body: {}", put_vol.body);
+        let put_vol_v: Value = serde_json::from_str(&put_vol.body).unwrap();
+        assert_eq!(put_vol_v["kind"], "namespace_receipt");
+        assert_eq!(put_vol_v["outcome"], "applied");
+        assert_eq!(put_vol_v["current"], 0.42);
+
+        // 6. POST /api/this/ns/clock.sync with {"args":["ntp.service.org"],"dry_run":true} returns planned_dry_run receipt
+        let sync_dry = http_request(
+            srv_ro.addr,
+            "POST",
+            "/api/this/ns/clock.sync",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"args":["ntp.service.org"],"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(sync_dry.status, 200, "body: {}", sync_dry.body);
+        let sync_v: Value = serde_json::from_str(&sync_dry.body).unwrap();
+        assert_eq!(sync_v["kind"], "namespace_receipt");
+        assert_eq!(sync_v["namespace"], "system.clock.sync");
+        assert_eq!(sync_v["verb"], "run");
+        assert_eq!(sync_v["dry_run"], true);
+        assert_eq!(sync_v["outcome"], "planned_dry_run");
+
+        // Live POST without dry_run in --read-only mode returns 403
+        let sync_live_ro = http_request(
+            srv_ro.addr,
+            "POST",
+            "/api/this/ns/clock.sync",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"args":["ntp.service.org"]}"#),
+        )
+        .await;
+        assert_eq!(sync_live_ro.status, 403);
+        let sync_ro_v: Value = serde_json::from_str(&sync_live_ro.body).unwrap();
+        assert_eq!(sync_ro_v["kind"], "read_only");
+    }
+
+    #[test]
+    fn classify_caller_ring_handles_local_mesh_lan_and_anti_spoofing() {
+        let disconnected = KoiSpaceSummary::default();
+        let empty = HeaderMap::new();
+
+        // None peer without proxy headers -> Local (tower::ServiceExt::oneshot compatibility)
+        assert_eq!(
+            classify_caller_ring(None, &empty, &disconnected),
+            TrustRing::Local
+        );
+        // Loopback peer without proxy headers -> Local
+        assert_eq!(
+            classify_caller_ring(Some("127.0.0.1".parse().unwrap()), &empty, &disconnected),
+            TrustRing::Local
+        );
+
+        // Loopback peer with X-Forwarded-For LAN IP on standalone host -> Lan
+        let mut xff_lan = HeaderMap::new();
+        xff_lan.insert("x-forwarded-for", "192.168.1.250, 127.0.0.1".parse().unwrap());
+        assert_eq!(
+            classify_caller_ring(Some("127.0.0.1".parse().unwrap()), &xff_lan, &disconnected),
+            TrustRing::Lan
+        );
+
+        // Connected Koi space with known peer address -> Mesh
+        let mut connected_koi = KoiSpaceSummary {
+            connected: true,
+            suffix: "sylin.koi".into(),
+            ..KoiSpaceSummary::default()
+        };
+        connected_koi.uninstrumented_machines.push(s2_spec::KoiPeerStub {
+            name: "peer-a".into(),
+            address: "192.168.1.50".into(),
+            koi_url: "https://peer-a.sylin.koi".into(),
+        });
+
+        let mut xff_peer = HeaderMap::new();
+        xff_peer.insert("x-forwarded-for", "192.168.1.50".parse().unwrap());
+        assert_eq!(
+            classify_caller_ring(Some("127.0.0.1".parse().unwrap()), &xff_peer, &connected_koi),
+            TrustRing::Mesh
+        );
+
+        // Connected Koi HTTPS reverse proxy over loopback with matching `.suffix` Host -> Mesh
+        let mut koi_proxy = HeaderMap::new();
+        koi_proxy.insert("x-forwarded-for", "10.0.0.44".parse().unwrap());
+        koi_proxy.insert("x-forwarded-proto", "https".parse().unwrap());
+        koi_proxy.insert(header::HOST, "s2.node-zero.sylin.koi".parse().unwrap());
+        assert_eq!(
+            classify_caller_ring(Some("127.0.0.1".parse().unwrap()), &koi_proxy, &connected_koi),
+            TrustRing::Mesh
+        );
+
+        // Direct non-loopback LAN peer cannot spoof X-Forwarded-For: 127.0.0.1 or Koi HTTPS headers
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        spoofed.insert("x-forwarded-proto", "https".parse().unwrap());
+        spoofed.insert(header::HOST, "s2.node-zero.sylin.koi".parse().unwrap());
+        assert_eq!(
+            classify_caller_ring(
+                Some("192.168.1.250".parse().unwrap()),
+                &spoofed,
+                &connected_koi
+            ),
+            TrustRing::Lan
+        );
+    }
+
+    fn parse_sse_frames(body: &str) -> Vec<(String, Value)> {
+        let mut frames = Vec::new();
+        let mut current_event = String::new();
+        for line in body.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                current_event = ev.trim().to_owned();
+            } else if let Some(payload) = line.strip_prefix("data:") {
+                let parsed: Value = serde_json::from_str(payload.trim())
+                    .expect("SSE data line must be valid JSON");
+                frames.push((current_event.clone(), parsed));
+            }
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn policy_api_and_trust_ring_enforcement_work() {
+        let srv = spawn_fixture_server().await;
+        let lan_headers = [("X-Forwarded-For", "192.168.1.250")];
+
+        // 0. Discovery manifest advertises policy + audio.spectrum endpoints
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"]["GET /api/policy"].is_string());
+        assert!(manifest["endpoints"]["PUT /api/policy"].is_string());
+        assert!(manifest["endpoints"]["GET /api/watch/audio.spectrum"].is_string());
+
+        // 1. GET /api/policy returns default `trusted_mesh` posture & built-in privacy overrides
+        let pol_res = http_request(srv.addr, "GET", "/api/policy", &[], None).await;
+        assert_eq!(pol_res.status, 200);
+        let pol_v: Value = serde_json::from_str(&pol_res.body).unwrap();
+        assert_eq!(pol_v["policy"]["posture"], "trusted_mesh");
+        assert_eq!(pol_v["read_only_clamp"], false);
+        assert_eq!(pol_v["caller_ring"], "local");
+        assert_eq!(
+            pol_v["policy"]["overrides"]["system.audio.spectrum"]["stream"],
+            "mesh"
+        );
+        assert_eq!(
+            pol_v["policy"]["overrides"]["system.audio.devices.recording"]["stream"],
+            "local"
+        );
+        assert_eq!(
+            pol_v["policy"]["overrides"]["system.clipboard"]["read"],
+            "local"
+        );
+
+        // 2. Simulated Lan caller is denied (403 policy_denied) on clipboard, recording tap,
+        //    audio.spectrum, POST /api/exec get clipboard, POST /mcp get clipboard, and PUT /api/policy
+        let lan_clip = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/clipboard",
+            &lan_headers,
+            None,
+        )
+        .await;
+        assert_eq!(lan_clip.status, 403, "body: {}", lan_clip.body);
+        let lan_clip_v: Value = serde_json::from_str(&lan_clip.body).unwrap();
+        assert_eq!(lan_clip_v["kind"], "policy_denied");
+        assert_eq!(lan_clip_v["namespace"], "system.clipboard");
+        assert_eq!(lan_clip_v["verb"], "read");
+        assert_eq!(lan_clip_v["required_ring"], "local");
+        assert_eq!(lan_clip_v["caller_ring"], "lan");
+
+        let lan_rec = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio.devices.recording/mic-1.spectrum?take=1&within=1s",
+            &lan_headers,
+            None,
+        )
+        .await;
+        assert_eq!(lan_rec.status, 403, "body: {}", lan_rec.body);
+        let lan_rec_v: Value = serde_json::from_str(&lan_rec.body).unwrap();
+        assert_eq!(lan_rec_v["kind"], "policy_denied");
+        assert_eq!(lan_rec_v["verb"], "stream");
+        assert_eq!(lan_rec_v["required_ring"], "local");
+        assert_eq!(lan_rec_v["caller_ring"], "lan");
+
+        let lan_spec_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio.spectrum?bins=8&layout=mono&every=20ms&take=2",
+            &lan_headers,
+            None,
+        )
+        .await;
+        assert_eq!(lan_spec_denied.status, 403, "body: {}", lan_spec_denied.body);
+        let lan_spec_v: Value = serde_json::from_str(&lan_spec_denied.body).unwrap();
+        assert_eq!(lan_spec_v["kind"], "policy_denied");
+        assert_eq!(lan_spec_v["namespace"], "system.audio.spectrum");
+        assert_eq!(lan_spec_v["verb"], "stream");
+        assert_eq!(lan_spec_v["required_ring"], "mesh");
+        assert_eq!(lan_spec_v["caller_ring"], "lan");
+
+        let lan_exec_denied = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            Some(r#"{"cmd":"get clipboard"}"#),
+        )
+        .await;
+        assert_eq!(lan_exec_denied.status, 403);
+        let lan_exec_v: Value = serde_json::from_str(&lan_exec_denied.body).unwrap();
+        assert_eq!(lan_exec_v["kind"], "policy_denied");
+
+        let lan_mcp_denied = http_request(
+            srv.addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            Some(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "s2_exec",
+                        "arguments": { "cmd": "get clipboard" }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(lan_mcp_denied.status, 200);
+        let lan_mcp_v: Value = serde_json::from_str(&lan_mcp_denied.body).unwrap();
+        assert_eq!(lan_mcp_v["result"]["isError"], true);
+        let mcp_err_text = lan_mcp_v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            mcp_err_text.contains("policy_denied"),
+            "expected policy_denied in MCP error, got: {mcp_err_text}"
+        );
+
+        let lan_put_policy = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            Some(r#"{"namespace":"system.audio.spectrum","stream":"lan"}"#),
+        )
+        .await;
+        assert_eq!(lan_put_policy.status, 403, "body: {}", lan_put_policy.body);
+        let lan_put_v: Value = serde_json::from_str(&lan_put_policy.body).unwrap();
+        assert_eq!(lan_put_v["kind"], "policy_denied");
+        assert_eq!(lan_put_v["required_ring"], "local");
+        assert_eq!(lan_put_v["caller_ring"], "lan");
+
+        // 3. Local caller updates `system.audio.spectrum` `stream: "lan"` -> Lan caller is now allowed!
+        let local_put = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"namespace":"system.audio.spectrum","stream":"lan"}"#),
+        )
+        .await;
+        assert_eq!(local_put.status, 200, "body: {}", local_put.body);
+        let local_put_v: Value = serde_json::from_str(&local_put.body).unwrap();
+        assert_eq!(
+            local_put_v["policy"]["overrides"]["system.audio.spectrum"]["stream"],
+            "lan"
+        );
+
+        let lan_spec_ok = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio.spectrum?bins=8&layout=mono&every=20ms&take=2&within=3s",
+            &[
+                ("Accept", "text/event-stream"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(lan_spec_ok.status, 200, "body: {}", lan_spec_ok.body);
+        assert_eq!(
+            lan_spec_ok.headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        assert_eq!(
+            lan_spec_ok
+                .headers
+                .get("x-accel-buffering")
+                .map(String::as_str),
+            Some("no")
+        );
+        let mono_frames = parse_sse_frames(&lan_spec_ok.body);
+        let mono_data: Vec<&Value> = mono_frames
+            .iter()
+            .filter(|(ev, _)| ev != "done")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(
+            mono_data.len(),
+            2,
+            "expected 2 mono spectrum frames, body:\n{}",
+            lan_spec_ok.body
+        );
+        for frame in &mono_data {
+            assert_eq!(frame["domain"], "system.audio.spectrum");
+            assert_eq!(frame["row"]["bins"], 8);
+            assert_eq!(frame["row"]["layout"], "mono");
+            assert_eq!(frame["row"]["bands"].as_array().unwrap().len(), 8);
+        }
+
+        // 4. Stereo spectrum stream with bins=3 emits left & right channel arrays of len 3
+        let stereo_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio.spectrum?bins=3&layout=stereo&every=20ms&take=2&within=3s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(stereo_res.status, 200, "body: {}", stereo_res.body);
+        let stereo_frames = parse_sse_frames(&stereo_res.body);
+        let stereo_data: Vec<&Value> = stereo_frames
+            .iter()
+            .filter(|(ev, _)| ev != "done")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(
+            stereo_data.len(),
+            2,
+            "expected 2 stereo spectrum frames, body:\n{}",
+            stereo_res.body
+        );
+        for frame in &stereo_data {
+            assert_eq!(frame["row"]["bins"], 3);
+            assert_eq!(frame["row"]["layout"], "stereo");
+            assert_eq!(frame["row"]["bands"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                frame["row"]["channels"]["left"].as_array().unwrap().len(),
+                3
+            );
+            assert_eq!(
+                frame["row"]["channels"]["right"].as_array().unwrap().len(),
+                3
+            );
+        }
+
+        // 5. In `--read-only` mode, Local caller can still adjust policy posture/overrides,
+        //    while live Write/Run remains clamped to 403!
+        let srv_ro = spawn_server(
+            Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+            ServeOptions { read_only: true },
+        )
+        .await;
+        let ro_put_pol = http_request(
+            srv_ro.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"posture":"open_lan_read"}"#),
+        )
+        .await;
+        assert_eq!(ro_put_pol.status, 200, "body: {}", ro_put_pol.body);
+        let ro_pol_v: Value = serde_json::from_str(&ro_put_pol.body).unwrap();
+        assert_eq!(ro_pol_v["policy"]["posture"], "open_lan_read");
+        assert_eq!(ro_pol_v["read_only_clamp"], true);
+
+        let ro_write_clamped = http_request(
+            srv_ro.addr,
+            "PUT",
+            "/api/this/ns/audio.volume",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"value":0.5}"#),
+        )
+        .await;
+        assert_eq!(ro_write_clamped.status, 403);
     }
 }

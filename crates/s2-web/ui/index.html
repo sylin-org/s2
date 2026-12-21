@@ -118,6 +118,11 @@
 
               <div class="chip-row" id="wb-presets" style="margin-top: 10px;">
                 <button class="preset-chip" type="button" data-cmd="card">card</button>
+                <button class="preset-chip" type="button" data-cmd="capabilities">capabilities</button>
+                <button class="preset-chip" type="button" data-cmd="audio">audio</button>
+                <button class="preset-chip" type="button" data-cmd="watch audio.spectrum bins=8 every 33ms">audio spectrum</button>
+                <button class="preset-chip" type="button" data-cmd="clock">clock</button>
+                <button class="preset-chip" type="button" data-cmd="clipboard.mime">clipboard.mime</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards">lan cards</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards where trust=verified">verified LAN</button>
                 <button class="preset-chip" type="button" data-cmd="explain s2">explain s2</button>
@@ -145,6 +150,7 @@
                     <option value="storage">storage</option>
                     <option value="devices">devices</option>
                     <option value="metrics">metrics</option>
+                    <option value="audio.spectrum">audio.spectrum</option>
                   </select>
                 </label>
                 <label style="flex: 1 1 180px;">
@@ -157,7 +163,7 @@
                 </label>
                 <label>
                   Take
-                  <input id="watch-take" type="number" min="1" value="50" style="width: 68px;">
+                  <input id="watch-take" type="number" min="1" value="" placeholder="∞" title="Optional max frames before auto-stop (leave blank to stream until stopped)" style="width: 68px;">
                 </label>
                 <label>
                   <input id="watch-changes-only" type="checkbox">
@@ -279,6 +285,10 @@
               <span class="rail-label">Daemon &amp; safety</span>
               <small class="rail-state" id="rail-daemon-state">Loading manifest…</small>
             </button>
+            <button class="rail-entry" type="button" id="rail-policy" data-settings-section="policy">
+              <span class="rail-label">Policy</span>
+              <span id="settings-policy-state" class="rail-state rail-entry-sub">Trusted mesh</span>
+            </button>
             <button class="rail-entry" type="button" id="rail-streams" data-settings-section="streams">
               <span class="rail-label">Streams &amp; refresh</span>
               <small class="rail-state" id="rail-streams-state">Every 1s · max 200 frames</small>
@@ -323,6 +333,15 @@
               </div>
             </section>
 
+            <section class="settings-section" id="settings-policy" data-section="policy" aria-labelledby="settings-policy-title" hidden>
+              <span class="kicker settings-kicker">Access &amp; exposure control plane</span>
+              <h2 id="settings-policy-title">Capability Policy</h2>
+              <p class="settings-note">Control which trust rings can read, stream, write, or run capabilities on this host. Changes save to <code>~/.s2/policy.json</code>.</p>
+              <div id="settings-policy-body">
+                <p class="muted-note">Loading capability policy…</p>
+              </div>
+            </section>
+
             <section class="settings-section" id="settings-streams" data-section="streams" aria-labelledby="settings-streams-title" hidden>
               <h2 id="settings-streams-title">Streams &amp; refresh</h2>
               <p class="settings-note">Defaults applied when opening live SSE streams on <code>/api/watch/{domain}</code>.</p>
@@ -336,10 +355,10 @@
                 <span class="settings-acts"></span>
               </div>
               <div class="settings-row">
-                <span class="settings-label">Max stream frames</span>
-                <span class="settings-choices" role="group" aria-label="Maximum stream frames">
-                  <button class="choice" type="button" data-stream-pref="maxFrames" data-value="50" aria-pressed="false">50</button>
-                  <button class="choice chosen" type="button" data-stream-pref="maxFrames" data-value="200" aria-pressed="true">200</button>
+                <span class="settings-label">Stream log buffer</span>
+                <span class="settings-choices" role="group" aria-label="Visible stream log buffer size">
+                  <button class="choice" type="button" data-stream-pref="maxFrames" data-value="50" aria-pressed="false">50 rows</button>
+                  <button class="choice chosen" type="button" data-stream-pref="maxFrames" data-value="200" aria-pressed="true">200 rows</button>
                 </span>
                 <span class="settings-acts"></span>
               </div>
