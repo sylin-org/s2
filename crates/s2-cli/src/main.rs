@@ -1163,7 +1163,7 @@ fn wire_extension(fmt: WireFormat) -> &'static str {
 
 fn watch_entity_name(spec: &WatchSpec) -> &'static str {
     if spec.display.is_some() {
-        "display.screenshot"
+        "display.capture"
     } else if spec.spectrum.is_some() {
         "audio.spectrum"
     } else {
@@ -2824,12 +2824,12 @@ mod tests {
         assert!(err.is_empty());
         assert!(!std::fs::read(&out_jpeg).unwrap().is_empty());
 
-        // 3. Human-readable receipt without `--out` displays encoder cleanly
+        // 3. Human-readable receipt without `--out` displays encoder cleanly (`screen.capture/mon-2`)
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = execute_and_emit(
             &engine,
-            &args(&["get", "display.preview"]),
+            &args(&["get", "screen.capture/mon-2", "width=160"]),
             CliOptions::default(),
             &mut out,
             &mut err,
@@ -2839,7 +2839,7 @@ mod tests {
         assert!(err.is_empty());
         let human = String::from_utf8(out).unwrap();
         assert!(human.contains("encoder : rust/deflate-png"), "human:\n{human}");
-        assert!(human.contains("--out preview.png"), "human:\n{human}");
+        assert!(human.contains("--out capture-mon-2.png"), "human:\n{human}");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2848,14 +2848,14 @@ mod tests {
     async fn execute_and_emit_streams_multipart_cbor_seq_and_protobuf_watches() {
         let engine = fixture_engine();
 
-        // 1. `s2 watch display.screenshot width=160 compression=auto take 2 every 10ms as multipart/x-mixed-replace`
+        // 1. `s2 watch screen.capture width=160 compression=auto take 2 every 10ms as multipart/x-mixed-replace`
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = execute_and_emit(
             &engine,
             &args(&[
                 "watch",
-                "display.screenshot",
+                "screen.capture",
                 "width=160",
                 "compression=auto",
                 "take",

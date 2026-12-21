@@ -19,26 +19,28 @@ pub use codec::{
     codec_err_to_s2, s2_codec,
 };
 pub use display::{
-    DisplayCaptureHub, DisplayCaptureSubscription, DisplayHubKey, DisplayStreamPacket,
-    EncodedDisplayImage, RawDisplayImage, ScreenPhysicsTracker, encode_base64,
+    DisplayCaptureHub, DisplayCaptureSession, DisplayCaptureSubscription, DisplayHubKey,
+    DisplayStreamPacket, EncodedDisplayImage, RawDisplayImage, ScreenPhysicsTracker, encode_base64,
     encode_display_with_ladder, encode_png_deflate_gray, encode_png_deflate_rgb, encode_png_gray,
     encode_png_rgb, resize_rgb_aspect, rgb_to_gray,
 };
 pub use dsp::{
     AudioCaptureInfo, AudioTapHub, AudioTapSubscription, BeatDetector, FFT_SIZE, RawAudioChunk,
-    SpectrumProcessor, TapKey, compute_spectral_summary, fft_512_magnitudes, quantize_magnitudes,
+    SpectrumProcessor, TapKey, compute_spectral_summary, fft_512_magnitudes,
+    is_recoverable_audio_error, quantize_magnitudes,
 };
 pub use linq_parser::{
     BatchMode, DomainQuery, HavingClause, S2Command, looks_like_namespace_token,
     namespace_collection_schema, parse_command_str, parse_display_watch_query_str,
-    parse_domain_query_str, parse_duration, parse_spectrum_watch_query_str, parse_tokens,
-    parse_watch_query_str, resolve_schema_column, schema_for_domain, tokenize_command_str,
-    valid_fields_hint,
+    parse_domain_query_str, parse_duration, parse_namespace_watch_query_str,
+    parse_spectrum_watch_query_str, parse_tokens, parse_watch_query_str, resolve_schema_column,
+    schema_for_domain, tokenize_command_str, valid_fields_hint,
 };
 pub use watch::{
-    DisplayWatchTarget, SpectrumWatchTarget, WatchSpec, default_display_watch_interval,
-    default_spectrum_interval, default_watch_interval, stream_audio_spectrum, stream_display_raw,
-    stream_display_screenshot, stream_watch,
+    DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
+    default_display_watch_interval, default_spectrum_interval, default_system_events_interval,
+    default_watch_interval, stream_audio_spectrum, stream_display_capture, stream_display_raw,
+    stream_namespace_events, stream_system_events, stream_watch,
 };
 
 use futures_core::Stream;
@@ -231,7 +233,7 @@ impl S2Engine {
         &self.audio_tap_hub
     }
 
-    /// Returns the demand-activated shared [`DisplayCaptureHub`] backing `watch display.screenshot`.
+    /// Returns the demand-activated shared [`DisplayCaptureHub`] backing `watch screen.capture` / `watch display.capture`.
     pub fn display_capture_hub(&self) -> &Arc<DisplayCaptureHub> {
         &self.display_capture_hub
     }
@@ -1629,7 +1631,7 @@ impl S2Engine {
                         details,
                     );
                 }
-                "system.display.screenshot" => {
+                "system.display.capture" => {
                     return self.execute_display_capture(
                         path,
                         None,
@@ -1649,6 +1651,28 @@ impl S2Engine {
                 }
                 _ => {}
             }
+        } else if path.collection.as_deref() == Some("system.display.capture")
+            && path.member.is_none()
+            && let Some(item_key) = path.item_key.as_deref()
+        {
+            return self.execute_display_capture(
+                path,
+                Some(item_key),
+                false,
+                capture_opts,
+                output_format,
+            );
+        } else if path.collection.as_deref() == Some("system.display.preview")
+            && path.member.is_none()
+            && let Some(item_key) = path.item_key.as_deref()
+        {
+            return self.execute_display_capture(
+                path,
+                Some(item_key),
+                true,
+                capture_opts,
+                output_format,
+            );
         } else if path.collection.as_deref() == Some("system.display.monitors")
             && let Some(item_key) = path.item_key.as_deref()
         {
@@ -1692,7 +1716,7 @@ impl S2Engine {
                         value: NamespaceValue::Subtree { entries },
                     }))
                 }
-                Some("screenshot") => self.execute_display_capture(
+                Some("capture") => self.execute_display_capture(
                     path,
                     Some(item_key),
                     false,
@@ -1711,7 +1735,7 @@ impl S2Engine {
                         namespace: path.canonical.clone(),
                         host: self.host_label(),
                         reason: format!(
-                            "display monitor `{item_key}` does not expose property `{other}` (supported: screenshot, preview)"
+                            "display monitor `{item_key}` does not expose property `{other}` (supported: capture, preview)"
                         ),
                         siblings: Vec::new(),
                     },
@@ -1784,7 +1808,7 @@ impl S2Engine {
             .adapter
             .namespace_capabilities()
             .into_iter()
-            .find(|d| d.namespace == "system.display.screenshot")
+            .find(|d| d.namespace == "system.display.capture")
             .map(|d| d.backend)
             .unwrap_or_else(|| self.adapter.info().adapter_id);
 
@@ -2690,6 +2714,7 @@ mod tests {
             no_initial: false,
             spectrum: None,
             display: None,
+            namespace: None,
             output_format: None,
         };
         let mem_events: Vec<_> = engine
@@ -2841,6 +2866,7 @@ mod tests {
             no_initial: true,
             spectrum: None,
             display: None,
+            namespace: None,
             output_format: None,
         };
         let events: Vec<_> = engine
@@ -4599,27 +4625,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn display_monitors_screenshot_preview_and_watch_stream_end_to_end() {
+    async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
         use futures_util::StreamExt;
         use s2_spec::DisplayColorMode;
 
         let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
 
-        // 1. Subtree `display`
-        match engine.execute_str("get display").unwrap() {
-            S2Response::NamespaceRead(rep) => {
-                assert_eq!(rep.namespace, "system.display");
-                match rep.value {
-                    NamespaceValue::Subtree { entries } => {
-                        assert_eq!(entries["monitor_count"], 2);
-                        assert_eq!(entries["primary"], "mon-1");
-                        assert_eq!(entries["resolution"], "1920x1080");
-                        assert_eq!(entries["preview_width"], 320);
+        // 1. Subtree `display` (and `screen` moniker)
+        for cmd in ["get display", "get screen"] {
+            match engine.execute_str(cmd).unwrap() {
+                S2Response::NamespaceRead(rep) => {
+                    assert_eq!(rep.namespace, "system.display");
+                    match rep.value {
+                        NamespaceValue::Subtree { entries } => {
+                            assert_eq!(entries["monitor_count"], 2);
+                            assert_eq!(entries["primary"], "mon-1");
+                            assert_eq!(entries["resolution"], "1920x1080");
+                            assert_eq!(entries["preview_width"], 320);
+                        }
+                        other => panic!("expected Subtree, got {other:?}"),
                     }
-                    other => panic!("expected Subtree, got {other:?}"),
                 }
+                other => panic!("expected NamespaceRead, got {other:?}"),
             }
-            other => panic!("expected NamespaceRead, got {other:?}"),
         }
 
         // 2. Collection `display.monitors` with LinqR filtering
@@ -4668,13 +4696,38 @@ mod tests {
             other => panic!("expected NamespaceRead, got {other:?}"),
         }
 
-        // 4. Keyed `get display.monitors/mon-2.screenshot width=160 mode=gray`
+        // 4a. Clean per-monitor slash addressing: `get screen.capture/mon-2 width=160 mode=gray`
         match engine
-            .execute_str("get display.monitors/mon-2.screenshot width=160 mode=gray")
+            .execute_str("get screen.capture/mon-2 width=160 mode=gray")
             .unwrap()
         {
             S2Response::NamespaceRead(rep) => {
-                assert_eq!(rep.namespace, "system.display.monitors/mon-2.screenshot");
+                assert_eq!(rep.namespace, "system.display.capture/mon-2");
+                match rep.value {
+                    NamespaceValue::Blob {
+                        mime,
+                        preview,
+                        raw_bytes,
+                        ..
+                    } => {
+                        assert_eq!(mime, "image/png");
+                        assert!(preview.starts_with("image/png 160x90 (gray, "));
+                        assert_eq!(&raw_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                        assert_eq!(raw_bytes[25], 0);
+                    }
+                    other => panic!("expected Blob, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 4b. Keyed monitor property: `get display.monitors/mon-2.capture width=160 mode=gray`
+        match engine
+            .execute_str("get display.monitors/mon-2.capture width=160 mode=gray")
+            .unwrap()
+        {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.display.monitors/mon-2.capture");
                 match rep.value {
                     NamespaceValue::Blob {
                         mime,
@@ -4694,9 +4747,9 @@ mod tests {
             other => panic!("expected NamespaceRead, got {other:?}"),
         }
 
-        // 5. `watch display.screenshot width=128 mode=gray take 2 every 20ms within 2s`
+        // 5. `watch screen.capture width=128 mode=gray take 2 every 20ms within 2s`
         let cmd = parse_command_str(
-            "watch display.screenshot width=128 mode=gray take 2 every 20ms within 2s",
+            "watch screen.capture width=128 mode=gray take 2 every 20ms within 2s",
         )
         .unwrap();
         let spec = match cmd {
@@ -4714,7 +4767,7 @@ mod tests {
             events.push(item.unwrap());
         }
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].domain, "system.display.screenshot");
+        assert_eq!(events[0].domain, "system.display.capture");
         assert_eq!(events[0].event, s2_spec::StreamEventKind::snapshot);
         assert_eq!(events[1].event, s2_spec::StreamEventKind::changed);
         assert_eq!(events[0].row["width"], 128);
@@ -4727,9 +4780,9 @@ mod tests {
             "consecutive fixture display frames must produce non-zero motion"
         );
 
-        // 6. Select projection omitting data_b64 + where motion filter
+        // 6. Select projection omitting data_b64 + where motion filter on `screen.capture/mon-2`
         let sel_spec = parse_display_watch_query_str(
-            "display.monitors/mon-1.screenshot",
+            "screen.capture/mon-2",
             "width=64 where motion gt 0.0 select luma,dominant_color,motion take 1 every 15ms within 2s",
         )
         .unwrap();
@@ -4739,6 +4792,7 @@ mod tests {
             sel_events.push(item.unwrap());
         }
         assert_eq!(sel_events.len(), 1);
+        assert_eq!(sel_events[0].key, "mon-2");
         let obj = sel_events[0].row.as_object().unwrap();
         assert_eq!(obj.len(), 3);
         assert!(obj.contains_key("luma"));
@@ -4748,7 +4802,7 @@ mod tests {
 
         // 7. Cold `ask` resolves display intents
         let ask_shot = engine.ask("take a screenshot of my display");
-        assert!(ask_shot.matches.iter().any(|m| m.cli.contains("display.screenshot")));
+        assert!(ask_shot.matches.iter().any(|m| m.cli.contains("screen.capture")));
         let ask_mon = engine.ask("list connected monitors resolution refresh hz");
         assert!(ask_mon.matches.iter().any(|m| m.cli.contains("display.monitors")));
     }
@@ -4803,7 +4857,7 @@ mod tests {
 
         // 3. `compression=` and `as <format>` on WatchSpec (display & audio.spectrum)
         match parse_command_str(
-            "watch display.screenshot width=256 compression=auto every .5s as multipart/x-mixed-replace",
+            "watch display.capture width=256 compression=auto every .5s as multipart/x-mixed-replace",
         )
         .unwrap()
         {
@@ -4893,7 +4947,7 @@ mod tests {
 
         // 6. Zero-Base64 `subscribe_display_raw` with `where motion gt 0.0` + hub auto-shutdown
         let raw_spec = parse_display_watch_query_str(
-            "display.screenshot",
+            "display.capture",
             "width=128 compression=auto where motion gt 0.0 take 1 every 15ms within 2s as multipart/x-mixed-replace",
         )
         .unwrap();
@@ -4912,5 +4966,1008 @@ mod tests {
         assert!(!packets[0].raw_bytes.is_empty());
         drop(raw_stream);
         assert_eq!(engine.display_capture_hub().active_stream_count(), 0);
+    }
+
+    #[test]
+    fn parse_watch_command_supports_tier0_namespaces_and_aliases() {
+        let cases = [
+            ("watch audio.devices", "system.audio.devices", "system.audio.devices"),
+            ("watch audio.device", "system.audio.devices", "system.audio.devices"),
+            ("watch audio", "system.audio.devices", "system.audio.devices"),
+            ("watch system.audio", "system.audio.devices", "system.audio.devices"),
+            (
+                "watch audio.devices.playback",
+                "system.audio.devices.playback",
+                "system.audio.devices",
+            ),
+            (
+                "watch audio.devices.recording",
+                "system.audio.devices.recording",
+                "system.audio.devices",
+            ),
+            (
+                "watch display.monitors",
+                "system.display.monitors",
+                "system.display.monitors",
+            ),
+            (
+                "watch display.monitor",
+                "system.display.monitors",
+                "system.display.monitors",
+            ),
+            (
+                "watch displays",
+                "system.display.monitors",
+                "system.display.monitors",
+            ),
+            ("watch appearance", "system.appearance", "system.appearance"),
+            ("watch clipboard", "system.clipboard", "system.clipboard"),
+            (
+                "watch clipboard.mime",
+                "system.clipboard.mime",
+                "system.clipboard",
+            ),
+            (
+                "watch system.clipboard.mime",
+                "system.clipboard.mime",
+                "system.clipboard",
+            ),
+        ];
+
+        for (cmd, expected_canonical, expected_bus) in cases {
+            match parse_command_str(cmd).unwrap() {
+                S2Command::Watch(spec) => {
+                    let ns = spec
+                        .namespace
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("expected namespace watch target for `{cmd}`"));
+                    assert_eq!(ns.canonical, expected_canonical, "for `{cmd}`");
+                    assert_eq!(ns.event_bus_namespace(), expected_bus, "for `{cmd}`");
+                }
+                other => panic!("expected Watch for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // Full clause support (`where`, `select`, `every`, `within`, `take`, `changes_only`, `as`)
+        let rich = match parse_command_str(
+            "watch audio.devices.playback where connected select name,volume every 250ms within 5s take 3 changes_only as ndjson",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        assert_eq!(
+            rich.namespace.as_ref().unwrap().canonical,
+            "system.audio.devices.playback"
+        );
+        assert!(rich.wire_query.filter.is_some());
+        assert_eq!(
+            rich.wire_query.select.as_deref(),
+            Some(&["name".to_owned(), "volume".to_owned()][..])
+        );
+        assert_eq!(rich.interval, Duration::from_millis(250));
+        assert_eq!(rich.within, Some(Duration::from_secs(5)));
+        assert_eq!(rich.take, Some(3));
+        assert!(rich.no_initial);
+        assert_eq!(
+            rich.output_format,
+            Some(S2OutputFormat::Wire(WireFormat::Ndjson))
+        );
+
+        // `watch clipboard changes_only` & `watch appearance` control clauses + suffix syntax
+        let clip = match parse_command_str("watch clipboard changes_only take 2 every 100ms").unwrap() {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        assert_eq!(clip.namespace.as_ref().unwrap().canonical, "system.clipboard");
+        assert!(clip.no_initial);
+        assert_eq!(clip.take, Some(2));
+        assert_eq!(clip.interval, Duration::from_millis(100));
+
+        let app = match parse_command_str(
+            "appearance watch changes_only every 2s within 10s take 1 as cbor-seq",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        assert_eq!(app.namespace.as_ref().unwrap().canonical, "system.appearance");
+        assert!(app.no_initial);
+        assert_eq!(app.interval, Duration::from_secs(2));
+        assert_eq!(app.within, Some(Duration::from_secs(10)));
+        assert_eq!(app.take, Some(1));
+        assert_eq!(
+            app.output_format,
+            Some(S2OutputFormat::Wire(WireFormat::CborSeq))
+        );
+
+        // `parse_namespace_watch_query_str` helper for Web `/api/watch`
+        let web_spec =
+            parse_namespace_watch_query_str("display.monitors", "where primary select name take 1")
+                .unwrap();
+        assert_eq!(
+            web_spec.namespace.as_ref().unwrap().canonical,
+            "system.display.monitors"
+        );
+        assert!(web_spec.wire_query.filter.is_some());
+        assert_eq!(web_spec.take, Some(1));
+
+        let non_watchable = parse_namespace_watch_query_str("clock.utc", "");
+        assert!(matches!(non_watchable, Err(S2Error::Query { .. })));
+    }
+
+    #[tokio::test]
+    async fn stream_watch_tier0_namespaces_with_fixture_adapter() {
+        use futures_util::StreamExt;
+
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+
+        // 1. `system.audio.devices` with `where`, `select` (excluding `id`!), and `take`
+        let audio_spec = match parse_command_str(
+            "watch audio.devices where connected select name,volume take 2 within 2s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let audio_events: Vec<_> = engine
+            .watch(audio_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(audio_events.len(), 2);
+        for ev in &audio_events {
+            assert_eq!(ev.domain, "system.audio.devices");
+            assert_eq!(ev.event, StreamEventKind::snapshot);
+            assert!(!ev.key.is_empty(), "key must be extracted from `id`");
+            assert!(ev.row.get("name").is_some());
+            assert!(ev.row.get("volume").is_some());
+            assert!(
+                ev.row.get("id").is_none(),
+                "injected key column must be stripped from projected row"
+            );
+        }
+
+        // 2. `system.display.monitors` with `where primary` and `take 1`
+        let disp_spec = match parse_command_str(
+            "watch display.monitors where primary select name,width,height take 1 within 2s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let disp_events: Vec<_> = engine
+            .watch(disp_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(disp_events.len(), 1);
+        assert_eq!(disp_events[0].domain, "system.display.monitors");
+        assert_eq!(disp_events[0].event, StreamEventKind::snapshot);
+        assert!(!disp_events[0].key.is_empty());
+        assert!(disp_events[0].row.get("width").is_some());
+
+        // 3. `system.appearance` subtree emits single keyed row `"system.appearance"`
+        let app_spec = match parse_command_str("watch appearance take 1 within 2s").unwrap() {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let app_events: Vec<_> = engine
+            .watch(app_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(app_events.len(), 1);
+        assert_eq!(app_events[0].domain, "system.appearance");
+        assert_eq!(app_events[0].key, "system.appearance");
+        assert_eq!(app_events[0].row["theme"], "dark");
+
+        // 4. `system.clipboard` emits `ClipboardMimeEntry` rows keyed by `mime`
+        let clip_spec = match parse_command_str(
+            "watch clipboard where kind=image select kind,bytes take 1 within 2s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let clip_events: Vec<_> = engine
+            .watch(clip_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(clip_events.len(), 1);
+        assert_eq!(clip_events[0].domain, "system.clipboard");
+        assert_eq!(clip_events[0].key, "image/png");
+        assert_eq!(clip_events[0].row["bytes"], 4096);
+        assert!(clip_events[0].row.get("mime").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_watch_namespace_os_pushed_deltas_via_wait_namespace_event() {
+        use futures_util::StreamExt;
+        use std::sync::Mutex;
+
+        struct PushNamespaceAdapter {
+            audio_polls: AtomicUsize,
+            appearance_polls: AtomicUsize,
+            waited_namespaces: Mutex<Vec<String>>,
+        }
+
+        impl PlatformAdapter for PushNamespaceAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+                FixtureAdapter.services(point_key)
+            }
+            fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn wait_namespace_event(&self, namespace: &str, _timeout: Duration) -> bool {
+                self.waited_namespaces
+                    .lock()
+                    .unwrap()
+                    .push(namespace.to_owned());
+                true
+            }
+            fn namespace_audio_devices(&self) -> Result<Vec<s2_spec::AudioDeviceRecord>, S2Error> {
+                let tick = self.audio_polls.fetch_add(1, Ordering::SeqCst);
+                let mut devs = vec![s2_spec::AudioDeviceRecord {
+                    id: "speakers-realtek".into(),
+                    native_id: "spk-1".into(),
+                    name: "Realtek Speakers".into(),
+                    direction: AudioDirection::Playback,
+                    is_default: true,
+                    connected: true,
+                    volume: if tick == 0 { 0.5 } else { 0.8 },
+                    muted: false,
+                    channels: 2,
+                    layout: "stereo".into(),
+                    sample_rate_hz: 48_000,
+                }];
+                if tick == 0 {
+                    devs.push(s2_spec::AudioDeviceRecord {
+                        id: "bt-headset".into(),
+                        native_id: "bt-1".into(),
+                        name: "Bluetooth Headset".into(),
+                        direction: AudioDirection::Playback,
+                        is_default: false,
+                        connected: true,
+                        volume: 0.7,
+                        muted: false,
+                        channels: 2,
+                        layout: "stereo".into(),
+                        sample_rate_hz: 48_000,
+                    });
+                } else {
+                    devs.push(s2_spec::AudioDeviceRecord {
+                        id: "usb-dac".into(),
+                        native_id: "usb-1".into(),
+                        name: "USB DAC".into(),
+                        direction: AudioDirection::Playback,
+                        is_default: false,
+                        connected: true,
+                        volume: 0.6,
+                        muted: false,
+                        channels: 2,
+                        layout: "stereo".into(),
+                        sample_rate_hz: 96_000,
+                    });
+                }
+                Ok(devs)
+            }
+            fn namespace_get(
+                &self,
+                path: &NamespacePath,
+                mime_hint: Option<&str>,
+            ) -> Result<NamespaceReadReport, S2Error> {
+                if path.canonical == "system.appearance" {
+                    let tick = self.appearance_polls.fetch_add(1, Ordering::SeqCst);
+                    let mut entries = std::collections::BTreeMap::new();
+                    entries.insert(
+                        "theme".into(),
+                        serde_json::json!(if tick == 0 { "dark" } else { "light" }),
+                    );
+                    entries.insert("background.color".into(), serde_json::json!("#1e1e2e"));
+                    return Ok(NamespaceReadReport {
+                        namespace: "system.appearance".into(),
+                        kind: NamespaceKind::Subtree,
+                        access: NamespaceAccess::Ro,
+                        sensitivity: NamespaceSensitivity::Control,
+                        backend: "mock/dwm".into(),
+                        value: NamespaceValue::Subtree { entries },
+                    });
+                }
+                FixtureAdapter.namespace_get(path, mime_hint)
+            }
+        }
+
+        let mock = Arc::new(PushNamespaceAdapter {
+            audio_polls: AtomicUsize::new(0),
+            appearance_polls: AtomicUsize::new(0),
+            waited_namespaces: Mutex::new(Vec::new()),
+        });
+        let engine = Arc::new(S2Engine::new(Arc::clone(&mock) as Arc<dyn PlatformAdapter>));
+
+        // Audio devices `changes_only` detects `changed` (volume), `added` (usb-dac), `removed` (bt-headset)
+        let audio_spec = match parse_command_str(
+            "watch audio.devices.playback changes_only take 3 every 5s within 2s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let audio_events: Vec<_> = engine
+            .watch(audio_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(audio_events.len(), 3);
+        let changed = audio_events
+            .iter()
+            .find(|e| e.event == StreamEventKind::changed)
+            .expect("expected changed event");
+        assert_eq!(changed.key, "speakers-realtek");
+        assert_eq!(changed.changed_fields, vec!["volume".to_owned()]);
+        assert!(
+            audio_events
+                .iter()
+                .any(|e| e.event == StreamEventKind::added && e.key == "usb-dac")
+        );
+        assert!(
+            audio_events
+                .iter()
+                .any(|e| e.event == StreamEventKind::removed && e.key == "bt-headset")
+        );
+
+        // Appearance `changes_only` detects theme dark -> light
+        let app_spec =
+            match parse_command_str("watch appearance changes_only take 1 every 5s within 2s")
+                .unwrap()
+            {
+                S2Command::Watch(spec) => spec,
+                other => panic!("expected Watch, got {other:?}"),
+            };
+        let app_events: Vec<_> = engine
+            .watch(app_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(app_events.len(), 1);
+        assert_eq!(app_events[0].event, StreamEventKind::changed);
+        assert_eq!(app_events[0].key, "system.appearance");
+        assert_eq!(app_events[0].changed_fields, vec!["theme".to_owned()]);
+        assert_eq!(app_events[0].row["theme"], "light");
+
+        let waited = mock.waited_namespaces.lock().unwrap().clone();
+        assert!(waited.contains(&"system.audio.devices".to_owned()));
+        assert!(waited.contains(&"system.appearance".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_error() {
+        use std::sync::atomic::AtomicBool;
+
+        struct SelfHealingAudioAdapter {
+            attempts: Arc<AtomicUsize>,
+            fatal_on_reattach: bool,
+        }
+
+        impl PlatformAdapter for SelfHealingAudioAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+                FixtureAdapter.services(point_key)
+            }
+            fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn start_audio_capture(
+                &self,
+                _device_key: Option<&str>,
+                _direction: AudioDirection,
+                tx: tokio::sync::broadcast::Sender<Arc<RawAudioChunk>>,
+                stop: Arc<AtomicBool>,
+            ) -> Result<(AudioCaptureInfo, std::thread::JoinHandle<()>), S2Error> {
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    let info = AudioCaptureInfo {
+                        device_id: "bt-headset".into(),
+                        sample_rate_hz: 48_000,
+                        native_channels: 2,
+                    };
+                    let handle = std::thread::spawn(move || {
+                        // Emit 4 chunks then exit prematurely (simulating AUDCLNT_E_DEVICE_INVALIDATED)
+                        for _ in 0..4 {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let _ = tx.send(Arc::new(RawAudioChunk {
+                                device_id: "bt-headset".into(),
+                                sample_rate_hz: 48_000,
+                                native_channels: 2,
+                                samples: vec![0.25; FFT_SIZE * 2],
+                            }));
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    });
+                    return Ok((info, handle));
+                }
+
+                if self.fatal_on_reattach {
+                    return Err(S2Error::CapabilityUnavailable {
+                        namespace: "system.audio.spectrum".into(),
+                        host: "node-zero".into(),
+                        reason: "audio subsystem permanently disabled".into(),
+                        siblings: Vec::new(),
+                    });
+                }
+
+                if attempt == 1 {
+                    return Err(S2Error::Adapter(
+                        "AUDCLNT_E_DEVICE_INVALIDATED: audio device invalidated".into(),
+                    ));
+                }
+
+                let info = AudioCaptureInfo {
+                    device_id: "usb-dac-fallback".into(),
+                    sample_rate_hz: 44_100,
+                    native_channels: 2,
+                };
+                let handle = std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = tx.send(Arc::new(RawAudioChunk {
+                            device_id: "usb-dac-fallback".into(),
+                            sample_rate_hz: 44_100,
+                            native_channels: 2,
+                            samples: vec![0.35; FFT_SIZE * 2],
+                        }));
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                });
+                Ok((info, handle))
+            }
+        }
+
+        // 1. Recoverable invalidation -> re-attach succeeds on attempt #2 with new device_id
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let adapter: Arc<dyn PlatformAdapter> = Arc::new(SelfHealingAudioAdapter {
+            attempts: Arc::clone(&attempts),
+            fatal_on_reattach: false,
+        });
+        let hub = AudioTapHub::new();
+        let mut sub = hub
+            .subscribe_analyzed(&adapter, None, AudioDirection::Playback)
+            .unwrap();
+        assert_eq!(sub.info.device_id, "bt-headset");
+
+        let mut seen_bt = false;
+        let mut seen_fallback = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !(seen_bt && seen_fallback) {
+            match tokio::time::timeout_at(deadline, sub.rx.recv()).await {
+                Ok(Ok(frame)) => {
+                    if frame.device_id == "bt-headset" {
+                        seen_bt = true;
+                    } else if frame.device_id == "usb-dac-fallback" {
+                        assert_eq!(frame.sample_rate_hz, 44_100);
+                        seen_fallback = true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    panic!("audio stream terminated prematurely instead of self-healing");
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(seen_bt, "expected frames from initial device `bt-headset`");
+        assert!(
+            seen_fallback,
+            "expected continuous frames after self-healing re-attach to `usb-dac-fallback`"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        drop(sub);
+        assert_eq!(hub.active_tap_count(), 0);
+
+        // 2. Fatal CapabilityUnavailable on re-attach stops retrying immediately and closes rx
+        let fatal_attempts = Arc::new(AtomicUsize::new(0));
+        let fatal_adapter: Arc<dyn PlatformAdapter> = Arc::new(SelfHealingAudioAdapter {
+            attempts: Arc::clone(&fatal_attempts),
+            fatal_on_reattach: true,
+        });
+        let fatal_hub = AudioTapHub::new();
+        let mut fatal_sub = fatal_hub
+            .subscribe_analyzed(&fatal_adapter, None, AudioDirection::Playback)
+            .unwrap();
+        let mut closed = false;
+        let fatal_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < fatal_deadline {
+            match tokio::time::timeout_at(fatal_deadline, fatal_sub.rx.recv()).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(closed, "fatal re-attach error must close subscriber stream cleanly");
+        assert_eq!(
+            fatal_attempts.load(Ordering::SeqCst),
+            2,
+            "fatal CapabilityUnavailable must stop retrying after first re-attach failure"
+        );
+    }
+
+    #[test]
+    fn system_events_parse_watch_and_proto_schema() {
+        let cmd1 = parse_command_str(
+            "watch system.events where category=audio.device and (event=connect or event=disconnect)",
+        )
+        .expect("parse watch system.events");
+        match cmd1 {
+            S2Command::Watch(spec) => {
+                let ns = spec.namespace.expect("namespace target");
+                assert_eq!(ns.canonical, "system.events");
+                assert_eq!(ns.codec_entity(), Some("system.events"));
+                assert_eq!(ns.policy_namespace(), "system.events");
+                assert_eq!(spec.interval, std::time::Duration::from_secs(1));
+                assert!(spec.wire_query.filter.is_some());
+            }
+            other => panic!("expected Watch command, got {other:?}"),
+        }
+
+        let cmd2 = parse_command_str(
+            "watch events where category in (audio.device, display.monitor) as cbor-seq",
+        )
+        .expect("parse watch events with in-list and cbor-seq");
+        match cmd2 {
+            S2Command::Watch(spec) => {
+                let ns = spec.namespace.expect("namespace target");
+                assert_eq!(ns.canonical, "system.events");
+                assert_eq!(ns.codec_entity(), Some("system.events"));
+                assert_eq!(
+                    spec.output_format,
+                    Some(S2OutputFormat::Wire(WireFormat::CborSeq))
+                );
+                assert!(spec.wire_query.filter.is_some());
+            }
+            other => panic!("expected Watch command, got {other:?}"),
+        }
+
+        let spec3 = parse_namespace_watch_query_str(
+            "event",
+            "where category=audio.device select ts_ms,category,event,target,detail take 2 within 5s",
+        )
+        .expect("parse_namespace_watch_query_str for event moniker");
+        assert_eq!(
+            spec3.namespace.as_ref().map(|n| n.canonical.as_str()),
+            Some("system.events")
+        );
+        assert_eq!(spec3.take, Some(2));
+        assert_eq!(spec3.within, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            spec3.wire_query.select,
+            Some(vec![
+                "ts_ms".into(),
+                "category".into(),
+                "event".into(),
+                "target".into(),
+                "detail".into(),
+            ])
+        );
+
+        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+        let proto = engine.proto_schema("events").expect("proto schema for events");
+        assert!(proto.contains("syntax = \"proto3\";"));
+        assert!(proto.contains("message SystemEventRecord"));
+        assert!(proto.contains("SystemEventRecordBatch"));
+        assert!(proto.contains("string category"));
+        assert!(proto.contains("string event"));
+        assert!(proto.contains("string target"));
+        assert!(proto.contains("string detail"));
+        assert!(proto.contains("string source"));
+    }
+
+    #[tokio::test]
+    async fn system_events_stream_filters_os_push_events_with_low_latency_and_take() {
+        use futures_util::StreamExt;
+        use s2_spec::{StreamEventKind, SystemEventRecord};
+        use std::time::{Duration, Instant};
+
+        struct MockOsEventsAdapter {
+            tx: tokio::sync::broadcast::Sender<SystemEventRecord>,
+        }
+
+        impl PlatformAdapter for MockOsEventsAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(
+                &self,
+            ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, point_key: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+                FixtureAdapter.services(point_key)
+            }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+                FixtureAdapter.namespace_capabilities()
+            }
+            fn subscribe_system_events(
+                &self,
+            ) -> Option<tokio::sync::broadcast::Receiver<SystemEventRecord>> {
+                Some(self.tx.subscribe())
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let adapter = Arc::new(MockOsEventsAdapter { tx: tx.clone() });
+        let engine = Arc::new(S2Engine::new(adapter));
+
+        let spec = match parse_command_str(
+            "watch system.events where category=audio.device and (event=connect or event=disconnect) select ts_ms,category,event,target,detail take 2 within 2s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+
+        let mut stream = stream_watch(Arc::clone(&engine), spec);
+
+        // Push connect, volume (must be filtered out), and disconnect events over OS broadcast channel.
+        let started = Instant::now();
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = tx_bg.send(SystemEventRecord {
+                id: "aud-1".into(),
+                ts_ms: 1_700_000_000_001,
+                category: "audio.device".into(),
+                event: "connect".into(),
+                target: "bt-headset".into(),
+                detail: "Sony WH-1000XM5 connected".into(),
+                source: "win32/mmdevice".into(),
+            });
+            let _ = tx_bg.send(SystemEventRecord {
+                id: "aud-2".into(),
+                ts_ms: 1_700_000_000_002,
+                category: "audio.device".into(),
+                event: "volume".into(),
+                target: "bt-headset".into(),
+                detail: "volume=0.80".into(),
+                source: "win32/mmdevice".into(),
+            });
+            let _ = tx_bg.send(SystemEventRecord {
+                id: "aud-3".into(),
+                ts_ms: 1_700_000_000_003,
+                category: "audio.device".into(),
+                event: "disconnect".into(),
+                target: "bt-headset".into(),
+                detail: "Sony WH-1000XM5 disconnected".into(),
+                source: "win32/mmdevice".into(),
+            });
+        });
+
+        let mut collected = Vec::new();
+        while let Some(item) = stream.next().await {
+            collected.push(item.expect("stream event ok"));
+        }
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected real-time OS-push delivery < 50ms, took {elapsed:?}"
+        );
+        assert_eq!(collected.len(), 2, "expected exact take=2 events");
+
+        assert_eq!(collected[0].domain, "system.events");
+        assert_eq!(collected[0].event, StreamEventKind::added);
+        assert_eq!(collected[0].key, "aud-1");
+        assert_eq!(collected[0].row["category"], "audio.device");
+        assert_eq!(collected[0].row["event"], "connect");
+        assert_eq!(collected[0].row["target"], "bt-headset");
+        assert!(collected[0].row.get("source").is_none(), "select should omit unselected fields");
+
+        assert_eq!(collected[1].domain, "system.events");
+        assert_eq!(collected[1].event, StreamEventKind::added);
+        assert_eq!(collected[1].key, "aud-3");
+        assert_eq!(collected[1].row["category"], "audio.device");
+        assert_eq!(collected[1].row["event"], "disconnect");
+        assert_eq!(collected[1].row["target"], "bt-headset");
+
+        // Verify unfiltered `watch events take 1` emits only the single lightweight `ready` event
+        // (no initial snapshot flood of fixture services/devices/sockets).
+        let ready_spec = match parse_command_str("watch events take 1 within 1s").unwrap() {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let mut ready_stream = stream_watch(Arc::clone(&engine), ready_spec);
+        let ready_ev = ready_stream
+            .next()
+            .await
+            .expect("ready event")
+            .expect("ready event ok");
+        assert_eq!(ready_ev.event, StreamEventKind::snapshot);
+        assert_eq!(ready_ev.row["category"], "system");
+        assert_eq!(ready_ev.row["event"], "ready");
+        assert_eq!(ready_ev.row["target"], "system.events");
+        assert!(ready_stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_lag() {
+        use futures_util::StreamExt;
+        use s2_spec::{AudioDeviceRecord, ServiceStatus, StreamEventKind, SystemEventRecord};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct MutatingReconcileAdapter {
+            flipped: Arc<AtomicBool>,
+        }
+
+        impl PlatformAdapter for MutatingReconcileAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(
+                &self,
+            ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, point_key: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+                let mut svcs = FixtureAdapter.services(point_key)?;
+                if self.flipped.load(Ordering::SeqCst)
+                    && let Some(spooler) = svcs.iter_mut().find(|s| s.id == "Spooler")
+                {
+                    spooler.status = ServiceStatus::up;
+                    spooler.pid = Some(9999);
+                }
+                Ok(svcs)
+            }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+                FixtureAdapter.namespace_capabilities()
+            }
+            fn namespace_display_monitors(
+                &self,
+            ) -> Result<Vec<s2_spec::DisplayMonitorRecord>, S2Error> {
+                FixtureAdapter.namespace_display_monitors()
+            }
+            fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
+                let mut devs = FixtureAdapter.namespace_audio_devices()?;
+                if self.flipped.load(Ordering::SeqCst)
+                    && let Some(cam) = devs.iter_mut().find(|d| d.id == "webcam-mic")
+                {
+                    cam.connected = true;
+                }
+                Ok(devs)
+            }
+        }
+
+        let flipped = Arc::new(AtomicBool::new(false));
+        let engine = Arc::new(S2Engine::new(Arc::new(MutatingReconcileAdapter {
+            flipped: Arc::clone(&flipped),
+        })));
+
+        let spec = match parse_command_str(
+            "watch events where category in (service, audio.device) every 250ms take 2 within 2s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+
+        let mut stream = stream_watch(Arc::clone(&engine), spec);
+        let flip_bg = Arc::clone(&flipped);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            flip_bg.store(true, Ordering::SeqCst);
+        });
+
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item.expect("reconciled event ok"));
+        }
+
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.event == StreamEventKind::added));
+        assert!(
+            events.iter().any(|e| {
+                e.row["category"] == "service"
+                    && e.row["event"] == "started"
+                    && e.row["target"] == "Spooler"
+            }),
+            "expected Spooler service started transition, got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.row["category"] == "audio.device"
+                    && e.row["event"] == "connect"
+                    && e.row["target"] == "webcam-mic"
+            }),
+            "expected fallback audio.device connect transition, got {events:?}"
+        );
+
+        // Verify broadcast RecvError::Lagged(_) is gracefully skipped instead of failing the stream.
+        struct LaggingEventsAdapter {
+            tx: tokio::sync::broadcast::Sender<SystemEventRecord>,
+        }
+        impl PlatformAdapter for LaggingEventsAdapter {
+            fn info(&self) -> AdapterInfo { FixtureAdapter.info() }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> { FixtureAdapter.host_facts() }
+            fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> { FixtureAdapter.memory_pools() }
+            fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> { FixtureAdapter.storage_volumes() }
+            fn devices(&self) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> { FixtureAdapter.devices() }
+            fn services(&self, k: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> { FixtureAdapter.services(k) }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> { FixtureAdapter.processes() }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> { FixtureAdapter.sockets() }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> { FixtureAdapter.metrics() }
+            fn service_verb(&self, id: &str, v: s2_spec::ServiceVerb, d: bool) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, v, d)
+            }
+            fn subscribe_system_events(&self) -> Option<tokio::sync::broadcast::Receiver<SystemEventRecord>> {
+                Some(self.tx.subscribe())
+            }
+        }
+
+        let (lag_tx, _) = tokio::sync::broadcast::channel(2);
+        let lag_engine = Arc::new(S2Engine::new(Arc::new(LaggingEventsAdapter {
+            tx: lag_tx.clone(),
+        })));
+        let lag_spec = match parse_command_str(
+            "watch events where category=appearance changes_only take 1 within 1s",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let mut lag_stream = stream_watch(lag_engine, lag_spec);
+        // Overflow channel capacity (2) before first poll to trigger RecvError::Lagged.
+        for i in 0..5u64 {
+            let _ = lag_tx.send(SystemEventRecord {
+                id: format!("app-{i}"),
+                ts_ms: 1_700_000_000_100 + i,
+                category: "appearance".into(),
+                event: "theme_changed".into(),
+                target: "system.appearance.theme".into(),
+                detail: format!("dark-{i}"),
+                source: "win32/registry".into(),
+            });
+        }
+        let recovered = lag_stream
+            .next()
+            .await
+            .expect("should recover after Lagged")
+            .expect("recovered event ok");
+        assert_eq!(recovered.row["category"], "appearance");
+        assert_eq!(recovered.row["event"], "theme_changed");
     }
 }

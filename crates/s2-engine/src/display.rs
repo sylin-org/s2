@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 /// Tightly packed 24-bit RGB display frame (`width * height * 3` bytes) captured from an adapter.
@@ -26,6 +26,16 @@ pub struct EncodedDisplayImage {
     pub mime: String,
     pub encoder: String,
     pub bytes: Vec<u8>,
+}
+
+/// Persistent OS-native display capture session (e.g. DXGI Desktop Duplication) held open
+/// across frames by [`DisplayCaptureHub`] for zero-teardown high-FPS streaming.
+pub trait DisplayCaptureSession: Send {
+    /// Captures the next display frame.
+    /// Returning `Ok(None)` indicates the hardware compositor reported zero visual
+    /// changes since the previous frame (e.g. DXGI timeout), allowing the hub to
+    /// reuse the previously encoded payload with zero CPU/encode cost.
+    fn capture_next(&mut self) -> Result<Option<RawDisplayImage>, S2Error>;
 }
 
 /// Downscales an RGB24 buffer to `target_w` while preserving aspect ratio via area averaging.
@@ -896,7 +906,7 @@ pub struct DisplayHubKey {
     pub mode: DisplayColorMode,
     pub compression: DisplayCompression,
     pub prefer_jpeg: bool,
-    pub interval_ms: u64,
+    pub interval_us: u64,
 }
 
 struct ActiveDisplayCapture {
@@ -930,7 +940,7 @@ impl DisplayCaptureSubscription {
 /// Demand-activated shared broadcaster for display capture streams.
 ///
 /// Multiple concurrent subscribers requesting the same `(monitor, width, mode, compression,
-/// prefer_jpeg, interval_ms)` share ONE background capture + screen-physics + encode worker
+/// prefer_jpeg, interval_us)` share ONE background capture + screen-physics + encode worker
 /// with zero Base64 overhead.
 #[derive(Default)]
 pub struct DisplayCaptureHub {
@@ -963,14 +973,14 @@ impl DisplayCaptureHub {
         let norm_monitor = monitor_key
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let interval_ms = (interval.as_millis().min(u64::MAX as u128) as u64).max(10);
+        let interval_us = (interval.as_micros().min(u64::MAX as u128) as u64).max(8_000);
         let key = DisplayHubKey {
             monitor_key: norm_monitor.clone(),
             width: opts.width,
             mode: opts.mode,
             compression: opts.compression,
             prefer_jpeg,
-            interval_ms,
+            interval_us,
         };
 
         let mut guard = self
@@ -987,7 +997,7 @@ impl DisplayCaptureHub {
             });
         }
 
-        let (tx, rx) = broadcast::channel::<Arc<Result<DisplayStreamPacket, S2Error>>>(16);
+        let (tx, rx) = broadcast::channel::<Arc<Result<DisplayStreamPacket, S2Error>>>(32);
         let stop = Arc::new(AtomicBool::new(false));
 
         let worker_tx = tx.clone();
@@ -999,14 +1009,39 @@ impl DisplayCaptureHub {
             .name("s2-display-hub".to_owned())
             .spawn(move || {
                 let mut tracker = ScreenPhysicsTracker::new();
-                let sleep_step = Duration::from_millis(10);
-                let target_interval = Duration::from_millis(interval_ms);
+                let mut session: Option<Box<dyn DisplayCaptureSession>> =
+                    match worker_adapter.open_display_session(worker_monitor.as_deref(), opts) {
+                        Some(Ok(sess)) => Some(sess),
+                        Some(Err(_)) | None => None,
+                    };
+                let mut last_packet: Option<DisplayStreamPacket> = None;
+
+                let target_interval = Duration::from_micros(interval_us);
+                let low_fps_mode = target_interval >= Duration::from_millis(100);
+                let sleep_slice = Duration::from_millis(2);
+                let mut next_deadline = Instant::now() + target_interval;
 
                 while !worker_stop.load(Ordering::Relaxed) {
-                    let tick_start = std::time::Instant::now();
-                    match worker_adapter.capture_display_screenshot(worker_monitor.as_deref(), opts)
-                    {
-                        Ok(raw) => {
+                    let frame_res: Result<Option<RawDisplayImage>, S2Error> =
+                        if let Some(sess) = session.as_mut() {
+                            match sess.capture_next() {
+                                Ok(maybe_raw) => Ok(maybe_raw),
+                                Err(_) => {
+                                    // Drop degraded persistent session and fall back cleanly.
+                                    session = None;
+                                    worker_adapter
+                                        .capture_display_screenshot(worker_monitor.as_deref(), opts)
+                                        .map(Some)
+                                }
+                            }
+                        } else {
+                            worker_adapter
+                                .capture_display_screenshot(worker_monitor.as_deref(), opts)
+                                .map(Some)
+                        };
+
+                    match frame_res {
+                        Ok(Some(raw)) => {
                             let packet = tracker.process_encoded(
                                 worker_adapter.as_ref(),
                                 &raw,
@@ -1015,7 +1050,45 @@ impl DisplayCaptureHub {
                                 now_epoch_ms(),
                                 false,
                             );
+                            last_packet = Some(packet.clone());
                             let _ = worker_tx.send(Arc::new(Ok(packet)));
+                        }
+                        Ok(None) => {
+                            if let Some(prev) = &last_packet {
+                                // Zero-CPU / zero-encode reuse of the previous compressed payload.
+                                let mut reused_frame = prev.frame.clone();
+                                reused_frame.ts_ms = now_epoch_ms();
+                                reused_frame.motion = 0.0;
+                                reused_frame.changed_pct = 0.0;
+                                let packet = DisplayStreamPacket {
+                                    frame: reused_frame,
+                                    raw_bytes: Arc::clone(&prev.raw_bytes),
+                                };
+                                let _ = worker_tx.send(Arc::new(Ok(packet)));
+                            } else {
+                                // Static desktop on first frame: fall back to stateless capture
+                                // so subscribers receive an initial image immediately.
+                                match worker_adapter
+                                    .capture_display_screenshot(worker_monitor.as_deref(), opts)
+                                {
+                                    Ok(raw) => {
+                                        let packet = tracker.process_encoded(
+                                            worker_adapter.as_ref(),
+                                            &raw,
+                                            opts,
+                                            prefer_jpeg,
+                                            now_epoch_ms(),
+                                            false,
+                                        );
+                                        last_packet = Some(packet.clone());
+                                        let _ = worker_tx.send(Arc::new(Ok(packet)));
+                                    }
+                                    Err(err) => {
+                                        let _ = worker_tx.send(Arc::new(Err(err)));
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         Err(err) => {
                             let _ = worker_tx.send(Arc::new(Err(err)));
@@ -1023,15 +1096,30 @@ impl DisplayCaptureHub {
                         }
                     }
 
-                    // Sleep until next tick in short slices so last-subscriber drop exits fast.
+                    // High-precision drift-free pacing loop in short slices so last-subscriber
+                    // drop exits promptly while low-FPS streams stay near 0% CPU.
                     while !worker_stop.load(Ordering::Relaxed) {
-                        let elapsed = tick_start.elapsed();
-                        if elapsed >= target_interval {
+                        let now = Instant::now();
+                        if now >= next_deadline {
                             break;
                         }
-                        let rem = target_interval.saturating_sub(elapsed);
-                        std::thread::sleep(rem.min(sleep_step));
+                        let rem = next_deadline.saturating_duration_since(now);
+                        if rem > sleep_slice {
+                            std::thread::sleep(sleep_slice);
+                        } else if low_fps_mode {
+                            std::thread::sleep(Duration::from_millis(1));
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
+
+                    let after_wait = Instant::now();
+                    let candidate = next_deadline + target_interval;
+                    next_deadline = if candidate <= after_wait {
+                        after_wait + target_interval
+                    } else {
+                        candidate
+                    };
                 }
             })
             .map_err(|e| S2Error::Adapter(format!("failed to spawn display capture worker: {e}")))?;
@@ -1549,6 +1637,161 @@ mod tests {
         drop(sub1);
         assert_eq!(hub.active_stream_count(), 1);
         drop(sub2);
+        assert_eq!(hub.active_stream_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn display_capture_hub_uses_persistent_session_and_reuses_unchanged_frames() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockSession {
+            step: usize,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl DisplayCaptureSession for MockSession {
+            fn capture_next(&mut self) -> Result<Option<RawDisplayImage>, S2Error> {
+                let cur = self.step;
+                self.step += 1;
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match cur {
+                    // First frame reports no GPU diff -> hub falls back to stateless screenshot
+                    0 => Ok(None),
+                    // Second frame delivers a changed solid white image
+                    1 => Ok(Some(RawDisplayImage {
+                        monitor_id: "mon-mock".into(),
+                        width: 32,
+                        height: 18,
+                        native_width: 1920,
+                        native_height: 1080,
+                        rgb: vec![240u8; 32 * 18 * 3],
+                    })),
+                    // Subsequent frames report unchanged GPU state -> zero-encode reuse
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        struct SessionMockAdapter {
+            open_count: Arc<AtomicUsize>,
+            session_calls: Arc<AtomicUsize>,
+            fallback_calls: Arc<AtomicUsize>,
+        }
+
+        impl PlatformAdapter for SessionMockAdapter {
+            fn info(&self) -> s2_spec::AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<crate::adapter::HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(
+                &self,
+            ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(
+                &self,
+                point_key: Option<&str>,
+            ) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+                FixtureAdapter.services(point_key)
+            }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<s2_spec::MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn open_display_session(
+                &self,
+                _monitor_key: Option<&str>,
+                _opts: DisplayCaptureOptions,
+            ) -> Option<Result<Box<dyn DisplayCaptureSession>, S2Error>> {
+                self.open_count.fetch_add(1, Ordering::SeqCst);
+                Some(Ok(Box::new(MockSession {
+                    step: 0,
+                    calls: Arc::clone(&self.session_calls),
+                })))
+            }
+            fn capture_display_screenshot(
+                &self,
+                _monitor_key: Option<&str>,
+                _opts: DisplayCaptureOptions,
+            ) -> Result<RawDisplayImage, S2Error> {
+                self.fallback_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RawDisplayImage {
+                    monitor_id: "mon-mock".into(),
+                    width: 32,
+                    height: 18,
+                    native_width: 1920,
+                    native_height: 1080,
+                    rgb: vec![20u8; 32 * 18 * 3],
+                })
+            }
+        }
+
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let session_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+
+        let adapter: Arc<dyn PlatformAdapter> = Arc::new(SessionMockAdapter {
+            open_count: Arc::clone(&open_count),
+            session_calls: Arc::clone(&session_calls),
+            fallback_calls: Arc::clone(&fallback_calls),
+        });
+        let hub = DisplayCaptureHub::new();
+        let opts = DisplayCaptureOptions {
+            width: Some(32),
+            mode: DisplayColorMode::Rgb,
+            compression: DisplayCompression::Auto,
+        };
+
+        let mut sub = hub
+            .subscribe(&adapter, None, opts, false, Duration::from_micros(16_667))
+            .unwrap();
+
+        let p1 = sub.rx.recv().await.unwrap().as_ref().clone().unwrap();
+        let p2 = sub.rx.recv().await.unwrap().as_ref().clone().unwrap();
+        let p3 = sub.rx.recv().await.unwrap().as_ref().clone().unwrap();
+
+        // Session opened exactly once; fallback called once only for initial static frame.
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert!(session_calls.load(Ordering::SeqCst) >= 3);
+
+        // Frame 1 came from fallback (dark), frame 2 from session (bright, high motion).
+        assert_eq!(p1.frame.dominant_color, "#141414");
+        assert_eq!(p2.frame.dominant_color, "#f0f0f0");
+        assert!(p2.frame.motion > 0.5);
+        assert_eq!(p2.frame.changed_pct, 100.0);
+
+        // Frame 3 reused frame 2's encoded Arc<Vec<u8>> directly with zero motion.
+        assert!(
+            Arc::ptr_eq(&p2.raw_bytes, &p3.raw_bytes),
+            "unchanged GPU frame must reuse previous encoded Arc buffer"
+        );
+        assert_eq!(p3.frame.motion, 0.0);
+        assert_eq!(p3.frame.changed_pct, 0.0);
+        assert!(p3.frame.ts_ms >= p2.frame.ts_ms);
+
+        drop(sub);
         assert_eq!(hub.active_stream_count(), 0);
     }
 }

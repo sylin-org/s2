@@ -1,20 +1,24 @@
-use crate::adapter::S2Error;
+use crate::adapter::{PlatformAdapter, S2Error};
 use crate::codec::S2OutputFormat;
 use crate::display::{DisplayCaptureSubscription, DisplayStreamPacket};
 use crate::dsp::AnalyzedTapSubscription;
-use crate::S2Engine;
+pub use crate::linq_parser::parse_namespace_watch_query_str;
+use crate::linq_parser::{S2Command, namespace_collection_schema};
+use crate::{S2Engine, S2Response};
 use futures_core::Stream;
 use futures_util::{StreamExt, stream};
 use linqr::entity::Queryable;
 use linqr_stream::Feed;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery};
 use s2_spec::{
-    AudioDirection, AudioSpectrumFrame, CanonicalDomain, DisplayCaptureOptions,
-    DisplayPreviewFrame, NamespaceKind, S2StreamEvent, SpectrumOptions, StreamEventKind,
+    AudioDirection, AudioSpectrumFrame, BindingState, CanonicalDomain, DeviceClass,
+    DisplayCaptureOptions, DisplayPreviewFrame, NamespaceKind, NamespacePath, NamespaceValue,
+    S2StreamEvent, ServiceStartMode, ServiceStatus, SocketProto, SocketState, SpectrumOptions,
+    StreamEventKind, SystemEventRecord,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +39,10 @@ pub fn default_spectrum_interval() -> Duration {
 
 pub fn default_display_watch_interval() -> Duration {
     Duration::from_millis(500)
+}
+
+pub fn default_system_events_interval() -> Duration {
+    Duration::from_secs(1)
 }
 
 pub(crate) mod serde_domain {
@@ -106,7 +114,7 @@ impl SpectrumWatchTarget {
     }
 }
 
-/// Target monitor and capture options for `watch display.screenshot` / `watch display.preview` streams.
+/// Target monitor and capture options for `watch screen.capture` / `watch display.capture` / `watch display.preview` streams.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayWatchTarget {
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -121,10 +129,59 @@ impl DisplayWatchTarget {
     /// Returns the canonical policy namespace evaluated for this display stream target.
     pub fn policy_namespace(&self) -> String {
         match (&self.monitor_key, self.is_preview) {
-            (Some(id), false) => format!("system.display.monitors/{id}.screenshot"),
-            (Some(id), true) => format!("system.display.monitors/{id}.preview"),
-            (None, false) => "system.display.screenshot".into(),
+            (Some(id), false) => format!("system.display.capture/{id}"),
+            (Some(id), true) => format!("system.display.preview/{id}"),
+            (None, false) => "system.display.capture".into(),
             (None, true) => "system.display.preview".into(),
+        }
+    }
+}
+
+/// Target Tier-0 capability namespace for reactive OS-pushed state/topology watch streams
+/// (`system.audio.devices`, `system.display.monitors`, `system.appearance`, `system.clipboard`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceWatchTarget {
+    pub canonical: String,
+}
+
+impl NamespaceWatchTarget {
+    /// Returns the canonical policy namespace evaluated for this watch target.
+    pub fn policy_namespace(&self) -> &str {
+        &self.canonical
+    }
+
+    /// Returns the canonical OS event-bus namespace key passed to
+    /// [`crate::adapter::PlatformAdapter::wait_namespace_event`].
+    pub fn event_bus_namespace(&self) -> &str {
+        match self.canonical.as_str() {
+            "system.audio.devices"
+            | "system.audio.devices.playback"
+            | "system.audio.devices.recording" => "system.audio.devices",
+            "system.display.monitors" => "system.display.monitors",
+            "system.appearance" => "system.appearance",
+            "system.clipboard" | "system.clipboard.mime" => "system.clipboard",
+            other => other,
+        }
+    }
+
+    /// Returns the canonical namespace path used to fetch snapshot rows via `NamespaceGet`.
+    pub fn fetch_canonical(&self) -> &str {
+        match self.canonical.as_str() {
+            "system.clipboard" => "system.clipboard.mime",
+            other => other,
+        }
+    }
+
+    /// Returns the registered `s2_codec()` entity name if this namespace exposes a typed schema.
+    pub fn codec_entity(&self) -> Option<&'static str> {
+        match self.canonical.as_str() {
+            "system.events" => Some("system.events"),
+            "system.audio.devices" => Some("system.audio.devices"),
+            "system.audio.devices.playback" => Some("system.audio.devices.playback"),
+            "system.audio.devices.recording" => Some("system.audio.devices.recording"),
+            "system.display.monitors" => Some("system.display.monitors"),
+            "system.clipboard" | "system.clipboard.mime" => Some("system.clipboard.mime"),
+            _ => None,
         }
     }
 }
@@ -151,6 +208,8 @@ pub struct WatchSpec {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub display: Option<DisplayWatchTarget>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub namespace: Option<NamespaceWatchTarget>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub output_format: Option<S2OutputFormat>,
 }
 
@@ -166,6 +225,7 @@ impl WatchSpec {
             no_initial: false,
             spectrum: None,
             display: None,
+            namespace: None,
             output_format: None,
         }
     }
@@ -181,6 +241,7 @@ impl WatchSpec {
             no_initial: false,
             spectrum: Some(target),
             display: None,
+            namespace: None,
             output_format: None,
         }
     }
@@ -196,6 +257,28 @@ impl WatchSpec {
             no_initial: false,
             spectrum: None,
             display: Some(target),
+            namespace: None,
+            output_format: None,
+        }
+    }
+
+    pub fn for_namespace(target: NamespaceWatchTarget) -> Self {
+        let interval = if target.canonical == "system.events" {
+            default_system_events_interval()
+        } else {
+            default_watch_interval()
+        };
+        Self {
+            domain: CanonicalDomain::Capabilities,
+            point_key: None,
+            wire_query: WireQuery::default(),
+            take: None,
+            within: None,
+            interval,
+            no_initial: false,
+            spectrum: None,
+            display: None,
+            namespace: Some(target),
             output_format: None,
         }
     }
@@ -220,7 +303,11 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn extract_row_key(row: &Value) -> String {
-    match row.get("id").or_else(|| row.get("namespace")) {
+    match row
+        .get("id")
+        .or_else(|| row.get("namespace"))
+        .or_else(|| row.get("mime"))
+    {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(other) => other.to_string(),
@@ -292,6 +379,8 @@ where
 
     let key_col = if T::schema().columns.iter().any(|c| c.path == ["id"]) {
         "id"
+    } else if T::schema().columns.iter().any(|c| c.path == ["mime"]) {
+        "mime"
     } else {
         "namespace"
     };
@@ -654,7 +743,7 @@ fn matches_display_filter(
     let scalar = vec![frame.to_scalar()];
     let matched = filter_query
         .execute_sync(&scalar, None, WATCH_LIMITS)
-        .map_err(|e| map_wire_exec_err("system.display.screenshot", e))?;
+        .map_err(|e| map_wire_exec_err("system.display.capture", e))?;
     Ok(!matched.is_empty())
 }
 
@@ -716,7 +805,7 @@ pub fn stream_display_raw(
             return Box::pin(stream::once(async {
                 Err(S2Error::Parse {
                     message: "missing display target in watch specification".into(),
-                    hint: "Try `s2 watch display.screenshot width=256 mode=rgb every 500ms`.".into(),
+                    hint: "Try `s2 watch screen.capture width=256 mode=rgb every 500ms`.".into(),
                 })
             }));
         }
@@ -810,8 +899,8 @@ pub fn stream_display_raw(
 }
 
 /// Starts a reactive display capture stream with motion, changed percentage, luma,
-/// dominant color, encoder metadata, and lazy base64 payloads (`system.display.screenshot` / `preview`).
-pub fn stream_display_screenshot(
+/// dominant color, encoder metadata, and lazy base64 payloads (`system.display.capture` / `preview`).
+pub fn stream_display_capture(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
@@ -838,7 +927,7 @@ pub fn stream_display_screenshot(
                     let ev = S2StreamEvent {
                         seq,
                         timestamp_ms: packet.frame.ts_ms,
-                        domain: "system.display.screenshot".to_owned(),
+                        domain: "system.display.capture".to_owned(),
                         event,
                         key: packet.frame.monitor_id,
                         changed_fields: Vec::new(),
@@ -851,6 +940,1025 @@ pub fn stream_display_screenshot(
     ))
 }
 
+fn fetch_namespace_watch_tick(
+    engine: &S2Engine,
+    target: &NamespaceWatchTarget,
+    wire_query: &WireQuery,
+) -> Result<Vec<(String, Value)>, S2Error> {
+    let fetch_canonical = target.fetch_canonical();
+    let path = NamespacePath::parse(fetch_canonical).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Use a canonical watchable namespace such as `system.audio.devices`, `system.display.monitors`, `system.appearance`, or `system.clipboard`.".into(),
+    })?;
+
+    if let Some(schema) = namespace_collection_schema(fetch_canonical) {
+        let mut effective = WireQuery {
+            filter: wire_query.filter.clone(),
+            select: wire_query.select.clone(),
+            ..WireQuery::default()
+        };
+        let key_col = if schema.columns.iter().any(|c| c.path == ["id"]) {
+            "id"
+        } else if schema.columns.iter().any(|c| c.path == ["mime"]) {
+            "mime"
+        } else {
+            "namespace"
+        };
+        let mut injected_key = false;
+        if let Some(ref mut sel) = effective.select
+            && !sel.iter().any(|f| f == key_col)
+        {
+            sel.push(key_col.to_owned());
+            injected_key = true;
+        }
+
+        let resp = engine.execute_command(S2Command::NamespaceGet {
+            path,
+            mime_hint: None,
+            query: Some(effective),
+            details: false,
+            capture_opts: None,
+            output_format: None,
+        })?;
+
+        match resp {
+            S2Response::QueryResult { rows, .. } => {
+                let mut keyed = Vec::with_capacity(rows.len());
+                for mut val in rows {
+                    let key = extract_row_key(&val);
+                    if injected_key
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.remove(key_col);
+                    }
+                    keyed.push((key, val));
+                }
+                return Ok(keyed);
+            }
+            other => {
+                return Err(S2Error::Adapter(format!(
+                    "unexpected response while watching `{}`: {other:?}",
+                    target.canonical
+                )));
+            }
+        }
+    }
+
+    // Subtree / scalar namespace (e.g. `system.appearance`): emit a single keyed object row.
+    let resp = engine.execute_command(S2Command::NamespaceGet {
+        path,
+        mime_hint: None,
+        query: None,
+        details: false,
+        capture_opts: None,
+        output_format: None,
+    })?;
+
+    match resp {
+        S2Response::NamespaceRead(report) => {
+            let mut val = match report.value {
+                NamespaceValue::Subtree { entries } => {
+                    let mut map = serde_json::Map::with_capacity(entries.len());
+                    for (k, v) in entries {
+                        map.insert(k, v);
+                    }
+                    Value::Object(map)
+                }
+                other => serde_json::to_value(other).map_err(|e| {
+                    S2Error::Adapter(format!(
+                        "failed to serialize namespace value for `{}`: {e}",
+                        target.canonical
+                    ))
+                })?,
+            };
+            if let Some(ref select_fields) = wire_query.select
+                && let Some(obj) = val.as_object()
+            {
+                let mut projected = serde_json::Map::with_capacity(select_fields.len());
+                for field in select_fields {
+                    if let Some(v) = obj.get(field) {
+                        projected.insert(field.clone(), v.clone());
+                    }
+                }
+                val = Value::Object(projected);
+            }
+            Ok(vec![(target.canonical.clone(), val)])
+        }
+        other => Err(S2Error::Adapter(format!(
+            "unexpected response while watching `{}`: {other:?}",
+            target.canonical
+        ))),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MonitorSnap {
+    name: String,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    refresh_hz: u32,
+    scale_bits: u64,
+    primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServiceSnap {
+    display_name: String,
+    status: ServiceStatus,
+    start_mode: ServiceStartMode,
+    pid: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeviceSnap {
+    name: String,
+    class: DeviceClass,
+    binding: BindingState,
+    problem_code: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SocketSnap {
+    protocol: SocketProto,
+    local_addr: String,
+    port: u64,
+    state: SocketState,
+    process_name: String,
+    pid: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AudioDeviceSnap {
+    name: String,
+    direction: AudioDirection,
+    is_default: bool,
+    connected: bool,
+    volume_milli: i64,
+    muted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SystemEventsBaseline {
+    monitors: Option<BTreeMap<String, MonitorSnap>>,
+    services: Option<BTreeMap<String, ServiceSnap>>,
+    devices: Option<BTreeMap<String, DeviceSnap>>,
+    sockets: Option<BTreeMap<String, SocketSnap>>,
+    audio_devices: Option<BTreeMap<String, AudioDeviceSnap>>,
+}
+
+fn capture_system_events_baseline(
+    adapter: &dyn PlatformAdapter,
+    include_audio: bool,
+) -> SystemEventsBaseline {
+    let monitors = adapter.namespace_display_monitors().ok().map(|rows| {
+        rows.into_iter()
+            .map(|m| {
+                (
+                    m.id,
+                    MonitorSnap {
+                        name: m.name,
+                        width: m.width,
+                        height: m.height,
+                        x: m.x,
+                        y: m.y,
+                        refresh_hz: m.refresh_hz,
+                        scale_bits: m.scale.to_bits(),
+                        primary: m.primary,
+                    },
+                )
+            })
+            .collect()
+    });
+
+    let services = adapter.services(None).ok().map(|rows| {
+        rows.into_iter()
+            .map(|s| {
+                (
+                    s.id,
+                    ServiceSnap {
+                        display_name: s.display_name,
+                        status: s.status,
+                        start_mode: s.start_mode,
+                        pid: s.pid,
+                    },
+                )
+            })
+            .collect()
+    });
+
+    let devices = adapter.devices().ok().map(|(rows, _)| {
+        rows.into_iter()
+            .map(|d| {
+                (
+                    d.id,
+                    DeviceSnap {
+                        name: d.name,
+                        class: d.class,
+                        binding: d.binding,
+                        problem_code: d.problem_code,
+                    },
+                )
+            })
+            .collect()
+    });
+
+    let sockets = adapter.sockets().ok().map(|rows| {
+        rows.into_iter()
+            .map(|s| {
+                (
+                    s.id,
+                    SocketSnap {
+                        protocol: s.protocol,
+                        local_addr: s.local_addr,
+                        port: s.port,
+                        state: s.state,
+                        process_name: s.process_name,
+                        pid: s.pid,
+                    },
+                )
+            })
+            .collect()
+    });
+
+    let audio_devices = if include_audio {
+        adapter.namespace_audio_devices().ok().map(|rows| {
+            rows.into_iter()
+                .map(|a| {
+                    (
+                        a.id,
+                        AudioDeviceSnap {
+                            name: a.name,
+                            direction: a.direction,
+                            is_default: a.is_default,
+                            connected: a.connected,
+                            volume_milli: (a.volume * 1000.0).round() as i64,
+                            muted: a.muted,
+                        },
+                    )
+                })
+                .collect()
+        })
+    } else {
+        None
+    };
+
+    SystemEventsBaseline {
+        monitors,
+        services,
+        devices,
+        sockets,
+        audio_devices,
+    }
+}
+
+impl SystemEventsBaseline {
+    fn diff_and_update(
+        &mut self,
+        next: SystemEventsBaseline,
+        ts_ms: u64,
+        id_counter: &mut u64,
+    ) -> Vec<SystemEventRecord> {
+        let mut events = Vec::new();
+        let mut make_id = || {
+            *id_counter += 1;
+            format!("ev-{ts_ms}-{}", *id_counter)
+        };
+
+        // 1. display.monitors -> category: "display.monitor"
+        if let Some(curr) = next.monitors {
+            if let Some(prev) = &self.monitors {
+                for (id, m) in &curr {
+                    match prev.get(id) {
+                        None => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "display.monitor".into(),
+                            event: "connect".into(),
+                            target: id.clone(),
+                            detail: format!("{} ({}x{}@{}Hz)", m.name, m.width, m.height, m.refresh_hz),
+                            source: "reconcile/display.monitors".into(),
+                        }),
+                        Some(old) if old != m => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "display.monitor".into(),
+                            event: "changed".into(),
+                            target: id.clone(),
+                            detail: format!(
+                                "{} ({}x{}@{}Hz, primary={})",
+                                m.name, m.width, m.height, m.refresh_hz, m.primary
+                            ),
+                            source: "reconcile/display.monitors".into(),
+                        }),
+                        Some(_) => {}
+                    }
+                }
+                for (id, old) in prev {
+                    if !curr.contains_key(id) {
+                        events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "display.monitor".into(),
+                            event: "disconnect".into(),
+                            target: id.clone(),
+                            detail: format!("{} disconnected", old.name),
+                            source: "reconcile/display.monitors".into(),
+                        });
+                    }
+                }
+            }
+            self.monitors = Some(curr);
+        }
+
+        // 2. services -> category: "service"
+        if let Some(curr) = next.services {
+            if let Some(prev) = &self.services {
+                for (id, s) in &curr {
+                    match prev.get(id) {
+                        None => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "service".into(),
+                            event: "added".into(),
+                            target: id.clone(),
+                            detail: format!("{} ({:?})", s.display_name, s.status),
+                            source: "reconcile/services".into(),
+                        }),
+                        Some(old) if old != s => {
+                            let (ev_name, detail) = if old.status != ServiceStatus::up
+                                && s.status == ServiceStatus::up
+                            {
+                                (
+                                    "started",
+                                    format!(
+                                        "{} started ({:?} -> {:?})",
+                                        s.display_name, old.status, s.status
+                                    ),
+                                )
+                            } else if old.status == ServiceStatus::up
+                                && s.status != ServiceStatus::up
+                            {
+                                (
+                                    "stopped",
+                                    format!(
+                                        "{} stopped ({:?} -> {:?})",
+                                        s.display_name, old.status, s.status
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "changed",
+                                    format!(
+                                        "{} changed (status={:?}, start_mode={:?}, pid={:?})",
+                                        s.display_name, s.status, s.start_mode, s.pid
+                                    ),
+                                )
+                            };
+                            events.push(SystemEventRecord {
+                                id: make_id(),
+                                ts_ms,
+                                category: "service".into(),
+                                event: ev_name.into(),
+                                target: id.clone(),
+                                detail,
+                                source: "reconcile/services".into(),
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for (id, old) in prev {
+                    if !curr.contains_key(id) {
+                        events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "service".into(),
+                            event: "removed".into(),
+                            target: id.clone(),
+                            detail: format!("{} removed", old.display_name),
+                            source: "reconcile/services".into(),
+                        });
+                    }
+                }
+            }
+            self.services = Some(curr);
+        }
+
+        // 3. devices -> category: "device"
+        if let Some(curr) = next.devices {
+            if let Some(prev) = &self.devices {
+                for (id, d) in &curr {
+                    match prev.get(id) {
+                        None => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "device".into(),
+                            event: "connect".into(),
+                            target: id.clone(),
+                            detail: format!("{} ({:?})", d.name, d.class),
+                            source: "reconcile/devices".into(),
+                        }),
+                        Some(old) if old != d => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "device".into(),
+                            event: "changed".into(),
+                            target: id.clone(),
+                            detail: format!(
+                                "{} (binding={:?}, problem_code={})",
+                                d.name, d.binding, d.problem_code
+                            ),
+                            source: "reconcile/devices".into(),
+                        }),
+                        Some(_) => {}
+                    }
+                }
+                for (id, old) in prev {
+                    if !curr.contains_key(id) {
+                        events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "device".into(),
+                            event: "disconnect".into(),
+                            target: id.clone(),
+                            detail: format!("{} disconnected", old.name),
+                            source: "reconcile/devices".into(),
+                        });
+                    }
+                }
+            }
+            self.devices = Some(curr);
+        }
+
+        // 4. sockets -> category: "socket"
+        if let Some(curr) = next.sockets {
+            if let Some(prev) = &self.sockets {
+                for (id, s) in &curr {
+                    match prev.get(id) {
+                        None => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "socket".into(),
+                            event: "added".into(),
+                            target: id.clone(),
+                            detail: format!(
+                                "{:?} {}:{} ({})",
+                                s.protocol, s.local_addr, s.port, s.process_name
+                            ),
+                            source: "reconcile/sockets".into(),
+                        }),
+                        Some(old) if old != s => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "socket".into(),
+                            event: "changed".into(),
+                            target: id.clone(),
+                            detail: format!(
+                                "{:?} {}:{} ({}, state={:?})",
+                                s.protocol, s.local_addr, s.port, s.process_name, s.state
+                            ),
+                            source: "reconcile/sockets".into(),
+                        }),
+                        Some(_) => {}
+                    }
+                }
+                for (id, old) in prev {
+                    if !curr.contains_key(id) {
+                        events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "socket".into(),
+                            event: "removed".into(),
+                            target: id.clone(),
+                            detail: format!(
+                                "{:?} {}:{} ({}) closed",
+                                old.protocol, old.local_addr, old.port, old.process_name
+                            ),
+                            source: "reconcile/sockets".into(),
+                        });
+                    }
+                }
+            }
+            self.sockets = Some(curr);
+        }
+
+        // 5. audio.devices (fallback diff when OS push is absent) -> category: "audio.device"
+        if let Some(curr) = next.audio_devices {
+            if let Some(prev) = &self.audio_devices {
+                for (id, a) in &curr {
+                    match prev.get(id) {
+                        None => events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "audio.device".into(),
+                            event: if a.connected { "connect" } else { "changed" }.into(),
+                            target: id.clone(),
+                            detail: format!("{} ({:?})", a.name, a.direction),
+                            source: "reconcile/audio.devices".into(),
+                        }),
+                        Some(old) if old != a => {
+                            let (ev_name, detail) = if !old.connected && a.connected {
+                                ("connect", format!("{} ({:?}) connected", a.name, a.direction))
+                            } else if old.connected && !a.connected {
+                                (
+                                    "disconnect",
+                                    format!("{} ({:?}) disconnected", a.name, a.direction),
+                                )
+                            } else if !old.is_default && a.is_default {
+                                (
+                                    "default_changed",
+                                    format!("{} set as default {:?}", a.name, a.direction),
+                                )
+                            } else {
+                                (
+                                    "changed",
+                                    format!(
+                                        "{} (volume={:.2}, muted={})",
+                                        a.name,
+                                        (a.volume_milli as f64) / 1000.0,
+                                        a.muted
+                                    ),
+                                )
+                            };
+                            events.push(SystemEventRecord {
+                                id: make_id(),
+                                ts_ms,
+                                category: "audio.device".into(),
+                                event: ev_name.into(),
+                                target: id.clone(),
+                                detail,
+                                source: "reconcile/audio.devices".into(),
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for (id, old) in prev {
+                    if !curr.contains_key(id) {
+                        events.push(SystemEventRecord {
+                            id: make_id(),
+                            ts_ms,
+                            category: "audio.device".into(),
+                            event: "disconnect".into(),
+                            target: id.clone(),
+                            detail: format!("{} disconnected", old.name),
+                            source: "reconcile/audio.devices".into(),
+                        });
+                    }
+                }
+            }
+            self.audio_devices = Some(curr);
+        }
+
+        events
+    }
+}
+
+struct SystemEventsState {
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+    os_rx: Option<broadcast::Receiver<SystemEventRecord>>,
+    diff_audio: bool,
+    baseline: SystemEventsBaseline,
+    reconcile_timer: Option<tokio::time::Interval>,
+    reconcile_cadence: Duration,
+    seq: u64,
+    id_counter: u64,
+    emitted: usize,
+    initialized: bool,
+    pending: VecDeque<S2StreamEvent>,
+    deadline: Option<tokio::time::Instant>,
+    done: bool,
+}
+
+async fn enqueue_system_event(
+    st: &mut SystemEventsState,
+    mut rec: SystemEventRecord,
+    stream_kind: StreamEventKind,
+) -> Result<(), S2Error> {
+    if st.spec.take.is_some_and(|max| st.emitted >= max) {
+        return Ok(());
+    }
+    if rec.ts_ms == 0 {
+        rec.ts_ms = now_epoch_ms();
+    }
+    if rec.id.is_empty() {
+        st.id_counter += 1;
+        rec.id = format!("ev-{}-{}", rec.ts_ms, st.id_counter);
+    }
+    let ts_ms = rec.ts_ms;
+    let pairs = eval_feed_snapshot(vec![rec], &st.spec.wire_query, "system.events").await?;
+    for (key, row) in pairs {
+        if st.spec.take.is_some_and(|max| st.emitted >= max) {
+            break;
+        }
+        st.seq += 1;
+        st.emitted += 1;
+        st.pending.push_back(S2StreamEvent {
+            seq: st.seq,
+            timestamp_ms: ts_ms,
+            domain: "system.events".to_owned(),
+            event: stream_kind,
+            key,
+            changed_fields: Vec::new(),
+            row,
+        });
+    }
+    Ok(())
+}
+
+/// Starts the unified multiplexed `system.events` (`events`) OS event stream.
+///
+/// Subscribes immediately to native OS-pushed events via
+/// [`PlatformAdapter::subscribe_system_events`] (zero-polling latency) while concurrently
+/// running a lightweight reconciliation timer (`spec.interval`, default `1s`, floored to `250ms`)
+/// that silently seeds baseline topology on tick 0 and emits only real live transitions across
+/// `display.monitors`, `services`, `devices`, `sockets`, and (when OS push is unavailable)
+/// `audio.devices`. Every [`SystemEventRecord`] is evaluated through LinqR [`WireQuery`] via
+/// [`Feed::replay`].
+pub fn stream_system_events(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    let os_rx = engine.adapter().subscribe_system_events();
+    let diff_audio = os_rx.is_none();
+    let reconcile_cadence = spec.interval.max(Duration::from_millis(250));
+    let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
+
+    let init = SystemEventsState {
+        engine,
+        spec,
+        os_rx,
+        diff_audio,
+        baseline: SystemEventsBaseline::default(),
+        reconcile_timer: None,
+        reconcile_cadence,
+        seq: 0,
+        id_counter: 0,
+        emitted: 0,
+        initialized: false,
+        pending: VecDeque::new(),
+        deadline,
+        done: false,
+    };
+
+    enum NextWake {
+        OsEvent(Result<SystemEventRecord, broadcast::error::RecvError>),
+        Reconcile,
+        Timeout,
+    }
+
+    Box::pin(stream::unfold(init, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        if let Some(ev) = st.pending.pop_front() {
+            return Some((Ok(ev), st));
+        }
+
+        loop {
+            if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                return None;
+            }
+            if let Some(dl) = st.deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return None;
+            }
+
+            if !st.initialized {
+                st.initialized = true;
+
+                // Silently seed diff baseline on tick 0 (never emit initial snapshot flood).
+                let adapter = Arc::clone(st.engine.adapter());
+                let include_audio = st.diff_audio;
+                if let Ok(base) = tokio::task::spawn_blocking(move || {
+                    capture_system_events_baseline(adapter.as_ref(), include_audio)
+                })
+                .await
+                {
+                    st.baseline = base;
+                }
+
+                let mut timer = tokio::time::interval_at(
+                    tokio::time::Instant::now() + st.reconcile_cadence,
+                    st.reconcile_cadence,
+                );
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                st.reconcile_timer = Some(timer);
+
+                if !st.spec.no_initial {
+                    let ts = now_epoch_ms();
+                    st.id_counter += 1;
+                    let ready = SystemEventRecord {
+                        id: format!("ev-{ts}-{}", st.id_counter),
+                        ts_ms: ts,
+                        category: "system".into(),
+                        event: "ready".into(),
+                        target: "system.events".into(),
+                        detail: "Monitoring OS events (audio.device, display.monitor, appearance, service, device, socket)".into(),
+                        source: st.engine.adapter().info().adapter_id,
+                    };
+                    if let Err(e) = enqueue_system_event(&mut st, ready, StreamEventKind::snapshot).await
+                    {
+                        st.done = true;
+                        return Some((Err(e), st));
+                    }
+                    if let Some(ev) = st.pending.pop_front() {
+                        return Some((Ok(ev), st));
+                    }
+                }
+                continue;
+            }
+
+            let wake = tokio::select! {
+                biased;
+                res = async {
+                    match st.os_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => NextWake::OsEvent(res),
+                _ = async {
+                    match st.deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending().await,
+                    }
+                } => NextWake::Timeout,
+                _ = async {
+                    match st.reconcile_timer.as_mut() {
+                        Some(timer) => {
+                            timer.tick().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => NextWake::Reconcile,
+            };
+
+            match wake {
+                NextWake::Timeout => return None,
+                NextWake::OsEvent(Ok(rec)) => {
+                    if let Err(e) = enqueue_system_event(&mut st, rec, StreamEventKind::added).await {
+                        st.done = true;
+                        return Some((Err(e), st));
+                    }
+                }
+                NextWake::OsEvent(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                NextWake::OsEvent(Err(broadcast::error::RecvError::Closed)) => {
+                    st.os_rx = None;
+                    continue;
+                }
+                NextWake::Reconcile => {
+                    let adapter = Arc::clone(st.engine.adapter());
+                    let include_audio = st.diff_audio;
+                    let next_snap = match tokio::task::spawn_blocking(move || {
+                        capture_system_events_baseline(adapter.as_ref(), include_audio)
+                    })
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            st.done = true;
+                            return Some((
+                                Err(S2Error::Adapter(format!(
+                                    "system.events reconcile task join error: {e}"
+                                ))),
+                                st,
+                            ));
+                        }
+                    };
+                    let ts = now_epoch_ms();
+                    let diffs = st
+                        .baseline
+                        .diff_and_update(next_snap, ts, &mut st.id_counter);
+                    for rec in diffs {
+                        if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                            break;
+                        }
+                        if let Err(e) =
+                            enqueue_system_event(&mut st, rec, StreamEventKind::added).await
+                        {
+                            st.done = true;
+                            return Some((Err(e), st));
+                        }
+                    }
+                }
+            }
+
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok(ev), st));
+            }
+        }
+    }))
+}
+
+/// Starts a reactive OS-pushed event stream over a watchable Tier-0 capability namespace
+/// (`system.events`, `system.audio.devices`, `system.display.monitors`, `system.appearance`, `system.clipboard`).
+///
+/// Uses [`crate::adapter::PlatformAdapter::wait_namespace_event`] between ticks so OS-pushed
+/// notifications wake the diff loop immediately without busy-polling, and dispatches
+/// `system.events` to the multiplexed [`stream_system_events`] stream.
+pub fn stream_namespace_events(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
+    let Some(target) = spec.namespace.clone() else {
+        return Box::pin(stream::once(async {
+            Err(S2Error::Parse {
+                message: "missing namespace target in watch specification".into(),
+                hint: "Try `s2 watch events`, `s2 watch audio.devices`, `s2 watch display.monitors`, `s2 watch appearance`, or `s2 watch clipboard`.".into(),
+            })
+        }));
+    };
+
+    if target.canonical == "system.events" {
+        return stream_system_events(engine, spec);
+    }
+
+    let init = (
+        WatchState {
+            engine,
+            spec,
+            seq: 0,
+            emitted: 0,
+            initialized: false,
+            prev_rows: HashMap::new(),
+            pending: VecDeque::new(),
+            deadline,
+            done: false,
+        },
+        target,
+    );
+
+    Box::pin(stream::unfold(init, |(mut st, target)| async move {
+        if st.done {
+            return None;
+        }
+        if let Some(ev) = st.pending.pop_front() {
+            return Some((Ok(ev), (st, target)));
+        }
+
+        loop {
+            if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                return None;
+            }
+            if let Some(dl) = st.deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return None;
+            }
+
+            if st.initialized {
+                let mut wait_dur = st.spec.interval.max(Duration::from_millis(10));
+                if let Some(dl) = st.deadline {
+                    let now = tokio::time::Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    wait_dur = wait_dur.min(dl.saturating_duration_since(now));
+                }
+
+                let adapter = Arc::clone(st.engine.adapter());
+                let bus_ns = target.event_bus_namespace().to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    adapter.wait_namespace_event(&bus_ns, wait_dur)
+                })
+                .await;
+
+                if let Some(dl) = st.deadline
+                    && tokio::time::Instant::now() >= dl
+                {
+                    return None;
+                }
+            }
+
+            let engine_ref = Arc::clone(&st.engine);
+            let target_ref = target.clone();
+            let query_ref = st.spec.wire_query.clone();
+            let tick_res = tokio::task::spawn_blocking(move || {
+                fetch_namespace_watch_tick(&engine_ref, &target_ref, &query_ref)
+            })
+            .await;
+
+            let pairs = match tick_res {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    st.done = true;
+                    return Some((Err(e), (st, target)));
+                }
+                Err(e) => {
+                    st.done = true;
+                    return Some((
+                        Err(S2Error::Adapter(format!("namespace watch task join error: {e}"))),
+                        (st, target),
+                    ));
+                }
+            };
+
+            let ts = now_epoch_ms();
+            let domain_str = target.canonical.clone();
+            let mut next_map = HashMap::with_capacity(pairs.len());
+
+            if !st.initialized {
+                st.initialized = true;
+                for (key, row) in pairs {
+                    next_map.insert(key.clone(), row.clone());
+                    if st.spec.no_initial {
+                        continue;
+                    }
+                    if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                        continue;
+                    }
+                    st.seq += 1;
+                    st.emitted += 1;
+                    st.pending.push_back(S2StreamEvent {
+                        seq: st.seq,
+                        timestamp_ms: ts,
+                        domain: domain_str.clone(),
+                        event: StreamEventKind::snapshot,
+                        key,
+                        changed_fields: Vec::new(),
+                        row,
+                    });
+                }
+                st.prev_rows = next_map;
+            } else {
+                for (key, row) in pairs {
+                    next_map.insert(key.clone(), row.clone());
+                    if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                        continue;
+                    }
+                    match st.prev_rows.get(&key) {
+                        None => {
+                            st.seq += 1;
+                            st.emitted += 1;
+                            st.pending.push_back(S2StreamEvent {
+                                seq: st.seq,
+                                timestamp_ms: ts,
+                                domain: domain_str.clone(),
+                                event: StreamEventKind::added,
+                                key,
+                                changed_fields: Vec::new(),
+                                row,
+                            });
+                        }
+                        Some(old_row) if old_row != &row => {
+                            let changed_fields = diff_changed_fields(old_row, &row);
+                            st.seq += 1;
+                            st.emitted += 1;
+                            st.pending.push_back(S2StreamEvent {
+                                seq: st.seq,
+                                timestamp_ms: ts,
+                                domain: domain_str.clone(),
+                                event: StreamEventKind::changed,
+                                key,
+                                changed_fields,
+                                row,
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+
+                let mut removed_keys: Vec<String> = st
+                    .prev_rows
+                    .keys()
+                    .filter(|k| !next_map.contains_key(*k))
+                    .cloned()
+                    .collect();
+                removed_keys.sort();
+
+                for old_key in removed_keys {
+                    if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                        break;
+                    }
+                    if let Some(old_row) = st.prev_rows.remove(&old_key) {
+                        st.seq += 1;
+                        st.emitted += 1;
+                        st.pending.push_back(S2StreamEvent {
+                            seq: st.seq,
+                            timestamp_ms: ts,
+                            domain: domain_str.clone(),
+                            event: StreamEventKind::removed,
+                            key: old_key,
+                            changed_fields: Vec::new(),
+                            row: old_row,
+                        });
+                    }
+                }
+                st.prev_rows = next_map;
+            }
+
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok(ev), (st, target)));
+            }
+        }
+    }))
+}
+
 /// Starts a reactive stream over `spec.domain`, filtering each snapshot through `linqr_stream::Feed`
 /// and diffing keyed rows across ticks to emit `snapshot`, `added`, `changed`, and `removed` events.
 pub fn stream_watch(
@@ -861,7 +1969,10 @@ pub fn stream_watch(
         return stream_audio_spectrum(engine, spec);
     }
     if spec.display.is_some() {
-        return stream_display_screenshot(engine, spec);
+        return stream_display_capture(engine, spec);
+    }
+    if spec.namespace.is_some() {
+        return stream_namespace_events(engine, spec);
     }
     let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
     let init = WatchState {

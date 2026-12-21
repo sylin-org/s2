@@ -1,25 +1,56 @@
-//! Native Win32 GDI display monitor enumeration, screenshot capture, and WIC image encoding
-//! (`system.display.*`).
+//! Native Windows display monitor enumeration, hardware-accelerated DXGI Desktop Duplication,
+//! GPU `ID3D11VideoContext::VideoProcessorBlt` capture, hot GDI fallback, and hot thread-local
+//! WIC image encoding (`system.display.*`).
 //!
 //! Uses `EnumDisplayMonitors`, `GetMonitorInfoW`, `EnumDisplaySettingsW`, `EnumDisplayDevicesW`,
-//! RAII-guarded GDI `GetDC`/`CreateCompatibleDC`/`CreateDIBSection`/`BitBlt`/`StretchBlt`,
-//! and Windows Imaging Component (WIC) `IWICImagingFactory` for native PNG/JPEG encoding
-//! with localized, invariant-documented `unsafe` blocks and zero handle/COM leaks.
+//! DXGI 1.2 `IDXGIOutputDuplication` + D3D11 `ID3D11VideoProcessor` GPU downscaling, RAII-guarded
+//! GDI `GetDC`/`CreateCompatibleDC`/`CreateDIBSection`/`BitBlt`/`StretchBlt`, scoped 1 ms WinMM
+//! timer granularity (`timeBeginPeriod(1)`), and Windows Imaging Component (WIC)
+//! `IWICImagingFactory` for native PNG/JPEG encoding with localized, invariant-documented `unsafe`
+//! blocks and zero handle/COM leaks.
 
 use crate::win32_util::{from_wide_slice, to_wide};
 use s2_engine::display::rgb_to_gray;
-use s2_engine::{EncodedDisplayImage, RawDisplayImage, S2Error};
+use s2_engine::{DisplayCaptureSession, EncodedDisplayImage, RawDisplayImage, S2Error};
 use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
 use std::borrow::Cow;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::{HGLOBAL, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{
+    HGLOBAL, HMODULE, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource,
+};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DEVMODEW, DeleteDC, DeleteObject,
-    ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW,
-    GdiFlush, GetDC, GetMonitorInfoW, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
-    MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, COLORONCOLOR, CreateCompatibleDC,
+    CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC,
+    DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors,
+    EnumDisplaySettingsW, GdiFlush, GetDC, GetMonitorInfoW, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx,
+    SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
@@ -27,6 +58,7 @@ use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, IWICBitmapEncoder,
     IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
 };
+use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2,
 };
@@ -36,7 +68,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 
 const HOST_LABEL: &str = "windows";
 
@@ -440,6 +472,38 @@ pub(crate) fn bgr24_dib_to_rgb24(bgr: &[u8], width: u32, height: u32) -> Vec<u8>
     rgb
 }
 
+/// Converts a top-down 32-bit BGRA surface with arbitrary `row_pitch` (`>= width * 4`)
+/// into tightly packed 24-bit RGB bytes of length `width * height * 3`.
+pub(crate) fn bgra32_pitched_to_rgb24(
+    bgra: &[u8],
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.saturating_mul(4);
+    if w == 0 || h == 0 || row_pitch < row_bytes {
+        return Vec::new();
+    }
+    let needed_src = (h - 1).saturating_mul(row_pitch).saturating_add(row_bytes);
+    if bgra.len() < needed_src {
+        return Vec::new();
+    }
+
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let row_start = y * row_pitch;
+        let row = &bgra[row_start..row_start + row_bytes];
+        for px in row.as_chunks::<4>().0 {
+            rgb.push(px[2]); // R
+            rgb.push(px[1]); // G
+            rgb.push(px[0]); // B
+        }
+    }
+    rgb
+}
+
 /// Resolves the target monitor by `None`/`"primary"`, or by `id`, `native_id`, or `name`
 /// (all case-insensitive).
 pub(crate) fn resolve_target_monitor<'a>(
@@ -450,9 +514,9 @@ pub(crate) fn resolve_target_monitor<'a>(
     if monitors.is_empty() {
         let namespace = match trimmed {
             Some(k) if !k.eq_ignore_ascii_case("primary") => {
-                format!("system.display.monitors/{k}.screenshot")
+                format!("system.display.capture/{k}")
             }
-            _ => "system.display.screenshot".into(),
+            _ => "system.display.capture".into(),
         };
         return Err(S2Error::CapabilityUnavailable {
             namespace,
@@ -487,7 +551,7 @@ pub(crate) fn resolve_target_monitor<'a>(
             .ok_or_else(|| {
                 let available: Vec<&str> = monitors.iter().map(|m| m.record.id.as_str()).collect();
                 S2Error::CapabilityUnavailable {
-                    namespace: format!("system.display.monitors/{k}.screenshot"),
+                    namespace: format!("system.display.capture/{k}"),
                     host: HOST_LABEL.into(),
                     reason: format!(
                         "display monitor `{k}` not found (available: {}; or `primary`)",
@@ -495,7 +559,7 @@ pub(crate) fn resolve_target_monitor<'a>(
                     ),
                     siblings: available
                         .into_iter()
-                        .map(|id| format!("system.display.monitors/{id}.screenshot"))
+                        .map(|id| format!("system.display.capture/{id}"))
                         .collect(),
                 }
             }),
@@ -655,18 +719,968 @@ pub fn capture_display_screenshot(
 }
 
 // ============================================================================
-// Native Windows Imaging Component (WIC) PNG & JPEG Encoding
+// Persistent High-FPS Windows Display Capture Session
+// (DXGI Desktop Duplication + GPU VideoProcessorBlt + Automatic Hot GDI Fallback)
 // ============================================================================
 
-/// RAII guard for COM apartment initialization on the calling thread.
+/// Scoped RAII guard for Windows 1 ms multimedia timer granularity (`timeBeginPeriod(1)`).
 ///
-/// Calls `CoUninitialize` on drop ONLY when this guard actually incremented the thread's
-/// COM init count (`S_OK` or `S_FALSE`). If COM was already initialized with a different
-/// apartment model (`RPC_E_CHANGED_MODE`), proceeds safely without calling `CoUninitialize`.
+/// Ensures 15/30/60 Hz pacing is not quantized to Windows' default 15.6 ms system tick,
+/// and restores power-saving timer granularity immediately via `timeEndPeriod(1)` on drop.
+struct TimerPeriodGuard {
+    active: bool,
+}
+
+impl TimerPeriodGuard {
+    fn acquire_1ms() -> Self {
+        // SAFETY: `timeBeginPeriod(1)` requests 1 ms timer resolution (returns `TIMERR_NOERROR` on success).
+        let rc = unsafe { timeBeginPeriod(1) };
+        Self {
+            active: rc == TIMERR_NOERROR,
+        }
+    }
+}
+
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Paired 1:1 with a successful `timeBeginPeriod(1)` call.
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedMonitorTarget {
+    monitor_id: String,
+    native_id: String,
+    rc_left: i32,
+    rc_top: i32,
+    rc_w: u32,
+    rc_h: u32,
+    native_w: u32,
+    native_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+fn resolve_cached_monitor(
+    monitor_key: Option<&str>,
+    validated_width: Option<u32>,
+) -> Result<CachedMonitorTarget, S2Error> {
+    let monitors = enumerate_monitors();
+    let mon = resolve_target_monitor(&monitors, monitor_key)?;
+    if mon.rc_w == 0 || mon.rc_h == 0 {
+        return Err(S2Error::Adapter(format!(
+            "display monitor `{}` reported empty capture rect ({}x{})",
+            mon.record.id, mon.rc_w, mon.rc_h
+        )));
+    }
+    let (dst_w, dst_h) = compute_capture_dims(mon.rc_w, mon.rc_h, validated_width);
+    Ok(CachedMonitorTarget {
+        monitor_id: mon.record.id.clone(),
+        native_id: mon.record.native_id.clone(),
+        rc_left: mon.rc_left,
+        rc_top: mon.rc_top,
+        rc_w: mon.rc_w,
+        rc_h: mon.rc_h,
+        native_w: mon.record.width,
+        native_h: mon.record.height,
+        dst_w,
+        dst_h,
+    })
+}
+
+/// RAII guard ensuring `IDXGIOutputDuplication::ReleaseFrame()` is always invoked after a
+/// successful `AcquireNextFrame()`.
+struct AcquiredFrameGuard<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for AcquiredFrameGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Paired 1:1 with a successful `AcquireNextFrame` on `self.0`.
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
+/// RAII guard ensuring `ID3D11DeviceContext::Unmap()` is always invoked after `Map()`.
+struct MappedTextureGuard<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    tex: &'a ID3D11Texture2D,
+}
+
+impl Drop for MappedTextureGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Paired 1:1 with a successful `Map(self.tex, 0, ...)`.
+        unsafe {
+            self.ctx.Unmap(self.tex, 0);
+        }
+    }
+}
+
+enum DxgiFrameError {
+    Timeout,
+    AccessLost,
+    Fatal,
+}
+
+struct VideoScaleResources {
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    gpu_out_tex: ID3D11Texture2D,
+    output_view: ID3D11VideoProcessorOutputView,
+    staging_tex: ID3D11Texture2D,
+}
+
+impl VideoScaleResources {
+    fn create(
+        device: &ID3D11Device,
+        video_device: &ID3D11VideoDevice,
+        video_ctx: &ID3D11VideoContext,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Self, String> {
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: src_w,
+            InputHeight: src_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: dst_w,
+            OutputHeight: dst_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        // SAFETY: `content_desc` specifies valid non-zero progressive video dimensions.
+        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
+            .map_err(|e| format!("CreateVideoProcessorEnumerator({src_w}x{src_h}->{dst_w}x{dst_h}) failed: {e}"))?;
+        // SAFETY: `enumerator` is valid and rate conversion index 0 always exists.
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
+            .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
+
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: src_w as i32,
+            bottom: src_h as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: dst_w as i32,
+            bottom: dst_h as i32,
+        };
+        // SAFETY: `processor` and `video_ctx` belong to the same `ID3D11Device`.
+        // Disabling driver auto-processing preserves crisp desktop colors and text.
+        unsafe {
+            video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_ctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            video_ctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            video_ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+        }
+
+        let gpu_out_desc = D3D11_TEXTURE2D_DESC {
+            Width: dst_w,
+            Height: dst_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut gpu_out_opt: Option<ID3D11Texture2D> = None;
+        // SAFETY: Standard D3D11 default BGRA render-target texture creation.
+        unsafe { device.CreateTexture2D(&gpu_out_desc, None, Some(&mut gpu_out_opt)) }
+            .map_err(|e| format!("CreateTexture2D(gpu_out {dst_w}x{dst_h}) failed: {e}"))?;
+        let gpu_out_tex = gpu_out_opt.ok_or_else(|| "CreateTexture2D returned None".to_owned())?;
+
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+        // SAFETY: `gpu_out_tex` has `D3D11_BIND_RENDER_TARGET` and matches `enumerator`.
+        unsafe {
+            video_device.CreateVideoProcessorOutputView(
+                &gpu_out_tex,
+                &enumerator,
+                &out_view_desc,
+                Some(&mut out_view_opt),
+            )
+        }
+        .map_err(|e| format!("CreateVideoProcessorOutputView failed: {e}"))?;
+        let output_view =
+            out_view_opt.ok_or_else(|| "CreateVideoProcessorOutputView returned None".to_owned())?;
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: dst_w,
+            Height: dst_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging_opt: Option<ID3D11Texture2D> = None;
+        // SAFETY: Standard D3D11 CPU-readable BGRA staging texture creation.
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt)) }
+            .map_err(|e| format!("CreateTexture2D(staging {dst_w}x{dst_h}) failed: {e}"))?;
+        let staging_tex =
+            staging_opt.ok_or_else(|| "CreateTexture2D(staging) returned None".to_owned())?;
+
+        Ok(Self {
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            enumerator,
+            processor,
+            gpu_out_tex,
+            output_view,
+            staging_tex,
+        })
+    }
+}
+
+fn find_dxgi_adapter_and_output(native_id: &str) -> Result<(IDXGIAdapter1, IDXGIOutput1), String> {
+    // SAFETY: Standard DXGI 1.1 factory creation.
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+
+    let mut adapter_idx = 0u32;
+    loop {
+        // SAFETY: Enumerates DXGI adapters sequentially until `DXGI_ERROR_NOT_FOUND`.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+            break;
+        };
+        let mut output_idx = 0u32;
+        loop {
+            // SAFETY: Enumerates outputs attached to `adapter`.
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
+                break;
+            };
+            // SAFETY: `GetDesc` populates `DXGI_OUTPUT_DESC` for the active output.
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                let dev_name = from_wide_slice(&desc.DeviceName).trim().to_owned();
+                if dev_name.eq_ignore_ascii_case(native_id) {
+                    let output1: IDXGIOutput1 = output
+                        .cast()
+                        .map_err(|e| format!("IDXGIOutput -> IDXGIOutput1 cast failed: {e}"))?;
+                    return Ok((adapter, output1));
+                }
+            }
+            output_idx += 1;
+        }
+        adapter_idx += 1;
+    }
+
+    Err(format!(
+        "no DXGI output matched display device `{native_id}`"
+    ))
+}
+
+/// Hardware-accelerated DXGI 1.2 Desktop Duplication + D3D11 `VideoProcessorBlt` pipeline.
+struct DxgiGpuPipeline {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_ctx: ID3D11VideoContext,
+    dupl: IDXGIOutputDuplication,
+    scaler: VideoScaleResources,
+    #[cfg(test)]
+    gpu_frames: usize,
+}
+
+impl DxgiGpuPipeline {
+    fn open(target: &CachedMonitorTarget, validated_width: Option<u32>) -> Result<Self, String> {
+        let (adapter1, output1) = find_dxgi_adapter_and_output(&target.native_id)?;
+        let adapter: IDXGIAdapter = adapter1
+            .cast()
+            .map_err(|e| format!("IDXGIAdapter1 -> IDXGIAdapter cast failed: {e}"))?;
+
+        let feature_levels = [
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+
+        // SAFETY: `D3D_DRIVER_TYPE_UNKNOWN` is required when passing an explicit `IDXGIAdapter`.
+        unsafe {
+            D3D11CreateDevice(
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )
+        }
+        .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+
+        let device = device_opt.ok_or_else(|| "D3D11CreateDevice returned no device".to_owned())?;
+        let context =
+            context_opt.ok_or_else(|| "D3D11CreateDevice returned no context".to_owned())?;
+
+        // SAFETY: `output1` belongs to `adapter`, which created `device`.
+        let dupl = unsafe { output1.DuplicateOutput(&device) }
+            .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))?;
+
+        let video_device: ID3D11VideoDevice = device
+            .cast()
+            .map_err(|e| format!("ID3D11Device -> ID3D11VideoDevice failed: {e}"))?;
+        let video_ctx: ID3D11VideoContext = context
+            .cast()
+            .map_err(|e| format!("ID3D11DeviceContext -> ID3D11VideoContext failed: {e}"))?;
+
+        // SAFETY: `GetDesc` queries the duplicated desktop surface dimensions directly from DXGI.
+        let dupl_desc = unsafe { dupl.GetDesc() };
+        let src_w = if dupl_desc.ModeDesc.Width > 0 {
+            dupl_desc.ModeDesc.Width
+        } else {
+            target.native_w.max(target.rc_w)
+        };
+        let src_h = if dupl_desc.ModeDesc.Height > 0 {
+            dupl_desc.ModeDesc.Height
+        } else {
+            target.native_h.max(target.rc_h)
+        };
+        let (dst_w, dst_h) = compute_capture_dims(src_w, src_h, validated_width);
+
+        let scaler = VideoScaleResources::create(
+            &device,
+            &video_device,
+            &video_ctx,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+        )?;
+
+        Ok(Self {
+            device,
+            context,
+            video_device,
+            video_ctx,
+            dupl,
+            scaler,
+            #[cfg(test)]
+            gpu_frames: 0,
+        })
+    }
+
+    fn acquire_and_scale(
+        &mut self,
+        timeout_ms: u32,
+        validated_width: Option<u32>,
+        monitor_id: &str,
+    ) -> Result<RawDisplayImage, DxgiFrameError> {
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource_opt: Option<IDXGIResource> = None;
+
+        // SAFETY: `frame_info` and `resource_opt` are valid stack out-parameters.
+        let acq = unsafe {
+            self.dupl
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
+        };
+        if let Err(err) = acq {
+            let code = err.code();
+            if code == DXGI_ERROR_WAIT_TIMEOUT {
+                return Err(DxgiFrameError::Timeout);
+            }
+            if code == DXGI_ERROR_ACCESS_LOST {
+                return Err(DxgiFrameError::AccessLost);
+            }
+            return Err(DxgiFrameError::Fatal);
+        }
+
+        // RAII guard guarantees `ReleaseFrame()` runs on every return path from this point on.
+        let _release_guard = AcquiredFrameGuard(&self.dupl);
+
+        let resource = resource_opt.ok_or(DxgiFrameError::Fatal)?;
+        let desktop_tex: ID3D11Texture2D = resource.cast().map_err(|_| DxgiFrameError::Fatal)?;
+
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Queries the actual acquired desktop texture dimensions.
+        unsafe { desktop_tex.GetDesc(&mut tex_desc) };
+        if tex_desc.Width == 0 || tex_desc.Height == 0 {
+            return Err(DxgiFrameError::Fatal);
+        }
+
+        if tex_desc.Width != self.scaler.src_w || tex_desc.Height != self.scaler.src_h {
+            let (new_dst_w, new_dst_h) =
+                compute_capture_dims(tex_desc.Width, tex_desc.Height, validated_width);
+            self.scaler = VideoScaleResources::create(
+                &self.device,
+                &self.video_device,
+                &self.video_ctx,
+                tex_desc.Width,
+                tex_desc.Height,
+                new_dst_w,
+                new_dst_h,
+            )
+            .map_err(|_| DxgiFrameError::Fatal)?;
+        }
+
+        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+        // SAFETY: `desktop_tex` is a valid 2D GPU texture matching `self.scaler.enumerator`.
+        unsafe {
+            self.video_device.CreateVideoProcessorInputView(
+                &desktop_tex,
+                &self.scaler.enumerator,
+                &in_view_desc,
+                Some(&mut in_view_opt),
+            )
+        }
+        .map_err(|_| DxgiFrameError::Fatal)?;
+        let in_view = in_view_opt.ok_or(DxgiFrameError::Fatal)?;
+
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: TRUE,
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: ManuallyDrop::new(Some(in_view)),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        }];
+
+        // SAFETY: `streams[0].pInputSurface` is a valid input view for `desktop_tex`;
+        // we immediately drop `ManuallyDrop` right after `VideoProcessorBlt` to prevent COM leaks.
+        let blt_res = unsafe {
+            self.video_ctx.VideoProcessorBlt(
+                &self.scaler.processor,
+                &self.scaler.output_view,
+                0,
+                &streams,
+            )
+        };
+        // SAFETY: `streams[0].pInputSurface` is no longer accessed after `VideoProcessorBlt`.
+        unsafe {
+            ManuallyDrop::drop(&mut streams[0].pInputSurface);
+        }
+        blt_res.map_err(|_| DxgiFrameError::Fatal)?;
+
+        // SAFETY: `staging_tex` and `gpu_out_tex` share identical dimensions and `B8G8R8A8_UNORM` format.
+        unsafe {
+            self.context
+                .CopyResource(&self.scaler.staging_tex, &self.scaler.gpu_out_tex);
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging_tex` was created with `D3D11_USAGE_STAGING | D3D11_CPU_ACCESS_READ`.
+        unsafe {
+            self.context.Map(
+                &self.scaler.staging_tex,
+                0,
+                D3D11_MAP_READ,
+                0,
+                Some(&mut mapped),
+            )
+        }
+        .map_err(|_| DxgiFrameError::Fatal)?;
+        let _map_guard = MappedTextureGuard {
+            ctx: &self.context,
+            tex: &self.scaler.staging_tex,
+        };
+
+        if mapped.pData.is_null() {
+            return Err(DxgiFrameError::Fatal);
+        }
+
+        let dst_w = self.scaler.dst_w;
+        let dst_h = self.scaler.dst_h;
+        let row_pitch = mapped.RowPitch as usize;
+        let total_mapped = row_pitch
+            .checked_mul(dst_h as usize)
+            .ok_or(DxgiFrameError::Fatal)?;
+        // SAFETY: D3D11 guarantees `mapped.pData` is readable for `RowPitch * dst_h` bytes until `Unmap`.
+        let bgra_slice = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_mapped) };
+        let rgb = bgra32_pitched_to_rgb24(bgra_slice, row_pitch, dst_w, dst_h);
+
+        #[cfg(test)]
+        {
+            self.gpu_frames += 1;
+        }
+
+        Ok(RawDisplayImage {
+            monitor_id: monitor_id.to_owned(),
+            width: dst_w,
+            height: dst_h,
+            native_width: tex_desc.Width,
+            native_height: tex_desc.Height,
+            rgb,
+        })
+    }
+}
+
+/// Persistent hot GDI fallback pipeline reusing one screen DC, one memory DC, and one DIB section
+/// across all frames with fast `COLORONCOLOR` downscaling.
+struct HotGdiPipeline {
+    target: CachedMonitorTarget,
+    // Strict field declaration order enforces reverse-acquisition drop order:
+    // 1. `_selected` restores stock bitmap into `mem_dc`
+    // 2. `_dib_bmp`  deletes the DIB section (`DeleteObject`)
+    // 3. `mem_dc`    deletes the memory DC (`DeleteDC`)
+    // 4. `screen_dc` releases the desktop DC (`ReleaseDC`)
+    _selected: SelectedGdiObject,
+    _dib_bmp: OwnedBitmap,
+    mem_dc: OwnedCompatDc,
+    screen_dc: OwnedScreenDc,
+    bits_ptr: *const u8,
+    total_dib_bytes: usize,
+}
+
+impl HotGdiPipeline {
+    fn open(target: &CachedMonitorTarget) -> Result<Self, S2Error> {
+        let dst_w = target.dst_w;
+        let dst_h = target.dst_h;
+        let screen_dc = OwnedScreenDc::acquire()?;
+        let mem_dc = OwnedCompatDc::create(screen_dc.raw())?;
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w as i32,
+                biHeight: -(dst_h as i32), // Negative height = top-down DIB
+                biPlanes: 1,
+                biBitCount: 24,
+                biCompression: BI_RGB.0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [Default::default()],
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `mem_dc` is valid and `bmi` describes a top-down 24-bit BI_RGB DIB.
+        let hbitmap = unsafe {
+            CreateDIBSection(
+                Some(mem_dc.raw()),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                None,
+                0,
+            )
+        }
+        .map_err(|e| S2Error::Adapter(format!("CreateDIBSection({dst_w}x{dst_h}) failed: {e}")))?;
+        let dib_bmp = OwnedBitmap(hbitmap);
+        if bits_ptr.is_null() {
+            return Err(S2Error::Adapter(format!(
+                "CreateDIBSection({dst_w}x{dst_h}) returned null pixel buffer"
+            )));
+        }
+
+        let selected = SelectedGdiObject::select(mem_dc.raw(), dib_bmp.raw().into())?;
+        // SAFETY: `mem_dc` is valid; `COLORONCOLOR` provides fast single-pass downscaling for live streams.
+        unsafe {
+            let _ = SetStretchBltMode(mem_dc.raw(), COLORONCOLOR);
+        }
+
+        let stride = dib24_row_stride(dst_w);
+        let total_dib_bytes = stride
+            .checked_mul(dst_h as usize)
+            .ok_or_else(|| S2Error::Adapter("DIB buffer size overflow".into()))?;
+
+        Ok(Self {
+            target: target.clone(),
+            _selected: selected,
+            _dib_bmp: dib_bmp,
+            mem_dc,
+            screen_dc,
+            bits_ptr: bits_ptr.cast::<u8>(),
+            total_dib_bytes,
+        })
+    }
+
+    fn capture(&mut self) -> Result<RawDisplayImage, S2Error> {
+        let t = &self.target;
+        if t.dst_w == t.rc_w && t.dst_h == t.rc_h {
+            // SAFETY: `mem_dc` has `_dib_bmp` selected; `screen_dc` covers virtual screen coordinates.
+            unsafe {
+                BitBlt(
+                    self.mem_dc.raw(),
+                    0,
+                    0,
+                    t.dst_w as i32,
+                    t.dst_h as i32,
+                    Some(self.screen_dc.raw()),
+                    t.rc_left,
+                    t.rc_top,
+                    SRCCOPY,
+                )
+            }
+            .map_err(|e| {
+                S2Error::Adapter(format!(
+                    "hot GDI BitBlt({}x{}) failed for `{}`: {e}",
+                    t.dst_w, t.dst_h, t.monitor_id
+                ))
+            })?;
+        } else {
+            // SAFETY: `mem_dc` has `_dib_bmp` selected and `COLORONCOLOR` stretch mode configured.
+            let ok = unsafe {
+                StretchBlt(
+                    self.mem_dc.raw(),
+                    0,
+                    0,
+                    t.dst_w as i32,
+                    t.dst_h as i32,
+                    Some(self.screen_dc.raw()),
+                    t.rc_left,
+                    t.rc_top,
+                    t.rc_w as i32,
+                    t.rc_h as i32,
+                    SRCCOPY,
+                )
+            };
+            if !ok.as_bool() {
+                return Err(S2Error::Adapter(format!(
+                    "hot GDI StretchBlt({}x{} -> {}x{}) failed for `{}`",
+                    t.rc_w, t.rc_h, t.dst_w, t.dst_h, t.monitor_id
+                )));
+            }
+        }
+
+        // SAFETY: Flushes queued GDI operations before reading the DIB pixel buffer.
+        unsafe {
+            let _ = GdiFlush();
+        }
+
+        // SAFETY: `bits_ptr` points to `total_dib_bytes` owned by `self._dib_bmp`, alive for `&self`.
+        let dib_slice = unsafe { std::slice::from_raw_parts(self.bits_ptr, self.total_dib_bytes) };
+        let rgb = bgr24_dib_to_rgb24(dib_slice, t.dst_w, t.dst_h);
+
+        Ok(RawDisplayImage {
+            monitor_id: t.monitor_id.clone(),
+            width: t.dst_w,
+            height: t.dst_h,
+            native_width: t.native_w,
+            native_height: t.native_h,
+            rgb,
+        })
+    }
+}
+
+enum CapturePipeline {
+    Uninitialized,
+    Dxgi(Box<DxgiGpuPipeline>),
+    HotGdi(HotGdiPipeline),
+}
+
+/// Persistent Windows display capture session implementing [`DisplayCaptureSession`].
+///
+/// Lazily initializes COM/D3D11/DXGI or hot-GDI resources on the first `capture_next()` call
+/// inside the dedicated capture worker thread, keeping COM/GDI affinity strictly single-threaded.
+pub struct WindowsDisplaySession {
+    monitor_key: Option<String>,
+    validated_width: Option<u32>,
+    target: CachedMonitorTarget,
+    pipeline: CapturePipeline,
+    has_captured_first: bool,
+    _timer_guard: TimerPeriodGuard,
+}
+
+// SAFETY: `WindowsDisplaySession` is constructed in `CapturePipeline::Uninitialized` (plain Rust
+// config + `TimerPeriodGuard`, zero COM/D3D11/DXGI/GDI handles) and moved once to the single
+// owning capture worker thread (`DisplayCaptureHub`). All GPU/GDI handles are lazily created,
+// exclusively accessed via `&mut self`, and dropped on that owning thread (`!Sync`).
+unsafe impl Send for WindowsDisplaySession {}
+
+impl WindowsDisplaySession {
+    fn ensure_initialized(&mut self) -> Result<(), S2Error> {
+        if !matches!(self.pipeline, CapturePipeline::Uninitialized) {
+            return Ok(());
+        }
+        match DxgiGpuPipeline::open(&self.target, self.validated_width) {
+            Ok(dxgi) => {
+                self.pipeline = CapturePipeline::Dxgi(Box::new(dxgi));
+                Ok(())
+            }
+            Err(_) => {
+                let gdi = HotGdiPipeline::open(&self.target)?;
+                self.pipeline = CapturePipeline::HotGdi(gdi);
+                Ok(())
+            }
+        }
+    }
+
+    fn capture_initial_fallback_frame(&self) -> Result<RawDisplayImage, S2Error> {
+        let mut gdi = HotGdiPipeline::open(&self.target)?;
+        gdi.capture()
+    }
+
+    fn recover_after_dxgi_loss(&mut self) -> Result<Option<RawDisplayImage>, S2Error> {
+        // Release the stale DXGI duplication BEFORE re-creating a new one.
+        self.pipeline = CapturePipeline::Uninitialized;
+
+        // Re-enumerate monitor geometry ONCE after resolution/DPI/HDR/hot-plug/UAC change.
+        self.target = resolve_cached_monitor(self.monitor_key.as_deref(), self.validated_width)?;
+
+        match DxgiGpuPipeline::open(&self.target, self.validated_width) {
+            Ok(mut new_dxgi) => {
+                let attempt = new_dxgi.acquire_and_scale(
+                    33,
+                    self.validated_width,
+                    &self.target.monitor_id,
+                );
+                match attempt {
+                    Ok(img) => {
+                        self.pipeline = CapturePipeline::Dxgi(Box::new(new_dxgi));
+                        self.has_captured_first = true;
+                        Ok(Some(img))
+                    }
+                    Err(DxgiFrameError::Timeout) => {
+                        self.pipeline = CapturePipeline::Dxgi(Box::new(new_dxgi));
+                        if self.has_captured_first {
+                            Ok(None)
+                        } else {
+                            let img = self.capture_initial_fallback_frame()?;
+                            self.has_captured_first = true;
+                            Ok(Some(img))
+                        }
+                    }
+                    Err(DxgiFrameError::AccessLost | DxgiFrameError::Fatal) => {
+                        drop(new_dxgi);
+                        let mut gdi = HotGdiPipeline::open(&self.target)?;
+                        let img = gdi.capture()?;
+                        self.pipeline = CapturePipeline::HotGdi(gdi);
+                        self.has_captured_first = true;
+                        Ok(Some(img))
+                    }
+                }
+            }
+            Err(_) => {
+                let mut gdi = HotGdiPipeline::open(&self.target)?;
+                let img = gdi.capture()?;
+                self.pipeline = CapturePipeline::HotGdi(gdi);
+                self.has_captured_first = true;
+                Ok(Some(img))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn backend_label(&self) -> &'static str {
+        match self.pipeline {
+            CapturePipeline::Uninitialized => "uninitialized",
+            CapturePipeline::Dxgi(_) => "dxgi-gpu-video-processor",
+            CapturePipeline::HotGdi(_) => "hot-gdi-fallback",
+        }
+    }
+
+    #[cfg(test)]
+    fn gpu_frames_captured(&self) -> usize {
+        match &self.pipeline {
+            CapturePipeline::Dxgi(dxgi) => dxgi.gpu_frames,
+            _ => 0,
+        }
+    }
+}
+
+impl DisplayCaptureSession for WindowsDisplaySession {
+    fn capture_next(&mut self) -> Result<Option<RawDisplayImage>, S2Error> {
+        self.ensure_initialized()?;
+
+        match &mut self.pipeline {
+            CapturePipeline::Uninitialized => unreachable!("ensure_initialized populated pipeline"),
+            CapturePipeline::HotGdi(gdi) => {
+                let img = gdi.capture()?;
+                self.has_captured_first = true;
+                Ok(Some(img))
+            }
+            CapturePipeline::Dxgi(dxgi) => {
+                let monitor_id = self.target.monitor_id.clone();
+                match dxgi.acquire_and_scale(0, self.validated_width, &monitor_id) {
+                    Ok(img) => {
+                        self.has_captured_first = true;
+                        Ok(Some(img))
+                    }
+                    Err(DxgiFrameError::Timeout) => {
+                        if self.has_captured_first {
+                            return Ok(None);
+                        }
+                        // First frame on a completely static desktop: try ONE 33 ms wait, then
+                        // seed with a single HotGDI grab so subscribers never see a blank screen.
+                        match dxgi.acquire_and_scale(33, self.validated_width, &monitor_id) {
+                            Ok(img) => {
+                                self.has_captured_first = true;
+                                Ok(Some(img))
+                            }
+                            Err(DxgiFrameError::Timeout) => {
+                                let img = self.capture_initial_fallback_frame()?;
+                                self.has_captured_first = true;
+                                Ok(Some(img))
+                            }
+                            Err(DxgiFrameError::AccessLost | DxgiFrameError::Fatal) => {
+                                self.recover_after_dxgi_loss()
+                            }
+                        }
+                    }
+                    Err(DxgiFrameError::AccessLost | DxgiFrameError::Fatal) => {
+                        self.recover_after_dxgi_loss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens a persistent high-FPS Windows display capture session backed by DXGI Desktop Duplication
+/// + GPU `VideoProcessorBlt` scaling (with automatic hot-GDI fallback).
+pub fn open_display_session(
+    monitor_key: Option<&str>,
+    opts: DisplayCaptureOptions,
+) -> Result<Box<dyn DisplayCaptureSession>, S2Error> {
+    let validated_width = match opts.width {
+        Some(w) => Some(DisplayCaptureOptions::validate_width(w).map_err(|message| {
+            S2Error::Parse {
+                message,
+                hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+            }
+        })?),
+        None => None,
+    };
+
+    let target = resolve_cached_monitor(monitor_key, validated_width)?;
+    let timer_guard = TimerPeriodGuard::acquire_1ms();
+
+    Ok(Box::new(WindowsDisplaySession {
+        monitor_key: monitor_key.map(str::to_owned),
+        validated_width,
+        target,
+        pipeline: CapturePipeline::Uninitialized,
+        has_captured_first: false,
+        _timer_guard: timer_guard,
+    }))
+}
+
+// ============================================================================
+// Native Windows Imaging Component (WIC) PNG & JPEG Encoding (Hot Thread-Local)
+// ============================================================================
+
+/// Thread-local cached COM + `IWICImagingFactory` state.
+///
+/// Reuses one `IWICImagingFactory` across every WIC encode on the calling thread and calls
+/// `CoUninitialize` ONLY on thread exit after dropping `factory`.
+struct WicThreadState {
+    factory: Option<IWICImagingFactory>,
+    co_uninit: bool,
+}
+
+impl WicThreadState {
+    fn init() -> Option<Self> {
+        // SAFETY: Standard per-thread COM initialization with `COINIT_MULTITHREADED`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let co_uninit = if hr == S_OK || hr == S_FALSE {
+            true
+        } else if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return None;
+        };
+
+        // SAFETY: COM is initialized on this thread.
+        let factory: IWICImagingFactory =
+            match unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            {
+                Ok(f) => f,
+                Err(_) => {
+                    if co_uninit {
+                        // SAFETY: Balances the successful `CoInitializeEx` on creation failure.
+                        unsafe {
+                            CoUninitialize();
+                        }
+                    }
+                    return None;
+                }
+            };
+
+        Some(Self {
+            factory: Some(factory),
+            co_uninit,
+        })
+    }
+
+    fn factory(&self) -> Option<&IWICImagingFactory> {
+        self.factory.as_ref()
+    }
+}
+
+impl Drop for WicThreadState {
+    fn drop(&mut self) {
+        // Drop the COM factory BEFORE calling `CoUninitialize()`.
+        self.factory = None;
+        if self.co_uninit {
+            // SAFETY: Paired 1:1 with a successful `CoInitializeEx` on this thread;
+            // `self.factory` has already been released.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static WIC_THREAD_STATE: Option<WicThreadState> = WicThreadState::init();
+}
+
+/// RAII guard for COM apartment initialization on the calling thread (test helper).
+#[cfg(test)]
 struct CoUninitGuard {
     should_uninit: bool,
 }
 
+#[cfg(test)]
 impl CoUninitGuard {
     fn init_multithreaded() -> Option<Self> {
         // SAFETY: Standard per-thread COM initialization with `COINIT_MULTITHREADED`.
@@ -685,11 +1699,11 @@ impl CoUninitGuard {
     }
 }
 
+#[cfg(test)]
 impl Drop for CoUninitGuard {
     fn drop(&mut self) {
         if self.should_uninit {
-            // SAFETY: Paired 1:1 with a successful `CoInitializeEx` on the same thread;
-            // all COM interfaces are dropped before this guard via `encode_with_wic_inner`.
+            // SAFETY: Paired 1:1 with a successful `CoInitializeEx` on the same thread.
             unsafe {
                 CoUninitialize();
             }
@@ -709,7 +1723,7 @@ pub(crate) fn rgb24_to_bgr24(rgb: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes a [`RawDisplayImage`] into PNG (`windows/wic-png`) or JPEG (`windows/wic-jpeg`)
-/// using Windows Imaging Component (WIC) in memory.
+/// using a hot thread-local Windows Imaging Component (WIC) `IWICImagingFactory`.
 ///
 /// Returns `None` on any COM/WIC error so `s2_engine::encode_display_with_ladder` falls back
 /// cleanly to `rust/deflate-png` with zero panics.
@@ -728,23 +1742,28 @@ pub fn encode_with_wic(
         return None;
     }
 
-    // Hold `_com` strictly outside `encode_with_wic_inner` so every COM pointer
-    // (`IWICBitmapFrameEncode`, `IPropertyBag2`, `IWICBitmapEncoder`, `IStream`,
-    // `IWICImagingFactory`) is released BEFORE `CoUninitialize()` runs.
-    let _com = CoUninitGuard::init_multithreaded()?;
-    encode_with_wic_inner(img, &img.rgb[..expected_rgb_len], opts, prefer_jpeg)
+    WIC_THREAD_STATE
+        .try_with(|state| {
+            let factory = state.as_ref()?.factory()?;
+            encode_with_wic_inner(
+                factory,
+                img,
+                &img.rgb[..expected_rgb_len],
+                opts,
+                prefer_jpeg,
+            )
+        })
+        .ok()
+        .flatten()
 }
 
 fn encode_with_wic_inner(
+    factory: &IWICImagingFactory,
     img: &RawDisplayImage,
     rgb: &[u8],
     opts: DisplayCaptureOptions,
     prefer_jpeg: bool,
 ) -> Option<EncodedDisplayImage> {
-    // SAFETY: COM is initialized on this thread via `CoUninitGuard`.
-    let factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
-
     // SAFETY: `HGLOBAL::default()` allocates a fresh auto-freed in-memory global handle.
     let stream: IStream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.ok()?;
 
@@ -1263,5 +2282,142 @@ mod tests {
                 "WIC JPEG must preserve red channel without R<->B swap, got {px:?}"
             );
         }
+    }
+
+    #[test]
+    fn bgra32_pitched_to_rgb24_strips_row_pitch_padding_and_swaps_channels() {
+        // 3x2 BGRA32 surface with RowPitch = 16 bytes (3 * 4 = 12 pixel bytes + 4 padding bytes).
+        // Row 0: (R=10, G=20, B=30, A=255), (R=40, G=50, B=60, A=128), (R=70, G=80, B=90, A=0)
+        // Row 1: (R=255, G=0, B=128, A=255), (R=1, G=2, B=3, A=4), (R=200, G=210, B=220, A=255)
+        let bgra = vec![
+            // Row 0 (12 bytes BGRA + 4 padding sentinel bytes)
+            30, 20, 10, 255, 60, 50, 40, 128, 90, 80, 70, 0, 0xDE, 0xAD, 0xBE, 0xEF,
+            // Row 1 (12 bytes BGRA + 4 padding sentinel bytes)
+            128, 0, 255, 255, 3, 2, 1, 4, 220, 210, 200, 255, 0xCA, 0xFE, 0xBA, 0xBE,
+        ];
+        let rgb = bgra32_pitched_to_rgb24(&bgra, 16, 3, 2);
+        assert_eq!(
+            rgb,
+            vec![
+                10, 20, 30, 40, 50, 60, 70, 80, 90, // Row 0
+                255, 0, 128, 1, 2, 3, 200, 210, 220, // Row 1
+            ]
+        );
+
+        // Edge cases: pitch smaller than width*4 or truncated buffer return empty cleanly.
+        assert!(bgra32_pitched_to_rgb24(&bgra, 8, 3, 2).is_empty());
+        assert!(bgra32_pitched_to_rgb24(&bgra[..10], 16, 3, 2).is_empty());
+        assert!(bgra32_pitched_to_rgb24(&bgra, 16, 0, 2).is_empty());
+    }
+
+    #[test]
+    fn live_dxgi_session_captures_fast_and_reuses_hot_wic() {
+        use s2_spec::DisplayCompression;
+        use std::time::Instant;
+
+        let opts = DisplayCaptureOptions {
+            width: Some(256),
+            mode: DisplayColorMode::Rgb,
+            compression: DisplayCompression::Lossy,
+        };
+        let validated_width = opts
+            .width
+            .map(|w| DisplayCaptureOptions::validate_width(w).unwrap());
+        let target = resolve_cached_monitor(None, validated_width).expect("resolve primary monitor");
+        let mut session = WindowsDisplaySession {
+            monitor_key: None,
+            validated_width,
+            target,
+            pipeline: CapturePipeline::Uninitialized,
+            has_captured_first: false,
+            _timer_guard: TimerPeriodGuard::acquire_1ms(),
+        };
+
+        // 1. Capture initial frame (must never be None/blank).
+        let t_open = Instant::now();
+        let initial = session
+            .capture_next()
+            .expect("initial capture_next")
+            .expect("initial frame must be Some(RawDisplayImage)");
+        let first_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(initial.width, 256);
+        assert!(initial.height > 0);
+        assert_eq!(
+            initial.rgb.len(),
+            (initial.width as usize) * (initial.height as usize) * 3
+        );
+        let init_jpeg =
+            encode_with_wic(&initial, opts, true).expect("hot WIC JPEG encode on initial frame");
+        assert_eq!(init_jpeg.mime, "image/jpeg");
+        assert_eq!(init_jpeg.encoder, "windows/wic-jpeg");
+        assert!(init_jpeg.bytes.len() > 5);
+        assert_eq!(&init_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+
+        // 2. Run 30 consecutive iterations of capture_next() + hot WIC encode.
+        const ITERS: usize = 30;
+        let mut new_frames = 0usize;
+        let mut unchanged_hits = 0usize;
+        let mut last_jpeg_bytes = init_jpeg.bytes.len();
+
+        let t_loop = Instant::now();
+        for _ in 0..ITERS {
+            match session.capture_next().expect("steady-state capture_next") {
+                Some(img) => {
+                    assert_eq!(img.width, 256);
+                    assert_eq!(
+                        img.rgb.len(),
+                        (img.width as usize) * (img.height as usize) * 3
+                    );
+                    let enc =
+                        encode_with_wic(&img, opts, true).expect("hot WIC JPEG encode in loop");
+                    assert_eq!(&enc.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+                    last_jpeg_bytes = enc.bytes.len();
+                    new_frames += 1;
+                }
+                None => {
+                    unchanged_hits += 1;
+                }
+            }
+        }
+        let loop_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
+        let ms_per_iter = loop_ms / (ITERS as f64);
+        let eff_fps = if loop_ms > 0.0 {
+            (ITERS as f64) * 1000.0 / loop_ms
+        } else {
+            f64::INFINITY
+        };
+
+        // Also benchmark 30 pure hot-WIC JPEG encodes on the captured 256xH frame.
+        let t_wic = Instant::now();
+        for _ in 0..ITERS {
+            let enc = encode_with_wic(&initial, opts, true).expect("hot WIC JPEG bench");
+            assert_eq!(&enc.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        }
+        let wic_ms = t_wic.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "[WindowsDisplaySession {}] {}x{} | init={:.2} ms | gpu_frames={} | {} iters={:.2} ms ({:.3} ms/iter, {:.1} eff fps) | new={} unchanged={} | hot-WIC JPEG {}x={:.2} ms ({:.3} ms/frame, {} B)",
+            session.backend_label(),
+            initial.width,
+            initial.height,
+            first_ms,
+            session.gpu_frames_captured(),
+            ITERS,
+            loop_ms,
+            ms_per_iter,
+            eff_fps,
+            new_frames,
+            unchanged_hits,
+            ITERS,
+            wic_ms,
+            wic_ms / (ITERS as f64),
+            last_jpeg_bytes,
+        );
+
+        assert!(
+            loop_ms < 5_000.0,
+            "30 capture iterations took unexpectedly long: {loop_ms:.2} ms"
+        );
     }
 }

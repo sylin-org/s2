@@ -542,6 +542,8 @@ mod tests {
         assert_eq!(NamespacePath::parse("power").unwrap().canonical, "system.power");
         assert_eq!(NamespacePath::parse("display").unwrap().canonical, "system.display");
         assert_eq!(NamespacePath::parse("displays").unwrap().canonical, "system.display");
+        assert_eq!(NamespacePath::parse("screen").unwrap().canonical, "system.display");
+        assert_eq!(NamespacePath::parse("screens").unwrap().canonical, "system.display");
         assert_eq!(NamespacePath::parse("network").unwrap().canonical, "system.network");
         assert_eq!(NamespacePath::parse("net").unwrap().canonical, "system.network");
         assert_eq!(NamespacePath::parse("notify").unwrap().canonical, "system.notify");
@@ -997,10 +999,18 @@ mod tests {
                 .any(|c| c.path == ["encoder"])
         );
 
-        // NamespacePath::parse for display.* & singular display.monitor
+        // NamespacePath::parse for display.*/screen.* & singular display.monitor
         assert_eq!(
-            NamespacePath::parse("display.screenshot").unwrap().canonical,
-            "system.display.screenshot"
+            NamespacePath::parse("display.capture").unwrap().canonical,
+            "system.display.capture"
+        );
+        assert_eq!(
+            NamespacePath::parse("screen.capture").unwrap().canonical,
+            "system.display.capture"
+        );
+        assert_eq!(
+            NamespacePath::parse("screens.preview").unwrap().canonical,
+            "system.display.preview"
         );
         assert_eq!(
             NamespacePath::parse("displays.preview").unwrap().canonical,
@@ -1008,6 +1018,10 @@ mod tests {
         );
         assert_eq!(
             NamespacePath::parse("display.monitor").unwrap().canonical,
+            "system.display.monitors"
+        );
+        assert_eq!(
+            NamespacePath::parse("screen.monitor").unwrap().canonical,
             "system.display.monitors"
         );
         assert_eq!(
@@ -1024,17 +1038,35 @@ mod tests {
             "system.display.monitor/mon-1"
         );
 
-        let keyed_shot = NamespacePath::parse("display.monitors/mon-1.screenshot").unwrap();
-        assert_eq!(keyed_shot.canonical, "system.display.monitors/mon-1.screenshot");
-        assert_eq!(keyed_shot.collection.as_deref(), Some("system.display.monitors"));
-        assert_eq!(keyed_shot.item_key.as_deref(), Some("mon-1"));
-        assert_eq!(keyed_shot.member.as_deref(), Some("screenshot"));
+        // Per-monitor slash addressing: screen.capture/mon-2 & display.capture/mon-1
+        let slash_screen = NamespacePath::parse("screen.capture/mon-2").unwrap();
+        assert_eq!(slash_screen.canonical, "system.display.capture/mon-2");
+        assert_eq!(slash_screen.collection.as_deref(), Some("system.display.capture"));
+        assert_eq!(slash_screen.item_key.as_deref(), Some("mon-2"));
+        assert_eq!(slash_screen.member, None);
+        assert_eq!(slash_screen.display_capture_target(), Some((Some("mon-2"), false)));
+
+        let slash_disp = NamespacePath::parse("display.capture/mon-1").unwrap();
+        assert_eq!(slash_disp.canonical, "system.display.capture/mon-1");
+        assert_eq!(slash_disp.display_capture_target(), Some((Some("mon-1"), false)));
+
+        let slash_prev = NamespacePath::parse("screen.preview/mon-2").unwrap();
+        assert_eq!(slash_prev.canonical, "system.display.preview/mon-2");
+        assert_eq!(slash_prev.display_capture_target(), Some((Some("mon-2"), true)));
+
+        let keyed_cap = NamespacePath::parse("display.monitors/mon-1.capture").unwrap();
+        assert_eq!(keyed_cap.canonical, "system.display.monitors/mon-1.capture");
+        assert_eq!(keyed_cap.collection.as_deref(), Some("system.display.monitors"));
+        assert_eq!(keyed_cap.item_key.as_deref(), Some("mon-1"));
+        assert_eq!(keyed_cap.member.as_deref(), Some("capture"));
+        assert_eq!(keyed_cap.display_capture_target(), Some((Some("mon-1"), false)));
 
         let keyed_prev = NamespacePath::parse("display.monitors[mon-2].preview").unwrap();
         assert_eq!(keyed_prev.canonical, "system.display.monitors/mon-2.preview");
         assert_eq!(keyed_prev.collection.as_deref(), Some("system.display.monitors"));
         assert_eq!(keyed_prev.item_key.as_deref(), Some("mon-2"));
         assert_eq!(keyed_prev.member.as_deref(), Some("preview"));
+        assert_eq!(keyed_prev.display_capture_target(), Some((Some("mon-2"), true)));
 
         // Descriptors helper
         let descs = display_namespace_descriptors("test/dxgi");
@@ -1042,12 +1074,13 @@ mod tests {
         assert_eq!(descs[0].namespace, "system.display");
         assert_eq!(descs[1].namespace, "system.display.monitors");
         assert_eq!(descs[1].item_properties.len(), 2);
-        assert_eq!(descs[2].namespace, "system.display.screenshot");
+        assert_eq!(descs[1].item_properties[0].name, "capture");
+        assert_eq!(descs[2].namespace, "system.display.capture");
         assert_eq!(descs[2].sensitivity, NamespaceSensitivity::Secret);
         assert_eq!(descs[3].namespace, "system.display.preview");
         assert_eq!(
             descs[3].summary,
-            "Color thumbnail alias for system.display.screenshot width=320 mode=rgb."
+            "Color thumbnail alias for system.display.capture width=320 mode=rgb."
         );
 
         // CapabilityPolicy default local privacy enforcement
@@ -1058,9 +1091,12 @@ mod tests {
         ] {
             let policy = CapabilityPolicy::for_posture(posture);
             for ns in [
-                "system.display.screenshot",
+                "system.display.capture",
+                "system.display.capture/mon-1",
+                "system.display.capture/mon-2",
                 "system.display.preview",
-                "system.display.monitors/mon-1.screenshot",
+                "system.display.preview/mon-2",
+                "system.display.monitors/mon-1.capture",
                 "system.display.monitors/mon-2.preview",
             ] {
                 assert_eq!(
@@ -1084,5 +1120,42 @@ mod tests {
             def_policy.effective_ceiling("system.display.monitors", PolicyVerb::Read, false),
             TrustRing::Mesh
         );
+    }
+
+    #[test]
+    fn system_events_record_monikers_and_descriptor() {
+        assert!(is_namespace_moniker("events"));
+        assert!(is_namespace_moniker("event"));
+        assert_eq!(expand_namespace_moniker("events"), Some("system.events"));
+        assert_eq!(expand_namespace_moniker("event"), Some("system.events"));
+        assert_eq!(monikers_for_namespace("system.events"), vec!["events", "event"]);
+
+        assert_eq!(
+            NamespacePath::parse("events").unwrap().canonical,
+            "system.events"
+        );
+        assert_eq!(
+            NamespacePath::parse("event").unwrap().canonical,
+            "system.events"
+        );
+        assert_eq!(
+            NamespacePath::parse("system.events").unwrap().canonical,
+            "system.events"
+        );
+
+        let schema = SystemEventRecord::schema();
+        let cols: Vec<String> = schema.columns.iter().map(|c| c.path.join(".")).collect();
+        assert_eq!(
+            cols,
+            vec!["id", "ts_ms", "category", "event", "target", "detail", "source"]
+        );
+
+        let desc = system_events_descriptor("win32/events");
+        assert_eq!(desc.namespace, "system.events");
+        assert_eq!(desc.monikers, "events,event");
+        assert_eq!(desc.kind, NamespaceKind::Stream);
+        assert_eq!(desc.access, NamespaceAccess::Ro);
+        assert_eq!(desc.value_type, "stream<SystemEventRecord>");
+        assert_eq!(desc.backend, "win32/events");
     }
 }

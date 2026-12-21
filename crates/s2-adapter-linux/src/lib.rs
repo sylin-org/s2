@@ -2,6 +2,7 @@
 
 pub mod devices;
 pub mod display;
+pub mod events;
 pub mod host;
 pub mod identity;
 pub mod memory;
@@ -26,11 +27,12 @@ use s2_spec::{
     DisplayCaptureOptions, DisplayMonitorRecord, MemoryPool, MetricSample, MutationReceipt,
     NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt, ProcessRecord,
     ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    SystemEventRecord,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Native `#![forbid(unsafe_code)]` Linux adapter backed by `/proc`, `/sys` (PCI/USB/DRM/net/block),
@@ -150,6 +152,18 @@ impl PlatformAdapter for LinuxAdapter {
         services::execute_service_verb(self.init_system, id, verb, dry_run, elevated)
     }
 
+    fn wait_namespace_event(&self, namespace: &str, timeout: Duration) -> bool {
+        if !events::is_audio_namespace(namespace) {
+            std::thread::sleep(timeout);
+            return false;
+        }
+        events::LinuxEventHub::global().wait_namespace_event(namespace, timeout)
+    }
+
+    fn subscribe_system_events(&self) -> Option<broadcast::Receiver<SystemEventRecord>> {
+        Some(events::LinuxEventHub::global().subscribe())
+    }
+
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
         namespaces::namespace_capabilities(&self.ns_cache)
     }
@@ -253,5 +267,16 @@ mod tests {
         assert_eq!(info.os_family, "linux");
         assert!(info.capabilities.iter().any(|c| c == "procfs"));
         assert!(info.capabilities.iter().any(|c| c == "systemd"));
+    }
+
+    #[test]
+    fn linux_adapter_wires_system_event_subscription_and_wait() {
+        let adapter = LinuxAdapter::with_namespace_probe(
+            InitSystem::Systemd,
+            LinuxNamespaceProbe::headless_stone(),
+        );
+        let dyn_ref: &dyn PlatformAdapter = &adapter;
+        assert!(dyn_ref.subscribe_system_events().is_some());
+        assert!(!dyn_ref.wait_namespace_event("system.audio.devices", Duration::from_millis(5)));
     }
 }

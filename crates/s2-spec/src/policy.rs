@@ -250,7 +250,7 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
         },
     );
     overrides.insert(
-        "system.display.screenshot".into(),
+        "system.display.capture".into(),
         NamespaceRule {
             read: Some(TrustRing::Local),
             stream: Some(TrustRing::Local),
@@ -279,6 +279,11 @@ impl Default for CapabilityPolicy {
 fn matches_prefix(target: &str, prefix: &str) -> bool {
     if target == prefix {
         return true;
+    }
+    if let Some((head, tail)) = prefix.split_once('*') {
+        return target.starts_with(head)
+            && target.ends_with(tail)
+            && target.len() >= head.len() + tail.len();
     }
     if let Some(rest) = target.strip_prefix(prefix) {
         return rest.starts_with('.') || rest.starts_with('/');
@@ -315,8 +320,8 @@ impl CapabilityPolicy {
 
         let raw_lower = namespace.trim().to_ascii_lowercase();
         let base = match raw_lower.split_once('/') {
-            Some(("system.display.monitors", rhs)) if rhs.ends_with(".screenshot") => {
-                "system.display.screenshot"
+            Some(("system.display.monitors", rhs)) if rhs.ends_with(".capture") => {
+                "system.display.capture"
             }
             Some(("system.display.monitors", rhs)) if rhs.ends_with(".preview") => {
                 "system.display.preview"

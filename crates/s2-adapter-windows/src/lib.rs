@@ -8,6 +8,8 @@ mod devices;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
+mod events;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod identity;
@@ -30,7 +32,9 @@ mod win32_util;
 
 use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 #[cfg(windows)]
-use s2_engine::{AudioCaptureInfo, EncodedDisplayImage, RawAudioChunk, RawDisplayImage};
+use s2_engine::{
+    AudioCaptureInfo, DisplayCaptureSession, EncodedDisplayImage, RawAudioChunk, RawDisplayImage,
+};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, ClipboardMimeEntry, DeviceExport, DeviceRecord, MemoryPool,
     MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
@@ -38,7 +42,7 @@ use s2_spec::{
     StorageVolume,
 };
 #[cfg(windows)]
-use s2_spec::{AudioDirection, DisplayCaptureOptions, DisplayMonitorRecord};
+use s2_spec::{AudioDirection, DisplayCaptureOptions, DisplayMonitorRecord, SystemEventRecord};
 #[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
@@ -119,6 +123,14 @@ impl PlatformAdapter for WindowsAdapter {
         services::wait_scm_event(timeout)
     }
 
+    fn wait_namespace_event(&self, namespace: &str, timeout: Duration) -> bool {
+        events::wait_namespace_event(namespace, timeout)
+    }
+
+    fn subscribe_system_events(&self) -> Option<broadcast::Receiver<SystemEventRecord>> {
+        Some(events::subscribe_system_events())
+    }
+
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
         namespaces::namespace_capabilities()
     }
@@ -170,6 +182,14 @@ impl PlatformAdapter for WindowsAdapter {
 
     fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
         display::collect_display_monitors()
+    }
+
+    fn open_display_session(
+        &self,
+        monitor_key: Option<&str>,
+        opts: DisplayCaptureOptions,
+    ) -> Option<Result<Box<dyn DisplayCaptureSession>, S2Error>> {
+        Some(display::open_display_session(monitor_key, opts))
     }
 
     fn capture_display_screenshot(
@@ -1274,7 +1294,7 @@ mod tests {
         for ns in [
             "system.display",
             "system.display.monitors",
-            "system.display.screenshot",
+            "system.display.capture",
             "system.display.preview",
         ] {
             let desc = caps
@@ -1418,6 +1438,40 @@ mod tests {
         assert_eq!(
             &ladder_jpeg.bytes[ladder_jpeg.bytes.len() - 2..],
             &[0xFF, 0xD9]
+        );
+    }
+
+    #[test]
+    fn live_system_events_capability_and_subscription() {
+        let adapter = WindowsAdapter::new();
+
+        // 1. Capabilities catalog advertises `system.events` under `windows/mmdevice+registry`.
+        let caps = adapter.namespace_capabilities();
+        let ev_desc = caps
+            .iter()
+            .find(|c| c.namespace == "system.events")
+            .expect("missing system.events capability descriptor");
+        assert_eq!(ev_desc.backend, "windows/mmdevice+registry");
+        assert_eq!(ev_desc.kind, s2_spec::NamespaceKind::Stream);
+        assert_eq!(ev_desc.access, s2_spec::NamespaceAccess::Ro);
+
+        // 2. Native Win32 OS event subscription activates lazily without panicking or leaking.
+        let rx = adapter.subscribe_system_events();
+        assert!(
+            rx.is_some(),
+            "expected WindowsAdapter::subscribe_system_events() to return Some(_)"
+        );
+        drop(rx);
+
+        // 3. `wait_namespace_event` respects short timeouts cleanly on monitored and unmonitored namespaces.
+        let t0 = std::time::Instant::now();
+        let _woke_audio =
+            adapter.wait_namespace_event("system.audio.devices", Duration::from_millis(20));
+        let _woke_app =
+            adapter.wait_namespace_event("system.appearance", Duration::from_millis(20));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "expected wait_namespace_event to respect short timeouts cleanly"
         );
     }
 }

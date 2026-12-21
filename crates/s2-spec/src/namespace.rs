@@ -6,7 +6,7 @@ use std::fmt;
 /// Authorized Tier-0 short monikers mapping to canonical `system.*` namespaces.
 ///
 /// Includes Wave 1 (`audio`, `appearance`, `clock`/`time`, `clipboard`/`clip`) and
-/// Wave 2 (`power`, `display`/`displays`, `network`/`net`, `notify`) so moniker
+/// Wave 2 (`power`, `display`/`displays`/`screen`/`screens`, `network`/`net`, `notify`) so moniker
 /// expansion is uniform from Day 1.
 pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("audio", "system.audio"),
@@ -18,9 +18,13 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("power", "system.power"),
     ("display", "system.display"),
     ("displays", "system.display"),
+    ("screen", "system.display"),
+    ("screens", "system.display"),
     ("network", "system.network"),
     ("net", "system.network"),
     ("notify", "system.notify"),
+    ("events", "system.events"),
+    ("event", "system.events"),
 ];
 
 /// Expands a Tier-0 moniker head token (e.g. `"audio"`, `"clip"`, `"time"`) into its
@@ -123,7 +127,7 @@ fn normalize_namespace_segments(raw_ns: &str) -> Result<String, String> {
         }
     } else {
         return Err(format!(
-            "unknown namespace root `{}` in `{raw_ns}` (expected `system.*` or a Tier-0 moniker: audio, appearance, clock/time, clipboard/clip, power, display/displays, network/net, notify)",
+            "unknown namespace root `{}` in `{raw_ns}` (expected `system.*` or a Tier-0 moniker: audio, appearance, clock/time, clipboard/clip, power, display/displays/screen/screens, network/net, notify, events/event)",
             lowered[0]
         ));
     };
@@ -290,6 +294,29 @@ impl NamespacePath {
     /// Returns `true` when this path targets a specific collection item (`/<key>` or `/<key>.<member>`).
     pub fn is_collection_item(&self) -> bool {
         self.item_key.is_some()
+    }
+
+    /// If this path targets display capture or preview (`system.display.capture`,
+    /// `system.display.capture/<id>`, `system.display.preview`, `system.display.preview/<id>`,
+    /// `system.display.monitors/<id>.capture`, or `system.display.monitors/<id>.preview`),
+    /// returns `Some((monitor_key, is_preview))`.
+    pub fn display_capture_target(&self) -> Option<(Option<&str>, bool)> {
+        if self.item_key.is_none() {
+            return match self.canonical.as_str() {
+                "system.display.capture" => Some((None, false)),
+                "system.display.preview" => Some((None, true)),
+                _ => None,
+            };
+        }
+        let col = self.collection.as_deref()?;
+        let item_key = self.item_key.as_deref()?;
+        match (col, self.member.as_deref()) {
+            ("system.display.capture", None) => Some((Some(item_key), false)),
+            ("system.display.preview", None) => Some((Some(item_key), true)),
+            ("system.display.monitors", Some("capture")) => Some((Some(item_key), false)),
+            ("system.display.monitors", Some("preview")) => Some((Some(item_key), true)),
+            _ => None,
+        }
     }
 }
 
@@ -791,7 +818,7 @@ pub struct ClipboardMimeEntry {
 // Typed Display Models (`system.display.*`)
 // ============================================================================
 
-/// Output PNG color mode for `system.display.screenshot` and `system.display.preview`.
+/// Output PNG color mode for `system.display.capture` and `system.display.preview`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayColorMode {
@@ -825,7 +852,7 @@ impl fmt::Display for DisplayColorMode {
     }
 }
 
-/// Output compression strategy for `system.display.screenshot` and `system.display.preview`.
+/// Output compression strategy for `system.display.capture` and `system.display.preview`.
 ///
 /// `Auto` defaults to lossless (OS lossless PNG -> pure-Rust fast deflate PNG), unless
 /// `Lossy` or `as image/jpeg` is explicitly requested.
@@ -884,7 +911,7 @@ pub struct DisplayMonitorRecord {
     pub primary: bool,
 }
 
-/// Capture options (`width` + `mode` + `compression`) for `system.display.screenshot` / `preview`.
+/// Capture options (`width` + `mode` + `compression`) for `system.display.capture` / `preview`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DisplayCaptureOptions {
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -905,7 +932,7 @@ impl DisplayCaptureOptions {
         }
     }
 
-    /// Default 256px RGB stream preset backing `watch display.screenshot`.
+    /// Default 256px RGB stream preset backing `watch screen.capture` / `watch display.capture`.
     pub fn stream_default() -> Self {
         Self {
             width: Some(256),
@@ -993,6 +1020,19 @@ impl DisplayPreviewFrame {
             dominant_color: self.dominant_color.clone(),
         }
     }
+}
+
+/// Unified OS system event record emitted on the multiplexed `system.events` stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Queryable)]
+pub struct SystemEventRecord {
+    #[linqr(key)]
+    pub id: String,
+    pub ts_ms: u64,
+    pub category: String,
+    pub event: String,
+    pub target: String,
+    pub detail: String,
+    pub source: String,
 }
 
 // ============================================================================
@@ -1639,30 +1679,30 @@ pub fn wave1_namespace_descriptors(
 }
 
 /// Builds the canonical `system.display.*` capability descriptors (`system.display`,
-/// `system.display.monitors`, `system.display.screenshot`, `system.display.preview`).
+/// `system.display.monitors`, `system.display.capture`, `system.display.preview`).
 ///
 /// Adapters should append these descriptors only when at least one display is present;
 /// headless hosts omit them cleanly.
 pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> {
     let monitor_item_props = vec![
         ItemPropertySpec {
-            name: "screenshot".into(),
+            name: "capture".into(),
             access: NamespaceAccess::Ro,
             value_type: ValueType::MimeBlob,
-            description: "Capture a PNG screenshot of this monitor (optional width=32..=3840, mode=rgb|gray)".into(),
+            description: "Capture an image of this monitor (optional width=32..=3840, mode=rgb|gray, compression=auto|lossless|lossy|none)".into(),
         },
         ItemPropertySpec {
             name: "preview".into(),
             access: NamespaceAccess::Ro,
             value_type: ValueType::MimeBlob,
-            description: "Capture a 320px RGB PNG thumbnail preview of this monitor".into(),
+            description: "Capture a 320px RGB thumbnail preview of this monitor".into(),
         },
     ];
 
     vec![
         NamespaceDescriptor {
             namespace: "system.display".into(),
-            monikers: "display,displays".into(),
+            monikers: "display,displays,screen,screens".into(),
             kind: NamespaceKind::Subtree,
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
@@ -1677,7 +1717,7 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
         },
         NamespaceDescriptor {
             namespace: "system.display.monitors".into(),
-            monikers: "display.monitors,displays.monitors,display.monitor".into(),
+            monikers: "display.monitors,displays.monitors,screen.monitors,screens.monitors,display.monitor,screen.monitor".into(),
             kind: NamespaceKind::Collection,
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
@@ -1694,17 +1734,17 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             item_properties: monitor_item_props,
         },
         NamespaceDescriptor {
-            namespace: "system.display.screenshot".into(),
-            monikers: "display.screenshot,displays.screenshot".into(),
+            namespace: "system.display.capture".into(),
+            monikers: "display.capture,displays.capture,screen.capture,screens.capture".into(),
             kind: NamespaceKind::Property,
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
             value_type: ValueType::MimeBlob.label(),
             backend: backend.into(),
-            summary: "Capture a PNG screenshot of the primary display (or stream frames with motion/luma physics via watch).".into(),
+            summary: "Capture an image of the primary display or a keyed monitor (`screen.capture/<id>`) — or stream frames with motion/luma physics via watch.".into(),
             elevation_required: false,
-            example: "s2 get display.screenshot width=640 mode=rgb --out shot.png".into(),
+            example: "s2 get screen.capture width=640 mode=rgb --out shot.png".into(),
             params: vec![
                 ParamSpec {
                     position: 0,
@@ -1732,16 +1772,16 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
         },
         NamespaceDescriptor {
             namespace: "system.display.preview".into(),
-            monikers: "display.preview,displays.preview".into(),
+            monikers: "display.preview,displays.preview,screen.preview,screens.preview".into(),
             kind: NamespaceKind::Property,
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
             value_type: ValueType::MimeBlob.label(),
             backend: backend.into(),
-            summary: "Color thumbnail alias for system.display.screenshot width=320 mode=rgb.".into(),
+            summary: "Color thumbnail alias for system.display.capture width=320 mode=rgb.".into(),
             elevation_required: false,
-            example: "s2 get display.preview --out preview.png".into(),
+            example: "s2 get screen.preview --out preview.png".into(),
             params: vec![ParamSpec {
                 position: 0,
                 name: "mode".into(),
@@ -1755,4 +1795,26 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             item_properties: Vec::new(),
         },
     ]
+}
+
+/// Builds the canonical `system.events` capability descriptor (streamable, read-only).
+pub fn system_events_descriptor(backend: &str) -> NamespaceDescriptor {
+    NamespaceDescriptor {
+        namespace: "system.events".into(),
+        monikers: "events,event".into(),
+        kind: NamespaceKind::Stream,
+        access: NamespaceAccess::Ro,
+        sensitivity: NamespaceSensitivity::Public,
+        exposure: String::new(),
+        value_type: ValueType::Stream {
+            record_type: "SystemEventRecord".into(),
+        }
+        .label(),
+        backend: backend.into(),
+        summary: "Unified multiplexed OS system event stream (audio.device, display.monitor, appearance, service, device, socket).".into(),
+        elevation_required: false,
+        example: "s2 watch events where category=audio.device and (event=connect or event=disconnect)".into(),
+        params: Vec::new(),
+        item_properties: Vec::new(),
+    }
 }

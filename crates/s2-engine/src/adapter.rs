@@ -1,3 +1,4 @@
+pub use crate::display::DisplayCaptureSession;
 use crate::display::{EncodedDisplayImage, RawDisplayImage};
 use crate::dsp::{AudioCaptureInfo, RawAudioChunk};
 use crate::S2Response;
@@ -12,7 +13,8 @@ use s2_spec::{
     RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind,
     ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
     SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup,
-    display_namespace_descriptors, normalize_color_token, round_ratio, wave1_namespace_descriptors,
+    display_namespace_descriptors, normalize_color_token, round_ratio, system_events_descriptor,
+    wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,6 +102,27 @@ pub trait PlatformAdapter: Send + Sync + 'static {
     fn wait_service_event(&self, timeout: Duration) -> bool {
         std::thread::sleep(timeout);
         false
+    }
+
+    /// Blocks up to `timeout` waiting for an OS-pushed state/topology change on a monitored
+    /// Tier-0 namespace (e.g. `"system.audio.devices"`, `"system.display.monitors"`,
+    /// `"system.appearance"`, `"system.clipboard"`).
+    ///
+    /// Returns `true` if an OS notification arrived before `timeout`, or `false` if the wait
+    /// timed out (or no native event hook is available on this platform).
+    fn wait_namespace_event(&self, _namespace: &str, timeout: Duration) -> bool {
+        std::thread::sleep(timeout);
+        false
+    }
+
+    /// Subscribes to native OS-pushed system events (e.g. Win32 `IMMNotificationClient`
+    /// audio hot-plug, `RegNotifyChangeKeyValue` appearance changes, Linux `pactl subscribe`).
+    ///
+    /// Returns `None` if this adapter relies solely on S²'s topology/domain diffing.
+    fn subscribe_system_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<s2_spec::SystemEventRecord>> {
+        None
     }
 
     /// Cold catalog of active Tier-0 `system.*` capability namespace descriptors on this host.
@@ -208,20 +231,33 @@ pub trait PlatformAdapter: Send + Sync + 'static {
         })
     }
 
-    /// Captures an RGB24 screenshot of the primary display or a specific monitor (`monitor_key`).
+    /// Optional persistent display capture session hook for high-FPS streaming
+    /// (e.g. Windows DXGI Desktop Duplication kept alive across frames).
+    ///
+    /// Returning `None` tells [`crate::display::DisplayCaptureHub`] to fall back cleanly
+    /// to [`PlatformAdapter::capture_display_screenshot`].
+    fn open_display_session(
+        &self,
+        _monitor_key: Option<&str>,
+        _opts: DisplayCaptureOptions,
+    ) -> Option<Result<Box<dyn DisplayCaptureSession>, S2Error>> {
+        None
+    }
+
+    /// Captures an RGB24 frame of the primary display or a specific monitor (`monitor_key`).
     fn capture_display_screenshot(
         &self,
         monitor_key: Option<&str>,
         _opts: DisplayCaptureOptions,
     ) -> Result<RawDisplayImage, S2Error> {
         let namespace = match monitor_key {
-            Some(id) => format!("system.display.monitors/{id}.screenshot"),
-            None => "system.display.screenshot".into(),
+            Some(id) => format!("system.display.capture/{id}"),
+            None => "system.display.capture".into(),
         };
         Err(S2Error::CapabilityUnavailable {
             namespace,
             host: self.info().adapter_id,
-            reason: "display screenshot capture is not supported by this host adapter".into(),
+            reason: "display capture is not supported by this host adapter".into(),
             siblings: Vec::new(),
         })
     }
@@ -1259,6 +1295,7 @@ impl PlatformAdapter for FixtureAdapter {
             "fixture/win32-clipboard",
         );
         caps.extend(display_namespace_descriptors("fixture/display"));
+        caps.push(system_events_descriptor("fixture/events"));
         caps
     }
 

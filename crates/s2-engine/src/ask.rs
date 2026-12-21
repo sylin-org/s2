@@ -422,7 +422,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List connected display monitors with resolution, position, refresh rate, DPI scale, and primary flag",
         cli: "s2 display.monitors select id,name,width,height,refresh_hz,primary",
-        web: "GET /api/ns/display.monitors",
+        web: "GET /api/this/ns/display.monitors",
         keywords: &[
             "display", "displays", "monitor", "monitors", "screen", "screens", "resolution",
             "refresh", "hz", "dpi", "scale", "primary", "multimonitor",
@@ -431,23 +431,23 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         domain: "capabilities",
         requires_elevation: false,
-        intent: "Capture a PNG screenshot of the primary display or a specific monitor (optional width & rgb/gray mode), or watch live motion/luma frames",
-        cli: "s2 get display.screenshot width=640 mode=rgb --out shot.png",
-        web: "GET /api/ns/display.screenshot?raw=true",
+        intent: "Capture an image of the primary display or a keyed monitor (`screen.capture/<id>`), or watch live motion/luma frames",
+        cli: "s2 get screen.capture width=640 mode=rgb --out shot.png",
+        web: "GET /api/this/ns/screen.capture?format=raw",
         keywords: &[
-            "screenshot", "screen", "capture", "display", "png", "snap", "grab", "monitor",
+            "screenshot", "screen", "capture", "display", "png", "jpeg", "snap", "grab", "monitor",
             "motion", "ambilight", "luma", "watch", "grayscale", "gray",
         ],
     },
     CatalogEntry {
         domain: "capabilities",
         requires_elevation: false,
-        intent: "Capture a compact 320px RGB PNG thumbnail preview of the display",
-        cli: "s2 get display.preview --out preview.png",
-        web: "GET /api/ns/display.preview?raw=true",
+        intent: "Capture a compact 320px RGB thumbnail preview of the display",
+        cli: "s2 get screen.preview --out preview.png",
+        web: "GET /api/this/ns/screen.preview?format=raw",
         keywords: &[
-            "preview", "thumbnail", "thumb", "display", "screen", "screenshot", "png", "quick",
-            "small",
+            "preview", "thumbnail", "thumb", "display", "screen", "capture", "screenshot", "png",
+            "quick", "small",
         ],
     },
     CatalogEntry {
@@ -514,9 +514,9 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         }
         "policy" | "policies" | "permission" | "permissions" | "acl" | "posture" | "ring"
         | "rings" | "privacy" => &["policy", "exposure", "ring", "trust", "capabilities"],
-        "screenshot" | "screen" | "monitor" | "monitors" | "display" | "displays" | "ambilight"
-        | "motion" => &["display", "screenshot", "monitor", "monitors", "preview", "screen", "png"],
-        "thumbnail" | "thumb" | "preview" => &["preview", "thumbnail", "display", "screenshot"],
+        "screenshot" | "capture" | "screen" | "monitor" | "monitors" | "display" | "displays"
+        | "ambilight" | "motion" => &["display", "capture", "monitor", "monitors", "preview", "screen", "png"],
+        "thumbnail" | "thumb" | "preview" => &["preview", "thumbnail", "display", "capture"],
         _ => &[],
     }
 }

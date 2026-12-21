@@ -69,11 +69,12 @@ s2 services where state=running select id,state as cbor --out svcs.cbor
 s2 describe processes as proto
 
 # Display capture with hardware-first compression ladder
-s2 get display.preview --out preview.png                      # compression=auto (lossless PNG)
-s2 get display.preview compression=lossy --out preview.jpg    # OS native JPEG (e.g. windows/wic-jpeg)
+s2 get screen.capture --out capture.png                          # compression=auto (lossless PNG)
+s2 get screen.capture/mon-2 width=640 compression=lossy --out mon2.jpg  # OS native JPEG (e.g. windows/wic-jpeg)
+s2 get display.preview --out preview.png                         # compact 320px thumbnail alias
 
-# Live zero-Base64 multipart screen stream with motion gate
-s2 watch display.screenshot width=256 compression=auto where motion gt 0.01 every .5s as multipart/x-mixed-replace
+# Live zero-Base64 multipart screen stream with motion gate & Hz cadence
+s2 watch screen.capture width=256 compression=auto where motion gt 0.01 every 60hz as multipart/x-mixed-replace
 ```
 
 ### HTTP Examples
@@ -90,7 +91,9 @@ curl -H "Accept: application/x-protobuf" "http://127.0.0.1:7722/api/this/process
 curl "http://127.0.0.1:7722/api/this/processes?take=5&as=cbor" --output procs.cbor
 
 # Zero-JS live screen stream (works directly in <img src="...">, OBS, VLC, Home Assistant)
-# http://127.0.0.1:7722/api/watch/display.screenshot?width=256&compression=lossy&every=500ms&as=multipart/x-mixed-replace
+# http://127.0.0.1:7722/api/watch/screen.capture?width=256&compression=lossy&every=60hz&as=multipart/x-mixed-replace
+# Per-monitor stream:
+# http://127.0.0.1:7722/api/watch/screen.capture/mon-1?width=320&compression=lossy&every=30hz&as=multipart/x-mixed-replace
 ```
 
 ---

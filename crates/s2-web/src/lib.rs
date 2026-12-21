@@ -13,8 +13,8 @@ use linqr_wire::WireQuery;
 use s2_engine::{
     CodecDescriptor, HotCodecStats, S2Command, S2Engine, S2Error, S2OutputFormat, S2Response,
     WatchSpec, WireFormat, parse_command_str, parse_display_watch_query_str,
-    parse_domain_query_str, parse_duration, parse_spectrum_watch_query_str, parse_watch_query_str,
-    s2_codec,
+    parse_domain_query_str, parse_duration, parse_namespace_watch_query_str,
+    parse_spectrum_watch_query_str, parse_watch_query_str, s2_codec,
 };
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
@@ -277,6 +277,8 @@ impl ApiError {
             sp.policy_namespace()
         } else if let Some(ref disp) = spec.display {
             disp.policy_namespace()
+        } else if let Some(ref ns) = spec.namespace {
+            ns.policy_namespace().to_owned()
         } else {
             spec.domain.name().to_owned()
         };
@@ -367,6 +369,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Cold hot-codec manifest: registered LinqR entities, clauses, hot cache hit/miss stats, and active display encoders",
         ),
         (
+            "GET /api/describe/proto/events",
+            "Zero-protoc generated proto3 schema (text/x-protobuf; package s2.v1; message SystemEventRecord) for the unified system.events stream",
+        ),
+        (
             "GET /api/describe/proto/{entity}",
             "Zero-protoc generated syntax=\"proto3\" schema (text/x-protobuf; package s2.v1) for any registered S² entity",
         ),
@@ -407,12 +413,12 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Capture compact 320px display preview (supports ?compression=auto|lossless|lossy|none, ?as=image/png|image/jpeg, Accept: image/png|image/jpeg|image/*, or ?format=raw; returns raw image with Cache-Control: no-store and X-S2-Encoder; default JSON; local-only by default)",
         ),
         (
-            "GET /api/this/ns/display.screenshot?width=320&mode=rgb|gray",
-            "Capture display screenshot with optional width (32..=3840), mode (rgb|gray), compression=auto|lossless|lossy|none, and as=image/png|image/jpeg, or per-monitor display.monitors/<id>.screenshot|preview (Accept: image/png|image/jpeg or ?format=raw; local-only by default)",
+            "GET /api/this/ns/display.capture?width=320&mode=rgb|gray",
+            "Capture display image (aliases: screen.capture, screen.capture/<id>, display.capture/<id>, display.monitors/<id>.capture|preview) with optional width (32..=3840), mode (rgb|gray), compression=auto|lossless|lossy|none, and as=image/png|image/jpeg (Accept: image/png|image/jpeg or ?format=raw; local-only by default)",
         ),
         (
             "GET /api/this/ns/{path}",
-            "Read a capability namespace (e.g. audio.volume, clock, display.monitors, audio.devices.playback?q=...); Accept: <mime>, Accept: image/*, ?format=raw, or ?raw=1 streams raw blob bytes (`system.clipboard` and `system.display.screenshot|preview` payloads are secret-scoped to loopback by default; `system.clipboard.mime` metadata is always accessible)",
+            "Read a capability namespace (e.g. audio.volume, clock, display.monitors, screen.capture/mon-1, audio.devices.playback?q=...); Accept: <mime>, Accept: image/*, ?format=raw, or ?raw=1 streams raw blob bytes (`system.clipboard` and `system.display.capture|preview` payloads are secret-scoped to loopback by default; `system.clipboard.mime` metadata is always accessible)",
         ),
         (
             "PUT /api/this/ns/{path}",
@@ -471,8 +477,12 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Live FFT audio spectrum stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&as=sse|cbor-seq|protobuf&q=...; honors Accept: binary negotiation; enforces Stream capability policy)",
         ),
         (
-            "GET /api/watch/display.screenshot?width=256&mode=rgb|gray&every=500ms&q=...",
-            "Live display screenshot/preview stream with motion, changed_pct, luma, dominant_color, and encoder metadata (?compression=auto|lossless|lossy|none&as=sse|multipart/x-mixed-replace|cbor-seq|protobuf; zero-Base64 multipart/x-mixed-replace with X-S2-* headers; supports ?monitor=<id> or display.monitors/<id>.screenshot|preview; enforces Stream capability policy)",
+            "GET /api/watch/display.capture?width=256&mode=rgb|gray&every=500ms&q=...",
+            "Live display capture/preview stream with motion, changed_pct, luma, dominant_color, and encoder metadata (?compression=auto|lossless|lossy|none&as=sse|multipart/x-mixed-replace|cbor-seq|protobuf; zero-Base64 multipart/x-mixed-replace with X-S2-* headers; supports screen.capture/<id>, ?monitor=<id>, or display.monitors/<id>.capture|preview; enforces Stream capability policy)",
+        ),
+        (
+            "GET /api/watch/system.events?q=where category=audio.device&as=sse|cbor-seq|protobuf",
+            "Unified live OS event stream (alias /api/watch/events; also supports Tier-0 namespace watches: audio.devices, display.monitors, appearance, clipboard; supports SSE, CBOR-Seq, and delimited Protobuf v3; enforces Stream capability policy)",
         ),
         (
             "GET /api/watch/{domain}",
@@ -515,11 +525,21 @@ fn build_watch_url(spec: &WatchSpec) -> String {
             parts.push(format!("every={}ms", spec.interval.as_millis()));
         }
         match (&disp.monitor_key, disp.is_preview) {
-            (Some(id), false) => format!("display.monitors/{id}.screenshot"),
-            (Some(id), true) => format!("display.monitors/{id}.preview"),
-            (None, false) => "display.screenshot".into(),
+            (Some(id), false) => format!("display.capture/{id}"),
+            (Some(id), true) => format!("display.preview/{id}"),
+            (None, false) => "display.capture".into(),
             (None, true) => "display.preview".into(),
         }
+    } else if let Some(ref ns) = spec.namespace {
+        let default_iv = if ns.canonical == "system.events" {
+            s2_engine::default_system_events_interval()
+        } else {
+            s2_engine::default_watch_interval()
+        };
+        if spec.interval != default_iv {
+            parts.push(format!("every={}ms", spec.interval.as_millis()));
+        }
+        ns.canonical.clone()
     } else {
         if let Some(ref key) = spec.point_key {
             parts.push(format!("key={}", percent_encode_query_component(key)));
@@ -912,29 +932,15 @@ fn parse_namespace_path_api(raw: &str) -> Result<NamespacePath, ApiError> {
     NamespacePath::parse(cleaned).map_err(|message| {
         ApiError::from_s2(S2Error::Parse {
             message,
-            hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, display/displays).".into(),
+            hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, display/displays/screen/screens).".into(),
         })
     })
 }
 
-/// Returns `Some(true)` for display preview targets, `Some(false)` for screenshot targets,
+/// Returns `Some(true)` for display preview targets, `Some(false)` for capture targets,
 /// or `None` for non-capture namespaces.
 fn display_capture_kind(path: &NamespacePath) -> Option<bool> {
-    if path.item_key.is_none() {
-        return match path.canonical.as_str() {
-            "system.display.screenshot" => Some(false),
-            "system.display.preview" => Some(true),
-            _ => None,
-        };
-    }
-    if path.collection.as_deref() == Some("system.display.monitors") {
-        return match path.member.as_deref() {
-            Some("screenshot") => Some(false),
-            Some("preview") => Some(true),
-            _ => None,
-        };
-    }
-    None
+    path.display_capture_target().map(|(_, is_preview)| is_preview)
 }
 
 fn parse_display_width_param(raw: &str) -> Result<u32, ApiError> {
@@ -1245,6 +1251,8 @@ fn watch_policy_target(spec: &WatchSpec) -> String {
         sp.policy_namespace()
     } else if let Some(ref disp) = spec.display {
         disp.policy_namespace()
+    } else if let Some(ref ns) = spec.namespace {
+        ns.policy_namespace().to_owned()
     } else {
         format!("system.telemetry.{}", spec.domain.name())
     }
@@ -2389,14 +2397,38 @@ fn stream_event_kind_str(kind: StreamEventKind) -> &'static str {
     }
 }
 
-fn watch_codec_entity(spec: &WatchSpec) -> &'static str {
+fn watch_codec_entity(spec: &WatchSpec) -> Option<&'static str> {
     if spec.spectrum.is_some() {
-        "audio.spectrum"
+        Some("audio.spectrum")
     } else if spec.display.is_some() {
-        "display.screenshot"
+        Some("display.capture")
+    } else if let Some(ref ns) = spec.namespace {
+        ns.codec_entity()
     } else {
-        spec.domain.name()
+        Some(spec.domain.name())
     }
+}
+
+fn is_spectrum_watch_path(path: &NamespacePath) -> bool {
+    if path.item_key.is_none() && path.canonical == "system.audio.spectrum" {
+        return true;
+    }
+    matches!(
+        (
+            path.collection.as_deref(),
+            path.item_key.as_ref(),
+            path.member.as_deref(),
+        ),
+        (
+            Some(
+                "system.audio.devices.playback"
+                    | "system.audio.devices.recording"
+                    | "system.audio.devices"
+            ),
+            Some(_),
+            Some("spectrum"),
+        )
+    )
 }
 
 fn streaming_response_with_headers(content_type: &'static str, body: Body) -> Response {
@@ -2424,7 +2456,7 @@ fn build_multipart_display_response(
         return Err(ApiError::bad_request(
             "parse",
             "multipart/x-mixed-replace streaming is only supported for display capture targets",
-            "Use GET /api/watch/display.screenshot?as=multipart/x-mixed-replace or /api/watch/display.preview?as=multipart/x-mixed-replace.",
+            "Use GET /api/watch/display.capture?as=multipart/x-mixed-replace or /api/watch/screen.capture/mon-1?as=multipart/x-mixed-replace.",
         ));
     }
 
@@ -2503,7 +2535,7 @@ fn build_cbor_seq_watch_response(engine: Arc<S2Engine>, spec: WatchSpec) -> Resp
                         };
                         meta.remove("data_b64");
                         meta.insert("seq".into(), json!(seq));
-                        meta.insert("domain".into(), json!("system.display.screenshot"));
+                        meta.insert("domain".into(), json!("system.display.capture"));
                         meta.insert(
                             "event".into(),
                             json!(if seq == 1 { "snapshot" } else { "changed" }),
@@ -2544,11 +2576,14 @@ fn build_protobuf_watch_response(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Result<Response, ApiError> {
-    let entity = watch_codec_entity(&spec);
-    let Some(schema) = s2_codec().codec().schema(entity) else {
+    let Some(schema) = watch_codec_entity(&spec).and_then(|e| s2_codec().codec().schema(e)) else {
+        let entity_label = spec
+            .namespace
+            .as_ref()
+            .map_or(spec.domain.name(), |ns| ns.canonical.as_str());
         return Err(ApiError::bad_request(
             "parse",
-            format!("protobuf streaming is not supported for `{entity}`"),
+            format!("protobuf streaming is not supported for `{entity_label}`"),
             "Inspect registered protobuf entities via GET /api/describe/codec.",
         ));
     };
@@ -2652,60 +2687,75 @@ async fn watch_handler(
             s.point_key = Some(k.trim().to_owned());
         }
         s
-    } else if target_raw.contains('.') || target_raw.contains('/') || target_raw.contains('[') {
-        let ns_path = parse_namespace_path_api(target_raw)?;
-        if ns_path.top_level_namespace().as_deref() == Some("system.display") {
-            let mut s = parse_display_watch_query_str(target_raw, &base_q)?;
-            if let Some(ref mut disp) = s.display {
-                if let Some(ref raw_w) = params.width
-                    && !raw_w.trim().is_empty()
-                {
-                    disp.options.width = Some(parse_display_width_param(raw_w)?);
-                }
-                if let Some(ref raw_m) = params.mode
-                    && !raw_m.trim().is_empty()
-                {
-                    disp.options.mode = parse_display_mode_param(raw_m)?;
-                }
-                if let Some(comp) = parsed_compression {
-                    disp.options.compression = comp;
-                }
-                if let Some(ref mon) = params.monitor
-                    && !mon.trim().is_empty()
-                {
-                    disp.monitor_key = Some(mon.trim().to_owned());
-                }
-            }
-            s
-        } else {
-            let mut s = parse_spectrum_watch_query_str(target_raw, &base_q)?;
-            if let Some(ref mut sp) = s.spectrum {
-                if let Some(bins) = params.bins {
-                    sp.options.bins = SpectrumOptions::validate_bins(bins).map_err(|message| {
-                        ApiError::from_s2(S2Error::Parse {
-                            message,
-                            hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `?bins=24`)."
-                                .into(),
-                        })
-                    })?;
-                }
-                if let Some(ref layout) = params.layout
-                    && !layout.trim().is_empty()
-                {
-                    sp.options.layout =
-                        AudioChannelLayout::parse_str(layout).map_err(|message| {
-                            ApiError::from_s2(S2Error::Parse {
-                                message,
-                                hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `?layout=stereo`).".into(),
-                            })
-                        })?;
-                }
-            }
-            s
-        }
     } else {
-        let canonical = parse_domain_or_404(target_raw)?;
-        parse_watch_query_str(canonical, &base_q)?
+        match NamespacePath::parse(target_raw) {
+            Ok(ns_path) if display_capture_kind(&ns_path).is_some() => {
+                let mut s = parse_display_watch_query_str(target_raw, &base_q)?;
+                if let Some(ref mut disp) = s.display {
+                    if let Some(ref raw_w) = params.width
+                        && !raw_w.trim().is_empty()
+                    {
+                        disp.options.width = Some(parse_display_width_param(raw_w)?);
+                    }
+                    if let Some(ref raw_m) = params.mode
+                        && !raw_m.trim().is_empty()
+                    {
+                        disp.options.mode = parse_display_mode_param(raw_m)?;
+                    }
+                    if let Some(comp) = parsed_compression {
+                        disp.options.compression = comp;
+                    }
+                    if let Some(ref mon) = params.monitor
+                        && !mon.trim().is_empty()
+                    {
+                        disp.monitor_key = Some(mon.trim().to_owned());
+                    }
+                }
+                s
+            }
+            Ok(ns_path) if is_spectrum_watch_path(&ns_path) => {
+                let mut s = parse_spectrum_watch_query_str(target_raw, &base_q)?;
+                if let Some(ref mut sp) = s.spectrum {
+                    if let Some(bins) = params.bins {
+                        sp.options.bins =
+                            SpectrumOptions::validate_bins(bins).map_err(|message| {
+                                ApiError::from_s2(S2Error::Parse {
+                                    message,
+                                    hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `?bins=24`)."
+                                        .into(),
+                                })
+                            })?;
+                    }
+                    if let Some(ref layout) = params.layout
+                        && !layout.trim().is_empty()
+                    {
+                        sp.options.layout =
+                            AudioChannelLayout::parse_str(layout).map_err(|message| {
+                                ApiError::from_s2(S2Error::Parse {
+                                    message,
+                                    hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `?layout=stereo`).".into(),
+                                })
+                            })?;
+                    }
+                }
+                s
+            }
+            Ok(_) => parse_namespace_watch_query_str(target_raw, &base_q)?,
+            Err(message)
+                if target_raw.contains('.')
+                    || target_raw.contains('/')
+                    || target_raw.contains('[') =>
+            {
+                return Err(ApiError::from_s2(S2Error::Parse {
+                    message,
+                    hint: "Use canonical `system.*` paths or Tier-0 monikers (events, audio, appearance, clock/time, clipboard/clip, display/displays/screen/screens).".into(),
+                }));
+            }
+            Err(_) => {
+                let canonical = parse_domain_or_404(target_raw)?;
+                parse_watch_query_str(canonical, &base_q)?
+            }
+        }
     };
 
     if let Some(take) = params.take {
@@ -2759,7 +2809,18 @@ async fn watch_handler(
             return Ok(build_ndjson_watch_response(state.engine, spec));
         }
         Some(WireFormat::ProtoSchema) => {
-            return proto_schema_response(state.engine.as_ref(), watch_codec_entity(&spec));
+            let Some(entity) = watch_codec_entity(&spec) else {
+                let target = spec
+                    .namespace
+                    .as_ref()
+                    .map_or(spec.domain.name(), |ns| ns.canonical.as_str());
+                return Err(ApiError::bad_request(
+                    "parse",
+                    format!("proto3 schema is not available for `{target}`"),
+                    "Inspect registered protobuf entities via GET /api/describe/codec.",
+                ));
+            };
+            return proto_schema_response(state.engine.as_ref(), entity);
         }
         None | Some(WireFormat::Sse | WireFormat::Json) => {}
     }
@@ -3158,7 +3219,15 @@ fn find_mcp_watch_spec(resp: &S2Response) -> Option<&WatchSpec> {
 }
 
 fn mcp_watch_guidance_message(spec: &WatchSpec) -> String {
-    let domain = spec.domain.name();
+    let domain = if let Some(ref ns) = spec.namespace {
+        ns.canonical.as_str()
+    } else if spec.spectrum.is_some() {
+        "audio.spectrum"
+    } else if spec.display.is_some() {
+        "display.capture"
+    } else {
+        spec.domain.name()
+    };
     let target = match &spec.point_key {
         Some(k) => format!("{domain} {k}"),
         None => domain.to_owned(),
@@ -4947,12 +5016,12 @@ mod tests {
         assert!(manifest["endpoints"]["GET /api/this/ns/display.monitors"].is_string());
         assert!(manifest["endpoints"]["GET /api/this/ns/display.preview"].is_string());
         assert!(
-            manifest["endpoints"]["GET /api/this/ns/display.screenshot?width=320&mode=rgb|gray"]
+            manifest["endpoints"]["GET /api/this/ns/display.capture?width=320&mode=rgb|gray"]
                 .is_string()
         );
         assert!(
             manifest["endpoints"]
-                ["GET /api/watch/display.screenshot?width=256&mode=rgb|gray&every=500ms&q=..."]
+                ["GET /api/watch/display.capture?width=256&mode=rgb|gray&every=500ms&q=..."]
                 .is_string()
         );
 
@@ -5051,11 +5120,11 @@ mod tests {
         assert_eq!(prev_json_v["value"]["type"], "blob");
         assert_eq!(prev_json_v["value"]["mime"], "image/png");
 
-        // 3. GET /api/this/ns/display.screenshot?width=256&mode=gray with Accept: image/png -> grayscale PNG (color type 0, width 256)
+        // 3. GET /api/this/ns/display.capture?width=256&mode=gray with Accept: image/png -> grayscale PNG (color type 0, width 256)
         let gray_png = http_request(
             srv.addr,
             "GET",
-            "/api/this/ns/display.screenshot?width=256&mode=gray",
+            "/api/this/ns/display.capture?width=256&mode=gray",
             &[("Accept", "image/png")],
             None,
         )
@@ -5074,7 +5143,26 @@ mod tests {
         assert!(gh > 0);
         assert_eq!(g_color, 0, "expected grayscale PNG color type 0");
 
-        // 4. Per-monitor preview: GET /api/this/ns/display.monitors/mon-2.preview with Accept: image/png
+        // 4a. Clean per-monitor slash addressing: GET /api/this/ns/screen.capture/mon-2?width=192
+        let screen_mon2 = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/screen.capture/mon-2?width=192",
+            &[("Accept", "image/png")],
+            None,
+        )
+        .await;
+        assert_eq!(screen_mon2.status, 200);
+        assert_eq!(
+            screen_mon2.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let (sm2w, sm2h, sm2_color) = parse_png_ihdr(&screen_mon2.body_bytes);
+        assert_eq!(sm2w, 192);
+        assert!(sm2h > 0);
+        assert_eq!(sm2_color, 2);
+
+        // 4b. Per-monitor preview: GET /api/this/ns/display.monitors/mon-2.preview with Accept: image/png
         let mon2_png = http_request(
             srv.addr,
             "GET",
@@ -5099,12 +5187,12 @@ mod tests {
 
         // 5. Invalid width / mode return structured 400 Bad Request JSON (`kind: "parse"`)
         for bad_path in [
-            "/api/this/ns/display.screenshot?width=16",
-            "/api/this/ns/display.screenshot?width=9999",
-            "/api/this/ns/display.screenshot?width=abc",
-            "/api/this/ns/display.screenshot?mode=cmyk",
-            "/api/watch/display.screenshot?width=10&take=1",
-            "/api/watch/display.screenshot?mode=hsv&take=1",
+            "/api/this/ns/display.capture?width=16",
+            "/api/this/ns/display.capture?width=9999",
+            "/api/this/ns/display.capture?width=abc",
+            "/api/this/ns/display.capture?mode=cmyk",
+            "/api/watch/display.capture?width=10&take=1",
+            "/api/watch/display.capture?mode=hsv&take=1",
         ] {
             let res = http_request(srv.addr, "GET", bad_path, &[], None).await;
             assert_eq!(
@@ -5122,7 +5210,7 @@ mod tests {
         let srv = spawn_fixture_server().await;
         let lan_headers = [("X-Forwarded-For", "192.168.1.250")];
 
-        // 1. Simulated remote Lan caller gets 403 Forbidden on BOTH display.preview AND watch display.screenshot
+        // 1. Simulated remote Lan caller gets 403 Forbidden on BOTH display.preview AND watch display.capture
         let lan_prev_denied = http_request(
             srv.addr,
             "GET",
@@ -5149,7 +5237,7 @@ mod tests {
         let lan_watch_denied = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?take=1&every=20ms&within=3s",
+            "/api/watch/display.capture?take=1&every=20ms&within=3s",
             &lan_headers,
             None,
         )
@@ -5161,16 +5249,16 @@ mod tests {
         );
         let lw_v: Value = serde_json::from_str(&lan_watch_denied.body).unwrap();
         assert_eq!(lw_v["kind"], "policy_denied");
-        assert_eq!(lw_v["namespace"], "system.display.screenshot");
+        assert_eq!(lw_v["namespace"], "system.display.capture");
         assert_eq!(lw_v["verb"], "stream");
         assert_eq!(lw_v["required_ring"], "local");
         assert_eq!(lw_v["caller_ring"], "lan");
 
-        // 2. Local SSE stream: GET /api/watch/display.screenshot?width=160&mode=gray&every=20ms&take=2
+        // 2. Local SSE stream: GET /api/watch/display.capture?width=160&mode=gray&every=20ms&take=2
         let sse_res = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?width=160&mode=gray&every=20ms&take=2&within=3s",
+            "/api/watch/display.capture?width=160&mode=gray&every=20ms&take=2&within=3s",
             &[("Accept", "text/event-stream")],
             None,
         )
@@ -5196,7 +5284,7 @@ mod tests {
         );
 
         for (_, frame) in &frames[..2] {
-            assert_eq!(frame["domain"], "system.display.screenshot");
+            assert_eq!(frame["domain"], "system.display.capture");
             let row = &frame["row"];
             assert_eq!(row["width"], 160);
             assert!(row["height"].as_u64().unwrap() > 0);
@@ -5222,11 +5310,25 @@ mod tests {
         }
         assert_eq!(frames[2].1["reason"], "complete");
 
-        // 3. Per-monitor SSE via both path wildcard and `?monitor=mon-2`, plus `q=select ...`
+        // 3. Per-monitor SSE via `screen.capture/mon-2`, `display.monitors/mon-2.capture`, and `?monitor=mon-2`, plus `q=select ...`
+        let screen_mon2_sse = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/screen.capture/mon-2?width=128&every=20ms&take=1&within=3s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(screen_mon2_sse.status, 200, "body: {}", screen_mon2_sse.body);
+        let screen_mon2_frames = parse_sse_frames(&screen_mon2_sse.body);
+        assert_eq!(screen_mon2_frames.len(), 2);
+        assert_eq!(screen_mon2_frames[0].1["row"]["monitor_id"], "mon-2");
+        assert_eq!(screen_mon2_frames[0].1["row"]["width"], 128);
+
         let mon2_sse = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.monitors/mon-2.screenshot?width=128&every=20ms&take=1&within=3s",
+            "/api/watch/display.monitors/mon-2.capture?width=128&every=20ms&take=1&within=3s",
             &[("Accept", "text/event-stream")],
             None,
         )
@@ -5240,7 +5342,7 @@ mod tests {
         let sel_sse = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?monitor=mon-2&every=20ms&take=1&within=3s&q=select%20luma,dominant_color,motion",
+            "/api/watch/display.capture?monitor=mon-2&every=20ms&take=1&within=3s&q=select%20luma,dominant_color,motion",
             &[("Accept", "text/event-stream")],
             None,
         )
@@ -5271,7 +5373,7 @@ mod tests {
             "PUT",
             "/api/policy",
             &[("Content-Type", "application/json")],
-            Some(r#"{"namespace":"system.display.screenshot","stream":"lan"}"#),
+            Some(r#"{"namespace":"system.display.capture","stream":"lan"}"#),
         )
         .await;
         assert_eq!(widen_stream.status, 200, "body: {}", widen_stream.body);
@@ -5293,7 +5395,7 @@ mod tests {
         let lan_watch_ok = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?take=1&every=20ms&within=3s",
+            "/api/watch/display.capture?take=1&every=20ms&within=3s",
             &[
                 ("Accept", "text/event-stream"),
                 ("X-Forwarded-For", "192.168.1.250"),
@@ -5383,7 +5485,7 @@ mod tests {
             .expect("descriptor.entities array");
         assert!(entities.iter().any(|e| e["name"] == "processes"));
         assert!(entities.iter().any(|e| e["name"] == "services"));
-        assert!(entities.iter().any(|e| e["name"] == "display.screenshot"));
+        assert!(entities.iter().any(|e| e["name"] == "display.capture"));
         let clauses = codec_v["descriptor"]["clauses"]
             .as_array()
             .expect("descriptor.clauses array");
@@ -5571,7 +5673,7 @@ mod tests {
         let raw_none = http_request(
             srv.addr,
             "GET",
-            "/api/this/ns/display.screenshot?width=128&compression=none&as=png",
+            "/api/this/ns/display.capture?width=128&compression=none&as=png",
             &[],
             None,
         )
@@ -5594,7 +5696,7 @@ mod tests {
         let auto_def = http_request(
             srv.addr,
             "GET",
-            "/api/this/ns/display.screenshot?width=128&compression=auto",
+            "/api/this/ns/display.capture?width=128&compression=auto",
             &[("Accept", "image/jpeg")],
             None,
         )
@@ -5612,7 +5714,7 @@ mod tests {
         let bad_comp = http_request(
             srv.addr,
             "GET",
-            "/api/this/ns/display.screenshot?compression=webp",
+            "/api/this/ns/display.capture?compression=webp",
             &[],
             None,
         )
@@ -5630,7 +5732,7 @@ mod tests {
         let denied = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?width=160&compression=auto&every=20ms&take=2&as=multipart/x-mixed-replace",
+            "/api/watch/display.capture?width=160&compression=auto&every=20ms&take=2&as=multipart/x-mixed-replace",
             &[("X-Forwarded-For", "192.168.1.250")],
             None,
         )
@@ -5638,7 +5740,7 @@ mod tests {
         assert_eq!(denied.status, 403, "body: {}", denied.body);
         let den_v: Value = serde_json::from_str(&denied.body).unwrap();
         assert_eq!(den_v["kind"], "policy_denied");
-        assert_eq!(den_v["namespace"], "system.display.screenshot");
+        assert_eq!(den_v["namespace"], "system.display.capture");
         assert_eq!(den_v["verb"], "stream");
         assert_eq!(den_v["caller_ring"], "lan");
 
@@ -5646,7 +5748,7 @@ mod tests {
         let mp_res = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?width=160&compression=auto&every=20ms&take=2&within=3s&as=multipart/x-mixed-replace",
+            "/api/watch/display.capture?width=160&compression=auto&every=20ms&take=2&within=3s&as=multipart/x-mixed-replace",
             &[],
             None,
         )
@@ -5778,11 +5880,11 @@ mod tests {
         }
         assert_eq!(pb_frames, 2);
 
-        // 3. CBOR-Seq watch stream over display.screenshot uses raw CBOR byte string ("data", zero Base64)
+        // 3. CBOR-Seq watch stream over display.capture uses raw CBOR byte string ("data", zero Base64)
         let disp_cbor = http_request(
             srv.addr,
             "GET",
-            "/api/watch/display.screenshot?width=96&every=20ms&take=1&within=3s&as=cbor-seq",
+            "/api/watch/display.capture?width=96&every=20ms&take=1&within=3s&as=cbor-seq",
             &[],
             None,
         )
@@ -5814,5 +5916,271 @@ mod tests {
             })
             .expect("expected raw CBOR major-2 `data` byte string");
         assert_eq!(parse_png_ihdr(raw_png).0, 96);
+    }
+
+    #[tokio::test]
+    async fn system_events_sse_binary_and_proto_endpoints_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 0. Root manifest documents /api/watch/system.events and /api/describe/proto/events
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(
+            manifest["endpoints"]
+                ["GET /api/watch/system.events?q=where category=audio.device&as=sse|cbor-seq|protobuf"]
+                .is_string()
+        );
+        assert!(manifest["endpoints"]["GET /api/describe/proto/events"].is_string());
+
+        // 1. GET /api/describe/proto/events -> 200, text/x-protobuf, message SystemEventRecord
+        let proto_res =
+            http_request(srv.addr, "GET", "/api/describe/proto/events", &[], None).await;
+        assert_eq!(proto_res.status, 200, "body: {}", proto_res.body);
+        assert_eq!(
+            proto_res.headers.get("content-type").map(String::as_str),
+            Some("text/x-protobuf; charset=utf-8")
+        );
+        assert!(proto_res.body.contains("syntax = \"proto3\";"));
+        assert!(proto_res.body.contains("package s2.v1;"));
+        assert!(proto_res.body.contains("message SystemEventRecord {"));
+
+        // 2. GET /api/watch/system.events?take=1&within=1s -> SSE snapshot (category=system, event=ready) + done
+        let sse_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/system.events?take=1&within=1s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(sse_res.status, 200, "body: {}", sse_res.body);
+        assert!(
+            sse_res
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.contains("text/event-stream"))
+        );
+        assert_eq!(
+            sse_res.headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        let frames = parse_sse_frames(&sse_res.body);
+        let event_names: Vec<&str> = frames.iter().map(|(ev, _)| ev.as_str()).collect();
+        assert_eq!(
+            event_names,
+            vec!["snapshot", "done"],
+            "unexpected SSE sequence, body:\n{}",
+            sse_res.body
+        );
+        assert_eq!(frames[0].1["domain"], "system.events");
+        assert_eq!(frames[0].1["row"]["category"], "system");
+        assert_eq!(frames[0].1["row"]["event"], "ready");
+        assert_eq!(frames[0].1["row"]["target"], "system.events");
+        assert_eq!(frames[1].1["reason"], "complete");
+
+        // 3. Alias `/api/watch/events` with `?as=cbor-seq` and `?as=protobuf` (plus `Accept` negotiation)
+        let cbor_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/events?take=1&within=1s&as=cbor-seq",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(cbor_res.status, 200, "body: {}", cbor_res.body);
+        assert_eq!(
+            cbor_res.headers.get("content-type").map(String::as_str),
+            Some("application/cbor-seq")
+        );
+        let (cbor_val, consumed) =
+            cbor::decode_cbor_value(&cbor_res.body_bytes).expect("valid CBOR-Seq event");
+        assert_eq!(consumed, cbor_res.body_bytes.len());
+        assert_eq!(cbor_val["domain"], "system.events");
+        assert_eq!(cbor_val["row"]["category"], "system");
+        assert_eq!(cbor_val["row"]["event"], "ready");
+
+        let pb_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/events?take=1&within=1s&as=protobuf",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(pb_res.status, 200, "body: {}", pb_res.body);
+        assert_eq!(
+            pb_res.headers.get("content-type").map(String::as_str),
+            Some("application/x-protobuf")
+        );
+        let mut pb_cursor = 0usize;
+        let mut pb_frames = 0usize;
+        while pb_cursor < pb_res.body_bytes.len() {
+            let (msg_len, vlen) =
+                protobuf::decode_varint(&pb_res.body_bytes[pb_cursor..]).expect("frame varint");
+            pb_cursor += vlen;
+            assert!(msg_len > 0);
+            let end = pb_cursor + (msg_len as usize);
+            assert!(end <= pb_res.body_bytes.len());
+            pb_cursor = end;
+            pb_frames += 1;
+        }
+        assert_eq!(pb_frames, 1);
+
+        // Accept header binary negotiation on `/api/watch/event` alias
+        let accept_cbor = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/event?take=1&within=1s",
+            &[("Accept", "application/cbor-seq")],
+            None,
+        )
+        .await;
+        assert_eq!(accept_cbor.status, 200);
+        assert_eq!(
+            accept_cbor.headers.get("content-type").map(String::as_str),
+            Some("application/cbor-seq")
+        );
+        let (accept_val, accept_consumed) =
+            cbor::decode_cbor_value(&accept_cbor.body_bytes).expect("valid Accept CBOR-Seq event");
+        assert_eq!(accept_consumed, accept_cbor.body_bytes.len());
+        assert_eq!(accept_val["row"]["event"], "ready");
+
+        // Remote LAN caller is denied under default TrustedMesh posture (PolicyVerb::Stream)
+        let lan_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/system.events?take=1&within=1s",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_denied.status, 403, "body: {}", lan_denied.body);
+        let den_v: Value = serde_json::from_str(&lan_denied.body).unwrap();
+        assert_eq!(den_v["kind"], "policy_denied");
+        assert_eq!(den_v["namespace"], "system.events");
+        assert_eq!(den_v["verb"], "stream");
+        assert_eq!(den_v["caller_ring"], "lan");
+    }
+
+    #[tokio::test]
+    async fn tier0_namespace_watches_and_clipboard_policy_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. GET /api/watch/audio.devices?take=1&within=1s -> 200 SSE with fixture audio device snapshot
+        let audio_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio.devices?take=1&within=1s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(audio_res.status, 200, "body: {}", audio_res.body);
+        assert!(
+            audio_res
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.contains("text/event-stream"))
+        );
+        let audio_frames = parse_sse_frames(&audio_res.body);
+        let audio_events: Vec<&str> = audio_frames.iter().map(|(ev, _)| ev.as_str()).collect();
+        assert_eq!(
+            audio_events,
+            vec!["snapshot", "done"],
+            "unexpected audio SSE sequence, body:\n{}",
+            audio_res.body
+        );
+        assert_eq!(audio_frames[0].1["domain"], "system.audio.devices");
+        assert!(audio_frames[0].1["row"]["id"].is_string());
+        assert!(audio_frames[0].1["row"]["name"].is_string());
+
+        // Alias `/api/watch/audio` also works (including protobuf binary framing)
+        let audio_pb = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio?take=1&within=1s&as=protobuf",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(audio_pb.status, 200, "body: {}", audio_pb.body);
+        assert_eq!(
+            audio_pb.headers.get("content-type").map(String::as_str),
+            Some("application/x-protobuf")
+        );
+        let (msg_len, vlen) =
+            protobuf::decode_varint(&audio_pb.body_bytes).expect("audio protobuf varint");
+        assert_eq!(vlen + (msg_len as usize), audio_pb.body_bytes.len());
+
+        // 2. GET /api/watch/display.monitors?take=1&within=1s -> 200 SSE with fixture monitor snapshot
+        let mon_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.monitors?take=1&within=1s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(mon_res.status, 200, "body: {}", mon_res.body);
+        let mon_frames = parse_sse_frames(&mon_res.body);
+        let mon_events: Vec<&str> = mon_frames.iter().map(|(ev, _)| ev.as_str()).collect();
+        assert_eq!(
+            mon_events,
+            vec!["snapshot", "done"],
+            "unexpected display.monitors SSE sequence, body:\n{}",
+            mon_res.body
+        );
+        assert_eq!(mon_frames[0].1["domain"], "system.display.monitors");
+        assert_eq!(mon_frames[0].1["row"]["id"], "mon-1");
+        assert!(mon_frames[0].1["row"]["width"].as_u64().unwrap() > 0);
+
+        // 3. GET /api/watch/appearance?take=1&within=1s -> 200 SSE with appearance snapshot
+        let app_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/appearance?take=1&within=1s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(app_res.status, 200, "body: {}", app_res.body);
+        let app_frames = parse_sse_frames(&app_res.body);
+        assert_eq!(app_frames.len(), 2);
+        assert_eq!(app_frames[0].0, "snapshot");
+        assert_eq!(app_frames[0].1["domain"], "system.appearance");
+        assert_eq!(app_frames[1].0, "done");
+
+        // 4. GET /api/watch/clipboard?take=1 -> 403 Forbidden (policy_denied) under default policy
+        let clip_res =
+            http_request(srv.addr, "GET", "/api/watch/clipboard?take=1", &[], None).await;
+        assert_eq!(clip_res.status, 403, "body: {}", clip_res.body);
+        let clip_v: Value = serde_json::from_str(&clip_res.body).unwrap();
+        assert_eq!(clip_v["kind"], "policy_denied");
+        assert_eq!(clip_v["namespace"], "system.clipboard");
+        assert_eq!(clip_v["verb"], "stream");
+        assert_eq!(clip_v["required_ring"], "off");
+
+        // `system.clipboard.mime` also enforces stream=Off under default policy
+        let clip_mime_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/system.clipboard.mime?take=1",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(clip_mime_res.status, 403, "body: {}", clip_mime_res.body);
+        let cm_v: Value = serde_json::from_str(&clip_mime_res.body).unwrap();
+        assert_eq!(cm_v["kind"], "policy_denied");
+        assert_eq!(cm_v["namespace"], "system.clipboard.mime");
+        assert_eq!(cm_v["verb"], "stream");
     }
 }

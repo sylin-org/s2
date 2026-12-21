@@ -3,7 +3,7 @@ use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
     NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
-    wave1_namespace_descriptors,
+    system_events_descriptor, wave1_namespace_descriptors,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -395,6 +395,12 @@ pub fn build_capabilities(probe: &LinuxNamespaceProbe) -> Vec<NamespaceDescripto
     if let Some(display_backend) = crate::display::display_backend_for_probe(probe) {
         out.extend(display_namespace_descriptors(display_backend));
     }
+    let events_backend = if probe.audio == AudioBackend::PulsePactl {
+        "linux/pactl+diff"
+    } else {
+        "linux/diff"
+    };
+    out.push(system_events_descriptor(events_backend));
     out
 }
 
@@ -4560,6 +4566,11 @@ Leap status     : Not synchronised
         assert!(headless_names.contains(&"system.appearance"));
         assert!(headless_names.contains(&"system.appearance.background.color"));
         assert!(headless_names.contains(&"system.appearance.foreground.color"));
+        let headless_events = headless_caps
+            .iter()
+            .find(|d| d.namespace == "system.events")
+            .expect("headless host must advertise system.events");
+        assert_eq!(headless_events.backend, "linux/diff");
 
         // Calling `set appearance.background.image` on headless Stone returns CapabilityUnavailable
         // with sibling hint `system.appearance.background.color`!
@@ -4612,6 +4623,11 @@ Leap status     : Not synchronised
         assert!(desktop_names.contains(&"system.clipboard"));
         assert!(desktop_names.contains(&"system.clipboard.mime"));
         assert!(desktop_names.contains(&"system.clipboard.clear"));
+        let desktop_events = desktop_caps
+            .iter()
+            .find(|d| d.namespace == "system.events")
+            .expect("desktop host must advertise system.events");
+        assert_eq!(desktop_events.backend, "linux/pactl+diff");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
     NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
-    wave1_namespace_descriptors,
+    system_events_descriptor, wave1_namespace_descriptors,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -32,10 +32,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, COLOR_HIGHLIGHT, GetSysColor, SetSysColors};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture,
-    eCommunications, eConsole, eMultimedia, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioCaptureClient,
+    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -72,6 +73,7 @@ pub const APPEARANCE_BACKEND: &str = "windows/dwm+desktop";
 pub const CLOCK_BACKEND: &str = "windows/win32-clock+w32tm";
 pub const CLIPBOARD_BACKEND: &str = "windows/win32-clipboard";
 pub const DISPLAY_BACKEND: &str = "windows/gdi";
+pub const EVENTS_BACKEND: &str = "windows/mmdevice+registry";
 
 const HOST_LABEL: &str = "windows";
 
@@ -87,6 +89,7 @@ pub fn namespace_capabilities() -> Vec<NamespaceDescriptor> {
         CLIPBOARD_BACKEND,
     );
     caps.extend(display_namespace_descriptors(DISPLAY_BACKEND));
+    caps.push(system_events_descriptor(EVENTS_BACKEND));
     caps
 }
 
@@ -214,8 +217,9 @@ pub fn namespace_set(
         | "system.clipboard.mime"
         | "system.display"
         | "system.display.monitors"
-        | "system.display.screenshot"
-        | "system.display.preview" => Err(S2Error::Query {
+        | "system.display.capture"
+        | "system.display.preview"
+        | "system.events" => Err(S2Error::Query {
             domain: path.canonical.clone(),
             message: format!("capability `{}` is read-only (`access=ro`)", path.canonical),
             hint: format!("Read it with `s2 get {}`.", path.canonical),
@@ -1559,6 +1563,19 @@ mod audio {
         ))
     }
 
+    /// Returns `true` when a WASAPI HRESULT signals endpoint invalidation or audio engine
+    /// disconnect (e.g. Bluetooth headset disconnect or audio service restart), requiring the
+    /// capture thread to exit cleanly so `AudioTapHub` can re-attach to the active endpoint.
+    pub(crate) fn is_wasapi_device_invalidated(hr: HRESULT) -> bool {
+        matches!(
+            hr,
+            AUDCLNT_E_DEVICE_INVALIDATED
+                | AUDCLNT_E_SERVICE_NOT_RUNNING
+                | AUDCLNT_E_RESOURCES_INVALIDATED
+                | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        )
+    }
+
     pub fn start_audio_capture(
         device_key: Option<&str>,
         direction: AudioDirection,
@@ -1604,21 +1621,23 @@ mod audio {
                 let channels_usize = usize::from(channels);
                 let mut last_packet_at = Instant::now();
 
-                while !stop.load(Ordering::Relaxed) {
+                'capture: while !stop.load(Ordering::Relaxed) {
                     let mut drained_any = false;
 
                     loop {
                         if stop.load(Ordering::Relaxed) {
-                            break;
+                            break 'capture;
                         }
 
                         // SAFETY: `capture_client` is active under initialized COM.
                         let packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
                             Ok(n) => n,
-                            Err(_) => {
-                                // Device invalidated/disconnected; exit cleanly.
-                                stop.store(true, Ordering::Relaxed);
-                                break;
+                            Err(err) => {
+                                // `AUDCLNT_E_DEVICE_INVALIDATED` or any fatal WASAPI stream
+                                // disconnect: exit cleanly and drop `tx` so `AudioTapHub` sees
+                                // `gen_rx` closed while `!hub_stop` and re-attaches seamlessly.
+                                let _ = is_wasapi_device_invalidated(err.code());
+                                break 'capture;
                             }
                         };
                         if packet_frames == 0 {
@@ -1629,7 +1648,7 @@ mod audio {
                         let mut num_frames_available: u32 = 0;
                         let mut flags: u32 = 0;
                         // SAFETY: Stack-allocated out pointers; `capture_client` is valid.
-                        let get_res = unsafe {
+                        if let Err(err) = unsafe {
                             capture_client.GetBuffer(
                                 &mut data_ptr,
                                 &mut num_frames_available,
@@ -1637,9 +1656,14 @@ mod audio {
                                 None,
                                 None,
                             )
-                        };
-                        if get_res.is_err() {
-                            stop.store(true, Ordering::Relaxed);
+                        } {
+                            let _ = is_wasapi_device_invalidated(err.code());
+                            break 'capture;
+                        }
+
+                        if num_frames_available == 0 {
+                            // `AUDCLNT_S_BUFFER_EMPTY`: no locked buffer to release; yield to
+                            // outer sleep so we never busy-spin on transient empty reads.
                             break;
                         }
 
@@ -1665,8 +1689,13 @@ mod audio {
                             )
                         };
 
-                        // SAFETY: Must release every buffer acquired by `GetBuffer`.
-                        let _ = unsafe { capture_client.ReleaseBuffer(num_frames_available) };
+                        // SAFETY: Must release every non-empty buffer acquired by `GetBuffer`.
+                        if let Err(err) =
+                            unsafe { capture_client.ReleaseBuffer(num_frames_available) }
+                        {
+                            let _ = is_wasapi_device_invalidated(err.code());
+                            break 'capture;
+                        }
 
                         if !samples.is_empty() {
                             drained_any = true;
@@ -1678,10 +1707,6 @@ mod audio {
                                 samples,
                             }));
                         }
-                    }
-
-                    if stop.load(Ordering::Relaxed) {
-                        break;
                     }
 
                     if !drained_any && last_packet_at.elapsed() >= LOOPBACK_SILENCE_THRESHOLD {
@@ -3714,5 +3739,22 @@ Source: Local CMOS Clock
             true,
         );
         assert_eq!(decoded_silent, vec![0.0_f32; 6]);
+    }
+
+    #[test]
+    fn wasapi_device_invalidated_hresult_detection() {
+        assert!(audio::is_wasapi_device_invalidated(
+            AUDCLNT_E_DEVICE_INVALIDATED
+        ));
+        assert!(audio::is_wasapi_device_invalidated(
+            AUDCLNT_E_SERVICE_NOT_RUNNING
+        ));
+        assert!(audio::is_wasapi_device_invalidated(
+            AUDCLNT_E_RESOURCES_INVALIDATED
+        ));
+        assert!(audio::is_wasapi_device_invalidated(
+            AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        ));
+        assert!(!audio::is_wasapi_device_invalidated(HRESULT(0)));
     }
 }

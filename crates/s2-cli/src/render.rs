@@ -1539,7 +1539,8 @@ fn suggested_blob_filename(namespace: &str, mime: &str) -> String {
         .rsplit('.')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("output");
+        .map(|s| s.replace('/', "-"))
+        .unwrap_or_else(|| "output".into());
     let ext = match mime
         .split(';')
         .next()
@@ -2929,6 +2930,23 @@ mod tests {
             rendered.lines().last(),
             Some("next: s2 get system.display.preview --out preview.jpg  |  s2 get system.display.preview --raw  |  s2 describe system.display.preview")
         );
+
+        let cap_report = NamespaceReadReport {
+            namespace: "system.display.capture/mon-2".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            backend: "win32/gdi".into(),
+            value: NamespaceValue::Blob {
+                mime: "image/png".into(),
+                bytes: 4096,
+                text: None,
+                preview: "image/png 640x360 (rgb, 4096 B, windows/wic-png)".into(),
+                raw_bytes: vec![0x89, b'P', b'N', b'G'],
+            },
+        };
+        let cap_rendered = render_response(&S2Response::NamespaceRead(cap_report));
+        assert!(cap_rendered.contains("--out capture-mon-2.png"));
 
         let summary = render_binary_wire_summary("processes", "application/x-protobuf", 5, 412, "pb");
         assert!(summary.contains("BINARY WIRE OUTPUT: processes (application/x-protobuf)"));

@@ -1,8 +1,9 @@
 use crate::adapter::S2Error;
 use crate::codec::{DecodedQuery, S2OutputFormat, codec_err_to_s2, s2_codec};
 use crate::watch::{
-    DisplayWatchTarget, SpectrumWatchTarget, WatchSpec, default_display_watch_interval,
-    default_spectrum_interval, default_watch_interval, serde_domain,
+    DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
+    default_display_watch_interval, default_spectrum_interval, default_system_events_interval,
+    default_watch_interval, serde_domain,
 };
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr_wire::{WireFilter, WireOp, WireQuery};
@@ -11,7 +12,8 @@ use s2_spec::{
     ClipboardMimeEntry, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayColorMode,
     DisplayCompression, DisplayMonitorRecord, DisplayPreviewFrame, MachineCard, MemoryPool,
     MetricSample, NamespaceCapabilityRow, NamespacePath, ProcessRecord, ServiceDependency,
-    ServiceRecord, ServiceVerb, SocketBinding, SpectrumOptions, StorageVolume, is_namespace_moniker,
+    ServiceRecord, ServiceVerb, SocketBinding, SpectrumOptions, StorageVolume, SystemEventRecord,
+    is_namespace_moniker,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -154,14 +156,42 @@ pub fn valid_fields_hint(schema: &'static Schema) -> String {
         .join(", ")
 }
 
-/// Parses a human-friendly duration literal (`500ms`, `.5s`, `2s`, `5s`, `1m`, `1h`).
+/// Parses a human-friendly duration or frequency cadence literal
+/// (`500ms`, `.5s`, `2s`, `5s`, `1m`, `1h`, `15hz`, `30hz`, `60hz`, `30fps`).
 pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Err(S2Error::Parse {
             message: "empty duration value".into(),
-            hint: "Use durations like `500ms`, `.5s`, `2s`, or `1m`.".into(),
+            hint: "Use durations or frequencies like `500ms`, `.5s`, `2s`, `15hz`, `30hz`, or `60hz`.".into(),
         });
+    }
+
+    if let Some(num_str) = s.strip_suffix("hz").or_else(|| s.strip_suffix("fps")) {
+        let hz: f64 = num_str.trim().parse().map_err(|_| S2Error::Parse {
+            message: format!("invalid numeric frequency `{raw}`"),
+            hint: "Use positive durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, `60hz`, or `30fps`.".into(),
+        })?;
+        if !hz.is_finite() || hz <= 0.0 {
+            return Err(S2Error::Parse {
+                message: format!("frequency `{raw}` must be strictly positive"),
+                hint: "Use positive frequencies like `0.5hz`, `15hz`, `30hz`, `60hz`, or `30fps` (up to `240hz`).".into(),
+            });
+        }
+        if hz > 240.0 {
+            return Err(S2Error::Parse {
+                message: format!("frequency `{raw}` exceeds maximum supported cadence of 240hz"),
+                hint: "Use a frequency between `0.5hz` and `240hz` (e.g. `15hz`, `30hz`, `60hz`, `120hz`).".into(),
+            });
+        }
+        let micros = (1_000_000.0 / hz).round();
+        if !micros.is_finite() || micros > (u64::MAX as f64) {
+            return Err(S2Error::Parse {
+                message: format!("frequency `{raw}` is out of supported range"),
+                hint: "Use durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`.".into(),
+            });
+        }
+        return Ok(Duration::from_micros((micros as u64).max(1_000)));
     }
 
     let (num_str, multiplier_ms): (&str, f64) = if let Some(v) = s.strip_suffix("ms") {
@@ -175,26 +205,26 @@ pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
     } else {
         return Err(S2Error::Parse {
             message: format!("invalid duration `{raw}`"),
-            hint: "Specify a unit suffix: `ms`, `s`, `m`, or `h` (e.g. `500ms`, `.5s`, `5s`, `1m`)."
+            hint: "Specify a unit suffix: `ms`, `s`, `m`, `h`, `hz`, or `fps` (e.g. `500ms`, `.5s`, `15hz`, `30hz`, `60hz`)."
                 .into(),
         });
     };
 
     let amount: f64 = num_str.trim().parse().map_err(|_| S2Error::Parse {
         message: format!("invalid numeric duration `{raw}`"),
-        hint: "Use positive durations like `500ms`, `.5s`, `2s`, or `1m`.".into(),
+        hint: "Use positive durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`.".into(),
     })?;
     if !amount.is_finite() || amount <= 0.0 {
         return Err(S2Error::Parse {
             message: format!("duration `{raw}` must be strictly positive"),
-            hint: "Use positive durations like `500ms`, `.5s`, `2s`, or `1m`.".into(),
+            hint: "Use positive durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`.".into(),
         });
     }
     let ms = (amount * multiplier_ms).round();
     if !ms.is_finite() || ms < 1.0 || ms > (u64::MAX as f64) {
         return Err(S2Error::Parse {
             message: format!("duration `{raw}` is out of supported range"),
-            hint: "Use positive durations like `500ms`, `.5s`, `2s`, or `1m`.".into(),
+            hint: "Use positive durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`.".into(),
         });
     }
     Ok(Duration::from_millis(ms as u64))
@@ -534,6 +564,10 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
                 return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
                     .map(S2Command::Watch);
             }
+            if let Some(ns_target) = resolve_namespace_watch_target(&path) {
+                return parse_namespace_watch_clauses(ns_target, &tail[1..])
+                    .map(S2Command::Watch);
+            }
         }
         return parse_namespace_get_tail(path, tail);
     }
@@ -607,10 +641,14 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
             return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
                 .map(S2Command::Watch);
         }
+        if let Some(ns_target) = resolve_namespace_watch_target(&ns_path) {
+            return parse_namespace_watch_clauses(ns_target, &tail[1..])
+                .map(S2Command::Watch);
+        }
         return Err(S2Error::Query {
             domain: ns_path.canonical.clone(),
             message: format!("namespace `{}` does not support `watch` streams", ns_path.canonical),
-            hint: "Streamable namespaces: `audio.spectrum`, `audio.devices.playback/<id>.spectrum`, `audio.devices.recording/<id>.spectrum`, `display.screenshot`, `display.preview`, `display.monitors/<id>.screenshot`.".into(),
+            hint: "Streamable namespaces: `events` (`system.events`), `audio.devices`, `audio.spectrum`, `display.monitors`, `screen.capture` (`display.capture`), `screen.preview` (`display.preview`), `appearance`, `clipboard`.".into(),
         });
     }
     let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
@@ -623,7 +661,7 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
 fn parse_namespace_path(raw: &str) -> Result<NamespacePath, S2Error> {
     NamespacePath::parse(raw).map_err(|message| S2Error::Parse {
         message,
-        hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, power, display, network/net, notify).".into(),
+        hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, power, display, network/net, notify, events/event).".into(),
     })
 }
 
@@ -639,7 +677,7 @@ fn parse_namespace_get(tail: &[String]) -> Result<S2Command, S2Error> {
 }
 
 fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Command, S2Error> {
-    // Display screenshot/preview reads delegate options & `as <format>` through `s2_codec()`.
+    // Display capture/preview reads delegate options & `as <format>` through `s2_codec()`.
     if let Some((_, is_preview)) = resolve_display_watch_target(&path) {
         let mut opts = if is_preview {
             DisplayCaptureOptions::preview()
@@ -647,7 +685,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             DisplayCaptureOptions::default()
         };
 
-        // Support optional positional shorthand (`get display.screenshot 320 gray`) before codec decode.
+        // Support optional positional shorthand (`get screen.capture 320 gray`) before codec decode.
         let mut folded = Vec::with_capacity(tail.len());
         let mut set_width = false;
         let mut set_mode = false;
@@ -692,7 +730,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             }
         }
 
-        let decoded = decode_with_s2_codec("display.screenshot", DisplayPreviewFrame::schema(), &folded)?;
+        let decoded = decode_with_s2_codec("display.capture", DisplayPreviewFrame::schema(), &folded)?;
         if let Some(raw_w) = decoded.clauses.value("width") {
             opts.width = Some(parse_display_width_value(raw_w)?);
         }
@@ -1090,6 +1128,7 @@ fn parse_spectrum_watch_clauses(
             options,
         }),
         display: None,
+        namespace: None,
         output_format,
     })
 }
@@ -1104,7 +1143,7 @@ pub fn parse_display_watch_query_str(
         return Err(S2Error::Query {
             domain: ns_path.canonical,
             message: "target namespace is not a display capture stream".into(),
-            hint: "Use `display.screenshot`, `display.preview`, `display.monitors/<id>.screenshot`, or `display.monitors/<id>.preview`.".into(),
+            hint: "Use `screen.capture`, `screen.capture/<id>`, `display.capture`, `display.preview`, or `display.monitors/<id>.capture|preview`.".into(),
         });
     };
     let tokens = tokenize_command_str(query_str)?;
@@ -1112,24 +1151,8 @@ pub fn parse_display_watch_query_str(
 }
 
 fn resolve_display_watch_target(path: &NamespacePath) -> Option<(Option<String>, bool)> {
-    if path.item_key.is_none() {
-        return match path.canonical.as_str() {
-            "system.display.screenshot" => Some((None, false)),
-            "system.display.preview" => Some((None, true)),
-            _ => None,
-        };
-    }
-    if let (Some(col), Some(item_key), Some(member)) =
-        (&path.collection, &path.item_key, &path.member)
-        && col == "system.display.monitors"
-    {
-        return match member.as_str() {
-            "screenshot" => Some((Some(item_key.clone()), false)),
-            "preview" => Some((Some(item_key.clone()), true)),
-            _ => None,
-        };
-    }
-    None
+    path.display_capture_target()
+        .map(|(monitor_key, is_preview)| (monitor_key.map(str::to_owned), is_preview))
 }
 
 fn parse_display_width_value(raw: &str) -> Result<u32, S2Error> {
@@ -1164,7 +1187,7 @@ fn parse_display_watch_clauses(
     tokens: &[String],
 ) -> Result<WatchSpec, S2Error> {
     let (decoded, extra_select) = decode_with_extra_select(
-        "display.screenshot",
+        "display.capture",
         DisplayPreviewFrame::schema(),
         tokens,
         &["data_b64"],
@@ -1225,6 +1248,238 @@ fn parse_display_watch_clauses(
             is_preview,
             options,
         }),
+        namespace: None,
+        output_format,
+    })
+}
+
+/// Parses a watch query string for an OS-pushed Tier-0 capability namespace target
+/// (`events`/`system.events`, `audio.devices`, `display.monitors`, `appearance`, `clipboard`, and aliases),
+/// e.g. from Web `/api/watch/<namespace>?q=...`.
+pub fn parse_namespace_watch_query_str(
+    target: &str,
+    query_str: &str,
+) -> Result<WatchSpec, S2Error> {
+    let ns_path = parse_namespace_path(target)?;
+    let Some(ns_target) = resolve_namespace_watch_target(&ns_path) else {
+        return Err(S2Error::Query {
+            domain: ns_path.canonical,
+            message: "target namespace is not a watchable state/topology namespace".into(),
+            hint: "Watchable namespaces: `events` (`system.events`), `audio.devices` (`audio`, `audio.devices.playback`, `audio.devices.recording`), `display.monitors` (`displays`), `appearance`, `clipboard` (`clipboard.mime`).".into(),
+        });
+    };
+    let tokens = tokenize_command_str(query_str)?;
+    parse_namespace_watch_clauses(ns_target, &tokens)
+}
+
+fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<NamespaceWatchTarget> {
+    if path.item_key.is_some() {
+        return None;
+    }
+    let canonical = match path.canonical.as_str() {
+        "system.events" => "system.events",
+        "system.audio" | "system.audio.devices" => "system.audio.devices",
+        "system.audio.devices.playback" => "system.audio.devices.playback",
+        "system.audio.devices.recording" => "system.audio.devices.recording",
+        "system.display" | "system.display.monitor" | "system.display.monitors" => {
+            "system.display.monitors"
+        }
+        "system.appearance" => "system.appearance",
+        "system.clipboard" => "system.clipboard",
+        "system.clipboard.mime" => "system.clipboard.mime",
+        _ => return None,
+    };
+    Some(NamespaceWatchTarget {
+        canonical: canonical.to_owned(),
+    })
+}
+
+fn parse_namespace_watch_clauses(
+    target: NamespaceWatchTarget,
+    tokens: &[String],
+) -> Result<WatchSpec, S2Error> {
+    let watch_schema = if target.canonical == "system.events" {
+        Some(SystemEventRecord::schema())
+    } else {
+        namespace_collection_schema(target.fetch_canonical())
+    };
+    if let (Some(codec_entity), Some(schema)) = (target.codec_entity(), watch_schema) {
+        let decoded = decode_with_s2_codec(codec_entity, schema, tokens)?;
+        reject_disallowed_clauses(&decoded, &["every", "within", "changes_only", "as"])?;
+
+        let interval = match decoded.clauses.value("every") {
+            Some(raw) => parse_duration(raw)?,
+            None if target.canonical == "system.events" => default_system_events_interval(),
+            None => default_watch_interval(),
+        };
+        let within = match decoded.clauses.value("within") {
+            Some(raw) => Some(parse_duration(raw)?),
+            None => None,
+        };
+        let output_format = parse_as_clause(&decoded)?;
+
+        let mut wire_query = decoded.query.clone();
+        let take = wire_query.take.take();
+
+        return Ok(WatchSpec {
+            domain: CanonicalDomain::Capabilities,
+            point_key: None,
+            wire_query,
+            take,
+            within,
+            interval,
+            no_initial: decoded.clauses.has_flag("changes_only"),
+            spectrum: None,
+            display: None,
+            namespace: Some(target),
+            output_format,
+        });
+    }
+
+    // Schema-less subtree namespace (e.g. `system.appearance`): parse watch control clauses
+    // and optional `select`, keeping `WireQuery` empty when no projection is requested.
+    let mut interval = default_watch_interval();
+    let mut within: Option<Duration> = None;
+    let mut take: Option<usize> = None;
+    let mut no_initial = false;
+    let mut output_format: Option<S2OutputFormat> = None;
+    let mut select_fields: Option<Vec<String>> = None;
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let low = tok.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "changes_only"
+                | "--changes-only"
+                | "changes-only"
+                | "no_initial"
+                | "--no-initial"
+                | "no-initial"
+        ) {
+            no_initial = true;
+            idx += 1;
+        } else if matches!(low.as_str(), "every" | "--every" | "interval") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a duration value"),
+                hint: "Example: `every 500ms` or `every 2s`.".into(),
+            })?;
+            interval = parse_duration(val)?;
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("every=")
+            .or_else(|| tok.strip_prefix("--every="))
+            .or_else(|| tok.strip_prefix("interval="))
+        {
+            interval = parse_duration(val)?;
+            idx += 1;
+        } else if matches!(low.as_str(), "within" | "--within" | "timeout" | "for") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a duration value"),
+                hint: "Example: `within 10s`.".into(),
+            })?;
+            within = Some(parse_duration(val)?);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("within=")
+            .or_else(|| tok.strip_prefix("--within="))
+            .or_else(|| tok.strip_prefix("timeout="))
+        {
+            within = Some(parse_duration(val)?);
+            idx += 1;
+        } else if matches!(low.as_str(), "take" | "limit" | "top") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an integer event limit"),
+                hint: "Example: `take 5`.".into(),
+            })?;
+            let parsed = val.trim().parse::<usize>().map_err(|_| S2Error::Parse {
+                message: format!("invalid `take` value `{val}`"),
+                hint: "Specify a non-negative integer event limit (e.g. `take 5`).".into(),
+            })?;
+            take = Some(parsed);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("take=")
+            .or_else(|| tok.strip_prefix("limit="))
+        {
+            let parsed = val.trim().parse::<usize>().map_err(|_| S2Error::Parse {
+                message: format!("invalid `take` value `{val}`"),
+                hint: "Specify a non-negative integer event limit (e.g. `take 5`).".into(),
+            })?;
+            take = Some(parsed);
+            idx += 1;
+        } else if matches!(low.as_str(), "as" | "--as" | "format") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an output format"),
+                hint: "Example: `as sse`, `as ndjson`, or `as cbor-seq`.".into(),
+            })?;
+            output_format = Some(S2OutputFormat::parse(val)?);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("as=")
+            .or_else(|| tok.strip_prefix("--as="))
+            .or_else(|| tok.strip_prefix("format="))
+        {
+            output_format = Some(S2OutputFormat::parse(val)?);
+            idx += 1;
+        } else if matches!(low.as_str(), "select" | "fields") {
+            idx += 1;
+            let mut fields = Vec::new();
+            while idx < tokens.len() && !is_watch_clause_keyword(&tokens[idx]) {
+                for piece in tokens[idx].split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        fields.push(trimmed.to_owned());
+                    }
+                }
+                idx += 1;
+            }
+            if fields.is_empty() {
+                return Err(S2Error::Parse {
+                    message: format!("`{tok}` requires at least one field name"),
+                    hint: "Example: `select theme,background.color`.".into(),
+                });
+            }
+            select_fields = Some(fields);
+        } else if low == "where" {
+            return Err(S2Error::Query {
+                domain: target.canonical.clone(),
+                message: format!(
+                    "`where` filters are not supported on subtree namespace `{}`",
+                    target.canonical
+                ),
+                hint: "Use `every`, `within`, `take`, `changes_only`, `select`, or `as <format>`."
+                    .into(),
+            });
+        } else {
+            return Err(S2Error::Parse {
+                message: format!("unexpected token `{tok}` for `watch {}`", target.canonical),
+                hint: "Supported watch clauses: `every`, `within`, `take`, `changes_only`, `select`, `as <format>`.".into(),
+            });
+        }
+    }
+
+    let wire_query = WireQuery {
+        select: select_fields,
+        ..WireQuery::default()
+    };
+
+    Ok(WatchSpec {
+        domain: CanonicalDomain::Capabilities,
+        point_key: None,
+        wire_query,
+        take,
+        within,
+        interval,
+        no_initial,
+        spectrum: None,
+        display: None,
+        namespace: Some(target),
         output_format,
     })
 }
@@ -1277,6 +1532,7 @@ fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<Wat
         no_initial: decoded.clauses.has_flag("changes_only"),
         spectrum: None,
         display: None,
+        namespace: None,
         output_format,
     })
 }
@@ -1425,7 +1681,7 @@ fn reject_disallowed_clauses(decoded: &DecodedQuery, allowed: &[&str]) -> Result
 // ============================================================================
 
 /// Extra non-scalar fields allowed in `select` (e.g. `bands`/`channels` on `audio.spectrum`,
-/// `data_b64` on `display.screenshot`) extracted before delegating to `s2_codec()`.
+/// `data_b64` on `display.capture`) extracted before delegating to `s2_codec()`.
 struct ExtraSelectPlan {
     fields: Vec<(usize, String)>,
     only_extras: bool,
@@ -2257,5 +2513,70 @@ pub fn resolve_schema_column(
             message: format!("unknown field `{trimmed}`"),
             hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_supports_hz_and_fps_cadences() {
+        assert_eq!(parse_duration("15hz").unwrap(), Duration::from_micros(66_667));
+        assert_eq!(parse_duration("30hz").unwrap(), Duration::from_micros(33_333));
+        assert_eq!(parse_duration("60hz").unwrap(), Duration::from_micros(16_667));
+        assert_eq!(parse_duration("60Hz").unwrap(), Duration::from_micros(16_667));
+        assert_eq!(parse_duration("120hz").unwrap(), Duration::from_micros(8_333));
+        assert_eq!(parse_duration("30fps").unwrap(), Duration::from_micros(33_333));
+        assert_eq!(parse_duration("30FPS").unwrap(), Duration::from_micros(33_333));
+        assert_eq!(parse_duration("0.5hz").unwrap(), Duration::from_secs(2));
+        assert_eq!(parse_duration("240hz").unwrap(), Duration::from_micros(4_167));
+    }
+
+    #[test]
+    fn parse_duration_rejects_invalid_frequencies() {
+        let zero = parse_duration("0hz").unwrap_err();
+        assert!(matches!(zero, S2Error::Parse { .. }));
+
+        let neg = parse_duration("-30hz").unwrap_err();
+        assert!(matches!(neg, S2Error::Parse { .. }));
+
+        let too_high = parse_duration("241hz").unwrap_err();
+        assert!(matches!(too_high, S2Error::Parse { .. }));
+
+        let zero_fps = parse_duration("0fps").unwrap_err();
+        assert!(matches!(zero_fps, S2Error::Parse { .. }));
+
+        let bad_unit = parse_duration("60").unwrap_err();
+        match bad_unit {
+            S2Error::Parse { hint, .. } => assert!(hint.contains("hz")),
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_display_watch_with_hz_cadence() {
+        let cmd = parse_command_str("watch screen.capture width=320 every 60hz").unwrap();
+        match cmd {
+            S2Command::Watch(spec) => {
+                assert_eq!(spec.interval, Duration::from_micros(16_667));
+                let disp = spec.display.expect("display target");
+                assert_eq!(disp.monitor_key, None);
+                assert!(!disp.is_preview);
+            }
+            other => panic!("expected Watch command, got {other:?}"),
+        }
+
+        let keyed = parse_command_str("watch screen.capture/mon-2 width=320 every 60hz").unwrap();
+        match keyed {
+            S2Command::Watch(spec) => {
+                assert_eq!(spec.interval, Duration::from_micros(16_667));
+                let disp = spec.display.expect("display target");
+                assert_eq!(disp.monitor_key.as_deref(), Some("mon-2"));
+                assert!(!disp.is_preview);
+                assert_eq!(disp.policy_namespace(), "system.display.capture/mon-2");
+            }
+            other => panic!("expected Watch command, got {other:?}"),
+        }
     }
 }

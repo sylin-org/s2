@@ -835,8 +835,8 @@ pub fn capture_display_screenshot(
 ) -> Result<RawDisplayImage, S2Error> {
     let probe = resolve_probe(cache);
     let namespace = match monitor_key {
-        Some(id) => format!("system.display.monitors/{id}.screenshot"),
-        None => "system.display.screenshot".into(),
+        Some(id) => format!("system.display.capture/{id}"),
+        None => "system.display.capture".into(),
     };
 
     if !probe.graphical {
@@ -1601,7 +1601,7 @@ eDP-1 \"Sharp Built-in\"
                 siblings,
                 ..
             } => {
-                assert_eq!(namespace, "system.display.screenshot");
+                assert_eq!(namespace, "system.display.capture");
                 assert!(
                     reason.contains("headless") && reason.contains("WAYLAND_DISPLAY"),
                     "unexpected headless reason: {reason}"
@@ -1611,13 +1611,13 @@ eDP-1 \"Sharp Built-in\"
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }
 
-        // Per-monitor screenshot also returns CapabilityUnavailable with keyed namespace
+        // Per-monitor capture also returns CapabilityUnavailable with keyed namespace
         let keyed_err = headless
             .capture_display_screenshot(Some("mon-1"), DisplayCaptureOptions::preview())
             .unwrap_err();
         match keyed_err {
             S2Error::CapabilityUnavailable { namespace, .. } => {
-                assert_eq!(namespace, "system.display.monitors/mon-1.screenshot");
+                assert_eq!(namespace, "system.display.capture/mon-1");
             }
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }

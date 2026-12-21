@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 /// Fixed radix-2 FFT window length used across all spectrum processors.
@@ -751,18 +751,128 @@ impl SharedTapAnalyzer {
 /// Lookup key identifying a shared OS audio capture tap (`(normalized_device_key, direction)`).
 pub type TapKey = (Option<String>, AudioDirection);
 
-struct ActiveTap {
-    info: AudioCaptureInfo,
-    tx: broadcast::Sender<Arc<RawAudioChunk>>,
+const AUDIO_REATTACH_MAX_ATTEMPTS: usize = 5;
+const AUDIO_REATTACH_BACKOFF: Duration = Duration::from_millis(250);
+const AUDIO_REATTACH_POLL_STEP: Duration = Duration::from_millis(25);
+
+/// Returns `true` when an audio capture error looks transient and recoverable via re-attach
+/// (e.g. Bluetooth headset disconnect, default endpoint switch, `AUDCLNT_E_DEVICE_INVALIDATED`,
+/// or `pw-record`/`parec` broken pipe / EOF).
+pub fn is_recoverable_audio_error(err: &S2Error) -> bool {
+    match err {
+        S2Error::CapabilityUnavailable { .. } | S2Error::PolicyDenied(_) => false,
+        S2Error::NotFound { .. } => true,
+        other => {
+            let msg = other.to_string().to_ascii_lowercase();
+            if msg.contains("permission denied")
+                || msg.contains("access denied")
+                || msg.contains("not supported")
+                || msg.contains("unauthorized")
+            {
+                return false;
+            }
+            msg.contains("invalidated")
+                || msg.contains("disconnected")
+                || msg.contains("re-attach")
+                || msg.contains("reattach")
+                || msg.contains("endpoint")
+                || msg.contains("broken pipe")
+                || msg.contains("eof")
+                || msg.contains("device")
+                || msg.contains("not found")
+                || msg.contains("busy")
+        }
+    }
+}
+
+fn sleep_interruptible(total: Duration, step: Duration, stop: &AtomicBool) -> bool {
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let nap = remaining.min(step);
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+struct TapChannels {
+    raw_tx: broadcast::Sender<Arc<RawAudioChunk>>,
     analyzed_tx: broadcast::Sender<Arc<AnalyzedAudioFrame>>,
-    stop: Arc<AtomicBool>,
-    _join: Mutex<Option<JoinHandle<()>>>,
-    _analyzer_join: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct ClearChannelsGuard {
+    channels: Arc<Mutex<Option<TapChannels>>>,
+}
+
+impl Drop for ClearChannelsGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
+struct ActiveTap {
+    info: Arc<Mutex<AudioCaptureInfo>>,
+    channels: Arc<Mutex<Option<TapChannels>>>,
+    hub_stop: Arc<AtomicBool>,
+    current_gen_stop: Arc<Mutex<Arc<AtomicBool>>>,
+    _supervisor_join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ActiveTap {
+    fn is_alive(&self) -> bool {
+        !self.hub_stop.load(Ordering::Relaxed)
+            && self
+                .channels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+    }
+
+    fn current_info(&self) -> AudioCaptureInfo {
+        self.info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn subscribe_raw(&self) -> Result<broadcast::Receiver<Arc<RawAudioChunk>>, S2Error> {
+        let guard = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|ch| ch.raw_tx.subscribe())
+            .ok_or_else(|| S2Error::Adapter("audio capture tap has closed".into()))
+    }
+
+    fn subscribe_analyzed(&self) -> Result<broadcast::Receiver<Arc<AnalyzedAudioFrame>>, S2Error> {
+        let guard = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|ch| ch.analyzed_tx.subscribe())
+            .ok_or_else(|| S2Error::Adapter("audio capture tap has closed".into()))
+    }
 }
 
 impl Drop for ActiveTap {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.hub_stop.store(true, Ordering::SeqCst);
+        let gen_stop = self
+            .current_gen_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gen_stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -799,7 +909,8 @@ impl AnalyzedTapSubscription {
 }
 
 /// Thread-safe, demand-activated audio capture hub multiplexing one OS audio tap and one
-/// upstream FFT analyzer per [`TapKey`] across all concurrent subscribers.
+/// upstream FFT analyzer per [`TapKey`] across all concurrent subscribers, with automatic
+/// self-healing re-attach on endpoint invalidation or disconnect.
 #[derive(Default)]
 pub struct AudioTapHub {
     taps: Mutex<HashMap<TapKey, Weak<ActiveTap>>>,
@@ -829,44 +940,160 @@ impl AudioTapHub {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|_, weak| weak.strong_count() > 0);
 
-        if let Some(existing) = guard.get(&tap_key).and_then(Weak::upgrade) {
+        if let Some(existing) = guard.get(&tap_key).and_then(Weak::upgrade)
+            && existing.is_alive()
+        {
             return Ok(existing);
         }
 
-        let (tx, mut raw_rx) = broadcast::channel::<Arc<RawAudioChunk>>(16);
-        let (analyzed_tx, _) = broadcast::channel::<Arc<AnalyzedAudioFrame>>(16);
-        let stop = Arc::new(AtomicBool::new(false));
-        let (info, join_handle) =
-            adapter.start_audio_capture(device_key, direction, tx.clone(), Arc::clone(&stop))?;
+        let (gen_tx, mut gen_rx) = broadcast::channel::<Arc<RawAudioChunk>>(16);
+        let gen_stop = Arc::new(AtomicBool::new(false));
+        let (initial_info, initial_handle) =
+            adapter.start_audio_capture(device_key, direction, gen_tx, Arc::clone(&gen_stop))?;
 
-        let analyzer_tx = analyzed_tx.clone();
-        let analyzer_stop = Arc::clone(&stop);
-        let analyzer_join = std::thread::Builder::new()
+        let (raw_tx, _) = broadcast::channel::<Arc<RawAudioChunk>>(16);
+        let (analyzed_tx, _) = broadcast::channel::<Arc<AnalyzedAudioFrame>>(16);
+        let channels = Arc::new(Mutex::new(Some(TapChannels {
+            raw_tx: raw_tx.clone(),
+            analyzed_tx: analyzed_tx.clone(),
+        })));
+        let shared_info = Arc::new(Mutex::new(initial_info.clone()));
+        let hub_stop = Arc::new(AtomicBool::new(false));
+        let current_gen_stop = Arc::new(Mutex::new(gen_stop));
+
+        let adapter_ref = Arc::clone(adapter);
+        let device_key_owned = device_key.map(ToOwned::to_owned);
+        let channels_ref = Arc::clone(&channels);
+        let info_ref = Arc::clone(&shared_info);
+        let hub_stop_ref = Arc::clone(&hub_stop);
+        let current_gen_stop_ref = Arc::clone(&current_gen_stop);
+
+        let supervisor_join = std::thread::Builder::new()
             .name("s2-fft-analyzer".to_owned())
             .spawn(move || {
+                let _clear_guard = ClearChannelsGuard {
+                    channels: channels_ref,
+                };
                 let mut analyzer = SharedTapAnalyzer::new();
-                while !analyzer_stop.load(Ordering::Relaxed) {
-                    match raw_rx.blocking_recv() {
+                let mut current_info = initial_info;
+                let mut capture_join: Option<JoinHandle<()>> = Some(initial_handle);
+                let mut reattach_attempts = 0usize;
+
+                while !hub_stop_ref.load(Ordering::Relaxed) {
+                    match gen_rx.blocking_recv() {
                         Ok(chunk) => {
-                            if analyzer_tx.receiver_count() > 0 {
+                            reattach_attempts = 0;
+                            if chunk.device_id != current_info.device_id
+                                || chunk.sample_rate_hz != current_info.sample_rate_hz
+                                || chunk.native_channels != current_info.native_channels
+                            {
+                                analyzer = SharedTapAnalyzer::new();
+                                current_info = AudioCaptureInfo {
+                                    device_id: chunk.device_id.clone(),
+                                    sample_rate_hz: chunk.sample_rate_hz,
+                                    native_channels: chunk.native_channels,
+                                };
+                                let mut info_guard = info_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *info_guard = current_info.clone();
+                            }
+
+                            if raw_tx.receiver_count() > 0 {
+                                let _ = raw_tx.send(Arc::clone(&chunk));
+                            }
+                            if analyzed_tx.receiver_count() > 0 {
                                 let analyzed = Arc::new(analyzer.analyze(&chunk));
-                                let _ = analyzer_tx.send(analyzed);
+                                let _ = analyzed_tx.send(analyzed);
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            if let Some(handle) = capture_join.take() {
+                                let _ = handle.join();
+                            }
+                            if hub_stop_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+
+                            // Self-healing re-attach loop (e.g. Bluetooth disconnect, default
+                            // endpoint switch, WASAPI AUDCLNT_E_DEVICE_INVALIDATED, or pipe EOF).
+                            let mut reattached = false;
+                            while !hub_stop_ref.load(Ordering::Relaxed)
+                                && reattach_attempts < AUDIO_REATTACH_MAX_ATTEMPTS
+                            {
+                                if !sleep_interruptible(
+                                    AUDIO_REATTACH_BACKOFF,
+                                    AUDIO_REATTACH_POLL_STEP,
+                                    &hub_stop_ref,
+                                ) {
+                                    break;
+                                }
+                                reattach_attempts += 1;
+
+                                let (next_tx, next_rx) =
+                                    broadcast::channel::<Arc<RawAudioChunk>>(16);
+                                let next_gen_stop = Arc::new(AtomicBool::new(false));
+                                {
+                                    let mut gen_guard = current_gen_stop_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    *gen_guard = Arc::clone(&next_gen_stop);
+                                }
+                                if hub_stop_ref.load(Ordering::Relaxed) {
+                                    next_gen_stop.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+
+                                match adapter_ref.start_audio_capture(
+                                    device_key_owned.as_deref(),
+                                    direction,
+                                    next_tx,
+                                    Arc::clone(&next_gen_stop),
+                                ) {
+                                    Ok((new_info, new_handle)) => {
+                                        if hub_stop_ref.load(Ordering::Relaxed) {
+                                            next_gen_stop.store(true, Ordering::SeqCst);
+                                            let _ = new_handle.join();
+                                            break;
+                                        }
+                                        if new_info != current_info {
+                                            analyzer = SharedTapAnalyzer::new();
+                                            current_info = new_info.clone();
+                                            let mut info_guard = info_ref
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            *info_guard = new_info;
+                                        }
+                                        gen_rx = next_rx;
+                                        capture_join = Some(new_handle);
+                                        reattach_attempts = 0;
+                                        reattached = true;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        if !is_recoverable_audio_error(&err) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !reattached {
+                                break;
+                            }
+                        }
                     }
                 }
             })
             .map_err(|e| S2Error::Adapter(format!("failed to spawn shared FFT thread: {e}")))?;
 
         let tap = Arc::new(ActiveTap {
-            info,
-            tx,
-            analyzed_tx,
-            stop,
-            _join: Mutex::new(Some(join_handle)),
-            _analyzer_join: Mutex::new(Some(analyzer_join)),
+            info: shared_info,
+            channels,
+            hub_stop,
+            current_gen_stop,
+            _supervisor_join: Mutex::new(Some(supervisor_join)),
         });
         guard.insert(tap_key, Arc::downgrade(&tap));
         Ok(tap)
@@ -880,8 +1107,8 @@ impl AudioTapHub {
         direction: AudioDirection,
     ) -> Result<AudioTapSubscription, S2Error> {
         let tap = self.get_or_start_tap(adapter, device_key, direction)?;
-        let rx = tap.tx.subscribe();
-        let info = tap.info.clone();
+        let rx = tap.subscribe_raw()?;
+        let info = tap.current_info();
         Ok(AudioTapSubscription {
             _tap: tap,
             info,
@@ -898,8 +1125,8 @@ impl AudioTapHub {
         direction: AudioDirection,
     ) -> Result<AnalyzedTapSubscription, S2Error> {
         let tap = self.get_or_start_tap(adapter, device_key, direction)?;
-        let rx = tap.analyzed_tx.subscribe();
-        let info = tap.info.clone();
+        let rx = tap.subscribe_analyzed()?;
+        let info = tap.current_info();
         Ok(AnalyzedTapSubscription {
             _tap: tap,
             info,

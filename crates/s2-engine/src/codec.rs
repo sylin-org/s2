@@ -12,7 +12,7 @@ use s2_spec::{
     AudioDeviceRecord, AudioSpectrumFrame, ClipboardMimeEntry, DeviceExport, DeviceRecord,
     DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool, MetricSample,
     NamespaceCapabilityRow, ProcessRecord, ServiceDependency, ServiceRecord, SocketBinding,
-    StorageVolume,
+    StorageVolume, SystemEventRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -58,7 +58,12 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             )
             .entity_with_aliases::<DisplayMonitorRecord>(
                 "system.display.monitors",
-                &["display.monitors", "display.monitor"],
+                &[
+                    "display.monitors",
+                    "display.monitor",
+                    "screen.monitors",
+                    "screen.monitor",
+                ],
             )
             .schema_with_aliases(
                 "audio.spectrum",
@@ -66,13 +71,16 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
                 AudioSpectrumFrame::schema(),
             )
             .entity_with_aliases::<DisplayPreviewScalar>(
-                "display.screenshot",
+                "display.capture",
                 &[
-                    "system.display.screenshot",
+                    "system.display.capture",
+                    "screen.capture",
                     "display.preview",
                     "system.display.preview",
+                    "screen.preview",
                 ],
             )
+            .entity_with_aliases::<SystemEventRecord>("system.events", &["events", "event"])
             // ---- Declarative S² Host Clauses ----
             .flag("details", &["--details"])
             .clause_doc("details", "Show full column set and extended diagnostic fields.")
@@ -359,7 +367,8 @@ mod tests {
             "system.clipboard.mime",
             "system.display.monitors",
             "audio.spectrum",
-            "display.screenshot",
+            "display.capture",
+            "system.events",
         ] {
             assert!(
                 cache.codec().schema(entity).is_some(),
@@ -371,9 +380,14 @@ mod tests {
         assert_eq!(cache.codec().resolve_entity("audio.devices"), Some("system.audio.devices"));
         assert_eq!(cache.codec().resolve_entity("clipboard.mime"), Some("system.clipboard.mime"));
         assert_eq!(cache.codec().resolve_entity("display.monitors"), Some("system.display.monitors"));
-        assert_eq!(cache.codec().resolve_entity("display.preview"), Some("display.screenshot"));
+        assert_eq!(cache.codec().resolve_entity("screen.monitors"), Some("system.display.monitors"));
+        assert_eq!(cache.codec().resolve_entity("screen.capture"), Some("display.capture"));
+        assert_eq!(cache.codec().resolve_entity("display.preview"), Some("display.capture"));
+        assert_eq!(cache.codec().resolve_entity("screen.preview"), Some("display.capture"));
         assert_eq!(cache.codec().resolve_entity("pools"), Some("memory"));
         assert_eq!(cache.codec().resolve_entity("deps"), Some("dependencies"));
+        assert_eq!(cache.codec().resolve_entity("events"), Some("system.events"));
+        assert_eq!(cache.codec().resolve_entity("event"), Some("system.events"));
 
         // Verify declared host clauses
         assert!(desc.clauses.len() >= 13);
