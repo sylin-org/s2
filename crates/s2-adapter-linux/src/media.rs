@@ -265,6 +265,50 @@ pub fn build_convert_decode_image_args(path: &str) -> Vec<String> {
     vec![path.to_owned(), "ppm:-".to_owned()]
 }
 
+/// Selects the preferred DRM render node for VAAPI encoding, preferring non-NVIDIA
+/// (Intel `0x8086` / AMD `0x1002`) render nodes on dual-GPU hosts where `/dev/dri/renderD128`
+/// belongs to an NVIDIA discrete card that exposes NVENC instead of VAAPI.
+pub fn select_vaapi_render_device_from_entries(entries: &[(&str, &str)]) -> String {
+    let mut fallback: Option<&str> = None;
+    for &(node, vendor) in entries {
+        if fallback.is_none() {
+            fallback = Some(node);
+        }
+        let v = vendor.trim().to_ascii_lowercase();
+        if v != "0x10de" && !v.is_empty() {
+            return format!("/dev/dri/{node}");
+        }
+    }
+    match fallback {
+        Some(node) => format!("/dev/dri/{node}"),
+        None => "/dev/dri/renderD128".to_owned(),
+    }
+}
+
+fn resolve_vaapi_render_device() -> String {
+    let Ok(rd) = fs::read_dir("/sys/class/drm") else {
+        return "/dev/dri/renderD128".to_owned();
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("renderD") {
+            continue;
+        }
+        let vendor = fs::read_to_string(entry.path().join("device").join("vendor"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        pairs.push((name, vendor));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    select_vaapi_render_device_from_entries(&refs)
+}
+
 /// Builds `ffmpeg` CLI arguments for low-latency streaming RGB24 -> Annex-B H.264 encoding
 /// for a specific [`LinuxH264Backend`] and [`VideoEncodeOptions`].
 pub fn build_ffmpeg_h264_args_for_backend(
@@ -288,7 +332,7 @@ pub fn build_ffmpeg_h264_args_for_backend(
 
     if backend == LinuxH264Backend::Vaapi {
         args.push("-vaapi_device".to_owned());
-        args.push("/dev/dri/renderD128".to_owned());
+        args.push(resolve_vaapi_render_device());
     }
 
     args.extend([
@@ -315,6 +359,10 @@ pub fn build_ffmpeg_h264_args_for_backend(
                 "ull".to_owned(),
                 "-rc".to_owned(),
                 "cbr".to_owned(),
+                "-zerolatency".to_owned(),
+                "1".to_owned(),
+                "-delay".to_owned(),
+                "0".to_owned(),
                 "-pix_fmt".to_owned(),
                 "yuv420p".to_owned(),
                 "-g".to_owned(),
@@ -1006,10 +1054,11 @@ impl FfmpegH264Encoder {
             pps: Vec::new(),
             frames_written: 0,
         };
-        // Bootstrap up to 3 black frames so `ffmpeg`'s rawvideo demuxer primes and emits
-        // real H.264 SPS & PPS parameter sets before `Fmp4Muxer::init_segment()` is called.
+        // Bootstrap up to 5 black frames so `ffmpeg`'s rawvideo demuxer and GPU encoder pipelines
+        // (NVENC emits SPS/PPS on frame 2 with `-zerolatency 1 -delay 0`; VAAPI/QSV up to frame 4)
+        // prime and emit real H.264 SPS & PPS before `Fmp4Muxer::init_segment()` is called.
         let black = vec![0u8; (even_w as usize) * (even_h as usize) * 3];
-        for _ in 0..3 {
+        for _ in 0..5 {
             let _ = enc.encode_rgb(&black, even_w, even_h, 3_000, true)?;
             if enc.sps.len() >= 4 && !enc.pps.is_empty() {
                 break;

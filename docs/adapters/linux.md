@@ -226,3 +226,16 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/media.rs`: `try_decode_png_in_process`, `decode_image_file_with_probe`
   - `crates/s2-adapter-linux/src/namespaces.rs`: `parse_alpine_confd_ntpd_server`, `parse_ntp_conf_server`, `read_host_ntp_status`
   - Unit tests: `decode_png_rgb24_decodes_real_libz_dynamic_huffman_rgba_png`, `decode_png_works_in_process_without_ffmpeg_or_convert`, `alpine_busybox_openrc_ntpd_parsers_and_posix_clock_status`
+
+---
+
+### 15. Linux `h264_nvenc` Surface Delay & Dual-GPU VAAPI Render Node Selection
+
+- **OS Quirk / Trap:** Two Linux GPU encoding traps compound on NVIDIA + Intel/AMD dual-GPU desktops:
+  1. Even with `-preset p1 -tune ull`, FFmpeg's `h264_nvenc` holds 4 internal surfaces before emitting frame 0 unless `-zerolatency 1 -delay 0` is passed (which drops first-frame emission to frame #2).
+  2. On dual-GPU systems where an NVIDIA discrete card occupies `/dev/dri/renderD128` (`vendor=0x10de`, no VAAPI H.264 encoder) and the Intel/AMD iGPU occupies `/dev/dri/renderD129` (`vendor=0x8086`/`0x1002`), hardcoding `-vaapi_device /dev/dri/renderD128` fails VAAPI with `No usable encoding entrypoint found`.
+- **Observed Live Symptom:** On `test-cachyos` (CachyOS, RTX 3050 on `renderD128` + Intel HD 630 on `renderD129`), `s2 watch clip.mkv hw=on bitrate=4M as mp4` timed out on `h264_nvenc`'s 3-frame bootstrap and failed `h264_vaapi` against `renderD128`.
+- **Adapter Decision:** Pass `-zerolatency 1 -delay 0` to `h264_nvenc`, expand bootstrap priming to up to 5 frames (exiting immediately once SPS/PPS arrive), and scan `/sys/class/drm/renderD*/device/vendor` (`select_vaapi_render_device_from_entries`) to pick a non-NVIDIA render node for VAAPI on dual-GPU hosts.
+- **Capability Handle:** `linux_media_pipeline` *(hardware GPU H.264 ladder)*
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/media.rs`: `build_ffmpeg_h264_args_for_backend`, `select_vaapi_render_device_from_entries`, `FfmpegH264Encoder::open_backend`
