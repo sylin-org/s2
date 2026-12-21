@@ -400,6 +400,12 @@ fn read_blob_attribute(
     Some(buf)
 }
 
+/// Serializes hardware MFT COM activation, bootstrap configuration, and `IMFShutdown::Shutdown`
+/// teardown across threads. Vendor hardware MFT DLLs (notably AMD `amfrt64.dll`) maintain
+/// process-global state that can fault (`0xc0000005`) if two threads concurrently activate or
+/// shut down separate hardware MFT instances; steady-state `encode_rgb` never acquires this lock.
+static HW_MFT_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Wrapper marking an owned `IMFTransform` + optional `ICodecAPI` / `IMFMediaEventGenerator`
 /// as `Send` for exclusive `&mut self` use across MTA worker threads.
 struct SendMft {
@@ -411,12 +417,18 @@ struct SendMft {
 
 impl Drop for SendMft {
     fn drop(&mut self) {
-        if self.is_hw
-            && let Ok(shutdown) = self.mft.cast::<IMFShutdown>()
-        {
-            // SAFETY: Releases GPU encoder resources cleanly on teardown (0% idle load).
-            unsafe {
-                let _ = shutdown.Shutdown();
+        // Release secondary COM interface wrappers before shutting down the MFT.
+        self.codec_api = None;
+        self.event_gen = None;
+        if self.is_hw {
+            let _guard = HW_MFT_LIFECYCLE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Ok(shutdown) = self.mft.cast::<IMFShutdown>() {
+                // SAFETY: Releases GPU encoder resources cleanly on teardown (0% idle load).
+                unsafe {
+                    let _ = shutdown.Shutdown();
+                }
             }
         }
     }
@@ -532,48 +544,53 @@ impl MfH264Encoder {
         }
 
         let mut hw_errors: Vec<String> = Vec::new();
-        match OwnedActivateArray::enumerate_hw_h264() {
-            Ok(array) => {
-                let activates = array.activates();
-                if activates.is_empty() {
-                    hw_errors.push("MFTEnumEx found 0 hardware H.264 encoder MFTs".into());
-                } else {
-                    for activate in activates.iter().flatten() {
-                        let friendly = read_activate_friendly_name(activate);
-                        let backend_name = classify_hw_h264_backend_name(&friendly);
-                        // SAFETY: `activate` is a valid `IMFActivate` returned by `MFTEnumEx`.
-                        match unsafe { activate.ActivateObject::<IMFTransform>() } {
-                            Ok(mft) => {
-                                match Self::configure_mft(
-                                    mft,
-                                    backend_name,
-                                    true,
-                                    opts.width,
-                                    opts.height,
-                                    opts.fps,
-                                    opts.bitrate_kbps,
-                                ) {
-                                    Ok(enc) => return Ok(enc),
-                                    Err(err) => {
-                                        let label = if friendly.is_empty() {
-                                            backend_name.to_owned()
-                                        } else {
-                                            format!("{backend_name} ({friendly})")
-                                        };
-                                        hw_errors.push(format!("{label}: {err}"));
+        {
+            let _hw_lifecycle_guard = HW_MFT_LIFECYCLE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match OwnedActivateArray::enumerate_hw_h264() {
+                Ok(array) => {
+                    let activates = array.activates();
+                    if activates.is_empty() {
+                        hw_errors.push("MFTEnumEx found 0 hardware H.264 encoder MFTs".into());
+                    } else {
+                        for activate in activates.iter().flatten() {
+                            let friendly = read_activate_friendly_name(activate);
+                            let backend_name = classify_hw_h264_backend_name(&friendly);
+                            // SAFETY: `activate` is a valid `IMFActivate` returned by `MFTEnumEx`.
+                            match unsafe { activate.ActivateObject::<IMFTransform>() } {
+                                Ok(mft) => {
+                                    match Self::configure_mft(
+                                        mft,
+                                        backend_name,
+                                        true,
+                                        opts.width,
+                                        opts.height,
+                                        opts.fps,
+                                        opts.bitrate_kbps,
+                                    ) {
+                                        Ok(enc) => return Ok(enc),
+                                        Err(err) => {
+                                            let label = if friendly.is_empty() {
+                                                backend_name.to_owned()
+                                            } else {
+                                                format!("{backend_name} ({friendly})")
+                                            };
+                                            hw_errors.push(format!("{label}: {err}"));
+                                        }
                                     }
                                 }
-                            }
-                            Err(err) => {
-                                hw_errors.push(format!(
-                                    "{backend_name} ActivateObject failed: {err}"
-                                ));
+                                Err(err) => {
+                                    hw_errors.push(format!(
+                                        "{backend_name} ActivateObject failed: {err}"
+                                    ));
+                                }
                             }
                         }
                     }
                 }
+                Err(err) => hw_errors.push(err.to_string()),
             }
-            Err(err) => hw_errors.push(err.to_string()),
         }
 
         if opts.hw == HardwareAccel::On {
@@ -830,7 +847,15 @@ impl MfH264Encoder {
     }
 
     fn populate_sps_pps(&mut self) -> Result<(), S2Error> {
-        if let Some((sps, pps)) = self.read_sps_pps_from_current_output_type() {
+        // Software `CMSH264EncoderMFT` populates an accurate `MF_MT_MPEG_SEQUENCE_HEADER`
+        // immediately after `SetOutputType`. Hardware MFTs (notably AMD AMF) often expose a
+        // stale pre-encode placeholder header that does NOT match the bitstream emitted after
+        // `ICodecAPI` tuning (`CODECAPI_AVLowLatencyMode`), causing Chrome MSE / FFmpeg to fail
+        // on MB (0,0). For hardware MFTs, always extract the real inline SPS/PPS from bootstrap
+        // frame 0.
+        if !self.inner.is_hw
+            && let Some((sps, pps)) = self.read_sps_pps_from_current_output_type()
+        {
             self.track_config.sps = sps;
             self.track_config.pps = pps;
             return Ok(());
@@ -897,12 +922,10 @@ impl MfH264Encoder {
             }
         }
 
-        // If an async HW encoder buffered bootstrap frames before emitting its first IDR,
-        // drain it once to capture SPS/PPS cleanly before flushing back to PTS = 0.
-        if self.is_async()
-            && (found_sps.as_ref().is_none_or(|s| s.len() < 4)
-                || found_pps.as_ref().is_none_or(|p| p.is_empty()))
-        {
+        // For async hardware MFTs (e.g. AMD AMF), always drain to `METransformDrainComplete`
+        // before `MFT_MESSAGE_COMMAND_FLUSH` so the driver's async encode thread is quiescent
+        // (flushing mid-flight on AMD AMF can race inside `amfrt64.dll`).
+        if self.is_async() {
             self.async_drain_complete = false;
             unsafe {
                 let _ = self.inner.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);

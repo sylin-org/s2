@@ -256,16 +256,17 @@ pub fn extract_sps_pps(bitstream: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
 /// Converts an Annex-B H.264 access unit into 4-byte big-endian length-prefixed
 /// AVCC sample bytes suitable for `avc1` MP4 samples.
 ///
-/// Omits out-of-band parameter sets (`SPS` = 7, `PPS` = 8) and access unit
-/// delimiters (`AUD` = 9). Returns `(avcc_bytes, is_keyframe)` where
-/// `is_keyframe` is `true` if any NAL unit has `nal_type == 5` (IDR slice).
+/// Omits out-of-band parameter sets (`SPS` = 7, `PPS` = 8), access unit
+/// delimiters (`AUD` = 9), and CBR padding filler data (`Filler` = 12, commonly
+/// emitted by hardware encoders like AMD AMF). Returns `(avcc_bytes, is_keyframe)`
+/// where `is_keyframe` is `true` if any NAL unit has `nal_type == 5` (IDR slice).
 pub fn annex_b_to_avcc(bitstream: &[u8]) -> (Vec<u8>, bool) {
     let nals = split_annex_b_nals(bitstream);
     let mut avcc = Vec::with_capacity(bitstream.len());
     let mut is_keyframe = false;
 
     for nal in nals {
-        if matches!(nal.nal_type, 7..=9) {
+        if matches!(nal.nal_type, 7..=9 | 12) {
             continue;
         }
         if nal.nal_type == 5 {

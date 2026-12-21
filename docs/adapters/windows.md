@@ -181,3 +181,19 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-windows/src/identity
 - **Code & Test Anchor:**
   - `crates/s2-adapter-windows/src/events.rs`: `WindowsEventMonitor`, `IMMNotificationClient` bridge, `RegNotifyChangeKeyValue` watcher
   - `crates/s2-adapter-windows/src/audio.rs`: `AUDCLNT_E_DEVICE_INVALIDATED` re-attach handling
+
+---
+
+### 11. AMD AMF Hardware MFT Stale Pre-Encode `MF_MT_MPEG_SEQUENCE_HEADER` & NAL Type 12 CBR Filler Bloat
+
+- **OS Quirk / Trap:** When activating AMD's hardware H.264 Media Foundation MFT (`windows/mf-h264-amf`) via `MFTEnumEx(MFT_ENUM_FLAG_HARDWARE)` and tuning `ICodecAPI` (`CODECAPI_AVLowLatencyMode`, `CODECAPI_AVEncMPVGOPSize`), two hardware-specific quirks surface:
+  1. `GetOutputCurrentType(0)` exposes a stale pre-encode `MF_MT_MPEG_SEQUENCE_HEADER` (`28 B` SPS) that does **not** match the actual inline SPS (`31 B`) emitted on encoded IDR frames. Putting the stale SPS into fMP4 `moov/avcC` while stripping inline SPS/PPS from `mdat` causes both Chrome MSE and FFmpeg to fail decoding at MB `(0,0)`.
+  2. AMD AMF pads every encoded frame with multi-kilobyte H.264 Filler Data NAL units (`nal_type == 12`, `0x0c 0xff ...`) to satisfy CBR bitrate targets—burning ~5× bandwidth on desktop scenes for zero visual data.
+- **Observed Live Symptom:** On `leo-desktop-01` (AMD Radeon RX 7900 XTX), `GET /api/watch/display.capture?width=640&hw=on&bitrate=4M&as=mp4` returned `HTTP 200` (`windows/mf-h264-amf`), but Chrome MSE aborted immediately with `Browser could not decode the H.264 MP4 stream` and `ffmpeg` failed with `error while decoding MB 0 0`. Raw Annex-B inspection exposed the 28 B vs 31 B SPS mismatch plus `4.7–5.4 KiB` of `t=12` filler bytes per frame.
+- **Adapter Decision:**
+  1. In `MfH264Encoder::populate_sps_pps()`, skip the pre-encode `MF_MT_MPEG_SEQUENCE_HEADER` shortcut for hardware MFTs (`self.inner.is_hw`) and always extract the real inline SPS + PPS from bootstrap frame 0 after `ICodecAPI` configuration.
+  2. Strip H.264 Filler Data (`nal_type == 12`) alongside `7..=9` in `s2_engine::fmp4::annex_b_to_avcc()`.
+- **Capability Handle:** `win32_media_foundation` *(hardware MFT `windows/mf-h264-amf`)*
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-windows/src/media.rs`: `MfH264Encoder::populate_sps_pps`, `live_open_h264_encoder_with_options_auto_and_off`
+  - `crates/s2-engine/src/fmp4.rs`: `annex_b_to_avcc`
