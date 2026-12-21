@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use linqr_codec::wire::{cbor, protobuf};
 use linqr_wire::WireQuery;
 use s2_engine::{
-    ActiveTapSummary, CodecDescriptor, DisplayWatchTarget, HotCodecStats,
+    ActiveTapSummary, CodecDescriptor, DisplayWatchTarget, HardwareAccel, HotCodecStats,
     MediaPipelineSubscription, PipelineSource, PipelineSpec, S2Command, S2Engine, S2Error,
     S2OutputFormat, S2Response, WatchSpec, WireFormat, default_pipeline_audio_gain,
     default_pipeline_video_interval, parse_command_str, parse_display_watch_query_str,
@@ -2416,6 +2416,11 @@ struct WatchQueryParams {
     q: Option<String>,
     src: Option<String>,
     audio: Option<String>,
+    video: Option<String>,
+    #[serde(rename = "loop")]
+    loop_media: Option<String>,
+    hw: Option<String>,
+    bitrate: Option<String>,
     gain: Option<f32>,
     channels: Option<String>,
     key: Option<String>,
@@ -2464,13 +2469,13 @@ impl WatchQueryParams {
         parts.join(" ")
     }
 
-    fn pipeline_extra_query(&self) -> Result<String, ApiError> {
+    fn pipeline_extra_query(&self, include_q: bool) -> Result<String, ApiError> {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(ref q) = self.q {
-            let trimmed = q.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_owned());
-            }
+        if include_q
+            && let Some(ref q) = self.q
+            && !q.trim().is_empty()
+        {
+            parts.push(q.trim().to_owned());
         } else if let Some(ref w) = self.where_clause
             && !w.trim().is_empty()
         {
@@ -2490,6 +2495,35 @@ impl WatchQueryParams {
             && !raw_e.trim().is_empty()
         {
             parts.push(format!("every {}", raw_e.trim()));
+        }
+        if let Some(ref raw_a) = self.audio
+            && let Some(enabled) = parse_audio_toggle_only(raw_a)
+        {
+            parts.push(format!("audio={}", if enabled { "on" } else { "off" }));
+        }
+        if let Some(ref raw_v) = self.video
+            && !raw_v.trim().is_empty()
+        {
+            let enabled = parse_on_off_param("video", raw_v)?;
+            parts.push(format!("video={}", if enabled { "on" } else { "off" }));
+        }
+        if let Some(ref raw_l) = self.loop_media
+            && !raw_l.trim().is_empty()
+        {
+            let enabled = parse_bool_param("loop", raw_l)?;
+            parts.push(format!("loop={enabled}"));
+        }
+        if let Some(ref raw_hw) = self.hw
+            && !raw_hw.trim().is_empty()
+        {
+            let hw = parse_hw_accel_param(raw_hw)?;
+            parts.push(format!("hw={}", hw.as_str()));
+        }
+        if let Some(ref raw_br) = self.bitrate
+            && !raw_br.trim().is_empty()
+        {
+            let kbps = parse_bitrate_param(raw_br)?;
+            parts.push(format!("bitrate={kbps}"));
         }
         if let Some(g) = self.gain {
             let valid = validate_gain_param(g)?;
@@ -2519,6 +2553,191 @@ impl WatchQueryParams {
         }
         Ok(parts.join(" "))
     }
+}
+
+fn parse_hw_accel_param(raw: &str) -> Result<HardwareAccel, ApiError> {
+    HardwareAccel::parse_str(raw).map_err(|message| {
+        ApiError::from_s2(S2Error::Parse {
+            message,
+            hint: "Supported `hw` values: auto | on | off (e.g. `?hw=auto`, `?hw=on`, `?hw=off`)."
+                .into(),
+        })
+    })
+}
+
+fn parse_bitrate_param(raw: &str) -> Result<u32, ApiError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err(ApiError::from_s2(S2Error::Parse {
+            message: "empty `bitrate` value".into(),
+            hint: "Specify kbps or Mbps between 64k and 100M (e.g. `?bitrate=4000`, `?bitrate=1500k`, `?bitrate=2.5M`)."
+                .into(),
+        }));
+    }
+    let (num_str, mult): (&str, f64) = if let Some(v) = s.strip_suffix("mbps") {
+        (v, 1000.0)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 1000.0)
+    } else if let Some(v) = s.strip_suffix("kbps") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix('k') {
+        (v, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let amount: f64 = num_str.trim().parse().map_err(|_| {
+        ApiError::from_s2(S2Error::Parse {
+            message: format!("invalid `bitrate` value `{raw}`"),
+            hint: "Specify kbps or Mbps between 64k and 100M (e.g. `?bitrate=4000`, `?bitrate=1500k`, `?bitrate=2.5M`)."
+                .into(),
+        })
+    })?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return Err(ApiError::from_s2(S2Error::Parse {
+            message: format!("`bitrate` value `{raw}` must be strictly positive"),
+            hint: "Specify a positive bitrate between 64k and 100M (e.g. `?bitrate=4M`).".into(),
+        }));
+    }
+    let kbps = (amount * mult).round();
+    if !kbps.is_finite() {
+        return Err(ApiError::from_s2(S2Error::Parse {
+            message: format!("`bitrate` value `{raw}` is out of range"),
+            hint: "Specify a positive bitrate between 64k and 100M (e.g. `?bitrate=4M`).".into(),
+        }));
+    }
+    Ok((kbps.clamp(64.0, 100_000.0)) as u32)
+}
+
+fn parse_on_off_param(clause: &str, raw: &str) -> Result<bool, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(ApiError::from_s2(S2Error::Parse {
+            message: format!("invalid `{clause}` value `{raw}`"),
+            hint: format!("Supported values for `{clause}`: on | off (e.g. `?{clause}=off`)."),
+        })),
+    }
+}
+
+fn parse_bool_param(clause: &str, raw: &str) -> Result<bool, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(ApiError::from_s2(S2Error::Parse {
+            message: format!("invalid `{clause}` value `{raw}`"),
+            hint: format!("Supported values for `{clause}`: true | false (e.g. `?{clause}=true`)."),
+        })),
+    }
+}
+
+/// Returns `Some(enabled)` when `audio=` is a pure on/off toggle (`on`/`off`/`true`/`false`/`1`/`0`/`yes`/`no`/`none`),
+/// or `None` when it names a live audio device target (`playback`, `mic`, `recording`, `playback/<id>`, etc.).
+fn parse_audio_toggle_only(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Some(true),
+        "off" | "false" | "0" | "no" | "none" => Some(false),
+        _ => None,
+    }
+}
+
+fn strip_leading_watch_keyword(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 5
+        && trimmed[..5].eq_ignore_ascii_case("watch")
+        && trimmed[5..].starts_with(char::is_whitespace)
+    {
+        trimmed[5..].trim_start()
+    } else {
+        trimmed
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pipeline_query_overrides(
+    pipeline: &mut PipelineSpec,
+    params: &WatchQueryParams,
+    parsed_hw: Option<HardwareAccel>,
+    parsed_bitrate: Option<u32>,
+    parsed_video: Option<bool>,
+    parsed_loop: Option<bool>,
+    parsed_as: Option<S2OutputFormat>,
+    parsed_within: Option<Duration>,
+) -> Result<(), ApiError> {
+    if let Some(hw) = parsed_hw {
+        pipeline.hw = hw;
+    }
+    if let Some(bitrate_kbps) = parsed_bitrate {
+        pipeline.bitrate_kbps = Some(bitrate_kbps);
+    }
+    if let Some(out) = parsed_as {
+        pipeline.output = out;
+    }
+    if let Some(take) = params.take {
+        pipeline.take = Some(take);
+    }
+    if let Some(within) = parsed_within {
+        pipeline.within = Some(within);
+    }
+    if let Some(mon) = params
+        .monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for src in &mut pipeline.sources {
+            if let PipelineSource::ScreenCapture { monitor_key, .. } = src
+                && monitor_key.is_none()
+            {
+                *monitor_key = Some(mon.to_owned());
+            }
+        }
+    }
+    if let Some(video_on) = parsed_video {
+        for src in &mut pipeline.sources {
+            if let PipelineSource::FileMedia { video_enabled, .. } = src {
+                *video_enabled = video_on;
+            }
+        }
+    }
+    if let Some(loop_on) = parsed_loop {
+        for src in &mut pipeline.sources {
+            if let PipelineSource::FileMedia { loop_media, .. } = src {
+                *loop_media = loop_on;
+            }
+        }
+    }
+    if let Some(raw_audio) = params
+        .audio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let has_file_media = pipeline
+            .sources
+            .iter()
+            .any(|s| matches!(s, PipelineSource::FileMedia { .. }));
+        if has_file_media && let Some(enabled) = parse_audio_toggle_only(raw_audio) {
+            for src in &mut pipeline.sources {
+                if let PipelineSource::FileMedia { audio_enabled, .. } = src {
+                    *audio_enabled = enabled;
+                }
+            }
+        } else if let Some((device_key, direction)) = parse_audio_param(raw_audio)? {
+            let gain = match params.gain {
+                Some(g) => validate_gain_param(g)?,
+                None => default_pipeline_audio_gain(),
+            };
+            let channels =
+                parse_channels_param(params.channels.as_deref().or(params.layout.as_deref()))?;
+            pipeline.sources.push(PipelineSource::Audio {
+                device_key,
+                direction,
+                gain,
+                channels,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_gain_param(gain: f32) -> Result<f32, ApiError> {
@@ -3227,61 +3446,77 @@ async fn watch_handler(
         Some(raw_w) => Some(parse_duration(raw_w)?),
         None => None,
     };
+    let parsed_hw = match params.hw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_hw) => Some(parse_hw_accel_param(raw_hw)?),
+        None => None,
+    };
+    let parsed_bitrate = match params
+        .bitrate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_br) => Some(parse_bitrate_param(raw_br)?),
+        None => None,
+    };
+    let parsed_video = match params
+        .video
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_v) => Some(parse_on_off_param("video", raw_v)?),
+        None => None,
+    };
+    let parsed_loop = match params
+        .loop_media
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_l) => Some(parse_bool_param("loop", raw_l)?),
+        None => None,
+    };
 
-    // Pattern A: `GET /api/watch/pipeline?src=...&as=mp4` (or `src` containing `as ...`)
+    // Pattern A: `GET /api/watch/pipeline?src=...&as=mp4` OR `GET /api/watch/pipeline?q=watch '...' as mp4`
     if target_raw.eq_ignore_ascii_case("pipeline") {
-        let raw_src = params
+        let src_opt = params
             .src
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ApiError::bad_request(
+            .filter(|s| !s.is_empty());
+        let q_opt = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (raw_src, include_q) = match (src_opt, q_opt) {
+            (Some(s), _) => (s, true),
+            (None, Some(q)) => (strip_leading_watch_keyword(q), false),
+            (None, None) => {
+                return Err(ApiError::bad_request(
                     "parse",
-                    "GET /api/watch/pipeline requires a `?src=...` pipeline source expression",
-                    "Example: GET /api/watch/pipeline?src=screen.capture%20%2B%20audio&as=mp4 or GET /api/watch/pipeline?src=file://./pic.ppm&as=mjpeg.",
-                )
-            })?;
+                    "GET /api/watch/pipeline requires a `?src=...` or `?q=...` media pipeline expression",
+                    "Example: GET /api/watch/pipeline?src=screen.capture%20%2B%20audio&as=mp4 or GET /api/watch/pipeline?q=watch%20'.%2Fclip.mkv'%20as%20mp4.",
+                ));
+            }
+        };
         let norm_src = normalize_pipeline_plus_separators(raw_src);
-        let extra_q = params.pipeline_extra_query()?;
+        let extra_q = params.pipeline_extra_query(include_q)?;
         let mut parsed_spec = parse_pipeline_query_str(&norm_src, &extra_q)?;
         let mut pipeline = parsed_spec.pipeline.take().ok_or_else(|| {
             ApiError::bad_request(
                 "parse",
                 "failed to resolve media pipeline specification",
-                "Specify a valid media source expression in `?src=...`.",
+                "Specify a valid media source expression in `?src=...` or `?q=...`.",
             )
         })?;
-        if let Some(mon) = params
-            .monitor
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            for src in &mut pipeline.sources {
-                if let PipelineSource::ScreenCapture { monitor_key, .. } = src
-                    && monitor_key.is_none()
-                {
-                    *monitor_key = Some(mon.to_owned());
-                }
-            }
-        }
-        if let Some(raw_audio) = params.audio.as_deref()
-            && let Some((device_key, direction)) = parse_audio_param(raw_audio)?
-        {
-            let gain = match params.gain {
-                Some(g) => validate_gain_param(g)?,
-                None => default_pipeline_audio_gain(),
-            };
-            let channels =
-                parse_channels_param(params.channels.as_deref().or(params.layout.as_deref()))?;
-            pipeline.sources.push(PipelineSource::Audio {
-                device_key,
-                direction,
-                gain,
-                channels,
-            });
-        }
+        apply_pipeline_query_overrides(
+            &mut pipeline,
+            &params,
+            parsed_hw,
+            parsed_bitrate,
+            parsed_video,
+            parsed_loop,
+            parsed_as,
+            parsed_within,
+        )?;
         let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
         return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
     }
@@ -3289,7 +3524,7 @@ async fn watch_handler(
     // Pattern D: Direct multi-track path containing `+` (e.g. `/api/watch/screen.capture+audio?width=640&every=30hz&as=mp4`)
     if target_raw.contains('+') {
         let norm_src = normalize_pipeline_plus_separators(target_raw);
-        let extra_q = params.pipeline_extra_query()?;
+        let extra_q = params.pipeline_extra_query(true)?;
         let mut parsed_spec = parse_pipeline_query_str(&norm_src, &extra_q)?;
         let mut pipeline = parsed_spec.pipeline.take().ok_or_else(|| {
             ApiError::bad_request(
@@ -3298,20 +3533,16 @@ async fn watch_handler(
                 "Example: GET /api/watch/screen.capture+audio?width=640&every=30hz&as=mp4.",
             )
         })?;
-        if let Some(mon) = params
-            .monitor
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            for src in &mut pipeline.sources {
-                if let PipelineSource::ScreenCapture { monitor_key, .. } = src
-                    && monitor_key.is_none()
-                {
-                    *monitor_key = Some(mon.to_owned());
-                }
-            }
-        }
+        apply_pipeline_query_overrides(
+            &mut pipeline,
+            &params,
+            parsed_hw,
+            parsed_bitrate,
+            parsed_video,
+            parsed_loop,
+            parsed_as,
+            parsed_within,
+        )?;
         let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
         return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
     }
@@ -3342,8 +3573,8 @@ async fn watch_handler(
                 output,
                 take: params.take,
                 within: parsed_within,
-                hw: s2_engine::HardwareAccel::Auto,
-                bitrate_kbps: None,
+                hw: parsed_hw.unwrap_or(HardwareAccel::Auto),
+                bitrate_kbps: parsed_bitrate,
             };
             let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
             return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
@@ -3432,8 +3663,8 @@ async fn watch_handler(
                         output,
                         take: params.take.or(s.take),
                         within: parsed_within.or(s.within),
-                        hw: s2_engine::HardwareAccel::Auto,
-                        bitrate_kbps: None,
+                        hw: parsed_hw.unwrap_or(HardwareAccel::Auto),
+                        bitrate_kbps: parsed_bitrate,
                     };
                     let caller_ring =
                         resolve_caller_ring(&state.engine, connect_info, &headers).await;
@@ -3526,8 +3757,8 @@ async fn watch_handler(
             output: fmt,
             take: spec.take,
             within: spec.within,
-            hw: s2_engine::HardwareAccel::Auto,
-            bitrate_kbps: None,
+            hw: parsed_hw.unwrap_or(HardwareAccel::Auto),
+            bitrate_kbps: parsed_bitrate,
         };
         let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
         return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
@@ -7190,5 +7421,131 @@ mod tests {
         assert_eq!(combo_v["kind"], "policy_denied");
         assert_eq!(combo_v["namespace"], "system.display.capture");
         assert_eq!(combo_v["verb"], "stream");
+    }
+
+    #[tokio::test]
+    async fn watch_hw_bitrate_and_file_media_pipeline_params_validate_and_enforce_policy() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. `GET /api/watch/display.capture?as=mp4&hw=off&bitrate=2M` parses cleanly
+        //    and enforces `local` policy (`403` from LAN, `501` on local FixtureAdapter).
+        let lan_mp4 = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.capture?as=mp4&hw=off&bitrate=2M",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_mp4.status, 403, "body: {}", lan_mp4.body);
+        let lan_v: Value = serde_json::from_str(&lan_mp4.body).unwrap();
+        assert_eq!(lan_v["kind"], "policy_denied");
+        assert_eq!(lan_v["namespace"], "system.display.capture");
+        assert_eq!(lan_v["verb"], "stream");
+        assert_eq!(lan_v["caller_ring"], "lan");
+
+        let local_mp4 = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.capture?as=mp4&hw=off&bitrate=2M",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(local_mp4.status, 501, "body: {}", local_mp4.body);
+        let local_v: Value = serde_json::from_str(&local_mp4.body).unwrap();
+        assert_eq!(local_v["kind"], "capability_unavailable");
+
+        // 2. Invalid `?hw=turbo` returns `400` with helpful hint
+        let bad_hw = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.capture?as=mp4&hw=turbo",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(bad_hw.status, 400, "body: {}", bad_hw.body);
+        let bad_hw_v: Value = serde_json::from_str(&bad_hw.body).unwrap();
+        assert_eq!(bad_hw_v["kind"], "parse");
+        assert!(
+            bad_hw_v["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("auto") && h.contains("on") && h.contains("off")),
+            "expected helpful hw hint, got: {}",
+            bad_hw.body
+        );
+
+        // Invalid `?bitrate=fast` also returns `400` with helpful hint
+        let bad_br = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.capture?as=mp4&bitrate=fast",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(bad_br.status, 400, "body: {}", bad_br.body);
+        let bad_br_v: Value = serde_json::from_str(&bad_br.body).unwrap();
+        assert_eq!(bad_br_v["kind"], "parse");
+
+        // 3. `GET /api/watch/pipeline?src=file://./clip.mkv&as=mp4&hw=auto&bitrate=4M`
+        //    returns `403` from LAN (`system.file.read` strictly local)
+        let lan_file = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/pipeline?src=file://./clip.mkv&as=mp4&hw=auto&bitrate=4M",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_file.status, 403, "body: {}", lan_file.body);
+        let lan_file_v: Value = serde_json::from_str(&lan_file.body).unwrap();
+        assert_eq!(lan_file_v["kind"], "policy_denied");
+        assert_eq!(lan_file_v["namespace"], "system.file.read");
+        assert_eq!(lan_file_v["verb"], "stream");
+        assert_eq!(lan_file_v["required_ring"], "local");
+        assert_eq!(lan_file_v["caller_ring"], "lan");
+
+        // 4. `GET /api/watch/pipeline?src=file://./clip.mkv&audio=off&video=on&loop=true&as=mp4&hw=on&bitrate=2.5M`
+        //    and `?q=watch ...` form both parse cleanly and enforce `system.file.read` strictly local
+        let lan_file_opts = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/pipeline?src=file://./clip.mkv&audio=off&video=on&loop=true&as=mp4&hw=on&bitrate=2.5M",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_file_opts.status, 403, "body: {}", lan_file_opts.body);
+        let opts_v: Value = serde_json::from_str(&lan_file_opts.body).unwrap();
+        assert_eq!(opts_v["namespace"], "system.file.read");
+
+        let q_expr = percent_encode_query_component(
+            "watch 'file://./clip.mkv' width=640 audio=on loop=true hw=auto as mp4",
+        );
+        let lan_q = http_request(
+            srv.addr,
+            "GET",
+            &format!("/api/watch/pipeline?q={q_expr}&hw=off&bitrate=1500k"),
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_q.status, 403, "body: {}", lan_q.body);
+        let lan_q_v: Value = serde_json::from_str(&lan_q.body).unwrap();
+        assert_eq!(lan_q_v["kind"], "policy_denied");
+        assert_eq!(lan_q_v["namespace"], "system.file.read");
+
+        // Direct unit checks on bitrate parser rules
+        assert_eq!(parse_bitrate_param("64").unwrap(), 64);
+        assert_eq!(parse_bitrate_param("1500k").unwrap(), 1500);
+        assert_eq!(parse_bitrate_param("2.5M").unwrap(), 2500);
+        assert_eq!(parse_bitrate_param("4M").unwrap(), 4000);
+        assert_eq!(parse_bitrate_param("8M").unwrap(), 8000);
+        assert_eq!(parse_bitrate_param("100000").unwrap(), 100_000);
+        assert!(parse_bitrate_param("0").is_err());
+        assert!(parse_bitrate_param("-2M").is_err());
+        assert!(parse_bitrate_param("turbo").is_err());
     }
 }

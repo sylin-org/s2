@@ -3143,6 +3143,28 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   word-break: break-word;
 }
 
+.codec-item-hw {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hw-gpu-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border: 1px solid rgba(var(--ok-rgb), .32);
+  border-radius: 999px;
+  background: rgba(var(--ok-rgb), .1);
+  color: var(--ok);
+  font: 600 9.5px/1.25 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  vertical-align: middle;
+  flex: none;
+}
+
 .codec-taps-live {
   color: var(--ok);
 }
@@ -3262,7 +3284,52 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 }
 
 .live-panel.theme-screen .live-select {
-  max-width: 152px;
+  max-width: 196px;
+}
+
+.live-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(0, 0, 0, .2);
+}
+
+.live-file-row[hidden] {
+  display: none;
+}
+
+.live-file-kicker {
+  color: var(--ink-4);
+  font: 500 10px/1 var(--mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.live-file-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  height: 27px;
+  padding: 0 9px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .28);
+  color: var(--ink);
+  font: 400 11.5px/1 var(--mono);
+  transition: border-color .16s var(--calm);
+}
+
+.live-file-input::placeholder {
+  color: var(--ink-4);
+}
+
+.live-file-input:focus {
+  border-color: rgba(var(--argb), .65);
+  outline: 0;
 }
 
 .live-panel.theme-sky .live-panel-head {
@@ -3724,6 +3791,14 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   letter-spacing: .01em;
 }
 
+.live-foot-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .live-foot-rate {
   color: var(--ink-3);
   white-space: nowrap;
@@ -3951,7 +4026,18 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 }
 
 .live-ds-stat-val.is-encoder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
   color: var(--ink);
+}
+
+.live-ds-stat-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------------------------- Container Query Adaptation ------------- */
