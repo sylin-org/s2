@@ -418,6 +418,39 @@ const CATALOG: &[CatalogEntry] = &[
         ],
     },
     CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "List connected display monitors with resolution, position, refresh rate, DPI scale, and primary flag",
+        cli: "s2 display.monitors select id,name,width,height,refresh_hz,primary",
+        web: "GET /api/ns/display.monitors",
+        keywords: &[
+            "display", "displays", "monitor", "monitors", "screen", "screens", "resolution",
+            "refresh", "hz", "dpi", "scale", "primary", "multimonitor",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Capture a PNG screenshot of the primary display or a specific monitor (optional width & rgb/gray mode), or watch live motion/luma frames",
+        cli: "s2 get display.screenshot width=640 mode=rgb --out shot.png",
+        web: "GET /api/ns/display.screenshot?raw=true",
+        keywords: &[
+            "screenshot", "screen", "capture", "display", "png", "snap", "grab", "monitor",
+            "motion", "ambilight", "luma", "watch", "grayscale", "gray",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Capture a compact 320px RGB PNG thumbnail preview of the display",
+        cli: "s2 get display.preview --out preview.png",
+        web: "GET /api/ns/display.preview?raw=true",
+        keywords: &[
+            "preview", "thumbnail", "thumb", "display", "screen", "screenshot", "png", "quick",
+            "small",
+        ],
+    },
+    CatalogEntry {
         domain: "services",
         requires_elevation: false,
         intent: "Stream live reactive events as services, processes, or sockets change state",
@@ -481,6 +514,9 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         }
         "policy" | "policies" | "permission" | "permissions" | "acl" | "posture" | "ring"
         | "rings" | "privacy" => &["policy", "exposure", "ring", "trust", "capabilities"],
+        "screenshot" | "screen" | "monitor" | "monitors" | "display" | "displays" | "ambilight"
+        | "motion" => &["display", "screenshot", "monitor", "monitors", "preview", "screen", "png"],
+        "thumbnail" | "thumb" | "preview" => &["preview", "thumbnail", "display", "screenshot"],
         _ => &[],
     }
 }

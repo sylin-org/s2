@@ -1,20 +1,22 @@
+use crate::display::RawDisplayImage;
 use crate::dsp::{AudioCaptureInfo, RawAudioChunk};
 use crate::S2Response;
 use s2_spec::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, AudioDeviceRecord, AudioDirection, BusFamily,
     CardHealth, CardMode, CardTrust, ClipboardMimeEntry, DeviceClass, DeviceExport, DeviceRecord,
-    DoctorReport, ElevationLevel, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium,
-    MemoryPool, MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
-    NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
-    PolicyDenial, PortForm, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom,
-    RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency,
-    ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
-    ServiceStatus, ServiceVerb, SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup,
-    normalize_color_token, round_ratio, wave1_namespace_descriptors,
+    DisplayCaptureOptions, DisplayMonitorRecord, DoctorReport, ElevationLevel, HostSnapshot,
+    KoiSpaceSummary, MachineCard, MemoryMedium, MemoryPool, MetricSample, MutationReceipt,
+    NamespaceAccess, NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport,
+    NamespaceReceipt, NamespaceSensitivity, NamespaceValue, PolicyDenial, PortForm, ProcessRecord,
+    RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom, RawSocketAtom,
+    RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind,
+    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
+    SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup,
+    display_namespace_descriptors, normalize_color_token, round_ratio, wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -192,6 +194,34 @@ pub trait PlatformAdapter: Send + Sync + 'static {
             namespace,
             host: self.info().adapter_id,
             reason: "real-time audio spectrum capture is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Lists connected display monitors backing `system.display.monitors`.
+    fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.display.monitors".into(),
+            host: self.info().adapter_id,
+            reason: "display monitor enumeration is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Captures an RGB24 screenshot of the primary display or a specific monitor (`monitor_key`).
+    fn capture_display_screenshot(
+        &self,
+        monitor_key: Option<&str>,
+        _opts: DisplayCaptureOptions,
+    ) -> Result<RawDisplayImage, S2Error> {
+        let namespace = match monitor_key {
+            Some(id) => format!("system.display.monitors/{id}.screenshot"),
+            None => "system.display.screenshot".into(),
+        };
+        Err(S2Error::CapabilityUnavailable {
+            namespace,
+            host: self.info().adapter_id,
+            reason: "display screenshot capture is not supported by this host adapter".into(),
             siblings: Vec::new(),
         })
     }
@@ -702,6 +732,8 @@ pub fn capture_host_snapshot(adapter: &dyn PlatformAdapter) -> Result<HostSnapsh
     })
 }
 
+static FIXTURE_DISPLAY_FRAME: AtomicU64 = AtomicU64::new(0);
+
 /// Deterministic Stage-1 hardware fixture adapter for unit and conformance tests.
 pub struct FixtureAdapter;
 
@@ -1203,12 +1235,111 @@ impl PlatformAdapter for FixtureAdapter {
     }
 
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
-        wave1_namespace_descriptors(
+        let mut caps = wave1_namespace_descriptors(
             "fixture/wasapi",
             "fixture/win32-dwm",
             "fixture/win32-w32time",
             "fixture/win32-clipboard",
-        )
+        );
+        caps.extend(display_namespace_descriptors("fixture/display"));
+        caps
+    }
+
+    fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
+        Ok(vec![
+            DisplayMonitorRecord {
+                id: "mon-1".into(),
+                native_id: "\\\\.\\DISPLAY1".into(),
+                name: "Dell U2723QE (Primary)".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                refresh_hz: 144,
+                scale: 1.0,
+                primary: true,
+            },
+            DisplayMonitorRecord {
+                id: "mon-2".into(),
+                native_id: "\\\\.\\DISPLAY2".into(),
+                name: "LG UltraGear 27GP850".into(),
+                width: 2560,
+                height: 1440,
+                x: 1920,
+                y: 0,
+                refresh_hz: 60,
+                scale: 1.25,
+                primary: false,
+            },
+        ])
+    }
+
+    fn capture_display_screenshot(
+        &self,
+        monitor_key: Option<&str>,
+        opts: DisplayCaptureOptions,
+    ) -> Result<RawDisplayImage, S2Error> {
+        let monitors = self.namespace_display_monitors()?;
+        let mon = if let Some(key) = monitor_key {
+            monitors
+                .into_iter()
+                .find(|m| m.id.eq_ignore_ascii_case(key))
+                .ok_or_else(|| S2Error::NotFound {
+                    domain: "system.display.monitors".into(),
+                    id: key.to_owned(),
+                })?
+        } else {
+            monitors
+                .into_iter()
+                .find(|m| m.primary)
+                .ok_or_else(|| S2Error::NotFound {
+                    domain: "system.display.monitors".into(),
+                    id: "primary".into(),
+                })?
+        };
+
+        let (w, h) = if let Some(target_w) = opts.width {
+            let valid_w = DisplayCaptureOptions::validate_width(target_w).map_err(|message| {
+                S2Error::Parse {
+                    message,
+                    hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+                }
+            })?;
+            let dst_h = ((u64::from(valid_w) * u64::from(mon.height) + u64::from(mon.width) / 2)
+                / u64::from(mon.width))
+            .max(1) as u32;
+            (valid_w, dst_h)
+        } else {
+            (640, 360)
+        };
+
+        let frame_idx = FIXTURE_DISPLAY_FRAME.fetch_add(1, Ordering::Relaxed);
+        let shift = ((frame_idx.wrapping_mul(29)) % 256) as u32;
+        let mon_seed: u32 = if mon.id == "mon-2" { 96 } else { 24 };
+
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        let w_denom = w.max(1);
+        let h_denom = h.max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let checker = (((x + shift) / 16) + ((y + shift / 2) / 16)).is_multiple_of(2);
+                let r = (((x * 255) / w_denom + shift) % 256) as u8;
+                let g = (((y * 255) / h_denom + if checker { 64 } else { 0 }) % 256) as u8;
+                let b = ((mon_seed + shift * 2 + if checker { 32 } else { 0 }) % 256) as u8;
+                rgb.push(r);
+                rgb.push(g);
+                rgb.push(b);
+            }
+        }
+
+        Ok(RawDisplayImage {
+            monitor_id: mon.id,
+            width: w,
+            height: h,
+            native_width: mon.width,
+            native_height: mon.height,
+            rgb,
+        })
     }
 
     fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {

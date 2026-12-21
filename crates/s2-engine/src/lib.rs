@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod ask;
+pub mod display;
 pub mod dsp;
 pub mod linq_parser;
 pub mod watch;
@@ -12,19 +13,25 @@ pub use adapter::{
     enrich_machine_card_with_koi, evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
+pub use display::{
+    RawDisplayImage, ScreenPhysicsTracker, encode_base64, encode_png_gray, encode_png_rgb,
+    resize_rgb_aspect, rgb_to_gray,
+};
 pub use dsp::{
     AudioCaptureInfo, AudioTapHub, AudioTapSubscription, BeatDetector, FFT_SIZE, RawAudioChunk,
     SpectrumProcessor, TapKey, compute_spectral_summary, fft_512_magnitudes, quantize_magnitudes,
 };
 pub use linq_parser::{
     BatchMode, DomainQuery, HavingClause, S2Command, looks_like_namespace_token,
-    namespace_collection_schema, parse_command_str, parse_domain_query_str, parse_duration,
-    parse_spectrum_watch_query_str, parse_tokens, parse_watch_query_str, resolve_schema_column,
-    schema_for_domain, tokenize_command_str, valid_fields_hint,
+    namespace_collection_schema, parse_command_str, parse_display_watch_query_str,
+    parse_domain_query_str, parse_duration, parse_spectrum_watch_query_str, parse_tokens,
+    parse_watch_query_str, resolve_schema_column, schema_for_domain, tokenize_command_str,
+    valid_fields_hint,
 };
 pub use watch::{
-    SpectrumWatchTarget, WatchSpec, default_spectrum_interval, default_watch_interval,
-    stream_audio_spectrum, stream_watch,
+    DisplayWatchTarget, SpectrumWatchTarget, WatchSpec, default_display_watch_interval,
+    default_spectrum_interval, default_watch_interval, stream_audio_spectrum,
+    stream_display_screenshot, stream_watch,
 };
 
 use futures_core::Stream;
@@ -32,9 +39,10 @@ use linqr::entity::{Queryable, Schema};
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
 use s2_spec::{
     AdapterInfo, Archetype, AudioDirection, CanonicalDomain, CapabilityPolicy, CardMode,
-    DoctorReport, DomainDescriptor, ExplainReport, ExplainStep, HostDiff, HostSnapshot,
-    KoiRouteInfo, KoiSpaceSummary, MachineCard, MutationReceipt, NamespaceCapabilityRow,
-    NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
+    DisplayCaptureOptions, DisplayColorMode, DoctorReport, DomainDescriptor, ExplainReport,
+    ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary, MachineCard,
+    MutationReceipt, NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor, NamespaceKind,
+    NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
     PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SocketState, SubstrateOverview,
     ThisRollup, TrustRing, describe_domain, describe_overview,
 };
@@ -401,7 +409,8 @@ impl S2Engine {
                 mime_hint,
                 query,
                 details,
-            } => self.execute_namespace_get(&path, mime_hint.as_deref(), query, details),
+                capture_opts,
+            } => self.execute_namespace_get(&path, mime_hint.as_deref(), query, details, capture_opts),
             S2Command::NamespaceSet {
                 path,
                 args,
@@ -1435,6 +1444,7 @@ impl S2Engine {
         mime_hint: Option<&str>,
         query: Option<WireQuery>,
         details: bool,
+        capture_opts: Option<DisplayCaptureOptions>,
     ) -> Result<S2Response, S2Error> {
         if path.item_key.is_none() {
             match path.canonical.as_str() {
@@ -1500,14 +1510,203 @@ impl S2Engine {
                         details,
                     );
                 }
+                "system.display" => {
+                    let monitors = self
+                        .adapter
+                        .namespace_display_monitors()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    let primary = monitors
+                        .iter()
+                        .find(|m| m.primary)
+                        .or_else(|| monitors.first());
+                    let mut entries = std::collections::BTreeMap::new();
+                    entries.insert("monitor_count".into(), serde_json::json!(monitors.len()));
+                    entries.insert(
+                        "primary".into(),
+                        serde_json::json!(primary.map(|m| m.id.as_str()).unwrap_or("")),
+                    );
+                    entries.insert(
+                        "resolution".into(),
+                        serde_json::json!(
+                            primary
+                                .map(|m| format!("{}x{}", m.width, m.height))
+                                .unwrap_or_default()
+                        ),
+                    );
+                    entries.insert("preview_width".into(), serde_json::json!(320));
+                    let backend = self
+                        .adapter
+                        .namespace_capabilities()
+                        .into_iter()
+                        .find(|d| d.namespace == "system.display")
+                        .map(|d| d.backend)
+                        .unwrap_or_else(|| self.adapter.info().adapter_id);
+                    return Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                        namespace: "system.display".into(),
+                        kind: NamespaceKind::Subtree,
+                        access: NamespaceAccess::Ro,
+                        sensitivity: NamespaceSensitivity::Public,
+                        backend,
+                        value: NamespaceValue::Subtree { entries },
+                    }));
+                }
+                "system.display.monitors" => {
+                    let rows = self
+                        .adapter
+                        .namespace_display_monitors()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::DisplayMonitorRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                "system.display.screenshot" => {
+                    return self.execute_display_capture(path, None, false, capture_opts);
+                }
+                "system.display.preview" => {
+                    return self.execute_display_capture(path, None, true, capture_opts);
+                }
                 _ => {}
             }
+        } else if path.collection.as_deref() == Some("system.display.monitors")
+            && let Some(item_key) = path.item_key.as_deref()
+        {
+            return match path.member.as_deref() {
+                None => {
+                    let monitors = self
+                        .adapter
+                        .namespace_display_monitors()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    let mon = monitors
+                        .into_iter()
+                        .find(|m| m.id.eq_ignore_ascii_case(item_key))
+                        .ok_or_else(|| S2Error::NotFound {
+                            domain: "system.display.monitors".into(),
+                            id: item_key.to_owned(),
+                        })?;
+                    let mut entries = std::collections::BTreeMap::new();
+                    entries.insert("id".into(), serde_json::json!(mon.id));
+                    entries.insert("native_id".into(), serde_json::json!(mon.native_id));
+                    entries.insert("name".into(), serde_json::json!(mon.name));
+                    entries.insert("width".into(), serde_json::json!(mon.width));
+                    entries.insert("height".into(), serde_json::json!(mon.height));
+                    entries.insert("x".into(), serde_json::json!(mon.x));
+                    entries.insert("y".into(), serde_json::json!(mon.y));
+                    entries.insert("refresh_hz".into(), serde_json::json!(mon.refresh_hz));
+                    entries.insert("scale".into(), serde_json::json!(mon.scale));
+                    entries.insert("primary".into(), serde_json::json!(mon.primary));
+                    let backend = self
+                        .adapter
+                        .namespace_capabilities()
+                        .into_iter()
+                        .find(|d| d.namespace == "system.display.monitors")
+                        .map(|d| d.backend)
+                        .unwrap_or_else(|| self.adapter.info().adapter_id);
+                    Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                        namespace: path.canonical.clone(),
+                        kind: NamespaceKind::Subtree,
+                        access: NamespaceAccess::Ro,
+                        sensitivity: NamespaceSensitivity::Public,
+                        backend,
+                        value: NamespaceValue::Subtree { entries },
+                    }))
+                }
+                Some("screenshot") => {
+                    self.execute_display_capture(path, Some(item_key), false, capture_opts)
+                }
+                Some("preview") => {
+                    self.execute_display_capture(path, Some(item_key), true, capture_opts)
+                }
+                Some(other) => Err(self.enrich_capability_unavailable(
+                    S2Error::CapabilityUnavailable {
+                        namespace: path.canonical.clone(),
+                        host: self.host_label(),
+                        reason: format!(
+                            "display monitor `{item_key}` does not expose property `{other}` (supported: screenshot, preview)"
+                        ),
+                        siblings: Vec::new(),
+                    },
+                )),
+            };
         }
 
         self.adapter
             .namespace_get(path, mime_hint)
             .map(S2Response::NamespaceRead)
             .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn execute_display_capture(
+        &self,
+        path: &NamespacePath,
+        monitor_key: Option<&str>,
+        is_preview: bool,
+        capture_opts: Option<DisplayCaptureOptions>,
+    ) -> Result<S2Response, S2Error> {
+        let mut opts = capture_opts.unwrap_or_else(|| {
+            if is_preview {
+                DisplayCaptureOptions::preview()
+            } else {
+                DisplayCaptureOptions::default()
+            }
+        });
+        if let Some(w) = opts.width {
+            opts.width = Some(DisplayCaptureOptions::validate_width(w).map_err(|message| {
+                S2Error::Parse {
+                    message,
+                    hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+                }
+            })?);
+        }
+
+        let raw = self
+            .adapter
+            .capture_display_screenshot(monitor_key, opts)
+            .map_err(|e| self.enrich_capability_unavailable(e))?;
+
+        let (w, h, rgb) = match opts.width {
+            Some(target_w) if raw.width > target_w => {
+                display::resize_rgb_aspect(&raw.rgb, raw.width, raw.height, target_w)
+            }
+            _ => (raw.width, raw.height, raw.rgb),
+        };
+
+        let png = match opts.mode {
+            DisplayColorMode::Gray => {
+                let gray = display::rgb_to_gray(&rgb);
+                display::encode_png_gray(w, h, &gray)
+            }
+            DisplayColorMode::Rgb => display::encode_png_rgb(w, h, &rgb),
+        };
+
+        let len = png.len();
+        let mode = opts.mode.as_str();
+        let backend = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace == "system.display.screenshot")
+            .map(|d| d.backend)
+            .unwrap_or_else(|| self.adapter.info().adapter_id);
+
+        Ok(S2Response::NamespaceRead(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            backend,
+            value: NamespaceValue::Blob {
+                mime: "image/png".into(),
+                bytes: len as u64,
+                text: None,
+                preview: format!("image/png {w}x{h} ({mode}, {len} B)"),
+                raw_bytes: png,
+            },
+        }))
     }
 
     fn execute_namespace_set(
@@ -2395,6 +2594,7 @@ mod tests {
             interval: Duration::from_millis(25),
             no_initial: false,
             spectrum: None,
+            display: None,
         };
         let mem_events: Vec<_> = engine
             .watch(spec_short)
@@ -2544,6 +2744,7 @@ mod tests {
             interval: Duration::from_millis(20),
             no_initial: true,
             spectrum: None,
+            display: None,
         };
         let events: Vec<_> = engine
             .watch(spec)
@@ -3609,7 +3810,7 @@ mod tests {
         match engine.execute_str("this capabilities where sensitivity=secret count").unwrap() {
             S2Response::ScalarCount { domain, count } => {
                 assert_eq!(domain, "capabilities");
-                assert_eq!(count, 3);
+                assert_eq!(count, 5);
             }
             other => panic!("expected ScalarCount, got {other:?}"),
         }
@@ -3621,6 +3822,7 @@ mod tests {
                 assert!(card.caps.contains("system.appearance"));
                 assert!(card.caps.contains("system.clock"));
                 assert!(card.caps.contains("system.clipboard"));
+                assert!(card.caps.contains("system.display"));
                 let txt = card.to_mdns_txt();
                 let encoded_bytes: usize = txt.iter().map(|(k, v)| 1 + k.len() + 1 + v.len()).sum();
                 assert!(
@@ -4297,5 +4499,160 @@ mod tests {
         assert_eq!(obj["bands"].as_array().unwrap().len(), 16);
         assert!(obj.contains_key("peak"));
         assert!(obj.contains_key("beat"));
+    }
+
+    #[tokio::test]
+    async fn display_monitors_screenshot_preview_and_watch_stream_end_to_end() {
+        use futures_util::StreamExt;
+        use s2_spec::DisplayColorMode;
+
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+
+        // 1. Subtree `display`
+        match engine.execute_str("get display").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.display");
+                match rep.value {
+                    NamespaceValue::Subtree { entries } => {
+                        assert_eq!(entries["monitor_count"], 2);
+                        assert_eq!(entries["primary"], "mon-1");
+                        assert_eq!(entries["resolution"], "1920x1080");
+                        assert_eq!(entries["preview_width"], 320);
+                    }
+                    other => panic!("expected Subtree, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 2. Collection `display.monitors` with LinqR filtering
+        match engine
+            .execute_str("get display.monitors where primary select id,width,height,refresh_hz")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                ..
+            } => {
+                assert_eq!(domain, "system.display.monitors");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "mon-1");
+                assert_eq!(rows[0]["width"], 1920);
+                assert_eq!(rows[0]["height"], 1080);
+                assert_eq!(rows[0]["refresh_hz"], 144);
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 3. `get display.preview` returns valid 320x180 RGB PNG blob
+        match engine.execute_str("get display.preview").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.display.preview");
+                assert_eq!(rep.sensitivity, NamespaceSensitivity::Secret);
+                match rep.value {
+                    NamespaceValue::Blob {
+                        mime,
+                        bytes,
+                        text,
+                        preview,
+                        raw_bytes,
+                    } => {
+                        assert_eq!(mime, "image/png");
+                        assert_eq!(text, None);
+                        assert_eq!(bytes, raw_bytes.len() as u64);
+                        assert!(preview.starts_with("image/png 320x180 (rgb, "));
+                        assert_eq!(&raw_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                    }
+                    other => panic!("expected Blob, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 4. Keyed `get display.monitors/mon-2.screenshot width=160 mode=gray`
+        match engine
+            .execute_str("get display.monitors/mon-2.screenshot width=160 mode=gray")
+            .unwrap()
+        {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.display.monitors/mon-2.screenshot");
+                match rep.value {
+                    NamespaceValue::Blob {
+                        mime,
+                        preview,
+                        raw_bytes,
+                        ..
+                    } => {
+                        assert_eq!(mime, "image/png");
+                        assert!(preview.starts_with("image/png 160x90 (gray, "));
+                        assert_eq!(&raw_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                        // IHDR color type at offset 8 (sig) + 4 (len) + 4 (type) + 9 = 25 -> 0 (gray)
+                        assert_eq!(raw_bytes[25], 0);
+                    }
+                    other => panic!("expected Blob, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 5. `watch display.screenshot width=128 mode=gray take 2 every 20ms within 2s`
+        let cmd = parse_command_str(
+            "watch display.screenshot width=128 mode=gray take 2 every 20ms within 2s",
+        )
+        .unwrap();
+        let spec = match cmd {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch command, got {other:?}"),
+        };
+        let target = spec.display.as_ref().expect("display watch target");
+        assert_eq!(target.options.width, Some(128));
+        assert_eq!(target.options.mode, DisplayColorMode::Gray);
+        assert_eq!(spec.take, Some(2));
+
+        let mut stream = engine.watch(spec);
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item.unwrap());
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].domain, "system.display.screenshot");
+        assert_eq!(events[0].event, s2_spec::StreamEventKind::snapshot);
+        assert_eq!(events[1].event, s2_spec::StreamEventKind::changed);
+        assert_eq!(events[0].row["width"], 128);
+        assert_eq!(events[0].row["height"], 72);
+        assert_eq!(events[0].row["mode"], "gray");
+        assert_eq!(events[0].row["motion"], 0.0);
+        assert!(!events[0].row["data_b64"].as_str().unwrap().is_empty());
+        assert!(
+            events[1].row["motion"].as_f64().unwrap() > 0.0,
+            "consecutive fixture display frames must produce non-zero motion"
+        );
+
+        // 6. Select projection omitting data_b64 + where motion filter
+        let sel_spec = parse_display_watch_query_str(
+            "display.monitors/mon-1.screenshot",
+            "width=64 where motion gt 0.0 select luma,dominant_color,motion take 1 every 15ms within 2s",
+        )
+        .unwrap();
+        let mut sel_stream = engine.watch(sel_spec);
+        let mut sel_events = Vec::new();
+        while let Some(item) = sel_stream.next().await {
+            sel_events.push(item.unwrap());
+        }
+        assert_eq!(sel_events.len(), 1);
+        let obj = sel_events[0].row.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert!(obj.contains_key("luma"));
+        assert!(obj.contains_key("dominant_color"));
+        assert!(obj.contains_key("motion"));
+        assert!(!obj.contains_key("data_b64"));
+
+        // 7. Cold `ask` resolves display intents
+        let ask_shot = engine.ask("take a screenshot of my display");
+        assert!(ask_shot.matches.iter().any(|m| m.cli.contains("display.screenshot")));
+        let ask_mon = engine.ask("list connected monitors resolution refresh hz");
+        assert!(ask_mon.matches.iter().any(|m| m.cli.contains("display.monitors")));
     }
 }

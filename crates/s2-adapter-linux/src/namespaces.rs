@@ -2,7 +2,8 @@ use s2_engine::{AudioCaptureInfo, FFT_SIZE, RawAudioChunk, S2Error};
 use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    NamespaceSensitivity, NamespaceValue, normalize_color_token, wave1_namespace_descriptors,
+    NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
+    wave1_namespace_descriptors,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -391,10 +392,13 @@ pub fn build_capabilities(probe: &LinuxNamespaceProbe) -> Vec<NamespaceDescripto
             out.push(desc);
         }
     }
+    if let Some(display_backend) = crate::display::display_backend_for_probe(probe) {
+        out.extend(display_namespace_descriptors(display_backend));
+    }
     out
 }
 
-fn capability_unavailable(
+pub(crate) fn capability_unavailable(
     probe: &LinuxNamespaceProbe,
     host: &str,
     namespace: &str,
@@ -597,20 +601,20 @@ pub fn namespace_run(
 // BOUNDED SUBPROCESS & PATH HELPERS (ZERO HANGING)
 // ============================================================================
 
-struct CmdOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct CmdOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
-fn non_empty_env(key: &str) -> Option<String> {
+pub(crate) fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
 }
 
-fn command_in_path(name: &str) -> bool {
+pub(crate) fn command_in_path(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -624,6 +628,15 @@ fn command_in_path(name: &str) -> bool {
 }
 
 fn run_cmd_capture(program: &str, args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
+    run_cmd_capture_bounded(program, args, timeout, MAX_CLIPBOARD_BYTES)
+}
+
+pub(crate) fn run_cmd_capture_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CmdOutput, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -638,7 +651,7 @@ fn run_cmd_capture(program: &str, args: &[&str], timeout: Duration) -> Result<Cm
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.take(MAX_CLIPBOARD_BYTES as u64).read_to_end(&mut buf);
+            let _ = pipe.take(max_stdout_bytes as u64).read_to_end(&mut buf);
         }
         buf
     });

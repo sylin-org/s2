@@ -249,6 +249,24 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
             run: Some(TrustRing::Off),
         },
     );
+    overrides.insert(
+        "system.display.screenshot".into(),
+        NamespaceRule {
+            read: Some(TrustRing::Local),
+            stream: Some(TrustRing::Local),
+            write: None,
+            run: None,
+        },
+    );
+    overrides.insert(
+        "system.display.preview".into(),
+        NamespaceRule {
+            read: Some(TrustRing::Local),
+            stream: Some(TrustRing::Local),
+            write: None,
+            run: None,
+        },
+    );
     overrides
 }
 
@@ -296,9 +314,16 @@ impl CapabilityPolicy {
         }
 
         let raw_lower = namespace.trim().to_ascii_lowercase();
-        let base = raw_lower
-            .split_once('/')
-            .map_or(raw_lower.as_str(), |(lhs, _)| lhs);
+        let base = match raw_lower.split_once('/') {
+            Some(("system.display.monitors", rhs)) if rhs.ends_with(".screenshot") => {
+                "system.display.screenshot"
+            }
+            Some(("system.display.monitors", rhs)) if rhs.ends_with(".preview") => {
+                "system.display.preview"
+            }
+            Some((lhs, _)) => lhs,
+            None => raw_lower.as_str(),
+        };
 
         let mut best: Option<(usize, TrustRing)> = None;
         for (raw_prefix, rule) in &self.overrides {

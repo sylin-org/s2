@@ -29,6 +29,7 @@
 
       <nav class="tabs" aria-label="S² views">
         <button class="tab active" type="button" data-view="cards" aria-current="page">Cards</button>
+        <button class="tab" type="button" data-view="live" role="tab">Live</button>
         <button class="tab" type="button" data-view="workbench">Workbench</button>
         <button class="tab" type="button" data-view="connect">Connect</button>
         <button class="tab" type="button" data-view="ask">Ask</button>
@@ -73,7 +74,25 @@
         </div>
       </section>
 
-      <!-- ==================== VIEW 2: WORKBENCH ==================== -->
+      <!-- ==================== VIEW 2: LIVE ==================== -->
+      <section class="view" id="view-live" data-page="live" aria-label="Live Streams Showcase">
+        <div class="page-heading">
+          <div>
+            <span class="kicker">REAL-TIME SSE STREAMING SHOWCASE</span>
+            <h1 id="live-heading">Live</h1>
+            <p>Stream playback audio, microphone input, host metrics, OS events, and live screen preview simultaneously over native Server-Sent Events.</p>
+          </div>
+          <div class="page-heading-actions live-heading-actions">
+            <span class="live-agg-stats" id="live-agg-stats" aria-live="polite">0 / 5 active · 0.0 fps · 0.0 KB/s</span>
+            <button class="primary-button sm" type="button" id="live-start-all">Start all</button>
+            <button class="ghost-button sm" type="button" id="live-stop-all" disabled>Stop all</button>
+          </div>
+        </div>
+
+        <div class="live-grid" id="live-grid"></div>
+      </section>
+
+      <!-- ==================== VIEW 3: WORKBENCH ==================== -->
       <section class="view split-view" id="view-workbench" data-page="workbench" aria-labelledby="workbench-heading">
         <div class="page-heading">
           <div>
@@ -123,6 +142,7 @@
                 <button class="preset-chip" type="button" data-cmd="watch audio.spectrum bins=8 every 33ms">audio spectrum</button>
                 <button class="preset-chip" type="button" data-cmd="clock">clock</button>
                 <button class="preset-chip" type="button" data-cmd="clipboard.mime">clipboard.mime</button>
+                <button class="preset-chip" type="button" data-cmd="display.monitors">display.monitors</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards">lan cards</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards where trust=verified">verified LAN</button>
                 <button class="preset-chip" type="button" data-cmd="explain s2">explain s2</button>
@@ -151,6 +171,7 @@
                     <option value="devices">devices</option>
                     <option value="metrics">metrics</option>
                     <option value="audio.spectrum">audio.spectrum</option>
+                    <option value="display.screenshot">display.screenshot</option>
                   </select>
                 </label>
                 <label style="flex: 1 1 180px;">

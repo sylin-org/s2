@@ -8,7 +8,7 @@
   const SEED_PROMPT =
     "Use S2 via s2_discover (help/describe/ask) then s2_exec (this, card, doctor, lan cards, or Shell-Native LINQ); use --dry-run before mutations.";
 
-  const VIEWS = ["cards", "workbench", "connect", "ask", "settings", "about"];
+  const VIEWS = ["cards", "live", "workbench", "connect", "ask", "settings", "about"];
 
   const SUBLENSES = [
     { id: "overview", label: "Overview" },
@@ -624,7 +624,7 @@
     );
     const wordEl = $("state-word");
 
-    if (state.sseSource || spectrumState.active) {
+    if (state.sseSource || spectrumState.active || hasAnyLiveStreamActive()) {
       body.classList.add("runtime-working");
       wordEl.textContent = "Watching";
     } else if (state.activeFetches > 0) {
@@ -807,6 +807,9 @@
     renderDaemonSettings();
     renderSettingsPolicy();
     renderAboutFacts();
+    if (liveState.mounted) {
+      updateLiveScreenFoot();
+    }
 
     // Preload default schema for Workbench
     if (state.overview?.domains?.length && !state.expandedDomain) {
@@ -822,6 +825,9 @@
     const target = VIEWS.includes(viewName) ? viewName : "cards";
     if (target !== "cards") {
       stopSpectrum();
+    }
+    if (target !== "live") {
+      stopAllLiveStreams();
     }
     state.view = target;
 
@@ -840,7 +846,9 @@
       history.replaceState(null, "", `#${target}`);
     }
 
-    if (target === "ask") {
+    if (target === "live") {
+      onEnterLiveView();
+    } else if (target === "ask") {
       const askInput = $("ask-query");
       if (askInput) {
         askInput.focus();
@@ -2509,7 +2517,8 @@
       mirrored = false,
       labels = null,
       cornerLabel = "",
-      cornerAlign = "left"
+      cornerAlign = "left",
+      theme = "copper"
     } = opts;
 
     const count = Math.max(1, curArr.length);
@@ -2535,9 +2544,18 @@
     }
 
     const grad = ctx.createLinearGradient(0, plotY + plotH, 0, plotY);
-    grad.addColorStop(0, "rgba(251, 146, 60, 0.68)");
-    grad.addColorStop(0.55, "#fb923c");
-    grad.addColorStop(1, "#fbbf24");
+    if (theme === "emerald") {
+      grad.addColorStop(0, "rgba(74, 222, 128, 0.64)");
+      grad.addColorStop(0.55, "#4ade80");
+      grad.addColorStop(1, "#2dd4bf");
+    } else {
+      grad.addColorStop(0, "rgba(251, 146, 60, 0.68)");
+      grad.addColorStop(0.55, "#fb923c");
+      grad.addColorStop(1, "#fbbf24");
+    }
+    const peakCapColor = theme === "emerald"
+      ? "rgba(167, 243, 208, 0.94)"
+      : "rgba(253, 230, 138, 0.92)";
 
     for (let i = 0; i < count; i += 1) {
       const idx = mirrored ? (count - 1 - i) : i;
@@ -2558,7 +2576,7 @@
 
       if (pk > 0.015) {
         const py = Math.max(plotY, plotY + plotH - pk * plotH - 2);
-        ctx.fillStyle = "rgba(253, 230, 138, 0.92)";
+        ctx.fillStyle = peakCapColor;
         ctx.fillRect(bx, py, barW, 2);
       }
 
@@ -2574,8 +2592,8 @@
     }
   }
 
-  function drawSpectrumCanvas(dt) {
-    const canvas = spectrumState.canvas;
+  function renderSpectrumCanvas(spec, dt, theme = "copper") {
+    const canvas = spec.canvas;
     if (!canvas || !canvas.isConnected) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 12 || rect.height < 12) return;
@@ -2624,21 +2642,23 @@
     ctx.restore();
 
     const now = performance.now();
-    const frame = spectrumState.lastFrame;
-    const stale = !spectrumState.active || !frame || (now - spectrumState.lastFrameTs > 350);
-    const count = Math.max(1, Number(frame?.bins || spectrumState.bins || 24));
-    const layout = String(spectrumState.layout || "mono").toLowerCase();
+    const frame = spec.lastFrame;
+    const stale = !spec.active || !frame || (now - spec.lastFrameTs > 350);
+    const count = Math.max(1, Number(frame?.bins || spec.bins || 24));
+    const layout = String(spec.layout || "mono").toLowerCase();
 
     // Sync beat visual pulse without DOM thrashing
-    const beatOn = spectrumState.active && now < spectrumState.beatUntil;
-    if (beatOn !== spectrumState.beatVisualOn) {
-      spectrumState.beatVisualOn = beatOn;
-      if (spectrumState.stageEl) spectrumState.stageEl.classList.toggle("is-beat", beatOn);
-      if (spectrumState.dotEl) {
-        spectrumState.dotEl.className = `status-dot ${beatOn ? "beat" : spectrumState.active ? "live" : "muted"}`;
+    const liveDotCls = theme === "emerald" ? "live-emerald" : "live";
+    const beatDotCls = theme === "emerald" ? "beat-emerald" : "beat";
+    const beatOn = spec.active && now < spec.beatUntil;
+    if (beatOn !== spec.beatVisualOn) {
+      spec.beatVisualOn = beatOn;
+      if (spec.stageEl) spec.stageEl.classList.toggle("is-beat", beatOn);
+      if (spec.dotEl) {
+        spec.dotEl.className = `status-dot ${beatOn ? beatDotCls : spec.active ? liveDotCls : "muted"}`;
       }
-      if (spectrumState.statusEl && spectrumState.active) {
-        spectrumState.statusEl.textContent = beatOn ? "beat" : "live";
+      if (spec.statusEl && spec.active) {
+        spec.statusEl.textContent = beatOn ? "beat" : "live";
       }
     }
 
@@ -2646,8 +2666,8 @@
       const chMap = frame?.channels && typeof frame.channels === "object" ? frame.channels : null;
       const targetLeft = stale ? [] : (chMap?.left || chMap?.fl || frame?.bands || []);
       const targetRight = stale ? [] : (chMap?.right || chMap?.fr || frame?.bands || []);
-      lerpSpectrumBands(spectrumState.left, spectrumState.leftPeaks, targetLeft, count, dt);
-      lerpSpectrumBands(spectrumState.right, spectrumState.rightPeaks, targetRight, count, dt);
+      lerpSpectrumBands(spec.left, spec.leftPeaks, targetLeft, count, dt);
+      lerpSpectrumBands(spec.right, spec.rightPeaks, targetRight, count, dt);
 
       const midX = w / 2;
       const halfW = innerW / 2 - 6;
@@ -2662,15 +2682,20 @@
       ctx.stroke();
       ctx.restore();
 
-      drawSpectrumSeries(ctx, padX, padY, halfW, innerH, spectrumState.left, spectrumState.leftPeaks, {
+      const stereoLabels = count === 3 && halfW >= 145 ? ["BASS", "MID", "TREBLE"] : null;
+      drawSpectrumSeries(ctx, padX, padY, halfW, innerH, spec.left, spec.leftPeaks, {
         mirrored: true,
+        labels: stereoLabels,
         cornerLabel: "L",
-        cornerAlign: "left"
+        cornerAlign: "left",
+        theme
       });
-      drawSpectrumSeries(ctx, midX + 6, padY, halfW, innerH, spectrumState.right, spectrumState.rightPeaks, {
+      drawSpectrumSeries(ctx, midX + 6, padY, halfW, innerH, spec.right, spec.rightPeaks, {
         mirrored: false,
+        labels: stereoLabels,
         cornerLabel: "R",
-        cornerAlign: "right"
+        cornerAlign: "right",
+        theme
       });
       return;
     }
@@ -2690,10 +2715,10 @@
         const gap = 8;
         const panelW = (innerW - gap * (orderedKeys.length - 1)) / orderedKeys.length;
         orderedKeys.forEach((chKey, idx) => {
-          let chBuf = spectrumState.channels.get(chKey);
+          let chBuf = spec.channels.get(chKey);
           if (!chBuf) {
             chBuf = { current: [], peaks: [] };
-            spectrumState.channels.set(chKey, chBuf);
+            spec.channels.set(chKey, chBuf);
           }
           const target = stale ? [] : (chMap?.[chKey] || []);
           lerpSpectrumBands(chBuf.current, chBuf.peaks, target, count, dt);
@@ -2713,7 +2738,8 @@
 
           drawSpectrumSeries(ctx, px, padY, panelW, innerH, chBuf.current, chBuf.peaks, {
             cornerLabel: chKey.toUpperCase(),
-            cornerAlign: "left"
+            cornerAlign: "left",
+            theme
           });
         });
         return;
@@ -2722,10 +2748,15 @@
 
     // Mono mode (or single-channel native fallback)
     const targetBands = stale ? [] : (frame?.bands || []);
-    lerpSpectrumBands(spectrumState.current, spectrumState.peaks, targetBands, count, dt);
-    drawSpectrumSeries(ctx, padX, padY, innerW, innerH, spectrumState.current, spectrumState.peaks, {
-      labels: count === 3 ? ["BASS", "MID", "TREBLE"] : null
+    lerpSpectrumBands(spec.current, spec.peaks, targetBands, count, dt);
+    drawSpectrumSeries(ctx, padX, padY, innerW, innerH, spec.current, spec.peaks, {
+      labels: count === 3 ? ["BASS", "MID", "TREBLE"] : null,
+      theme
     });
+  }
+
+  function drawSpectrumCanvas(dt) {
+    renderSpectrumCanvas(spectrumState, dt, "copper");
   }
 
   function spectrumTick(ts) {
@@ -4534,7 +4565,7 @@
     if (state.watchOpen) {
       // Infer domain from current query input if possible
       const raw = stripS2Prefix($("wb-input")?.value || "");
-      const m = raw.match(/^(?:this\s+)?(?:watch\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics|audio\.spectrum)\b(.*)$/i);
+      const m = raw.match(/^(?:this\s+)?(?:watch\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics|audio\.spectrum|display\.screenshot)\b(.*)$/i);
       if (m) {
         $("watch-domain").value = m[1].toLowerCase();
         const rest = m[2].trim();
@@ -4988,6 +5019,12 @@
       verbs: ["read", "stream", "write"]
     },
     {
+      ns: "system.display.screenshot",
+      desc: "Screen capture & live DS preview (syncs display.preview)",
+      verbs: ["read", "stream"],
+      alsoSync: ["system.display.preview"]
+    },
+    {
       ns: "system.clipboard",
       desc: "Clipboard contents & MIME",
       verbs: ["read", "stream", "write", "run"]
@@ -5055,7 +5092,12 @@
     }
     const rawLower = String(namespace || "").trim().toLowerCase();
     const slashIdx = rawLower.indexOf("/");
-    const base = slashIdx === -1 ? rawLower : rawLower.slice(0, slashIdx);
+    let base = slashIdx === -1 ? rawLower : rawLower.slice(0, slashIdx);
+    if (slashIdx !== -1 && base === "system.display.monitors") {
+      const rhs = rawLower.slice(slashIdx + 1);
+      if (rhs.endsWith(".screenshot")) base = "system.display.screenshot";
+      else if (rhs.endsWith(".preview")) base = "system.display.preview";
+    }
     const overrides = policy?.overrides || {};
 
     let bestLen = -1;
@@ -5101,19 +5143,29 @@
     renderSettingsPolicy();
   }
 
-  async function updatePolicy(payload, toastMessage) {
+  async function updatePolicy(payload, toastMessage, extraPayloads = []) {
     if (state.policyBusy) return;
     state.policyBusy = true;
     renderSettingsPolicy();
     try {
-      const resp = await apiJson("/api/policy", {
+      let resp = await apiJson("/api/policy", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
+      for (const extra of extraPayloads) {
+        resp = await apiJson("/api/policy", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(extra)
+        });
+      }
       applyPolicyResponse(resp);
       state.policyError = null;
       showToast(toastMessage);
+      if (liveState.mounted) {
+        updateLiveScreenFoot();
+      }
 
       // Invalidate local Controls & refresh Capabilities so exposure badges stay in sync
       state.thisControls = null;
@@ -5253,9 +5305,13 @@
           on: {
             change: (ev) => {
               const nextVal = ev.target.value;
+              const extras = Array.isArray(item.alsoSync)
+                ? item.alsoSync.map((syncNs) => ({ namespace: syncNs, [verb.id]: nextVal }))
+                : [];
               updatePolicy(
                 { namespace: item.ns, [verb.id]: nextVal },
-                `Policy updated: ${item.ns} ${verb.id} → ${nextVal}`
+                `Policy updated: ${item.ns} ${verb.id} → ${nextVal}`,
+                extras
               );
             }
           }
@@ -5454,6 +5510,2620 @@
     }
   }
 
+  // ---------------------------- View 2: Live Multi-Stream Showcase ---------
+
+  const LIVE_METRIC_DEFS = [
+    { id: "cpu.total", label: "CPU", color: "#fb923c", rgb: "251, 146, 60" },
+    { id: "memory.dram", label: "DRAM", color: "#4ade80", rgb: "74, 222, 128" },
+    { id: "gpu.vram", label: "GPU / VRAM", color: "#38bdf8", rgb: "56, 189, 248" },
+    { id: "memory.commit", label: "Commit", color: "#fbbf24", rgb: "251, 191, 36" }
+  ];
+
+  const LIVE_METRIC_CADENCES = [
+    { value: "250ms", ms: 250 },
+    { value: "500ms", ms: 500 },
+    { value: "1s", ms: 1000 }
+  ];
+
+  const LIVE_EVENT_DOMAINS = ["services", "sockets", "devices"];
+  const LIVE_METRIC_HISTORY_MAX = 60;
+  const LIVE_EVENTS_MAX_ROWS = 80;
+
+  const LIVE_SCREEN_WIDTHS = [
+    { value: 160, label: "160px" },
+    { value: 256, label: "256px" },
+    { value: 320, label: "320px" },
+    { value: 480, label: "480px" }
+  ];
+
+  const LIVE_SCREEN_MODES = [
+    { value: "rgb", label: "RGB" },
+    { value: "gray", label: "Gray" }
+  ];
+
+  const LIVE_SCREEN_CADENCES = [
+    { value: "200ms", label: "200ms" },
+    { value: "500ms", label: "500ms" },
+    { value: "1s", label: "1s" }
+  ];
+
+  function createLiveAudioChannel(opts) {
+    return {
+      key: opts.key,
+      theme: opts.theme,
+      bins: opts.bins,
+      layout: opts.layout,
+      layouts: opts.layouts,
+      devicePath: opts.devicePath,
+      active: false,
+      es: null,
+      current: [],
+      peaks: [],
+      left: [],
+      right: [],
+      leftPeaks: [],
+      rightPeaks: [],
+      channels: new Map(),
+      lastFrame: null,
+      lastFrameTs: 0,
+      beatUntil: 0,
+      beatVisualOn: false,
+      framesInWindow: 0,
+      bytesInWindow: 0,
+      framesTotal: 0,
+      fps: 0,
+      kbps: 0,
+      policyMessage: "",
+      statusLabel: "idle",
+      panelEl: null,
+      stageEl: null,
+      overlayEl: null,
+      canvas: null,
+      dotEl: null,
+      statusEl: null,
+      sourceSelect: null,
+      binsSelect: null,
+      layoutSelect: null,
+      toggleBtn: null,
+      copyBtn: null,
+      footEl: null
+    };
+  }
+
+  const liveState = {
+    mounted: false,
+    devicesLoaded: false,
+    devicesLoading: false,
+    monitorsLoaded: false,
+    monitorsPolicyDenied: false,
+    playbackDevices: [],
+    recordingDevices: [],
+    monitors: [],
+    capabilities: [],
+    statsTimer: null,
+    lastStatsTs: 0,
+    audioRaf: null,
+    lastAudioRafTs: 0,
+    output: createLiveAudioChannel({
+      key: "output",
+      theme: "copper",
+      bins: 24,
+      layout: "stereo",
+      layouts: ["mono", "stereo", "native"],
+      devicePath: "audio.spectrum"
+    }),
+    input: createLiveAudioChannel({
+      key: "input",
+      theme: "emerald",
+      bins: 16,
+      layout: "mono",
+      layouts: ["mono", "stereo"],
+      devicePath: ""
+    }),
+    metrics: {
+      active: false,
+      es: null,
+      tickTimer: null,
+      cadence: "500ms",
+      latest: {},
+      history: {
+        "cpu.total": [],
+        "memory.dram": [],
+        "gpu.vram": [],
+        "memory.commit": []
+      },
+      framesInWindow: 0,
+      bytesInWindow: 0,
+      framesTotal: 0,
+      fps: 0,
+      kbps: 0,
+      policyMessage: "",
+      statusLabel: "idle",
+      panelEl: null,
+      dotEl: null,
+      statusEl: null,
+      cadenceSelect: null,
+      toggleBtn: null,
+      copyBtn: null,
+      footEl: null,
+      cards: new Map()
+    },
+    events: {
+      active: false,
+      sources: new Map(),
+      enabledDomains: {
+        services: true,
+        sockets: true,
+        devices: false
+      },
+      rows: [],
+      totalEvents: 0,
+      framesInWindow: 0,
+      bytesInWindow: 0,
+      fps: 0,
+      kbps: 0,
+      policyMessage: "",
+      statusLabel: "idle",
+      panelEl: null,
+      dotEl: null,
+      statusEl: null,
+      toggleBtn: null,
+      clearBtn: null,
+      copyBtn: null,
+      listEl: null,
+      footEl: null,
+      toggles: new Map()
+    },
+    screen: {
+      active: false,
+      es: null,
+      monitorPath: "display.screenshot",
+      width: 256,
+      mode: "rgb",
+      cadence: "500ms",
+      motionGate: false,
+      lastFrame: null,
+      framesInWindow: 0,
+      bytesInWindow: 0,
+      framesTotal: 0,
+      fps: 0,
+      kbps: 0,
+      policyMessage: "",
+      statusLabel: "idle",
+      panelEl: null,
+      viewportEl: null,
+      imgEl: null,
+      placeholderEl: null,
+      dotEl: null,
+      statusEl: null,
+      monitorSelect: null,
+      widthSelect: null,
+      modeSelect: null,
+      cadenceSelect: null,
+      motionInput: null,
+      motionLabel: null,
+      toggleBtn: null,
+      copyBtn: null,
+      footEl: null,
+      motionValEl: null,
+      motionBarEl: null,
+      swatchEl: null,
+      hexEl: null,
+      lumaValEl: null,
+      lumaBarEl: null,
+      resStatEl: null,
+      modeStatEl: null,
+      bytesStatEl: null,
+      monStatEl: null
+    }
+  };
+
+  function buildLiveFullUrl(relPath) {
+    const koiBase = state.koi?.connected
+      ? safeHttpUrl(state.koi.s2_https_url).replace(/\/+$/, "")
+      : "";
+    return `${koiBase || window.location.origin}${relPath}`;
+  }
+
+  function isPolicyDenialError(msg, kind = "") {
+    const combined = `${kind} ${msg}`.toLowerCase();
+    return (
+      combined.includes("policy") ||
+      combined.includes("denied") ||
+      combined.includes("forbidden") ||
+      combined.includes("local-only") ||
+      combined.includes("local_only") ||
+      combined.includes("trust") ||
+      combined.includes("ring") ||
+      combined.includes("403")
+    );
+  }
+
+  function formatClockHms(date) {
+    const h = String(date.getHours()).padStart(2, "0");
+    const m = String(date.getMinutes()).padStart(2, "0");
+    const s = String(date.getSeconds()).padStart(2, "0");
+    return `${h}:${m}:${s}`;
+  }
+
+  function buildLivePanelIcon(kind) {
+    const svg = svgEl("svg", {
+      class: "live-panel-icon",
+      viewBox: "0 0 16 16",
+      fill: "none",
+      "aria-hidden": "true"
+    });
+    if (kind === "output") {
+      svg.appendChild(svgEl("path", {
+        d: "M2.4 6.2H5L8.2 3.3V12.7L5 9.8H2.4V6.2Z",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linejoin": "round"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M10.6 5.6C11.4 6.3 11.8 7.1 11.8 8C11.8 8.9 11.4 9.7 10.6 10.4M12.5 4C13.7 5 14.3 6.4 14.3 8C14.3 9.6 13.7 11 12.5 12",
+        stroke: "currentColor",
+        "stroke-width": "1.3",
+        "stroke-linecap": "round"
+      }));
+    } else if (kind === "input") {
+      svg.appendChild(svgEl("rect", {
+        x: "5.7",
+        y: "2.1",
+        width: "4.6",
+        height: "7.2",
+        rx: "2.3",
+        stroke: "currentColor",
+        "stroke-width": "1.35"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M3.6 7.5C3.6 10 5.5 11.8 8 11.8C10.5 11.8 12.4 10 12.4 7.5M8 11.8V14M5.8 14H10.2",
+        stroke: "currentColor",
+        "stroke-width": "1.3",
+        "stroke-linecap": "round"
+      }));
+    } else if (kind === "metrics") {
+      svg.appendChild(svgEl("path", {
+        d: "M2 11.5L5.2 8.2L7.7 10.1L11.2 4.6L14 7.2",
+        stroke: "currentColor",
+        "stroke-width": "1.4",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M2 13.5H14",
+        stroke: "currentColor",
+        "stroke-width": "1.2",
+        "stroke-linecap": "round",
+        "stroke-opacity": "0.5"
+      }));
+    } else if (kind === "events") {
+      svg.appendChild(svgEl("circle", { cx: "3.2", cy: "4.2", r: "1.1", fill: "currentColor" }));
+      svg.appendChild(svgEl("circle", { cx: "3.2", cy: "8", r: "1.1", fill: "currentColor" }));
+      svg.appendChild(svgEl("circle", { cx: "3.2", cy: "11.8", r: "1.1", fill: "currentColor" }));
+      svg.appendChild(svgEl("path", {
+        d: "M6.2 4.2H13.8M6.2 8H12.2M6.2 11.8H13.8",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round"
+      }));
+    } else if (kind === "screen") {
+      svg.appendChild(svgEl("rect", {
+        x: "2",
+        y: "2.6",
+        width: "12",
+        height: "8.2",
+        rx: "1.5",
+        stroke: "currentColor",
+        "stroke-width": "1.35"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M5.4 13.4H10.6M8 10.8V13.4",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round"
+      }));
+    }
+    return svg;
+  }
+
+  function isLiveScreenAvailable() {
+    if (liveState.monitorsLoaded && !liveState.monitorsPolicyDenied && liveState.monitors.length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function getLiveAllChannels() {
+    return [
+      liveState.output,
+      liveState.input,
+      liveState.metrics,
+      liveState.events,
+      liveState.screen
+    ];
+  }
+
+  function getLiveStartableChannels() {
+    const list = [liveState.output, liveState.metrics, liveState.events];
+    if (liveState.input.devicePath && liveState.recordingDevices.length > 0) {
+      list.push(liveState.input);
+    }
+    if (isLiveScreenAvailable()) {
+      list.push(liveState.screen);
+    }
+    return list;
+  }
+
+  function getLiveActiveCount() {
+    let n = 0;
+    for (const ch of getLiveAllChannels()) {
+      if (ch.active) n += 1;
+    }
+    return n;
+  }
+
+  function hasAnyLiveStreamActive() {
+    return getLiveActiveCount() > 0;
+  }
+
+  function updateLiveAggregateBar() {
+    const activeCount = getLiveActiveCount();
+    let totalFps = 0;
+    let totalKbps = 0;
+    for (const ch of getLiveAllChannels()) {
+      if (ch.active) {
+        totalFps += ch.fps;
+        totalKbps += ch.kbps;
+      }
+    }
+
+    const statsEl = $("live-agg-stats");
+    if (statsEl) {
+      statsEl.textContent = `${activeCount} / 5 active · ${totalFps.toFixed(1)} fps · ${totalKbps.toFixed(1)} KB/s`;
+      statsEl.classList.toggle("is-active", activeCount > 0);
+    }
+
+    const startAllBtn = $("live-start-all");
+    if (startAllBtn) {
+      const startable = getLiveStartableChannels();
+      startAllBtn.disabled = startable.length > 0 && startable.every((ch) => ch.active);
+    }
+
+    const stopAllBtn = $("live-stop-all");
+    if (stopAllBtn) {
+      stopAllBtn.disabled = activeCount === 0;
+    }
+  }
+
+  function syncLiveStatsTimer() {
+    const anyActive = hasAnyLiveStreamActive();
+    if (anyActive && !liveState.statsTimer) {
+      liveState.lastStatsTs = performance.now();
+      liveState.statsTimer = setInterval(() => {
+        const now = performance.now();
+        const dtSec = Math.max(0.2, (now - liveState.lastStatsTs) / 1000);
+        liveState.lastStatsTs = now;
+
+        for (const ch of getLiveAllChannels()) {
+          if (ch.active) {
+            ch.fps = ch.framesInWindow / dtSec;
+            ch.kbps = (ch.bytesInWindow / 1024) / dtSec;
+          } else {
+            ch.fps = 0;
+            ch.kbps = 0;
+          }
+          ch.framesInWindow = 0;
+          ch.bytesInWindow = 0;
+        }
+
+        if (liveState.output.active) updateLiveAudioFoot(liveState.output);
+        if (liveState.input.active) updateLiveAudioFoot(liveState.input);
+        if (liveState.metrics.active) updateLiveMetricsFoot();
+        if (liveState.events.active) updateLiveEventsFoot();
+        if (liveState.screen.active) updateLiveScreenFoot();
+        updateLiveAggregateBar();
+      }, 1000);
+    } else if (!anyActive && liveState.statsTimer) {
+      clearInterval(liveState.statsTimer);
+      liveState.statsTimer = null;
+      for (const ch of getLiveAllChannels()) {
+        ch.framesInWindow = 0;
+        ch.bytesInWindow = 0;
+        ch.fps = 0;
+        ch.kbps = 0;
+      }
+    }
+    updateLiveAggregateBar();
+  }
+
+  function liveAudioTick(ts) {
+    if (!liveState.output.active && !liveState.input.active) {
+      liveState.audioRaf = null;
+      liveState.lastAudioRafTs = 0;
+      return;
+    }
+    const dt = liveState.lastAudioRafTs
+      ? Math.min(0.1, Math.max(0.001, (ts - liveState.lastAudioRafTs) / 1000))
+      : 0.016;
+    liveState.lastAudioRafTs = ts;
+
+    if (liveState.output.active) {
+      renderSpectrumCanvas(liveState.output, dt, "copper");
+    }
+    if (liveState.input.active) {
+      renderSpectrumCanvas(liveState.input, dt, "emerald");
+    }
+
+    liveState.audioRaf = requestAnimationFrame(liveAudioTick);
+  }
+
+  function syncLiveAudioRaf() {
+    const needRaf = liveState.output.active || liveState.input.active;
+    if (needRaf && !liveState.audioRaf) {
+      liveState.lastAudioRafTs = 0;
+      liveState.audioRaf = requestAnimationFrame(liveAudioTick);
+    } else if (!needRaf && liveState.audioRaf) {
+      cancelAnimationFrame(liveState.audioRaf);
+      liveState.audioRaf = null;
+      liveState.lastAudioRafTs = 0;
+    }
+  }
+
+  // ---- Panel 1 & 2: Audio Output (Copper) & Audio Input / Mic (Emerald) ----
+
+  function buildLiveAudioRelUrl(ch) {
+    return `/api/watch/${encodeSpectrumWatchPath(ch.devicePath)}?bins=${ch.bins}&layout=${encodeURIComponent(ch.layout)}&every=33ms`;
+  }
+
+  function resetLiveAudioBuffers(ch) {
+    ch.current = [];
+    ch.peaks = [];
+    ch.left = [];
+    ch.right = [];
+    ch.leftPeaks = [];
+    ch.rightPeaks = [];
+    ch.channels.clear();
+    ch.lastFrame = null;
+    ch.lastFrameTs = 0;
+    ch.beatUntil = 0;
+    ch.beatVisualOn = false;
+  }
+
+  function updateLiveAudioOverlay(ch) {
+    const ov = ch.overlayEl;
+    if (!ov) return;
+    clearNode(ov);
+
+    if (ch.key === "input" && liveState.devicesLoaded && liveState.recordingDevices.length === 0) {
+      ov.className = "live-stage-overlay";
+      ov.hidden = false;
+      ov.appendChild(el("span", { text: "No recording device available on this host" }));
+      return;
+    }
+
+    if (ch.policyMessage) {
+      ov.className = "live-stage-overlay is-policy";
+      ov.hidden = false;
+      ov.appendChild(el("span", { text: ch.policyMessage }));
+      ov.appendChild(el("button", {
+        class: "link-button",
+        type: "button",
+        text: "Open Settings → Policy",
+        on: {
+          click: () => {
+            navigate("settings");
+            switchSettingsSection("policy");
+          }
+        }
+      }));
+      return;
+    }
+
+    ov.hidden = true;
+  }
+
+  function syncLiveAudioUi(ch, statusLabel) {
+    const active = ch.active;
+    const label = statusLabel || (active ? "live" : "idle");
+    ch.statusLabel = label;
+
+    const liveDotCls = ch.theme === "emerald" ? "live-emerald" : "live";
+    if (ch.panelEl) {
+      ch.panelEl.classList.toggle("is-live", active);
+    }
+    if (ch.stageEl) {
+      ch.stageEl.classList.toggle("is-live", active);
+      if (!active) ch.stageEl.classList.remove("is-beat");
+    }
+    if (ch.dotEl) {
+      const tone = active
+        ? liveDotCls
+        : label === "local-only"
+          ? "warn"
+          : label === "error"
+            ? "crit"
+            : "muted";
+      ch.dotEl.className = `status-dot ${tone}`;
+    }
+    if (ch.statusEl) {
+      ch.statusEl.textContent = label;
+    }
+    if (ch.toggleBtn) {
+      const unavailable = ch.key === "input" && !ch.devicePath;
+      ch.toggleBtn.disabled = unavailable;
+      ch.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      ch.toggleBtn.textContent = active ? "Stop" : "Start";
+      ch.toggleBtn.setAttribute("aria-pressed", String(active));
+    }
+    if (ch.copyBtn) {
+      ch.copyBtn.disabled = !ch.devicePath;
+    }
+    updateLiveAudioOverlay(ch);
+  }
+
+  function updateLiveAudioFoot(ch) {
+    const host = ch.footEl;
+    if (!host) return;
+    clearNode(host);
+
+    if (ch.policyMessage) {
+      host.appendChild(el("span", {
+        class: "live-foot-policy",
+        text: ch.policyMessage
+      }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s" }));
+      return;
+    }
+
+    if (!ch.active) {
+      if (ch.key === "input" && liveState.devicesLoaded && liveState.recordingDevices.length === 0) {
+        host.appendChild(el("span", { text: "No recording device available on this host" }));
+        host.appendChild(el("span", { class: "live-foot-rate", text: "idle" }));
+        return;
+      }
+      host.appendChild(el("span", {
+        text: `Idle · 0% CPU · ${ch.bins} bins · ${ch.layout}`
+      }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s" }));
+      return;
+    }
+
+    const frame = ch.lastFrame;
+    if (!frame) {
+      host.appendChild(el("span", {
+        text: `Connecting · ${ch.bins} bins · ${ch.layout}`
+      }));
+      host.appendChild(el("span", {
+        class: "live-foot-rate",
+        text: `${ch.fps.toFixed(1)} fps · ${ch.kbps.toFixed(1)} KB/s`
+      }));
+      return;
+    }
+
+    const rms = Number(frame.rms || 0);
+    const peak = Number(frame.peak || 0);
+    const centroid = Math.round(Number(frame.centroid_hz || 0));
+    host.appendChild(el("span", {
+      text: `RMS ${rms.toFixed(2)} · PEAK ${peak.toFixed(2)} · CENTROID ${centroid} Hz`
+    }));
+    host.appendChild(el("span", {
+      class: "live-foot-rate",
+      text: `${ch.fps.toFixed(1)} fps · ${ch.kbps.toFixed(1)} KB/s`
+    }));
+  }
+
+  function stopLiveAudio(ch, statusLabel = "idle", policyMsg = "") {
+    if (ch.es) {
+      ch.es.close();
+      ch.es = null;
+    }
+    const wasActive = ch.active;
+    ch.active = false;
+    ch.policyMessage = policyMsg;
+    ch.framesInWindow = 0;
+    ch.bytesInWindow = 0;
+    ch.fps = 0;
+    ch.kbps = 0;
+    resetLiveAudioBuffers(ch);
+
+    syncLiveAudioUi(ch, statusLabel);
+    updateLiveAudioFoot(ch);
+    renderSpectrumCanvas(ch, 0, ch.theme);
+    syncLiveAudioRaf();
+    syncLiveStatsTimer();
+
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  function startLiveAudio(ch) {
+    if (!ch.devicePath) return;
+    if (ch.es) {
+      ch.es.close();
+      ch.es = null;
+    }
+
+    resetLiveAudioBuffers(ch);
+    ch.active = true;
+    ch.policyMessage = "";
+    ch.framesInWindow = 0;
+    ch.bytesInWindow = 0;
+    ch.framesTotal = 0;
+    ch.fps = 0;
+    ch.kbps = 0;
+
+    const url = buildLiveAudioRelUrl(ch);
+    const es = new EventSource(url);
+    ch.es = es;
+
+    const onFrameEvent = (ev) => {
+      if (!ch.active || ch.es !== es) return;
+      ch.framesInWindow += 1;
+      ch.framesTotal += 1;
+      ch.bytesInWindow += ev.data ? ev.data.length : 0;
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      const frame = parsed?.row || parsed?.rows?.[0] || parsed;
+      if (!frame || typeof frame !== "object") return;
+      if (!Array.isArray(frame.bands) && !(frame.channels && typeof frame.channels === "object")) {
+        return;
+      }
+      ch.lastFrame = frame;
+      ch.lastFrameTs = performance.now();
+      if (frame.beat === true) {
+        ch.beatUntil = ch.lastFrameTs + 180;
+      }
+      updateLiveAudioFoot(ch);
+    };
+
+    for (const evName of ["snapshot", "changed", "added", "message"]) {
+      es.addEventListener(evName, onFrameEvent);
+    }
+
+    es.addEventListener("s2_error", (ev) => {
+      if (ch.es !== es) return;
+      let msg = "Audio stream denied or unavailable";
+      let kind = "";
+      try {
+        const parsed = JSON.parse(ev.data);
+        msg = parsed?.error || parsed?.message || msg;
+        kind = parsed?.kind || parsed?.code || "";
+      } catch (_) {
+        // Keep fallback error text.
+      }
+      if (isPolicyDenialError(msg, kind)) {
+        stopLiveAudio(ch, "local-only", "Local-only stream — widen in Settings → Policy");
+      } else {
+        stopLiveAudio(ch, "error", "");
+        showToast(msg, true);
+      }
+    });
+
+    es.addEventListener("done", () => {
+      if (ch.es === es) stopLiveAudio(ch, "idle");
+    });
+
+    es.onerror = () => {
+      if (!ch.active || ch.es !== es) return;
+      const isRemoteCaller = Boolean(
+        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
+      );
+      if (ch.framesTotal === 0 && (isRemoteCaller || ch.key === "input")) {
+        stopLiveAudio(ch, "local-only", "Local-only stream — widen in Settings → Policy");
+      } else {
+        stopLiveAudio(ch, "error", "");
+        showToast(`${ch.key === "input" ? "Microphone" : "Playback"} spectrum stream disconnected`, true);
+      }
+    };
+
+    syncLiveAudioUi(ch, "live");
+    updateLiveAudioFoot(ch);
+    syncLiveAudioRaf();
+    syncLiveStatsTimer();
+    updateLampAndRibbon();
+  }
+
+  function buildLiveAudioPanel(ch, titleText) {
+    const dotEl = el("span", { class: "status-dot muted", "aria-hidden": "true" });
+    const statusEl = el("span", { text: "idle" });
+
+    const sourceSelect = el("select", {
+      class: "ctrl-select live-select",
+      "aria-label": `${titleText} source`,
+      on: {
+        change: (ev) => {
+          ch.devicePath = ev.target.value;
+          ch.policyMessage = "";
+          if (ch.active) startLiveAudio(ch);
+          else {
+            syncLiveAudioUi(ch, "idle");
+            updateLiveAudioFoot(ch);
+          }
+        }
+      }
+    });
+
+    const binsSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": `${titleText} bins`,
+      on: {
+        change: (ev) => {
+          ch.bins = Number(ev.target.value) || ch.bins;
+          if (ch.active) {
+            startLiveAudio(ch);
+          } else {
+            resetLiveAudioBuffers(ch);
+            updateLiveAudioFoot(ch);
+            renderSpectrumCanvas(ch, 0, ch.theme);
+          }
+        }
+      }
+    },
+      SPECTRUM_BINS_OPTIONS.map((n) => el("option", {
+        value: String(n),
+        selected: n === ch.bins ? true : undefined,
+        text: `${n} bins`
+      }))
+    );
+
+    const layoutSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": `${titleText} layout`,
+      on: {
+        change: (ev) => {
+          ch.layout = ev.target.value || ch.layout;
+          if (ch.active) {
+            startLiveAudio(ch);
+          } else {
+            resetLiveAudioBuffers(ch);
+            updateLiveAudioFoot(ch);
+            renderSpectrumCanvas(ch, 0, ch.theme);
+          }
+        }
+      }
+    },
+      ch.layouts.map((mode) => el("option", {
+        value: mode,
+        selected: mode === ch.layout ? true : undefined,
+        text: mode
+      }))
+    );
+
+    const toggleBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      "aria-pressed": "false",
+      text: "Start",
+      on: {
+        click: () => {
+          if (ch.active) stopLiveAudio(ch, "idle");
+          else startLiveAudio(ch);
+        }
+      }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy SSE",
+      on: {
+        click: () => {
+          if (!ch.devicePath) return;
+          copyText(buildLiveFullUrl(buildLiveAudioRelUrl(ch)), `Copied ${titleText} SSE URL`);
+        }
+      }
+    });
+
+    const canvas = el("canvas", {
+      class: "live-spectrum-canvas",
+      role: "img",
+      "aria-label": `${titleText} live spectrum`
+    });
+    const overlayEl = el("div", { class: "live-stage-overlay", hidden: true });
+    const stageEl = el("div", { class: `live-stage theme-${ch.theme}` }, canvas, overlayEl);
+    const footEl = el("div", { class: "live-panel-foot" });
+
+    const panelEl = el("section", {
+      class: `live-panel theme-${ch.theme}`,
+      "aria-label": titleText
+    },
+      el("div", { class: "live-panel-head" },
+        el("div", { class: "live-panel-title" },
+          buildLivePanelIcon(ch.key),
+          el("span", { text: titleText }),
+          el("span", { class: "live-panel-status" }, dotEl, statusEl)
+        ),
+        el("div", { class: "live-panel-controls" },
+          sourceSelect,
+          binsSelect,
+          layoutSelect,
+          toggleBtn,
+          copyBtn
+        )
+      ),
+      stageEl,
+      footEl
+    );
+
+    ch.panelEl = panelEl;
+    ch.stageEl = stageEl;
+    ch.overlayEl = overlayEl;
+    ch.canvas = canvas;
+    ch.dotEl = dotEl;
+    ch.statusEl = statusEl;
+    ch.sourceSelect = sourceSelect;
+    ch.binsSelect = binsSelect;
+    ch.layoutSelect = layoutSelect;
+    ch.toggleBtn = toggleBtn;
+    ch.copyBtn = copyBtn;
+    ch.footEl = footEl;
+
+    return panelEl;
+  }
+
+  function populateLiveAudioSelects() {
+    // Output (playback) select
+    const outSel = liveState.output.sourceSelect;
+    if (outSel) {
+      const opts = [{ value: "audio.spectrum", label: "Default playback" }];
+      for (const d of liveState.playbackDevices) {
+        const suffix = d.is_default ? " (default)" : "";
+        opts.push({
+          value: `audio.devices.playback/${d.id}.spectrum`,
+          label: `${d.name || d.id}${suffix}`
+        });
+      }
+      if (!opts.some((o) => o.value === liveState.output.devicePath)) {
+        liveState.output.devicePath = "audio.spectrum";
+      }
+      clearNode(outSel);
+      for (const o of opts) {
+        outSel.appendChild(el("option", {
+          value: o.value,
+          selected: o.value === liveState.output.devicePath ? true : undefined,
+          text: o.label
+        }));
+      }
+      syncLiveAudioUi(liveState.output, liveState.output.statusLabel);
+      updateLiveAudioFoot(liveState.output);
+    }
+
+    // Input (recording / mic) select
+    const inSel = liveState.input.sourceSelect;
+    if (inSel) {
+      clearNode(inSel);
+      const recs = liveState.recordingDevices;
+      if (recs.length === 0) {
+        liveState.input.devicePath = "";
+        inSel.appendChild(el("option", {
+          value: "",
+          text: liveState.devicesLoaded ? "No recording device" : "Loading devices…"
+        }));
+        inSel.disabled = true;
+      } else {
+        inSel.disabled = false;
+        const opts = recs.map((d) => ({
+          value: `audio.devices.recording/${d.id}.spectrum`,
+          label: `${d.name || d.id}${d.is_default ? " (default)" : ""}`,
+          isDefault: Boolean(d.is_default)
+        }));
+        if (!opts.some((o) => o.value === liveState.input.devicePath)) {
+          const defOpt = opts.find((o) => o.isDefault) || opts[0];
+          liveState.input.devicePath = defOpt.value;
+        }
+        for (const o of opts) {
+          inSel.appendChild(el("option", {
+            value: o.value,
+            selected: o.value === liveState.input.devicePath ? true : undefined,
+            text: o.label
+          }));
+        }
+      }
+      syncLiveAudioUi(liveState.input, liveState.input.statusLabel);
+      updateLiveAudioFoot(liveState.input);
+    }
+  }
+
+  async function loadLiveAudioDevices(force = false) {
+    if (liveState.devicesLoading) return;
+    if (liveState.devicesLoaded && !force) {
+      populateLiveAudioSelects();
+      populateLiveScreenMonitors();
+      updateLiveAggregateBar();
+      return;
+    }
+    liveState.devicesLoading = true;
+    populateLiveAudioSelects();
+    populateLiveScreenMonitors();
+
+    try {
+      const results = await Promise.allSettled([
+        apiJson("/api/this/ns/system.audio.devices.playback"),
+        apiJson("/api/this/ns/system.audio.devices.recording"),
+        apiJson("/api/this/capabilities"),
+        apiJson("/api/this/ns/display.monitors")
+      ]);
+
+      liveState.playbackDevices =
+        results[0].status === "fulfilled" && Array.isArray(results[0].value?.rows)
+          ? results[0].value.rows
+          : [];
+      liveState.recordingDevices =
+        results[1].status === "fulfilled" && Array.isArray(results[1].value?.rows)
+          ? results[1].value.rows
+          : [];
+      liveState.capabilities =
+        results[2].status === "fulfilled" && Array.isArray(results[2].value?.rows)
+          ? results[2].value.rows
+          : [];
+
+      if (results[3].status === "fulfilled" && Array.isArray(results[3].value?.rows)) {
+        liveState.monitors = results[3].value.rows;
+        liveState.monitorsPolicyDenied = false;
+      } else if (
+        results[3].status === "rejected" &&
+        isPolicyDenialError(results[3].reason?.error || "", results[3].reason?.kind || "")
+      ) {
+        liveState.monitors = [];
+        liveState.monitorsPolicyDenied = true;
+      } else {
+        liveState.monitors = [];
+        liveState.monitorsPolicyDenied = false;
+      }
+      liveState.monitorsLoaded = true;
+      liveState.devicesLoaded = true;
+    } finally {
+      liveState.devicesLoading = false;
+      populateLiveAudioSelects();
+      populateLiveScreenMonitors();
+      updateLiveAggregateBar();
+    }
+  }
+
+  // ---- Panel 3: Host Metrics Sparklines (/api/watch/metrics) ----
+
+  function buildLiveMetricsRelUrl() {
+    return `/api/watch/metrics?every=${encodeURIComponent(liveState.metrics.cadence)}`;
+  }
+
+  function cadenceToMs(cadence) {
+    return LIVE_METRIC_CADENCES.find((c) => c.value === cadence)?.ms || 500;
+  }
+
+  function formatMetricSubText(id, row) {
+    if (!row) return "—";
+    const unit = String(row.unit || "");
+    const cur = Number(row.current_value || 0);
+    const cap = Number(row.capacity_value || 0);
+
+    if (unit === "MiB" && cap > 0) {
+      if (cap >= 1024) {
+        return `${(cur / 1024).toFixed(1)} / ${(cap / 1024).toFixed(1)} GiB`;
+      }
+      return `${Math.round(cur)} / ${Math.round(cap)} MiB`;
+    }
+    if (unit === "GiB" && cap > 0) {
+      return `${cur.toFixed(1)} / ${cap.toFixed(1)} GiB`;
+    }
+    if (id === "cpu.total") {
+      const cores = String(row.detail || "").match(/\d+C\/\d+T/);
+      const pressure = String(row.pressure || "ok");
+      return cores ? `${cores[0]} · ${pressure}` : pressure;
+    }
+    return String(row.pressure || "—");
+  }
+
+  function drawMetricSparkline(canvas, samples, color, rgb) {
+    if (!canvas || !canvas.isConnected) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 12 || rect.height < 12) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const w = rect.width;
+    const h = rect.height;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const padX = 2;
+    const padY = 5;
+    const innerW = w - padX * 2;
+    const innerH = h - padY * 2;
+
+    // Quiet 50% and baseline hairlines
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
+    ctx.lineWidth = 1;
+    const midY = Math.round(padY + innerH * 0.5) + 0.5;
+    const baseY = Math.round(padY + innerH) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(padX, midY);
+    ctx.lineTo(w - padX, midY);
+    ctx.moveTo(padX, baseY);
+    ctx.lineTo(w - padX, baseY);
+    ctx.stroke();
+    ctx.restore();
+
+    if (!samples || samples.length === 0) return;
+
+    const maxPts = LIVE_METRIC_HISTORY_MAX;
+    const stepX = innerW / Math.max(1, maxPts - 1);
+    const startIdx = maxPts - samples.length;
+
+    const pts = samples.map((ratio, i) => {
+      const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+      const x = padX + (startIdx + i) * stepX;
+      const y = padY + innerH * (1 - clamped);
+      return { x, y };
+    });
+
+    // Area fill
+    const fillGrad = ctx.createLinearGradient(0, padY, 0, padY + innerH);
+    fillGrad.addColorStop(0, `rgba(${rgb}, 0.28)`);
+    fillGrad.addColorStop(1, `rgba(${rgb}, 0.0)`);
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, padY + innerH);
+    for (const p of pts) {
+      ctx.lineTo(p.x, p.y);
+    }
+    ctx.lineTo(pts[pts.length - 1].x, padY + innerH);
+    ctx.closePath();
+    ctx.fillStyle = fillGrad;
+    ctx.fill();
+
+    // Crisp sparkline stroke
+    if (pts.length > 1) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.stroke();
+    }
+
+    // Latest sample dot
+    const last = pts[pts.length - 1];
+    ctx.save();
+    ctx.fillStyle = `rgba(${rgb}, 0.32)`;
+    ctx.beginPath();
+    ctx.arc(last.x, last.y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(last.x, last.y, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function renderAllLiveMetricSparklines() {
+    const m = liveState.metrics;
+    for (const def of LIVE_METRIC_DEFS) {
+      const card = m.cards.get(def.id);
+      if (!card) continue;
+      const row = m.latest[def.id];
+      card.valEl.textContent = row ? fmtPct(row.utilization_ratio) : "—";
+      card.subEl.textContent = formatMetricSubText(def.id, row);
+      drawMetricSparkline(card.canvas, m.history[def.id], def.color, def.rgb);
+    }
+  }
+
+  function pushLiveMetricSample(id, ratio) {
+    const arr = liveState.metrics.history[id];
+    if (!arr) return;
+    arr.push(Math.max(0, Math.min(1, Number(ratio) || 0)));
+    if (arr.length > LIVE_METRIC_HISTORY_MAX) {
+      arr.shift();
+    }
+  }
+
+  function sampleAllLatestMetricsTick() {
+    const m = liveState.metrics;
+    let pushed = false;
+    for (const def of LIVE_METRIC_DEFS) {
+      const row = m.latest[def.id];
+      if (row) {
+        pushLiveMetricSample(def.id, row.utilization_ratio);
+        pushed = true;
+      }
+    }
+    if (pushed) {
+      renderAllLiveMetricSparklines();
+    }
+  }
+
+  function syncLiveMetricsUi(statusLabel) {
+    const m = liveState.metrics;
+    const active = m.active;
+    const label = statusLabel || (active ? "live" : "idle");
+    m.statusLabel = label;
+
+    if (m.panelEl) m.panelEl.classList.toggle("is-live", active);
+    if (m.dotEl) {
+      const tone = active
+        ? "live-sky"
+        : label === "local-only"
+          ? "warn"
+          : label === "error"
+            ? "crit"
+            : "muted";
+      m.dotEl.className = `status-dot ${tone}`;
+    }
+    if (m.statusEl) m.statusEl.textContent = label;
+    if (m.toggleBtn) {
+      m.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      m.toggleBtn.textContent = active ? "Stop" : "Start";
+      m.toggleBtn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function updateLiveMetricsFoot() {
+    const m = liveState.metrics;
+    const host = m.footEl;
+    if (!host) return;
+    clearNode(host);
+
+    if (m.policyMessage) {
+      host.appendChild(el("span", { class: "live-foot-policy", text: m.policyMessage }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 ev/s · 0.0 KB/s" }));
+      return;
+    }
+
+    const storage = m.latest["storage.peak"];
+    const storagePart = storage
+      ? `storage.peak ${fmtPct(storage.utilization_ratio)} (${Number(storage.current_value || 0).toFixed(1)} / ${Number(storage.capacity_value || 0).toFixed(1)} ${storage.unit || "GiB"})`
+      : "";
+
+    if (!m.active) {
+      host.appendChild(el("span", {
+        text: storagePart || `Idle · 0% CPU · every ${m.cadence}`
+      }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 ev/s · 0.0 KB/s" }));
+      return;
+    }
+
+    host.appendChild(el("span", {
+      text: storagePart || `Streaming /api/watch/metrics · every ${m.cadence}`
+    }));
+    host.appendChild(el("span", {
+      class: "live-foot-rate",
+      text: `${m.fps.toFixed(1)} ev/s · ${m.kbps.toFixed(1)} KB/s`
+    }));
+  }
+
+  function stopLiveMetrics(statusLabel = "idle", policyMsg = "") {
+    const m = liveState.metrics;
+    if (m.es) {
+      m.es.close();
+      m.es = null;
+    }
+    if (m.tickTimer) {
+      clearInterval(m.tickTimer);
+      m.tickTimer = null;
+    }
+    const wasActive = m.active;
+    m.active = false;
+    m.policyMessage = policyMsg;
+    m.framesInWindow = 0;
+    m.bytesInWindow = 0;
+    m.fps = 0;
+    m.kbps = 0;
+
+    syncLiveMetricsUi(statusLabel);
+    updateLiveMetricsFoot();
+    syncLiveStatsTimer();
+
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  function startLiveMetrics() {
+    const m = liveState.metrics;
+    if (m.es) {
+      m.es.close();
+      m.es = null;
+    }
+    if (m.tickTimer) {
+      clearInterval(m.tickTimer);
+      m.tickTimer = null;
+    }
+
+    m.active = true;
+    m.policyMessage = "";
+    m.framesInWindow = 0;
+    m.bytesInWindow = 0;
+    m.framesTotal = 0;
+    m.fps = 0;
+    m.kbps = 0;
+
+    const url = buildLiveMetricsRelUrl();
+    const es = new EventSource(url);
+    m.es = es;
+
+    const handleMetricEvent = (ev) => {
+      if (!m.active || m.es !== es) return;
+      m.framesInWindow += 1;
+      m.framesTotal += 1;
+      m.bytesInWindow += ev.data ? ev.data.length : 0;
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      const rows = Array.isArray(parsed?.rows)
+        ? parsed.rows
+        : (parsed?.row ? [parsed.row] : (parsed?.id ? [parsed] : []));
+
+      let updated = false;
+      for (const row of rows) {
+        const id = String(row?.id || parsed?.key || "");
+        if (!id) continue;
+        const firstSeen = !m.latest[id];
+        m.latest[id] = row;
+        if (firstSeen && m.history[id]) {
+          pushLiveMetricSample(id, row.utilization_ratio);
+        }
+        updated = true;
+      }
+
+      if (updated) {
+        renderAllLiveMetricSparklines();
+        updateLiveMetricsFoot();
+      }
+    };
+
+    for (const evName of ["snapshot", "changed", "added"]) {
+      es.addEventListener(evName, handleMetricEvent);
+    }
+
+    es.addEventListener("heartbeat", (ev) => {
+      if (!m.active || m.es !== es) return;
+      m.bytesInWindow += ev.data ? ev.data.length : 0;
+    });
+
+    es.addEventListener("s2_error", (ev) => {
+      if (m.es !== es) return;
+      let msg = "Metrics stream denied or unavailable";
+      let kind = "";
+      try {
+        const parsed = JSON.parse(ev.data);
+        msg = parsed?.error || parsed?.message || msg;
+        kind = parsed?.kind || parsed?.code || "";
+      } catch (_) {
+        // Fallback error message.
+      }
+      if (isPolicyDenialError(msg, kind)) {
+        stopLiveMetrics("local-only", "Local-only stream — widen in Settings → Policy");
+      } else {
+        stopLiveMetrics("error");
+        showToast(msg, true);
+      }
+    });
+
+    es.addEventListener("done", () => {
+      if (m.es === es) stopLiveMetrics("idle");
+    });
+
+    es.onerror = () => {
+      if (!m.active || m.es !== es) return;
+      stopLiveMetrics("error");
+      showToast("Host metrics stream disconnected", true);
+    };
+
+    // Sample latest values at the chosen cadence so steady metrics still advance smoothly
+    m.tickTimer = setInterval(() => {
+      if (!m.active) return;
+      sampleAllLatestMetricsTick();
+    }, cadenceToMs(m.cadence));
+
+    syncLiveMetricsUi("live");
+    updateLiveMetricsFoot();
+    syncLiveStatsTimer();
+    updateLampAndRibbon();
+  }
+
+  function buildLiveMetricsPanel() {
+    const m = liveState.metrics;
+    const dotEl = el("span", { class: "status-dot muted", "aria-hidden": "true" });
+    const statusEl = el("span", { text: "idle" });
+
+    const cadenceSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": "Metrics sampling cadence",
+      on: {
+        change: (ev) => {
+          m.cadence = ev.target.value || "500ms";
+          if (m.active) startLiveMetrics();
+          else updateLiveMetricsFoot();
+        }
+      }
+    },
+      LIVE_METRIC_CADENCES.map((c) => el("option", {
+        value: c.value,
+        selected: c.value === m.cadence ? true : undefined,
+        text: c.value
+      }))
+    );
+
+    const toggleBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      "aria-pressed": "false",
+      text: "Start",
+      on: {
+        click: () => {
+          if (m.active) stopLiveMetrics("idle");
+          else startLiveMetrics();
+        }
+      }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy SSE",
+      on: {
+        click: () => copyText(buildLiveFullUrl(buildLiveMetricsRelUrl()), "Copied Host Metrics SSE URL")
+      }
+    });
+
+    m.cards.clear();
+    const sparkGrid = el("div", { class: "live-spark-grid" },
+      LIVE_METRIC_DEFS.map((def) => {
+        const valEl = el("span", { class: "live-spark-val", text: "—" });
+        const subEl = el("div", { class: "live-spark-sub", text: "—" });
+        const canvas = el("canvas", {
+          class: "live-spark-canvas",
+          role: "img",
+          "aria-label": `${def.label} sparkline`
+        });
+        m.cards.set(def.id, { valEl, subEl, canvas });
+
+        return el("div", { class: "live-spark-card" },
+          el("div", { class: "live-spark-head" },
+            el("span", { class: "live-spark-label" },
+              el("span", {
+                class: "live-spark-swatch",
+                style: { background: def.color },
+                "aria-hidden": "true"
+              }),
+              def.label
+            ),
+            valEl
+          ),
+          subEl,
+          canvas
+        );
+      })
+    );
+
+    const footEl = el("div", { class: "live-panel-foot" });
+
+    const panelEl = el("section", {
+      class: "live-panel theme-sky",
+      "aria-label": "Host Metrics Sparklines"
+    },
+      el("div", { class: "live-panel-head" },
+        el("div", { class: "live-panel-title" },
+          buildLivePanelIcon("metrics"),
+          el("span", { text: "Host Metrics" }),
+          el("span", { class: "live-panel-status" }, dotEl, statusEl)
+        ),
+        el("div", { class: "live-panel-controls" },
+          cadenceSelect,
+          toggleBtn,
+          copyBtn
+        )
+      ),
+      sparkGrid,
+      footEl
+    );
+
+    m.panelEl = panelEl;
+    m.dotEl = dotEl;
+    m.statusEl = statusEl;
+    m.cadenceSelect = cadenceSelect;
+    m.toggleBtn = toggleBtn;
+    m.copyBtn = copyBtn;
+    m.footEl = footEl;
+
+    syncLiveMetricsUi("idle");
+    updateLiveMetricsFoot();
+    return panelEl;
+  }
+
+  // ---- Panel 4: Live OS Events (services + sockets + devices, changes_only=true) ----
+
+  function getEnabledLiveEventDomains() {
+    return LIVE_EVENT_DOMAINS.filter((d) => Boolean(liveState.events.enabledDomains[d]));
+  }
+
+  function buildLiveEventRelUrl(domain) {
+    return `/api/watch/${encodeURIComponent(domain)}?changes_only=true&every=1s`;
+  }
+
+  function renderLiveEventsPlaceholder() {
+    const evState = liveState.events;
+    const list = evState.listEl;
+    if (!list || evState.rows.length > 0) return;
+    clearNode(list);
+
+    if (evState.active) {
+      const domains = getEnabledLiveEventDomains();
+      const domainList = domains.length ? domains.join(", ") : "none";
+      list.appendChild(el("div", { class: "live-events-empty" },
+        el("span", { class: "live-pulse-dot", "aria-hidden": "true" }),
+        el("span", {
+          text: `Listening on ${domainList} (changes_only) — waiting for live OS transitions…`
+        })
+      ));
+    } else {
+      list.appendChild(el("div", {
+        class: "live-events-empty",
+        text: "Idle — select domains and click Start to stream live OS transitions."
+      }));
+    }
+  }
+
+  function buildLiveEventRowNode(entry) {
+    const kindTone = entry.kind === "s2_error" ? "error" : entry.kind;
+    const fieldsSummary = entry.summary || "";
+    return el("div", { class: "live-event-row" },
+      el("span", { class: "live-event-ts", text: entry.ts }),
+      el("span", { class: `live-event-kind ${kindTone}` },
+        el("span", { class: "live-event-dot", "aria-hidden": "true" }),
+        kindTone
+      ),
+      el("span", { class: "live-event-domain", text: entry.domain }),
+      el("span", {
+        class: "live-event-detail",
+        title: `${entry.key}${fieldsSummary ? ` · ${fieldsSummary}` : ""}`
+      },
+        el("span", { class: "live-event-key", text: entry.key || "—" }),
+        fieldsSummary
+          ? el("span", { class: "live-event-fields", text: fieldsSummary })
+          : null
+      )
+    );
+  }
+
+  function appendLiveEventRow(entry) {
+    const evState = liveState.events;
+    const list = evState.listEl;
+    if (!list) return;
+
+    if (evState.rows.length === 0) {
+      clearNode(list);
+    }
+
+    evState.rows.unshift(entry);
+    evState.totalEvents += 1;
+    if (evState.rows.length > LIVE_EVENTS_MAX_ROWS) {
+      evState.rows.length = LIVE_EVENTS_MAX_ROWS;
+    }
+
+    list.prepend(buildLiveEventRowNode(entry));
+    while (list.children.length > LIVE_EVENTS_MAX_ROWS) {
+      list.removeChild(list.lastChild);
+    }
+    updateLiveEventsFoot();
+  }
+
+  function syncLiveEventsUi(statusLabel) {
+    const evState = liveState.events;
+    const active = evState.active;
+    const label = statusLabel || (active ? "live" : "idle");
+    evState.statusLabel = label;
+
+    if (evState.panelEl) evState.panelEl.classList.toggle("is-live", active);
+    if (evState.dotEl) {
+      const tone = active ? "live-amber" : label === "error" ? "crit" : "muted";
+      evState.dotEl.className = `status-dot ${tone}`;
+    }
+    if (evState.statusEl) evState.statusEl.textContent = label;
+    if (evState.toggleBtn) {
+      evState.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      evState.toggleBtn.textContent = active ? "Stop" : "Start";
+      evState.toggleBtn.setAttribute("aria-pressed", String(active));
+    }
+    for (const [domain, pair] of evState.toggles.entries()) {
+      const checked = Boolean(evState.enabledDomains[domain]);
+      pair.inputEl.checked = checked;
+      pair.labelEl.classList.toggle("is-checked", checked);
+    }
+    renderLiveEventsPlaceholder();
+  }
+
+  function updateLiveEventsFoot() {
+    const evState = liveState.events;
+    const host = evState.footEl;
+    if (!host) return;
+    clearNode(host);
+
+    const enabled = getEnabledLiveEventDomains();
+    if (!evState.active) {
+      host.appendChild(el("span", {
+        text: `Idle · 0% CPU · ${enabled.length ? enabled.join(", ") : "no domains"} (changes_only)`
+      }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 ev/s · 0.0 KB/s" }));
+      return;
+    }
+
+    const n = evState.totalEvents;
+    host.appendChild(el("span", {
+      text: `${n} ${n === 1 ? "transition" : "transitions"} · ${evState.sources.size} ${evState.sources.size === 1 ? "domain" : "domains"}`
+    }));
+    host.appendChild(el("span", {
+      class: "live-foot-rate",
+      text: `${evState.fps.toFixed(1)} ev/s · ${evState.kbps.toFixed(1)} KB/s`
+    }));
+  }
+
+  function closeLiveEventDomain(domain) {
+    const evState = liveState.events;
+    const es = evState.sources.get(domain);
+    if (es) {
+      es.close();
+      evState.sources.delete(domain);
+    }
+  }
+
+  function openLiveEventDomain(domain) {
+    const evState = liveState.events;
+    closeLiveEventDomain(domain);
+
+    const url = buildLiveEventRelUrl(domain);
+    const es = new EventSource(url);
+    evState.sources.set(domain, es);
+
+    const handleEvent = (kind) => (ev) => {
+      if (!evState.active || evState.sources.get(domain) !== es) return;
+      evState.framesInWindow += 1;
+      evState.bytesInWindow += ev.data ? ev.data.length : 0;
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        // Fallback below.
+      }
+
+      const key = String(parsed?.key || parsed?.row?.id || parsed?.row?.name || domain);
+      let summary = "";
+      if (kind === "s2_error") {
+        summary = String(parsed?.error || parsed?.message || "stream error");
+      } else if (Array.isArray(parsed?.changed_fields) && parsed.changed_fields.length > 0) {
+        summary = parsed.changed_fields.join(", ");
+      } else if (kind === "added" && parsed?.row) {
+        const st = parsed.row.status || parsed.row.state || parsed.row.category || "";
+        if (st) summary = String(st);
+      }
+
+      appendLiveEventRow({
+        ts: formatClockHms(new Date()),
+        kind,
+        domain,
+        key,
+        summary
+      });
+    };
+
+    for (const evName of ["added", "changed", "removed", "s2_error"]) {
+      es.addEventListener(evName, handleEvent(evName));
+    }
+
+    es.addEventListener("heartbeat", (ev) => {
+      if (!evState.active || evState.sources.get(domain) !== es) return;
+      evState.bytesInWindow += ev.data ? ev.data.length : 0;
+    });
+
+    es.onerror = () => {
+      if (!evState.active || evState.sources.get(domain) !== es) return;
+      closeLiveEventDomain(domain);
+      appendLiveEventRow({
+        ts: formatClockHms(new Date()),
+        kind: "s2_error",
+        domain,
+        key: domain,
+        summary: "stream disconnected"
+      });
+      if (evState.sources.size === 0) {
+        stopLiveEvents("error");
+      } else {
+        updateLiveEventsFoot();
+      }
+    };
+  }
+
+  function stopLiveEvents(statusLabel = "idle") {
+    const evState = liveState.events;
+    for (const domain of [...evState.sources.keys()]) {
+      closeLiveEventDomain(domain);
+    }
+    const wasActive = evState.active;
+    evState.active = false;
+    evState.framesInWindow = 0;
+    evState.bytesInWindow = 0;
+    evState.fps = 0;
+    evState.kbps = 0;
+
+    syncLiveEventsUi(statusLabel);
+    updateLiveEventsFoot();
+    syncLiveStatsTimer();
+
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  function startLiveEvents() {
+    const evState = liveState.events;
+    let domains = getEnabledLiveEventDomains();
+    if (domains.length === 0) {
+      evState.enabledDomains.services = true;
+      evState.enabledDomains.sockets = true;
+      domains = getEnabledLiveEventDomains();
+    }
+
+    for (const d of [...evState.sources.keys()]) {
+      closeLiveEventDomain(d);
+    }
+
+    evState.active = true;
+    evState.framesInWindow = 0;
+    evState.bytesInWindow = 0;
+    evState.fps = 0;
+    evState.kbps = 0;
+
+    for (const d of domains) {
+      openLiveEventDomain(d);
+    }
+
+    syncLiveEventsUi("live");
+    updateLiveEventsFoot();
+    syncLiveStatsTimer();
+    updateLampAndRibbon();
+  }
+
+  function clearLiveEvents() {
+    const evState = liveState.events;
+    evState.rows = [];
+    evState.totalEvents = 0;
+    if (evState.listEl) clearNode(evState.listEl);
+    renderLiveEventsPlaceholder();
+    updateLiveEventsFoot();
+  }
+
+  function buildLiveEventsPanel() {
+    const evState = liveState.events;
+    const dotEl = el("span", { class: "status-dot muted", "aria-hidden": "true" });
+    const statusEl = el("span", { text: "idle" });
+
+    evState.toggles.clear();
+    const togglesWrap = el("div", { class: "live-domain-toggles", role: "group", "aria-label": "OS event domains" },
+      LIVE_EVENT_DOMAINS.map((domain) => {
+        const checked = Boolean(evState.enabledDomains[domain]);
+        const inputEl = el("input", {
+          type: "checkbox",
+          checked: checked ? true : undefined,
+          on: {
+            change: (ev) => {
+              const on = Boolean(ev.target.checked);
+              evState.enabledDomains[domain] = on;
+              labelEl.classList.toggle("is-checked", on);
+              if (evState.active) {
+                if (on) {
+                  openLiveEventDomain(domain);
+                } else {
+                  closeLiveEventDomain(domain);
+                  if (evState.sources.size === 0) {
+                    stopLiveEvents("idle");
+                    return;
+                  }
+                }
+                renderLiveEventsPlaceholder();
+                updateLiveEventsFoot();
+              } else {
+                updateLiveEventsFoot();
+              }
+            }
+          }
+        });
+        const labelEl = el("label", {
+          class: `live-domain-toggle${checked ? " is-checked" : ""}`
+        }, inputEl, domain);
+        evState.toggles.set(domain, { labelEl, inputEl });
+        return labelEl;
+      })
+    );
+
+    const toggleBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      "aria-pressed": "false",
+      text: "Start",
+      on: {
+        click: () => {
+          if (evState.active) stopLiveEvents("idle");
+          else startLiveEvents();
+        }
+      }
+    });
+
+    const clearBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Clear",
+      on: { click: () => clearLiveEvents() }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy SSE",
+      on: {
+        click: () => {
+          const domains = getEnabledLiveEventDomains();
+          const list = (domains.length ? domains : ["services", "sockets"])
+            .map((d) => buildLiveFullUrl(buildLiveEventRelUrl(d)))
+            .join("\n");
+          copyText(list, "Copied OS Events SSE URL(s)");
+        }
+      }
+    });
+
+    const listEl = el("div", {
+      class: "live-events-list",
+      role: "log",
+      "aria-live": "polite"
+    });
+    const stageEl = el("div", { class: "live-events-stage" }, listEl);
+    const footEl = el("div", { class: "live-panel-foot" });
+
+    const panelEl = el("section", {
+      class: "live-panel theme-events",
+      "aria-label": "Live OS Events"
+    },
+      el("div", { class: "live-panel-head" },
+        el("div", { class: "live-panel-title" },
+          buildLivePanelIcon("events"),
+          el("span", { text: "Live OS Events" }),
+          el("span", { class: "live-panel-status" }, dotEl, statusEl)
+        ),
+        el("div", { class: "live-panel-controls" },
+          togglesWrap,
+          toggleBtn,
+          clearBtn,
+          copyBtn
+        )
+      ),
+      stageEl,
+      footEl
+    );
+
+    evState.panelEl = panelEl;
+    evState.dotEl = dotEl;
+    evState.statusEl = statusEl;
+    evState.toggleBtn = toggleBtn;
+    evState.clearBtn = clearBtn;
+    evState.copyBtn = copyBtn;
+    evState.listEl = listEl;
+    evState.footEl = footEl;
+
+    syncLiveEventsUi("idle");
+    updateLiveEventsFoot();
+    return panelEl;
+  }
+
+  // ---- Panel 5: Screen Preview — Nintendo DS Peek + Motion / Ambilight ----
+
+  function sanitizeHexColor(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(s)) return s;
+    if (/^#[0-9a-f]{3}$/.test(s)) {
+      return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+    }
+    return "";
+  }
+
+  function hexToRgbTriplet(hex) {
+    const clean = sanitizeHexColor(hex);
+    if (!clean) return "";
+    const r = parseInt(clean.slice(1, 3), 16);
+    const g = parseInt(clean.slice(3, 5), 16);
+    const b = parseInt(clean.slice(5, 7), 16);
+    return `${r}, ${g}, ${b}`;
+  }
+
+  function sanitizePreviewDataUrl(mime, b64) {
+    if (typeof b64 !== "string" || !b64) return "";
+    const trimmed = b64.replace(/\s+/g, "");
+    if (!trimmed || !/^[A-Za-z0-9+/=]+$/.test(trimmed)) return "";
+    const lowMime = String(mime || "image/png").trim().toLowerCase();
+    const safeMime = (lowMime === "image/png" || lowMime === "image/jpeg" || lowMime === "image/webp")
+      ? lowMime
+      : "image/png";
+    const dataUrl = `data:${safeMime};base64,${trimmed}`;
+    if (!dataUrl.startsWith("data:image/") || !dataUrl.includes(";base64,")) return "";
+    return dataUrl;
+  }
+
+  function fmtBytesCompact(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function getDisplayStreamPolicyRing() {
+    const ps = state.policyState;
+    if (!ps?.policy) return "local";
+    return computeEffectiveCeiling(
+      ps.policy,
+      "system.display.screenshot",
+      "stream",
+      Boolean(ps.read_only_clamp)
+    );
+  }
+
+  function isDisplayStreamBlockedByPolicy() {
+    const ringOrder = { off: 0, local: 1, mesh: 2, lan: 3 };
+    const ceiling = getDisplayStreamPolicyRing();
+    const caller = String(state.policyState?.caller_ring || "local").toLowerCase();
+    const ceilVal = ringOrder[ceiling] ?? 1;
+    const callVal = ringOrder[caller] ?? 1;
+    if (ceilVal === 0) return true;
+    return callVal > ceilVal;
+  }
+
+  function buildLiveScreenRelUrl() {
+    const s = liveState.screen;
+    const target = s.monitorPath || "display.screenshot";
+    const parts = [
+      `width=${encodeURIComponent(String(s.width))}`,
+      `mode=${encodeURIComponent(s.mode)}`,
+      `every=${encodeURIComponent(s.cadence)}`
+    ];
+    if (s.motionGate) {
+      parts.push(`q=${encodeURIComponent("where motion gt 0.01")}`);
+    }
+    return `/api/watch/${encodeSpectrumWatchPath(target)}?${parts.join("&")}`;
+  }
+
+  function selectedLiveScreenMonitorLabel() {
+    const s = liveState.screen;
+    if (!isLiveScreenAvailable()) return "none";
+    if (s.monitorPath === "display.screenshot") return "Primary";
+    const m = s.monitorPath.match(/^display\.monitors\/([^/]+)\.screenshot$/);
+    return m ? m[1] : s.monitorPath;
+  }
+
+  function updateLiveScreenPlaceholder() {
+    const s = liveState.screen;
+    const ph = s.placeholderEl;
+    if (!ph) return;
+    clearNode(ph);
+
+    if (s.policyMessage) {
+      ph.className = "live-ds-placeholder is-policy";
+      ph.hidden = false;
+      ph.appendChild(el("span", { text: s.policyMessage }));
+      ph.appendChild(el("button", {
+        class: "link-button",
+        type: "button",
+        text: "Open Settings → Policy",
+        on: {
+          click: () => {
+            navigate("settings");
+            switchSettingsSection("policy");
+          }
+        }
+      }));
+      return;
+    }
+
+    if (!isLiveScreenAvailable()) {
+      ph.className = "live-ds-placeholder";
+      ph.hidden = false;
+      ph.appendChild(el("span", { text: "No graphical display detected on this host." }));
+      return;
+    }
+
+    if (!s.active) {
+      ph.className = "live-ds-placeholder";
+      ph.hidden = false;
+      ph.appendChild(el("span", {
+        text: "Stopped — local-only by default. Click Start for live DS preview."
+      }));
+      return;
+    }
+
+    if (!s.lastFrame) {
+      ph.className = "live-ds-placeholder";
+      ph.hidden = false;
+      ph.appendChild(el("span", {
+        text: s.motionGate
+          ? "Live · waiting for screen motion > 1%…"
+          : "Connecting to display.screenshot stream…"
+      }));
+      return;
+    }
+
+    ph.hidden = true;
+  }
+
+  function renderLiveScreenTelemetry(frame) {
+    const s = liveState.screen;
+    if (!s.motionValEl) return;
+
+    if (!frame) {
+      clearNode(s.motionValEl);
+      s.motionValEl.textContent = "—";
+      if (s.motionBarEl) {
+        s.motionBarEl.style.width = "0%";
+        s.motionBarEl.classList.remove("is-active");
+      }
+      if (s.swatchEl) {
+        s.swatchEl.style.backgroundColor = "#17161b";
+        s.swatchEl.style.boxShadow = "none";
+      }
+      if (s.hexEl) s.hexEl.textContent = "—";
+      if (s.lumaValEl) s.lumaValEl.textContent = "Luma —";
+      if (s.lumaBarEl) s.lumaBarEl.style.width = "0%";
+      if (s.resStatEl) s.resStatEl.textContent = `${s.width}px · idle`;
+      if (s.modeStatEl) s.modeStatEl.textContent = s.mode;
+      if (s.bytesStatEl) s.bytesStatEl.textContent = "—";
+      if (s.monStatEl) s.monStatEl.textContent = selectedLiveScreenMonitorLabel();
+      if (s.panelEl) s.panelEl.style.removeProperty("--ds-ambient-rgb");
+      if (s.viewportEl) s.viewportEl.style.removeProperty("--ds-ambient-rgb");
+      return;
+    }
+
+    const motionRatio = Math.max(0, Math.min(1, Number(frame.motion) || 0));
+    const motionPct = motionRatio * 100;
+    const changedPct = Math.max(0, Math.min(100, Number(frame.changed_pct) || 0));
+    const lumaRatio = Math.max(0, Math.min(1, Number(frame.luma) || 0));
+    const lumaPct = lumaRatio * 100;
+    const safeColor = sanitizeHexColor(frame.dominant_color);
+    const rgbTriplet = hexToRgbTriplet(safeColor);
+
+    clearNode(s.motionValEl);
+    s.motionValEl.appendChild(el("strong", { text: `${motionPct.toFixed(1)}%` }));
+    s.motionValEl.appendChild(document.createTextNode(` · ${changedPct.toFixed(1)}% pixels changed`));
+
+    if (s.motionBarEl) {
+      s.motionBarEl.style.width = `${Math.min(100, motionPct).toFixed(1)}%`;
+      s.motionBarEl.classList.toggle("is-active", motionRatio > 0.01);
+    }
+
+    if (s.swatchEl) {
+      s.swatchEl.style.backgroundColor = safeColor || "#17161b";
+      s.swatchEl.style.boxShadow = rgbTriplet
+        ? `0 0 14px rgba(${rgbTriplet}, 0.35)`
+        : "none";
+    }
+    if (s.hexEl) s.hexEl.textContent = safeColor || "—";
+    if (s.lumaValEl) s.lumaValEl.textContent = `Luma ${lumaPct.toFixed(1)}%`;
+    if (s.lumaBarEl) s.lumaBarEl.style.width = `${lumaPct.toFixed(1)}%`;
+
+    if (s.panelEl) {
+      if (rgbTriplet) s.panelEl.style.setProperty("--ds-ambient-rgb", rgbTriplet);
+      else s.panelEl.style.removeProperty("--ds-ambient-rgb");
+    }
+    if (s.viewportEl) {
+      if (rgbTriplet) s.viewportEl.style.setProperty("--ds-ambient-rgb", rgbTriplet);
+      else s.viewportEl.style.removeProperty("--ds-ambient-rgb");
+    }
+
+    if (s.resStatEl) {
+      const w = Number(frame.width || 0);
+      const h = Number(frame.height || 0);
+      const nw = Number(frame.native_width || 0);
+      const nh = Number(frame.native_height || 0);
+      const resLabel = w && h
+        ? (nw && nh ? `${w}×${h} (native ${nw}×${nh})` : `${w}×${h}`)
+        : `${s.width}px`;
+      s.resStatEl.textContent = resLabel;
+      s.resStatEl.title = resLabel;
+    }
+    if (s.modeStatEl) s.modeStatEl.textContent = String(frame.mode || s.mode);
+    if (s.bytesStatEl) s.bytesStatEl.textContent = fmtBytesCompact(frame.bytes);
+    if (s.monStatEl) s.monStatEl.textContent = String(frame.monitor_id || selectedLiveScreenMonitorLabel());
+  }
+
+  function syncLiveScreenUi(statusLabel) {
+    const s = liveState.screen;
+    const active = s.active;
+    const label = statusLabel || (active ? "live" : "idle");
+    s.statusLabel = label;
+
+    if (s.panelEl) s.panelEl.classList.toggle("is-live", active);
+    if (s.viewportEl) s.viewportEl.classList.toggle("is-live", active);
+    if (s.dotEl) {
+      const tone = active
+        ? "live"
+        : label === "local-only"
+          ? "warn"
+          : label === "error"
+            ? "crit"
+            : "muted";
+      s.dotEl.className = `status-dot ${tone}`;
+    }
+    if (s.statusEl) s.statusEl.textContent = label;
+    const available = isLiveScreenAvailable();
+    if (s.toggleBtn) {
+      s.toggleBtn.disabled = !available;
+      s.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      s.toggleBtn.textContent = active ? "Stop" : "Start";
+      s.toggleBtn.setAttribute("aria-pressed", String(active));
+      s.toggleBtn.title = available ? "" : "No graphical display detected on this host";
+    }
+    if (s.copyBtn) {
+      s.copyBtn.disabled = !available;
+    }
+    if (s.motionLabel) {
+      s.motionLabel.classList.toggle("is-checked", Boolean(s.motionGate));
+    }
+    if (s.motionInput) {
+      s.motionInput.checked = Boolean(s.motionGate);
+    }
+    updateLiveScreenPlaceholder();
+  }
+
+  function updateLiveScreenFoot() {
+    const s = liveState.screen;
+    const host = s.footEl;
+    if (!host) return;
+    clearNode(host);
+
+    const ring = getDisplayStreamPolicyRing();
+    const policySpan = el("span", {
+      class: "live-foot-policy-ring",
+      dataset: { ring },
+      text: `policy: ${ring}`
+    });
+
+    if (s.policyMessage) {
+      host.appendChild(el("span", { class: "live-foot-policy", text: s.policyMessage }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s · 0 frames" }));
+      return;
+    }
+
+    if (!isLiveScreenAvailable()) {
+      host.appendChild(el("span", null, "No graphical display · ", policySpan));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "idle" }));
+      return;
+    }
+
+    if (!s.active) {
+      host.appendChild(el("span", null,
+        `Idle · 0% CPU · ${s.width}px ${s.mode} · every ${s.cadence} · `,
+        policySpan
+      ));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s · 0 frames" }));
+      return;
+    }
+
+    const leftPrefix = s.motionGate
+      ? `Motion > 1% gate · every ${s.cadence} · `
+      : `Streaming ${s.width}px ${s.mode} · every ${s.cadence} · `;
+    host.appendChild(el("span", null, leftPrefix, policySpan));
+    host.appendChild(el("span", {
+      class: "live-foot-rate",
+      text: `${s.fps.toFixed(1)} fps · ${s.kbps.toFixed(1)} KB/s · ${s.framesTotal} ${s.framesTotal === 1 ? "frame" : "frames"}`
+    }));
+  }
+
+  function populateLiveScreenMonitors() {
+    const s = liveState.screen;
+    const sel = s.monitorSelect;
+    if (!sel) return;
+    clearNode(sel);
+
+    if (!isLiveScreenAvailable()) {
+      sel.appendChild(el("option", { value: "", text: "No graphical display" }));
+      sel.disabled = true;
+      syncLiveScreenUi(s.statusLabel);
+      renderLiveScreenTelemetry(s.lastFrame);
+      updateLiveScreenFoot();
+      return;
+    }
+
+    sel.disabled = false;
+    const opts = [{ value: "display.screenshot", label: "Primary" }];
+    for (const m of liveState.monitors) {
+      const dims = m.width && m.height ? ` (${m.width}×${m.height})` : "";
+      opts.push({
+        value: `display.monitors/${m.id}.screenshot`,
+        label: `${m.id}${dims}`
+      });
+    }
+
+    if (!opts.some((o) => o.value === s.monitorPath)) {
+      s.monitorPath = "display.screenshot";
+    }
+    for (const o of opts) {
+      sel.appendChild(el("option", {
+        value: o.value,
+        selected: o.value === s.monitorPath ? true : undefined,
+        text: o.label
+      }));
+    }
+
+    syncLiveScreenUi(s.statusLabel);
+    renderLiveScreenTelemetry(s.lastFrame);
+    updateLiveScreenFoot();
+  }
+
+  function stopLiveScreen(statusLabel = "idle", policyMsg = "") {
+    const s = liveState.screen;
+    if (s.es) {
+      s.es.close();
+      s.es = null;
+    }
+    const wasActive = s.active;
+    s.active = false;
+    s.policyMessage = policyMsg;
+    s.lastFrame = null;
+    s.framesInWindow = 0;
+    s.bytesInWindow = 0;
+    s.fps = 0;
+    s.kbps = 0;
+
+    if (s.imgEl) {
+      s.imgEl.removeAttribute("src");
+      s.imgEl.hidden = true;
+    }
+    renderLiveScreenTelemetry(null);
+    syncLiveScreenUi(statusLabel);
+    updateLiveScreenFoot();
+    syncLiveStatsTimer();
+
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  function startLiveScreen() {
+    const s = liveState.screen;
+    if (!isLiveScreenAvailable()) return;
+    if (s.es) {
+      s.es.close();
+      s.es = null;
+    }
+
+    s.active = true;
+    s.policyMessage = "";
+    s.lastFrame = null;
+    s.framesInWindow = 0;
+    s.bytesInWindow = 0;
+    s.framesTotal = 0;
+    s.fps = 0;
+    s.kbps = 0;
+
+    if (s.imgEl) {
+      s.imgEl.removeAttribute("src");
+      s.imgEl.hidden = true;
+    }
+
+    const url = buildLiveScreenRelUrl();
+    const es = new EventSource(url);
+    s.es = es;
+
+    const onFrameEvent = (ev) => {
+      if (!s.active || s.es !== es) return;
+      s.framesInWindow += 1;
+      s.framesTotal += 1;
+      s.bytesInWindow += ev.data ? ev.data.length : 0;
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      const frame = parsed?.row || parsed?.rows?.[0] || parsed;
+      if (!frame || typeof frame !== "object") return;
+
+      s.lastFrame = frame;
+      const rawB64 = frame.data_b64 || frame.png_base64 || "";
+      const dataUrl = sanitizePreviewDataUrl(frame.mime, rawB64);
+      if (dataUrl && s.imgEl) {
+        s.imgEl.setAttribute("src", dataUrl);
+        s.imgEl.hidden = false;
+      }
+      updateLiveScreenPlaceholder();
+      renderLiveScreenTelemetry(frame);
+      updateLiveScreenFoot();
+    };
+
+    for (const evName of ["snapshot", "changed", "added", "message"]) {
+      es.addEventListener(evName, onFrameEvent);
+    }
+
+    es.addEventListener("heartbeat", (ev) => {
+      if (!s.active || s.es !== es) return;
+      s.bytesInWindow += ev.data ? ev.data.length : 0;
+    });
+
+    es.addEventListener("s2_error", (ev) => {
+      if (s.es !== es) return;
+      let msg = "Screen preview stream denied or unavailable";
+      let kind = "";
+      try {
+        const parsed = JSON.parse(ev.data);
+        msg = parsed?.error || parsed?.message || msg;
+        kind = parsed?.kind || parsed?.code || "";
+      } catch (_) {
+        // Keep fallback message.
+      }
+      if (isPolicyDenialError(msg, kind)) {
+        stopLiveScreen("local-only", "Local-only stream — widen system.display.screenshot in Settings → Policy");
+      } else {
+        stopLiveScreen("error", "");
+        showToast(msg, true);
+      }
+    });
+
+    es.addEventListener("done", () => {
+      if (s.es === es) stopLiveScreen("idle");
+    });
+
+    es.onerror = () => {
+      if (!s.active || s.es !== es) return;
+      const isRemoteCaller = Boolean(
+        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
+      );
+      if (s.framesTotal === 0 && (isRemoteCaller || isDisplayStreamBlockedByPolicy())) {
+        stopLiveScreen("local-only", "Local-only stream — widen system.display.screenshot in Settings → Policy");
+      } else {
+        stopLiveScreen("error", "");
+        showToast("Screen preview stream disconnected", true);
+      }
+    };
+
+    syncLiveScreenUi("live");
+    renderLiveScreenTelemetry(null);
+    updateLiveScreenFoot();
+    syncLiveStatsTimer();
+    updateLampAndRibbon();
+  }
+
+  function buildLiveScreenPanel() {
+    const s = liveState.screen;
+    const dotEl = el("span", { class: "status-dot muted", "aria-hidden": "true" });
+    const statusEl = el("span", { text: "idle" });
+
+    const monitorSelect = el("select", {
+      class: "ctrl-select live-select",
+      "aria-label": "Display monitor",
+      on: {
+        change: (ev) => {
+          s.monitorPath = ev.target.value || "display.screenshot";
+          s.policyMessage = "";
+          if (s.active) startLiveScreen();
+          else {
+            renderLiveScreenTelemetry(null);
+            syncLiveScreenUi("idle");
+            updateLiveScreenFoot();
+          }
+        }
+      }
+    });
+
+    const widthSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": "Preview width",
+      on: {
+        change: (ev) => {
+          s.width = Number(ev.target.value) || 256;
+          if (s.active) startLiveScreen();
+          else {
+            renderLiveScreenTelemetry(null);
+            updateLiveScreenFoot();
+          }
+        }
+      }
+    },
+      LIVE_SCREEN_WIDTHS.map((opt) => el("option", {
+        value: String(opt.value),
+        selected: opt.value === s.width ? true : undefined,
+        text: opt.label
+      }))
+    );
+
+    const modeSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": "Preview color mode",
+      on: {
+        change: (ev) => {
+          s.mode = ev.target.value || "rgb";
+          if (s.active) startLiveScreen();
+          else {
+            renderLiveScreenTelemetry(null);
+            updateLiveScreenFoot();
+          }
+        }
+      }
+    },
+      LIVE_SCREEN_MODES.map((opt) => el("option", {
+        value: opt.value,
+        selected: opt.value === s.mode ? true : undefined,
+        text: opt.label
+      }))
+    );
+
+    const cadenceSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": "Preview cadence",
+      on: {
+        change: (ev) => {
+          s.cadence = ev.target.value || "500ms";
+          if (s.active) startLiveScreen();
+          else updateLiveScreenFoot();
+        }
+      }
+    },
+      LIVE_SCREEN_CADENCES.map((opt) => el("option", {
+        value: opt.value,
+        selected: opt.value === s.cadence ? true : undefined,
+        text: opt.label
+      }))
+    );
+
+    const motionInput = el("input", {
+      type: "checkbox",
+      checked: s.motionGate ? true : undefined,
+      on: {
+        change: (ev) => {
+          s.motionGate = Boolean(ev.target.checked);
+          motionLabel.classList.toggle("is-checked", s.motionGate);
+          if (s.active) startLiveScreen();
+          else updateLiveScreenFoot();
+        }
+      }
+    });
+    const motionLabel = el("label", {
+      class: `live-domain-toggle${s.motionGate ? " is-checked" : ""}`,
+      title: "Append q=where motion gt 0.01 so static screens send zero frames"
+    }, motionInput, "Motion > 1%");
+
+    const toggleBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      "aria-pressed": "false",
+      text: "Start",
+      on: {
+        click: () => {
+          if (s.active) stopLiveScreen("idle");
+          else startLiveScreen();
+        }
+      }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy SSE",
+      on: {
+        click: () => {
+          if (!isLiveScreenAvailable()) return;
+          copyText(buildLiveFullUrl(buildLiveScreenRelUrl()), "Copied Screen Preview SSE URL");
+        }
+      }
+    });
+
+    const imgEl = el("img", {
+      class: "live-ds-img",
+      alt: "Live screen preview",
+      hidden: true
+    });
+    const placeholderEl = el("div", { class: "live-ds-placeholder" });
+    const viewportEl = el("div", { class: "live-ds-viewport" }, imgEl, placeholderEl);
+
+    // Right column: Screen Physics & Ambilight Telemetry
+    const motionValEl = el("span", { class: "live-ds-val", text: "—" });
+    const motionBarEl = el("div", { class: "live-ds-bar-fill motion" });
+    const motionBlock = el("div", { class: "live-ds-metric" },
+      el("div", { class: "live-ds-metric-head" },
+        el("span", { class: "live-ds-label", text: "Motion" }),
+        motionValEl
+      ),
+      el("div", { class: "live-ds-bar-track" }, motionBarEl)
+    );
+
+    const swatchEl = el("div", { class: "live-ds-swatch", "aria-hidden": "true" });
+    const hexEl = el("span", { class: "live-ds-hex", text: "—" });
+    const lumaValEl = el("span", { class: "live-ds-val", text: "Luma —" });
+    const lumaBarEl = el("div", { class: "live-ds-bar-fill luma" });
+    const ambilightBlock = el("div", { class: "live-ds-ambilight" },
+      swatchEl,
+      el("div", { class: "live-ds-ambi-meta" },
+        el("div", { class: "live-ds-metric-head" },
+          el("span", { class: "live-ds-ambi-title" },
+            el("span", { class: "live-ds-label", text: "Ambilight" }),
+            hexEl
+          ),
+          lumaValEl
+        ),
+        el("div", { class: "live-ds-bar-track" }, lumaBarEl)
+      )
+    );
+
+    const resStatEl = el("span", { class: "live-ds-stat-val", text: `${s.width}px · idle` });
+    const modeStatEl = el("span", { class: "live-ds-stat-val", text: s.mode });
+    const bytesStatEl = el("span", { class: "live-ds-stat-val", text: "—" });
+    const monStatEl = el("span", { class: "live-ds-stat-val", text: "Primary" });
+
+    const statsBlock = el("div", { class: "live-ds-stats" },
+      el("div", { class: "live-ds-stat" },
+        el("span", { class: "live-ds-label", text: "Resolution" }),
+        resStatEl
+      ),
+      el("div", { class: "live-ds-stat" },
+        el("span", { class: "live-ds-label", text: "Color mode" }),
+        modeStatEl
+      ),
+      el("div", { class: "live-ds-stat" },
+        el("span", { class: "live-ds-label", text: "Payload" }),
+        bytesStatEl
+      ),
+      el("div", { class: "live-ds-stat" },
+        el("span", { class: "live-ds-label", text: "Monitor" }),
+        monStatEl
+      )
+    );
+
+    const telemetryEl = el("div", { class: "live-ds-telemetry" },
+      motionBlock,
+      ambilightBlock,
+      statsBlock
+    );
+
+    const stageEl = el("div", { class: "live-screen-stage" }, viewportEl, telemetryEl);
+    const footEl = el("div", { class: "live-panel-foot" });
+
+    const panelEl = el("section", {
+      class: "live-panel live-panel-wide theme-screen",
+      "aria-label": "Screen Preview"
+    },
+      el("div", { class: "live-panel-head" },
+        el("div", { class: "live-panel-title" },
+          buildLivePanelIcon("screen"),
+          el("span", { text: "Screen Preview" }),
+          el("span", { class: "live-panel-sub", text: "display.screenshot" }),
+          el("span", { class: "live-panel-status" }, dotEl, statusEl)
+        ),
+        el("div", { class: "live-panel-controls" },
+          monitorSelect,
+          widthSelect,
+          modeSelect,
+          cadenceSelect,
+          motionLabel,
+          toggleBtn,
+          copyBtn
+        )
+      ),
+      stageEl,
+      footEl
+    );
+
+    s.panelEl = panelEl;
+    s.viewportEl = viewportEl;
+    s.imgEl = imgEl;
+    s.placeholderEl = placeholderEl;
+    s.dotEl = dotEl;
+    s.statusEl = statusEl;
+    s.monitorSelect = monitorSelect;
+    s.widthSelect = widthSelect;
+    s.modeSelect = modeSelect;
+    s.cadenceSelect = cadenceSelect;
+    s.motionInput = motionInput;
+    s.motionLabel = motionLabel;
+    s.toggleBtn = toggleBtn;
+    s.copyBtn = copyBtn;
+    s.footEl = footEl;
+    s.motionValEl = motionValEl;
+    s.motionBarEl = motionBarEl;
+    s.swatchEl = swatchEl;
+    s.hexEl = hexEl;
+    s.lumaValEl = lumaValEl;
+    s.lumaBarEl = lumaBarEl;
+    s.resStatEl = resStatEl;
+    s.modeStatEl = modeStatEl;
+    s.bytesStatEl = bytesStatEl;
+    s.monStatEl = monStatEl;
+
+    syncLiveScreenUi("idle");
+    renderLiveScreenTelemetry(null);
+    updateLiveScreenFoot();
+    return panelEl;
+  }
+
+  function ensureLiveViewMounted() {
+    if (liveState.mounted) return;
+    const grid = $("live-grid");
+    if (!grid) return;
+
+    clearNode(grid);
+    grid.appendChild(buildLiveAudioPanel(liveState.output, "Audio Output"));
+    grid.appendChild(buildLiveAudioPanel(liveState.input, "Audio Input / Mic"));
+    grid.appendChild(buildLiveMetricsPanel());
+    grid.appendChild(buildLiveEventsPanel());
+    grid.appendChild(buildLiveScreenPanel());
+
+    liveState.mounted = true;
+    populateLiveAudioSelects();
+    populateLiveScreenMonitors();
+    updateLiveAggregateBar();
+  }
+
+  function paintIdleLiveCanvases() {
+    if (!liveState.mounted) return;
+    if (!liveState.output.active) renderSpectrumCanvas(liveState.output, 0, "copper");
+    if (!liveState.input.active) renderSpectrumCanvas(liveState.input, 0, "emerald");
+    renderAllLiveMetricSparklines();
+  }
+
+  function onEnterLiveView() {
+    ensureLiveViewMounted();
+    loadLiveAudioDevices(false);
+    // One-shot paint after layout settles (zero recurring rAF while idle)
+    requestAnimationFrame(() => {
+      if (state.view === "live") {
+        paintIdleLiveCanvases();
+      }
+    });
+  }
+
+  function startAllLiveStreams() {
+    ensureLiveViewMounted();
+    if (!liveState.output.active) startLiveAudio(liveState.output);
+    if (!liveState.input.active && liveState.input.devicePath && liveState.recordingDevices.length > 0) {
+      startLiveAudio(liveState.input);
+    }
+    if (!liveState.metrics.active) startLiveMetrics();
+    if (!liveState.events.active) startLiveEvents();
+    if (!liveState.screen.active && isLiveScreenAvailable()) startLiveScreen();
+  }
+
+  function stopAllLiveStreams() {
+    if (!liveState.mounted && !hasAnyLiveStreamActive()) return;
+    stopLiveAudio(liveState.output, "idle");
+    stopLiveAudio(liveState.input, "idle");
+    stopLiveMetrics("idle");
+    stopLiveEvents("idle");
+    stopLiveScreen("idle");
+    syncLiveAudioRaf();
+    syncLiveStatsTimer();
+    updateLiveAggregateBar();
+    updateLampAndRibbon();
+  }
+
   // ---------------------------- Global Events & Init -----------------------
 
   function wireEvents() {
@@ -5470,17 +8140,34 @@
     });
     $("cards-refresh")?.addEventListener("click", () => {
       stopSpectrum();
+      stopAllLiveStreams();
+      liveState.devicesLoaded = false;
+      liveState.monitorsLoaded = false;
+      liveState.monitorsPolicyDenied = false;
       state.thisLenses.clear();
       state.thisControls = null;
       state.peerCache.clear();
       bootstrap();
     });
 
-    window.addEventListener("pagehide", () => stopSpectrum());
-    window.addEventListener("beforeunload", () => stopSpectrum());
+    // Live Showcase top controls
+    $("live-start-all")?.addEventListener("click", () => startAllLiveStreams());
+    $("live-stop-all")?.addEventListener("click", () => stopAllLiveStreams());
+
+    window.addEventListener("pagehide", () => {
+      stopSpectrum();
+      stopAllLiveStreams();
+    });
+    window.addEventListener("beforeunload", () => {
+      stopSpectrum();
+      stopAllLiveStreams();
+    });
     window.addEventListener("resize", () => {
       if (!spectrumState.active && spectrumState.canvas?.isConnected) {
         drawSpectrumCanvas(0);
+      }
+      if (state.view === "live" && liveState.mounted) {
+        paintIdleLiveCanvases();
       }
     });
 

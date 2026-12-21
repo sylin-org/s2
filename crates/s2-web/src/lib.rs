@@ -11,12 +11,13 @@ use futures_util::StreamExt;
 use linqr_wire::WireQuery;
 use s2_engine::{
     S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str,
-    parse_domain_query_str, parse_duration, parse_spectrum_watch_query_str, parse_watch_query_str,
+    parse_display_watch_query_str, parse_domain_query_str, parse_duration,
+    parse_spectrum_watch_query_str, parse_watch_query_str,
 };
 use s2_spec::{
-    AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, KoiSpaceSummary,
-    NamespacePath, NamespaceRule, NamespaceValue, PolicyDenial, PolicyPosture, PolicyVerb,
-    SpectrumOptions, StreamEventKind, TrustRing,
+    AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
+    DisplayColorMode, KoiSpaceSummary, NamespacePath, NamespaceRule, NamespaceValue, PolicyDenial,
+    PolicyPosture, PolicyVerb, SpectrumOptions, StreamEventKind, TrustRing,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -265,6 +266,8 @@ impl ApiError {
         let url = build_watch_url(spec);
         let target_label = if let Some(ref sp) = spec.spectrum {
             sp.policy_namespace()
+        } else if let Some(ref disp) = spec.display {
+            disp.policy_namespace()
         } else {
             spec.domain.name().to_owned()
         };
@@ -379,8 +382,20 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "List active Tier-0 system.* capability descriptors on this host (supports ?q=<shell-linq>)",
         ),
         (
+            "GET /api/this/ns/display.monitors",
+            "List connected display monitors (resolution, bounds, refresh_hz, scale, primary; supports ?q=<shell-linq>)",
+        ),
+        (
+            "GET /api/this/ns/display.preview",
+            "Capture compact 320px display preview (Accept: image/png, Accept: image/*, or ?format=raw returns raw PNG with Cache-Control: no-store; default JSON; local-only by default)",
+        ),
+        (
+            "GET /api/this/ns/display.screenshot?width=320&mode=rgb|gray",
+            "Capture display screenshot with optional width (32..=3840) and mode (rgb|gray), or per-monitor display.monitors/<id>.screenshot|preview (Accept: image/png or ?format=raw; local-only by default)",
+        ),
+        (
             "GET /api/this/ns/{path}",
-            "Read a capability namespace (e.g. audio.volume, clock, audio.devices.playback?q=...); Accept: <mime> or ?raw=1 streams raw blob bytes (`system.clipboard` payload is secret-scoped to loopback; `system.clipboard.mime` metadata is always accessible)",
+            "Read a capability namespace (e.g. audio.volume, clock, display.monitors, audio.devices.playback?q=...); Accept: <mime>, Accept: image/*, ?format=raw, or ?raw=1 streams raw blob bytes (`system.clipboard` and `system.display.screenshot|preview` payloads are secret-scoped to loopback by default; `system.clipboard.mime` metadata is always accessible)",
         ),
         (
             "PUT /api/this/ns/{path}",
@@ -439,6 +454,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Live FFT audio spectrum Server-Sent Events stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&q=...; enforces Stream capability policy)",
         ),
         (
+            "GET /api/watch/display.screenshot?width=256&mode=rgb|gray&every=500ms&q=...",
+            "Live SSE display screenshot/preview stream with motion, changed_pct, luma, dominant_color, and base64 PNG frames (supports ?monitor=<id> or display.monitors/<id>.screenshot|preview; enforces Stream capability policy)",
+        ),
+        (
             "GET /api/watch/{domain}",
             "Live Server-Sent Events (text/event-stream) reactive watch stream (?q=&where=&select=&take=&within=&every=&changes_only=&no_initial=); initial matching `snapshot` rows count toward `take` unless `changes_only=true` / `no_initial=true` is passed",
         ),
@@ -466,6 +485,20 @@ fn build_watch_url(spec: &WatchSpec) -> String {
             }
             (None, AudioDirection::Recording) => "audio.devices.recording".into(),
             (None, AudioDirection::Playback) => "audio.spectrum".into(),
+        }
+    } else if let Some(ref disp) = spec.display {
+        if let Some(w) = disp.options.width {
+            parts.push(format!("width={w}"));
+        }
+        parts.push(format!("mode={}", disp.options.mode.as_str()));
+        if spec.interval != s2_engine::default_display_watch_interval() {
+            parts.push(format!("every={}ms", spec.interval.as_millis()));
+        }
+        match (&disp.monitor_key, disp.is_preview) {
+            (Some(id), false) => format!("display.monitors/{id}.screenshot"),
+            (Some(id), true) => format!("display.monitors/{id}.preview"),
+            (None, false) => "display.screenshot".into(),
+            (None, true) => "display.preview".into(),
         }
     } else {
         if let Some(ref key) = spec.point_key {
@@ -739,7 +772,10 @@ struct NamespaceGetParams {
     exists: Option<bool>,
     details: Option<bool>,
     mime: Option<String>,
+    format: Option<String>,
     raw: Option<String>,
+    width: Option<String>,
+    mode: Option<String>,
 }
 
 impl NamespaceGetParams {
@@ -759,13 +795,25 @@ impl NamespaceGetParams {
         dqp.to_linq_string()
     }
 
-    fn wants_raw_flag(&self) -> bool {
-        self.raw.as_deref().is_some_and(|v| {
+    fn raw_override(&self) -> Option<bool> {
+        if let Some(ref fmt) = self.format {
+            let low = fmt.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "raw" | "png" | "image" | "binary") {
+                return Some(true);
+            }
+            if low == "json" {
+                return Some(false);
+            }
+        }
+        if self.raw.as_deref().is_some_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             )
-        })
+        }) {
+            return Some(true);
+        }
+        None
     }
 }
 
@@ -779,7 +827,53 @@ fn parse_namespace_path_api(raw: &str) -> Result<NamespacePath, ApiError> {
     NamespacePath::parse(cleaned).map_err(|message| {
         ApiError::from_s2(S2Error::Parse {
             message,
-            hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip).".into(),
+            hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, display/displays).".into(),
+        })
+    })
+}
+
+/// Returns `Some(true)` for display preview targets, `Some(false)` for screenshot targets,
+/// or `None` for non-capture namespaces.
+fn display_capture_kind(path: &NamespacePath) -> Option<bool> {
+    if path.item_key.is_none() {
+        return match path.canonical.as_str() {
+            "system.display.screenshot" => Some(false),
+            "system.display.preview" => Some(true),
+            _ => None,
+        };
+    }
+    if path.collection.as_deref() == Some("system.display.monitors") {
+        return match path.member.as_deref() {
+            Some("screenshot") => Some(false),
+            Some("preview") => Some(true),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn parse_display_width_param(raw: &str) -> Result<u32, ApiError> {
+    let parsed: u32 = raw.trim().parse().map_err(|_| {
+        ApiError::from_s2(S2Error::Parse {
+            message: format!("invalid display `width` value `{raw}`"),
+            hint: "Specify an integer width between 32 and 3840 pixels (e.g. `?width=320`)."
+                .into(),
+        })
+    })?;
+    DisplayCaptureOptions::validate_width(parsed).map_err(|message| {
+        ApiError::from_s2(S2Error::Parse {
+            message,
+            hint: "Specify an integer width between 32 and 3840 pixels (e.g. `?width=320`)."
+                .into(),
+        })
+    })
+}
+
+fn parse_display_mode_param(raw: &str) -> Result<DisplayColorMode, ApiError> {
+    DisplayColorMode::parse_str(raw).map_err(|message| {
+        ApiError::from_s2(S2Error::Parse {
+            message,
+            hint: "Supported modes: rgb | gray (e.g. `?mode=rgb`, `?mode=gray`).".into(),
         })
     })
 }
@@ -943,6 +1037,8 @@ async fn resolve_caller_ring(
 fn watch_policy_target(spec: &WatchSpec) -> String {
     if let Some(ref sp) = spec.spectrum {
         sp.policy_namespace()
+    } else if let Some(ref disp) = spec.display {
+        disp.policy_namespace()
     } else {
         format!("system.telemetry.{}", spec.domain.name())
     }
@@ -986,12 +1082,13 @@ fn check_command_policy(
     }
 }
 
-/// Inspects `Accept`, `?mime=`, and `?raw=` to determine the MIME hint to pass to the adapter
-/// and whether a `NamespaceValue::Blob` should be streamed as raw binary bytes instead of JSON.
+/// Inspects `Accept`, `?mime=`, `?format=`, and `?raw=` to determine the MIME hint to pass to
+/// the adapter and whether a `NamespaceValue::Blob` should be streamed as raw binary bytes
+/// instead of JSON.
 fn negotiate_namespace_mime(
     accept_header: Option<&str>,
     query_mime: Option<&str>,
-    raw_flag: bool,
+    raw_override: Option<bool>,
 ) -> (Option<String>, bool) {
     let explicit_query_mime = query_mime
         .map(str::trim)
@@ -1024,9 +1121,10 @@ fn negotiate_namespace_mime(
             }
             if media == "application/json" || media.ends_with("+json") {
                 json_q = Some(json_q.map_or(q, |cur| cur.max(q)));
-            } else if media != "*/*" && !media.ends_with("/*") {
+            } else if media == "image/*" || (media != "*/*" && !media.ends_with("/*")) {
                 match &best_raw {
-                    Some((_, cur_q)) if *cur_q >= q => {}
+                    Some((cur_m, cur_q))
+                        if *cur_q > q || (*cur_q == q && !cur_m.ends_with("/*")) => {}
                     _ => best_raw = Some((media, q)),
                 }
             }
@@ -1039,10 +1137,10 @@ fn negotiate_namespace_mime(
         _ => false,
     };
 
-    let wants_raw = raw_flag || accept_wants_raw;
-    let accept_mime = if accept_wants_raw {
+    let wants_raw = raw_override.unwrap_or(accept_wants_raw);
+    let accept_mime = if wants_raw && accept_wants_raw {
         best_raw.and_then(|(m, _)| {
-            if m == "application/octet-stream" {
+            if m == "application/octet-stream" || m.ends_with("/*") {
                 None
             } else {
                 Some(m)
@@ -1082,12 +1180,36 @@ async fn namespace_get_handler(
         state.opts.read_only,
     )?;
 
+    let parsed_width = match params.width.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_w) => Some(parse_display_width_param(raw_w)?),
+        None => None,
+    };
+    let parsed_mode = match params.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_m) => Some(parse_display_mode_param(raw_m)?),
+        None => None,
+    };
+
+    let capture_opts = display_capture_kind(&parsed_path).map(|is_preview| {
+        if is_preview {
+            let defaults = DisplayCaptureOptions::preview();
+            DisplayCaptureOptions {
+                width: parsed_width.or(defaults.width),
+                mode: parsed_mode.unwrap_or(defaults.mode),
+            }
+        } else {
+            DisplayCaptureOptions {
+                width: parsed_width,
+                mode: parsed_mode.unwrap_or(DisplayColorMode::Rgb),
+            }
+        }
+    });
+
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let (mime_hint, wants_raw) =
-        negotiate_namespace_mime(accept, params.mime.as_deref(), params.wants_raw_flag());
+        negotiate_namespace_mime(accept, params.mime.as_deref(), params.raw_override());
 
     let linq = params.to_linq_string();
-    let cmd = if !linq.is_empty() {
+    let cmd = if !linq.is_empty() && capture_opts.is_none() {
         parse_command_str(&format!("get {} {linq}", parsed_path.canonical))?
     } else {
         S2Command::NamespaceGet {
@@ -1095,6 +1217,7 @@ async fn namespace_get_handler(
             mime_hint,
             query: None,
             details: params.details.unwrap_or(false),
+            capture_opts,
         }
     };
 
@@ -1109,6 +1232,12 @@ async fn namespace_get_handler(
         let mut http_resp = Response::new(Body::from(raw_bytes.clone()));
         if let Ok(ct) = header::HeaderValue::from_str(mime) {
             http_resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        if mime == "image/png" {
+            http_resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
         }
         return Ok(http_resp);
     }
@@ -1884,6 +2013,9 @@ struct WatchQueryParams {
     changes_only: Option<bool>,
     bins: Option<u8>,
     layout: Option<String>,
+    width: Option<String>,
+    mode: Option<String>,
+    monitor: Option<String>,
 }
 
 impl WatchQueryParams {
@@ -1943,28 +2075,53 @@ async fn watch_handler(
         }
         s
     } else if target_raw.contains('.') || target_raw.contains('/') || target_raw.contains('[') {
-        let mut s = parse_spectrum_watch_query_str(target_raw, &base_q)?;
-        if let Some(ref mut sp) = s.spectrum {
-            if let Some(bins) = params.bins {
-                sp.options.bins = SpectrumOptions::validate_bins(bins).map_err(|message| {
-                    ApiError::from_s2(S2Error::Parse {
-                        message,
-                        hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `?bins=24`).".into(),
-                    })
-                })?;
+        let ns_path = parse_namespace_path_api(target_raw)?;
+        if ns_path.top_level_namespace().as_deref() == Some("system.display") {
+            let mut s = parse_display_watch_query_str(target_raw, &base_q)?;
+            if let Some(ref mut disp) = s.display {
+                if let Some(ref raw_w) = params.width
+                    && !raw_w.trim().is_empty()
+                {
+                    disp.options.width = Some(parse_display_width_param(raw_w)?);
+                }
+                if let Some(ref raw_m) = params.mode
+                    && !raw_m.trim().is_empty()
+                {
+                    disp.options.mode = parse_display_mode_param(raw_m)?;
+                }
+                if let Some(ref mon) = params.monitor
+                    && !mon.trim().is_empty()
+                {
+                    disp.monitor_key = Some(mon.trim().to_owned());
+                }
             }
-            if let Some(ref layout) = params.layout
-                && !layout.trim().is_empty()
-            {
-                sp.options.layout = AudioChannelLayout::parse_str(layout).map_err(|message| {
-                    ApiError::from_s2(S2Error::Parse {
-                        message,
-                        hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `?layout=stereo`).".into(),
-                    })
-                })?;
+            s
+        } else {
+            let mut s = parse_spectrum_watch_query_str(target_raw, &base_q)?;
+            if let Some(ref mut sp) = s.spectrum {
+                if let Some(bins) = params.bins {
+                    sp.options.bins = SpectrumOptions::validate_bins(bins).map_err(|message| {
+                        ApiError::from_s2(S2Error::Parse {
+                            message,
+                            hint: "Supported bin counts: 3, 8, 16, 24, 32 (e.g. `?bins=24`)."
+                                .into(),
+                        })
+                    })?;
+                }
+                if let Some(ref layout) = params.layout
+                    && !layout.trim().is_empty()
+                {
+                    sp.options.layout =
+                        AudioChannelLayout::parse_str(layout).map_err(|message| {
+                            ApiError::from_s2(S2Error::Parse {
+                                message,
+                                hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `?layout=stereo`).".into(),
+                            })
+                        })?;
+                }
             }
+            s
         }
-        s
     } else {
         let canonical = parse_domain_or_404(target_raw)?;
         parse_watch_query_str(canonical, &base_q)?
@@ -4143,5 +4300,403 @@ mod tests {
         )
         .await;
         assert_eq!(ro_write_clamped.status, 403);
+    }
+
+    fn parse_png_ihdr(bytes: &[u8]) -> (u32, u32, u8) {
+        const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert!(
+            bytes.len() >= 33,
+            "PNG payload too short ({} bytes)",
+            bytes.len()
+        );
+        assert_eq!(
+            &bytes[..8],
+            &PNG_SIG,
+            "expected valid 8-byte PNG signature"
+        );
+        assert_eq!(&bytes[12..16], b"IHDR", "expected IHDR chunk at offset 12");
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let color_type = bytes[25];
+        (width, height, color_type)
+    }
+
+    #[tokio::test]
+    async fn display_http_images_json_and_per_monitor_endpoints_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 0. Root manifest advertises all display endpoints
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"]["GET /api/this/ns/display.monitors"].is_string());
+        assert!(manifest["endpoints"]["GET /api/this/ns/display.preview"].is_string());
+        assert!(
+            manifest["endpoints"]["GET /api/this/ns/display.screenshot?width=320&mode=rgb|gray"]
+                .is_string()
+        );
+        assert!(
+            manifest["endpoints"]
+                ["GET /api/watch/display.screenshot?width=256&mode=rgb|gray&every=500ms&q=..."]
+                .is_string()
+        );
+
+        // 1. GET /api/this/ns/display.monitors returns 200 with fixture monitors
+        let mons_res =
+            http_request(srv.addr, "GET", "/api/this/ns/display.monitors", &[], None).await;
+        assert_eq!(mons_res.status, 200, "body: {}", mons_res.body);
+        let mons_v: Value = serde_json::from_str(&mons_res.body).unwrap();
+        assert_eq!(mons_v["kind"], "query_result");
+        assert_eq!(mons_v["domain"], "system.display.monitors");
+        let mon_rows = mons_v["rows"].as_array().expect("monitors rows");
+        assert_eq!(mon_rows.len(), 2);
+        assert_eq!(mon_rows[0]["id"], "mon-1");
+        assert_eq!(mon_rows[0]["primary"], true);
+        assert_eq!(mon_rows[1]["id"], "mon-2");
+        assert_eq!(mon_rows[1]["primary"], false);
+
+        // 2. GET /api/this/ns/display.preview with Accept: image/png returns valid 320px RGB PNG + no-store
+        let prev_png = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.preview",
+            &[("Accept", "image/png")],
+            None,
+        )
+        .await;
+        assert_eq!(prev_png.status, 200);
+        assert_eq!(
+            prev_png.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            prev_png.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let (pw, ph, p_color) = parse_png_ihdr(&prev_png.body_bytes);
+        assert_eq!(pw, 320);
+        assert!(ph > 0);
+        assert_eq!(p_color, 2, "expected RGB PNG color type 2");
+
+        // Also verify Accept: image/* and ?format=raw return raw PNG with Cache-Control: no-store
+        let prev_wild = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.preview",
+            &[("Accept", "image/*")],
+            None,
+        )
+        .await;
+        assert_eq!(prev_wild.status, 200);
+        assert_eq!(
+            prev_wild.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            prev_wild.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(parse_png_ihdr(&prev_wild.body_bytes).0, 320);
+
+        let prev_raw_fmt = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.preview?format=raw",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(prev_raw_fmt.status, 200);
+        assert_eq!(
+            prev_raw_fmt.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            prev_raw_fmt
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(parse_png_ihdr(&prev_raw_fmt.body_bytes).0, 320);
+
+        // Default Accept: application/json returns JSON NamespaceReadReport
+        let prev_json = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.preview",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(prev_json.status, 200);
+        assert!(prev_json.body.contains("\"kind\":\"namespace_read\""));
+        let prev_json_v: Value = serde_json::from_str(&prev_json.body).unwrap();
+        assert_eq!(prev_json_v["namespace"], "system.display.preview");
+        assert_eq!(prev_json_v["value"]["type"], "blob");
+        assert_eq!(prev_json_v["value"]["mime"], "image/png");
+
+        // 3. GET /api/this/ns/display.screenshot?width=256&mode=gray with Accept: image/png -> grayscale PNG (color type 0, width 256)
+        let gray_png = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.screenshot?width=256&mode=gray",
+            &[("Accept", "image/png")],
+            None,
+        )
+        .await;
+        assert_eq!(gray_png.status, 200);
+        assert_eq!(
+            gray_png.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            gray_png.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let (gw, gh, g_color) = parse_png_ihdr(&gray_png.body_bytes);
+        assert_eq!(gw, 256);
+        assert!(gh > 0);
+        assert_eq!(g_color, 0, "expected grayscale PNG color type 0");
+
+        // 4. Per-monitor preview: GET /api/this/ns/display.monitors/mon-2.preview with Accept: image/png
+        let mon2_png = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.monitors/mon-2.preview",
+            &[("Accept", "image/png")],
+            None,
+        )
+        .await;
+        assert_eq!(mon2_png.status, 200);
+        assert_eq!(
+            mon2_png.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            mon2_png.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let (m2w, m2h, m2_color) = parse_png_ihdr(&mon2_png.body_bytes);
+        assert_eq!(m2w, 320);
+        assert!(m2h > 0);
+        assert_eq!(m2_color, 2);
+
+        // 5. Invalid width / mode return structured 400 Bad Request JSON (`kind: "parse"`)
+        for bad_path in [
+            "/api/this/ns/display.screenshot?width=16",
+            "/api/this/ns/display.screenshot?width=9999",
+            "/api/this/ns/display.screenshot?width=abc",
+            "/api/this/ns/display.screenshot?mode=cmyk",
+            "/api/watch/display.screenshot?width=10&take=1",
+            "/api/watch/display.screenshot?mode=hsv&take=1",
+        ] {
+            let res = http_request(srv.addr, "GET", bad_path, &[], None).await;
+            assert_eq!(
+                res.status, 400,
+                "expected 400 for `{bad_path}`, got {} body: {}",
+                res.status, res.body
+            );
+            let err_v: Value = serde_json::from_str(&res.body).unwrap();
+            assert_eq!(err_v["kind"], "parse", "path: {bad_path}, body: {err_v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn display_sse_stream_and_policy_enforcement_work() {
+        let srv = spawn_fixture_server().await;
+        let lan_headers = [("X-Forwarded-For", "192.168.1.250")];
+
+        // 1. Simulated remote Lan caller gets 403 Forbidden on BOTH display.preview AND watch display.screenshot
+        let lan_prev_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.preview",
+            &[
+                ("Accept", "image/png"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            lan_prev_denied.status, 403,
+            "body: {}",
+            lan_prev_denied.body
+        );
+        let lp_v: Value = serde_json::from_str(&lan_prev_denied.body).unwrap();
+        assert_eq!(lp_v["kind"], "policy_denied");
+        assert_eq!(lp_v["namespace"], "system.display.preview");
+        assert_eq!(lp_v["verb"], "read");
+        assert_eq!(lp_v["required_ring"], "local");
+        assert_eq!(lp_v["caller_ring"], "lan");
+
+        let lan_watch_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?take=1&every=20ms&within=3s",
+            &lan_headers,
+            None,
+        )
+        .await;
+        assert_eq!(
+            lan_watch_denied.status, 403,
+            "body: {}",
+            lan_watch_denied.body
+        );
+        let lw_v: Value = serde_json::from_str(&lan_watch_denied.body).unwrap();
+        assert_eq!(lw_v["kind"], "policy_denied");
+        assert_eq!(lw_v["namespace"], "system.display.screenshot");
+        assert_eq!(lw_v["verb"], "stream");
+        assert_eq!(lw_v["required_ring"], "local");
+        assert_eq!(lw_v["caller_ring"], "lan");
+
+        // 2. Local SSE stream: GET /api/watch/display.screenshot?width=160&mode=gray&every=20ms&take=2
+        let sse_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?width=160&mode=gray&every=20ms&take=2&within=3s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(sse_res.status, 200, "body: {}", sse_res.body);
+        assert!(
+            sse_res
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.contains("text/event-stream"))
+        );
+        assert_eq!(
+            sse_res.headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        let frames = parse_sse_frames(&sse_res.body);
+        let event_names: Vec<&str> = frames.iter().map(|(ev, _)| ev.as_str()).collect();
+        assert_eq!(
+            event_names,
+            vec!["snapshot", "changed", "done"],
+            "unexpected SSE event sequence, body:\n{}",
+            sse_res.body
+        );
+
+        for (_, frame) in &frames[..2] {
+            assert_eq!(frame["domain"], "system.display.screenshot");
+            let row = &frame["row"];
+            assert_eq!(row["width"], 160);
+            assert!(row["height"].as_u64().unwrap() > 0);
+            assert_eq!(row["mode"], "gray");
+            assert_eq!(row["monitor_id"], "mon-1");
+            assert!(row["bytes"].as_u64().unwrap() > 33);
+            assert!(row["ts_ms"].as_u64().unwrap() > 0);
+            assert!(row["motion"].is_number());
+            assert!(row["changed_pct"].is_number());
+            assert!(row["luma"].is_number());
+            assert!(
+                row["dominant_color"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with('#') && c.len() == 7)
+            );
+            assert!(
+                row["data_b64"]
+                    .as_str()
+                    .is_some_and(|b64| b64.starts_with("iVBOR")),
+                "expected base64 PNG header `iVBOR` in data_b64, got: {}",
+                row["data_b64"]
+            );
+        }
+        assert_eq!(frames[2].1["reason"], "complete");
+
+        // 3. Per-monitor SSE via both path wildcard and `?monitor=mon-2`, plus `q=select ...`
+        let mon2_sse = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.monitors/mon-2.screenshot?width=128&every=20ms&take=1&within=3s",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(mon2_sse.status, 200, "body: {}", mon2_sse.body);
+        let mon2_frames = parse_sse_frames(&mon2_sse.body);
+        assert_eq!(mon2_frames.len(), 2);
+        assert_eq!(mon2_frames[0].1["row"]["monitor_id"], "mon-2");
+        assert_eq!(mon2_frames[0].1["row"]["width"], 128);
+
+        let sel_sse = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?monitor=mon-2&every=20ms&take=1&within=3s&q=select%20luma,dominant_color,motion",
+            &[("Accept", "text/event-stream")],
+            None,
+        )
+        .await;
+        assert_eq!(sel_sse.status, 200, "body: {}", sel_sse.body);
+        let sel_frames = parse_sse_frames(&sel_sse.body);
+        assert_eq!(sel_frames.len(), 2);
+        let sel_row = sel_frames[0].1["row"].as_object().expect("projected row");
+        assert_eq!(sel_row.len(), 3);
+        assert!(sel_row.contains_key("luma"));
+        assert!(sel_row.contains_key("dominant_color"));
+        assert!(sel_row.contains_key("motion"));
+        assert_eq!(sel_frames[0].1["key"], "mon-2");
+
+        // 4. Local operator widens policy via PUT /api/policy -> Lan caller now gets 200 OK on both!
+        let widen_preview = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"namespace":"system.display.preview","read":"lan"}"#),
+        )
+        .await;
+        assert_eq!(widen_preview.status, 200, "body: {}", widen_preview.body);
+
+        let widen_stream = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"namespace":"system.display.screenshot","stream":"lan"}"#),
+        )
+        .await;
+        assert_eq!(widen_stream.status, 200, "body: {}", widen_stream.body);
+
+        let lan_prev_ok = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.preview",
+            &[
+                ("Accept", "image/png"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(lan_prev_ok.status, 200);
+        assert_eq!(parse_png_ihdr(&lan_prev_ok.body_bytes).0, 320);
+
+        let lan_watch_ok = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?take=1&every=20ms&within=3s",
+            &[
+                ("Accept", "text/event-stream"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(lan_watch_ok.status, 200, "body: {}", lan_watch_ok.body);
+        let lan_frames = parse_sse_frames(&lan_watch_ok.body);
+        assert_eq!(lan_frames.len(), 2);
+        assert_eq!(lan_frames[0].0, "snapshot");
+        assert_eq!(lan_frames[1].0, "done");
     }
 }

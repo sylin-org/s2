@@ -898,4 +898,121 @@ mod tests {
         assert_eq!(rec.layout, "stereo");
         assert_eq!(rec.sample_rate_hz, 48_000);
     }
+
+    #[test]
+    fn display_types_namespace_paths_and_privacy_policy_defaults() {
+        // DisplayColorMode
+        assert_eq!(DisplayColorMode::default(), DisplayColorMode::Rgb);
+        assert_eq!(DisplayColorMode::Rgb.as_str(), "rgb");
+        assert_eq!(DisplayColorMode::Gray.as_str(), "gray");
+        assert_eq!(DisplayColorMode::parse_str("rgb").unwrap(), DisplayColorMode::Rgb);
+        assert_eq!(DisplayColorMode::parse_str("COLOR").unwrap(), DisplayColorMode::Rgb);
+        assert_eq!(DisplayColorMode::parse_str("gray").unwrap(), DisplayColorMode::Gray);
+        assert_eq!(DisplayColorMode::parse_str("grey").unwrap(), DisplayColorMode::Gray);
+        assert_eq!(DisplayColorMode::parse_str("grayscale").unwrap(), DisplayColorMode::Gray);
+        assert!(DisplayColorMode::parse_str("cmyk").is_err());
+
+        // DisplayCaptureOptions
+        let def = DisplayCaptureOptions::default();
+        assert_eq!(def.width, None);
+        assert_eq!(def.mode, DisplayColorMode::Rgb);
+        let prev = DisplayCaptureOptions::preview();
+        assert_eq!(prev.width, Some(320));
+        assert_eq!(prev.mode, DisplayColorMode::Rgb);
+        let stream_def = DisplayCaptureOptions::stream_default();
+        assert_eq!(stream_def.width, Some(256));
+        assert_eq!(stream_def.mode, DisplayColorMode::Rgb);
+        assert_eq!(DisplayCaptureOptions::validate_width(32).unwrap(), 32);
+        assert_eq!(DisplayCaptureOptions::validate_width(3840).unwrap(), 3840);
+        assert!(DisplayCaptureOptions::validate_width(31).is_err());
+        assert!(DisplayCaptureOptions::validate_width(3841).is_err());
+
+        // NamespacePath::parse for display.* & singular display.monitor
+        assert_eq!(
+            NamespacePath::parse("display.screenshot").unwrap().canonical,
+            "system.display.screenshot"
+        );
+        assert_eq!(
+            NamespacePath::parse("displays.preview").unwrap().canonical,
+            "system.display.preview"
+        );
+        assert_eq!(
+            NamespacePath::parse("display.monitor").unwrap().canonical,
+            "system.display.monitors"
+        );
+        assert_eq!(
+            NamespacePath::parse("system.display.monitor").unwrap().canonical,
+            "system.display.monitors"
+        );
+        // Singular display.monitor followed by .member or /key is NOT remapped
+        assert_eq!(
+            NamespacePath::parse("display.monitor.primary").unwrap().canonical,
+            "system.display.monitor.primary"
+        );
+        assert_eq!(
+            NamespacePath::parse("display.monitor/mon-1").unwrap().canonical,
+            "system.display.monitor/mon-1"
+        );
+
+        let keyed_shot = NamespacePath::parse("display.monitors/mon-1.screenshot").unwrap();
+        assert_eq!(keyed_shot.canonical, "system.display.monitors/mon-1.screenshot");
+        assert_eq!(keyed_shot.collection.as_deref(), Some("system.display.monitors"));
+        assert_eq!(keyed_shot.item_key.as_deref(), Some("mon-1"));
+        assert_eq!(keyed_shot.member.as_deref(), Some("screenshot"));
+
+        let keyed_prev = NamespacePath::parse("display.monitors[mon-2].preview").unwrap();
+        assert_eq!(keyed_prev.canonical, "system.display.monitors/mon-2.preview");
+        assert_eq!(keyed_prev.collection.as_deref(), Some("system.display.monitors"));
+        assert_eq!(keyed_prev.item_key.as_deref(), Some("mon-2"));
+        assert_eq!(keyed_prev.member.as_deref(), Some("preview"));
+
+        // Descriptors helper
+        let descs = display_namespace_descriptors("test/dxgi");
+        assert_eq!(descs.len(), 4);
+        assert_eq!(descs[0].namespace, "system.display");
+        assert_eq!(descs[1].namespace, "system.display.monitors");
+        assert_eq!(descs[1].item_properties.len(), 2);
+        assert_eq!(descs[2].namespace, "system.display.screenshot");
+        assert_eq!(descs[2].sensitivity, NamespaceSensitivity::Secret);
+        assert_eq!(descs[3].namespace, "system.display.preview");
+        assert_eq!(
+            descs[3].summary,
+            "Color thumbnail alias for system.display.screenshot width=320 mode=rgb."
+        );
+
+        // CapabilityPolicy default local privacy enforcement
+        for posture in [
+            PolicyPosture::LocalOnly,
+            PolicyPosture::TrustedMesh,
+            PolicyPosture::OpenLanRead,
+        ] {
+            let policy = CapabilityPolicy::for_posture(posture);
+            for ns in [
+                "system.display.screenshot",
+                "system.display.preview",
+                "system.display.monitors/mon-1.screenshot",
+                "system.display.monitors/mon-2.preview",
+            ] {
+                assert_eq!(
+                    policy.effective_ceiling(ns, PolicyVerb::Read, false),
+                    TrustRing::Local,
+                    "expected Local read ceiling on `{ns}` for {posture}"
+                );
+                assert_eq!(
+                    policy.effective_ceiling(ns, PolicyVerb::Stream, false),
+                    TrustRing::Local,
+                    "expected Local stream ceiling on `{ns}` for {posture}"
+                );
+                assert!(policy.check(ns, PolicyVerb::Read, TrustRing::Local, false).is_ok());
+                assert!(policy.check(ns, PolicyVerb::Read, TrustRing::Mesh, false).is_err());
+                assert!(policy.check(ns, PolicyVerb::Stream, TrustRing::Mesh, false).is_err());
+            }
+        }
+        // Listing monitors remains governed by posture (Mesh under TrustedMesh)
+        let def_policy = CapabilityPolicy::default();
+        assert_eq!(
+            def_policy.effective_ceiling("system.display.monitors", PolicyVerb::Read, false),
+            TrustRing::Mesh
+        );
+    }
 }

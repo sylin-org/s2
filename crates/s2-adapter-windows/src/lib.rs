@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
+mod display;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod identity;
@@ -28,7 +30,7 @@ mod win32_util;
 
 use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 #[cfg(windows)]
-use s2_engine::{AudioCaptureInfo, RawAudioChunk};
+use s2_engine::{AudioCaptureInfo, RawAudioChunk, RawDisplayImage};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, ClipboardMimeEntry, DeviceExport, DeviceRecord, MemoryPool,
     MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
@@ -36,7 +38,7 @@ use s2_spec::{
     StorageVolume,
 };
 #[cfg(windows)]
-use s2_spec::AudioDirection;
+use s2_spec::{AudioDirection, DisplayCaptureOptions, DisplayMonitorRecord};
 #[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
@@ -164,6 +166,18 @@ impl PlatformAdapter for WindowsAdapter {
         stop: Arc<AtomicBool>,
     ) -> Result<(AudioCaptureInfo, JoinHandle<()>), S2Error> {
         namespaces::start_audio_capture(device_key, direction, tx, stop)
+    }
+
+    fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
+        display::collect_display_monitors()
+    }
+
+    fn capture_display_screenshot(
+        &self,
+        monitor_key: Option<&str>,
+        opts: DisplayCaptureOptions,
+    ) -> Result<RawDisplayImage, S2Error> {
+        display::capture_display_screenshot(monitor_key, opts)
     }
 }
 
@@ -1231,5 +1245,124 @@ mod tests {
             0,
             "demand-activated WASAPI tap must tear down when last subscriber drops"
         );
+    }
+
+    #[test]
+    fn live_display_capabilities_monitors_and_gdi_preview_capture() {
+        let adapter = WindowsAdapter::new();
+
+        // 1. Capabilities catalog advertises all 4 display descriptors under `windows/gdi`.
+        let caps = adapter.namespace_capabilities();
+        for ns in [
+            "system.display",
+            "system.display.monitors",
+            "system.display.screenshot",
+            "system.display.preview",
+        ] {
+            let desc = caps
+                .iter()
+                .find(|c| c.namespace == ns)
+                .unwrap_or_else(|| panic!("missing display capability descriptor `{ns}`"));
+            assert_eq!(desc.backend, "windows/gdi");
+        }
+
+        // 2. Enumerate active display monitors on this live Windows desktop.
+        let monitors = adapter
+            .namespace_display_monitors()
+            .expect("namespace_display_monitors");
+        assert!(
+            !monitors.is_empty(),
+            "expected >= 1 active display monitor on Windows host"
+        );
+        assert_eq!(monitors[0].id, "mon-1");
+        for (i, mon) in monitors.iter().enumerate() {
+            assert_eq!(mon.id, format!("mon-{}", i + 1));
+            assert!(!mon.native_id.is_empty());
+            assert!(!mon.name.is_empty());
+            assert!(mon.width > 0);
+            assert!(mon.height > 0);
+            assert!(mon.scale >= 1.0);
+        }
+
+        // 3. Capture a fast 320px RGB preview of the primary monitor via Win32 GDI.
+        let t0 = std::time::Instant::now();
+        let img = adapter
+            .capture_display_screenshot(None, DisplayCaptureOptions::preview())
+            .expect("capture_display_screenshot(None, preview)");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(img.monitor_id, monitors[0].id);
+        assert_eq!(img.width, 320.min(monitors[0].width));
+        assert!(img.height > 0);
+        assert_eq!(img.native_width, monitors[0].width);
+        assert_eq!(img.native_height, monitors[0].height);
+        assert_eq!(
+            img.rgb.len(),
+            (img.width as usize) * (img.height as usize) * 3
+        );
+        assert!(!img.rgb.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast GDI preview capture, took {elapsed:?}"
+        );
+
+        // 4. Explicit `"primary"` and monitor ID matching succeed; unknown monitor returns error.
+        let by_id = adapter
+            .capture_display_screenshot(Some("mon-1"), DisplayCaptureOptions::preview())
+            .expect("capture by mon-1");
+        assert_eq!(by_id.monitor_id, "mon-1");
+        assert_eq!(by_id.width, img.width);
+        assert_eq!(by_id.height, img.height);
+
+        let by_primary = adapter
+            .capture_display_screenshot(Some("primary"), DisplayCaptureOptions::default())
+            .expect("capture 1:1 BitBlt via primary");
+        assert_eq!(by_primary.monitor_id, monitors[0].id);
+        assert!(by_primary.width > 0 && by_primary.height > 0);
+        assert_eq!(
+            by_primary.rgb.len(),
+            (by_primary.width as usize) * (by_primary.height as usize) * 3
+        );
+
+        let missing = adapter
+            .capture_display_screenshot(Some("mon-999"), DisplayCaptureOptions::preview())
+            .expect_err("expected error for unknown monitor");
+        assert!(
+            matches!(missing, S2Error::CapabilityUnavailable { ref reason, .. } if reason.contains("mon-1")),
+            "expected CapabilityUnavailable mentioning available monitor mon-1, got {missing:?}"
+        );
+
+        // 5. End-to-end S2Engine integration (`display`, `display.monitors`, `get display.preview`).
+        let engine = s2_engine::S2Engine::new(Arc::new(WindowsAdapter::new()));
+        let disp_resp = engine.execute_str("display").expect("s2 display");
+        assert!(matches!(disp_resp, s2_engine::S2Response::NamespaceRead(_)));
+
+        let mons_resp = engine
+            .execute_str("display.monitors")
+            .expect("s2 display.monitors");
+        assert!(matches!(
+            mons_resp,
+            s2_engine::S2Response::QueryResult { count, .. } if count == monitors.len()
+        ));
+
+        let prev_resp = engine
+            .execute_str("get display.preview")
+            .expect("s2 get display.preview");
+        match prev_resp {
+            s2_engine::S2Response::NamespaceRead(report) => match report.value {
+                s2_spec::NamespaceValue::Blob {
+                    mime,
+                    bytes,
+                    raw_bytes,
+                    ..
+                } => {
+                    assert_eq!(mime, "image/png");
+                    assert!(bytes > 8);
+                    assert_eq!(&raw_bytes[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                }
+                other => panic!("expected Blob PNG for display.preview, got {other:?}"),
+            },
+            other => panic!("expected NamespaceRead for get display.preview, got {other:?}"),
+        }
     }
 }

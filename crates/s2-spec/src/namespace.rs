@@ -253,7 +253,12 @@ impl NamespacePath {
             });
         }
 
-        let canonical = normalize_namespace_segments(trimmed)?;
+        let mut canonical = normalize_namespace_segments(trimmed)?;
+        // Map bare singular `display.monitor` / `system.display.monitor` (when NOT followed
+        // by `/key` or `.member`) to the `system.display.monitors` collection.
+        if canonical == "system.display.monitor" {
+            canonical = "system.display.monitors".to_owned();
+        }
         Ok(Self {
             canonical,
             collection: None,
@@ -780,6 +785,162 @@ pub struct ClipboardMimeEntry {
     pub mime: String,
     pub kind: String,
     pub bytes: u64,
+}
+
+// ============================================================================
+// Typed Display Models (`system.display.*`)
+// ============================================================================
+
+/// Output PNG color mode for `system.display.screenshot` and `system.display.preview`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayColorMode {
+    #[default]
+    Rgb,
+    Gray,
+}
+
+impl DisplayColorMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rgb => "rgb",
+            Self::Gray => "gray",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rgb" | "color" => Ok(Self::Rgb),
+            "gray" | "grey" | "grayscale" => Ok(Self::Gray),
+            other => Err(format!(
+                "invalid display color mode `{other}` (expected: rgb | gray)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for DisplayColorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Connected display monitor record backing `system.display.monitors`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Queryable)]
+pub struct DisplayMonitorRecord {
+    #[linqr(key)]
+    pub id: String,
+    pub native_id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub refresh_hz: u32,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+/// Capture options (`width` + `mode`) for `system.display.screenshot` / `preview`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayCaptureOptions {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub mode: DisplayColorMode,
+}
+
+impl DisplayCaptureOptions {
+    /// Compact 320px RGB thumbnail preset backing `system.display.preview`.
+    pub fn preview() -> Self {
+        Self {
+            width: Some(320),
+            mode: DisplayColorMode::Rgb,
+        }
+    }
+
+    /// Default 256px RGB stream preset backing `watch display.screenshot`.
+    pub fn stream_default() -> Self {
+        Self {
+            width: Some(256),
+            mode: DisplayColorMode::Rgb,
+        }
+    }
+
+    /// Validates a requested output width (`32..=3840`).
+    pub fn validate_width(w: u32) -> Result<u32, String> {
+        if (32..=3840).contains(&w) {
+            Ok(w)
+        } else {
+            Err(format!(
+                "display capture width `{w}` out of range (supported: 32..=3840)"
+            ))
+        }
+    }
+}
+
+/// `LinqR`-queryable scalar projection of [`DisplayPreviewFrame`] used for `where` filtering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Queryable)]
+pub struct DisplayPreviewScalar {
+    #[linqr(key)]
+    pub monitor_id: String,
+    pub ts_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub native_width: u32,
+    pub native_height: u32,
+    pub mode: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub motion: f64,
+    pub changed_pct: f64,
+    pub luma: f64,
+    pub dominant_color: String,
+}
+
+/// Streamed display preview frame with screen physics (motion, luma, dominant color) and PNG payload.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisplayPreviewFrame {
+    pub monitor_id: String,
+    pub ts_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub native_width: u32,
+    pub native_height: u32,
+    pub mode: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub motion: f64,
+    pub changed_pct: f64,
+    pub luma: f64,
+    pub dominant_color: String,
+    pub data_b64: String,
+}
+
+impl DisplayPreviewFrame {
+    /// Returns the `LinqR` entity schema for scalar display preview predicates.
+    pub fn schema() -> &'static linqr::entity::Schema {
+        DisplayPreviewScalar::schema()
+    }
+
+    /// Projects this frame into its `LinqR`-queryable scalar row.
+    pub fn to_scalar(&self) -> DisplayPreviewScalar {
+        DisplayPreviewScalar {
+            monitor_id: self.monitor_id.clone(),
+            ts_ms: self.ts_ms,
+            width: self.width,
+            height: self.height,
+            native_width: self.native_width,
+            native_height: self.native_height,
+            mode: self.mode.clone(),
+            mime: self.mime.clone(),
+            bytes: self.bytes,
+            motion: self.motion,
+            changed_pct: self.changed_pct,
+            luma: self.luma,
+            dominant_color: self.dominant_color.clone(),
+        }
+    }
 }
 
 // ============================================================================
@@ -1420,6 +1581,125 @@ pub fn wave1_namespace_descriptors(
             elevation_required: false,
             example: "s2 run clipboard.clear".into(),
             params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+    ]
+}
+
+/// Builds the canonical `system.display.*` capability descriptors (`system.display`,
+/// `system.display.monitors`, `system.display.screenshot`, `system.display.preview`).
+///
+/// Adapters should append these descriptors only when at least one display is present;
+/// headless hosts omit them cleanly.
+pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> {
+    let monitor_item_props = vec![
+        ItemPropertySpec {
+            name: "screenshot".into(),
+            access: NamespaceAccess::Ro,
+            value_type: ValueType::MimeBlob,
+            description: "Capture a PNG screenshot of this monitor (optional width=32..=3840, mode=rgb|gray)".into(),
+        },
+        ItemPropertySpec {
+            name: "preview".into(),
+            access: NamespaceAccess::Ro,
+            value_type: ValueType::MimeBlob,
+            description: "Capture a 320px RGB PNG thumbnail preview of this monitor".into(),
+        },
+    ];
+
+    vec![
+        NamespaceDescriptor {
+            namespace: "system.display".into(),
+            monikers: "display,displays".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Subtree.label(),
+            backend: backend.into(),
+            summary: "Connected display monitors, screen capture, and thumbnail preview telemetry.".into(),
+            elevation_required: false,
+            example: "s2 display".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.display.monitors".into(),
+            monikers: "display.monitors,displays.monitors,display.monitor".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            value_type: ValueType::Collection {
+                record_type: "DisplayMonitorRecord".into(),
+            }
+            .label(),
+            backend: backend.into(),
+            summary: "Connected display monitors with resolution, position, refresh rate, DPI scale, and per-monitor capture.".into(),
+            elevation_required: false,
+            example: "s2 display.monitors select id,name,width,height,refresh_hz,primary".into(),
+            params: Vec::new(),
+            item_properties: monitor_item_props,
+        },
+        NamespaceDescriptor {
+            namespace: "system.display.screenshot".into(),
+            monikers: "display.screenshot,displays.screenshot".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            exposure: String::new(),
+            value_type: ValueType::MimeBlob.label(),
+            backend: backend.into(),
+            summary: "Capture a PNG screenshot of the primary display (or stream frames with motion/luma physics via watch).".into(),
+            elevation_required: false,
+            example: "s2 get display.screenshot width=640 mode=rgb --out shot.png".into(),
+            params: vec![
+                ParamSpec {
+                    position: 0,
+                    name: "width".into(),
+                    value_type: ValueType::Float {
+                        min: 32.0,
+                        max: 3840.0,
+                    },
+                    required: false,
+                    default: None,
+                    description: "Optional u32 target width in pixels (32..=3840; aspect-ratio height auto-calculated)".into(),
+                },
+                ParamSpec {
+                    position: 1,
+                    name: "mode".into(),
+                    value_type: ValueType::Enum {
+                        values: vec!["rgb".into(), "gray".into()],
+                    },
+                    required: false,
+                    default: Some("rgb".into()),
+                    description: "Output PNG color mode (rgb | gray, default rgb)".into(),
+                },
+            ],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.display.preview".into(),
+            monikers: "display.preview,displays.preview".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            exposure: String::new(),
+            value_type: ValueType::MimeBlob.label(),
+            backend: backend.into(),
+            summary: "Color thumbnail alias for system.display.screenshot width=320 mode=rgb.".into(),
+            elevation_required: false,
+            example: "s2 get display.preview --out preview.png".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "mode".into(),
+                value_type: ValueType::Enum {
+                    values: vec!["rgb".into(), "gray".into()],
+                },
+                required: false,
+                default: Some("rgb".into()),
+                description: "Output PNG color mode (rgb | gray, default rgb)".into(),
+            }],
             item_properties: Vec::new(),
         },
     ]

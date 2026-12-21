@@ -12,7 +12,8 @@ use s2_engine::{AudioCaptureInfo, RawAudioChunk, S2Error};
 use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    NamespaceSensitivity, NamespaceValue, normalize_color_token, wave1_namespace_descriptors,
+    NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
+    wave1_namespace_descriptors,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -70,6 +71,7 @@ pub const AUDIO_BACKEND: &str = "windows/wasapi";
 pub const APPEARANCE_BACKEND: &str = "windows/dwm+desktop";
 pub const CLOCK_BACKEND: &str = "windows/win32-clock+w32tm";
 pub const CLIPBOARD_BACKEND: &str = "windows/win32-clipboard";
+pub const DISPLAY_BACKEND: &str = "windows/gdi";
 
 const HOST_LABEL: &str = "windows";
 
@@ -78,12 +80,14 @@ const HOST_LABEL: &str = "windows";
 // ============================================================================
 
 pub fn namespace_capabilities() -> Vec<NamespaceDescriptor> {
-    wave1_namespace_descriptors(
+    let mut caps = wave1_namespace_descriptors(
         AUDIO_BACKEND,
         APPEARANCE_BACKEND,
         CLOCK_BACKEND,
         CLIPBOARD_BACKEND,
-    )
+    );
+    caps.extend(display_namespace_descriptors(DISPLAY_BACKEND));
+    caps
 }
 
 pub fn namespace_audio_devices() -> Result<Vec<AudioDeviceRecord>, S2Error> {
@@ -207,7 +211,11 @@ pub fn namespace_set(
         | "system.clock.local"
         | "system.clock.ntp.synced"
         | "system.clock.ntp.server"
-        | "system.clipboard.mime" => Err(S2Error::Query {
+        | "system.clipboard.mime"
+        | "system.display"
+        | "system.display.monitors"
+        | "system.display.screenshot"
+        | "system.display.preview" => Err(S2Error::Query {
             domain: path.canonical.clone(),
             message: format!("capability `{}` is read-only (`access=ro`)", path.canonical),
             hint: format!("Read it with `s2 get {}`.", path.canonical),

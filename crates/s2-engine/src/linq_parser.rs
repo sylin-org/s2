@@ -1,12 +1,14 @@
 use crate::adapter::S2Error;
 use crate::watch::{
-    SpectrumWatchTarget, WatchSpec, default_spectrum_interval, default_watch_interval, serde_domain,
+    DisplayWatchTarget, SpectrumWatchTarget, WatchSpec, default_display_watch_interval,
+    default_spectrum_interval, default_watch_interval, serde_domain,
 };
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr_wire::{WireFilter, WireOp, WireQuery, WireSort, WireSortDir, WireTerminal};
 use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, AudioSpectrumFrame, CanonicalDomain,
-    ClipboardMimeEntry, DeviceExport, DeviceRecord, MachineCard, MemoryPool, MetricSample,
+    ClipboardMimeEntry, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayColorMode,
+    DisplayMonitorRecord, DisplayPreviewFrame, MachineCard, MemoryPool, MetricSample,
     NamespaceCapabilityRow, NamespacePath, ProcessRecord, ServiceDependency, ServiceRecord,
     ServiceVerb, SocketBinding, SpectrumOptions, StorageVolume, is_namespace_moniker,
 };
@@ -80,6 +82,8 @@ pub enum S2Command {
         query: Option<WireQuery>,
         #[serde(default)]
         details: bool,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        capture_opts: Option<DisplayCaptureOptions>,
     },
     NamespaceSet {
         path: NamespacePath,
@@ -118,6 +122,7 @@ pub fn namespace_collection_schema(canonical: &str) -> Option<&'static Schema> {
         | "system.audio.devices.playback"
         | "system.audio.devices.recording" => Some(AudioDeviceRecord::schema()),
         "system.clipboard.mime" => Some(ClipboardMimeEntry::schema()),
+        "system.display.monitors" => Some(DisplayMonitorRecord::schema()),
         _ => None,
     }
 }
@@ -520,10 +525,14 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
                 return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
                     .map(S2Command::Watch);
             }
+            if let Some((monitor_key, is_preview)) = resolve_display_watch_target(&ns_path) {
+                return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
+                    .map(S2Command::Watch);
+            }
             return Err(S2Error::Query {
                 domain: ns_path.canonical.clone(),
                 message: format!("namespace `{}` does not support `watch` streams", ns_path.canonical),
-                hint: "Streamable audio namespaces: `audio.spectrum`, `audio.devices.playback/<id>.spectrum`, `audio.devices.recording/<id>.spectrum`.".into(),
+                hint: "Streamable namespaces: `audio.spectrum`, `audio.devices.playback/<id>.spectrum`, `audio.devices.recording/<id>.spectrum`, `display.screenshot`, `display.preview`, `display.monitors/<id>.screenshot`.".into(),
             });
         }
         let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
@@ -547,10 +556,15 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if tail
             .first()
             .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
-            && let Some((device_key, direction)) = resolve_spectrum_watch_target(&path)?
         {
-            return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
-                .map(S2Command::Watch);
+            if let Some((device_key, direction)) = resolve_spectrum_watch_target(&path)? {
+                return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
+                    .map(S2Command::Watch);
+            }
+            if let Some((monitor_key, is_preview)) = resolve_display_watch_target(&path) {
+                return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
+                    .map(S2Command::Watch);
+            }
         }
         return parse_namespace_get_tail(path, tail);
     }
@@ -628,12 +642,88 @@ fn parse_namespace_get(tail: &[String]) -> Result<S2Command, S2Error> {
 }
 
 fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Command, S2Error> {
+    // Display screenshot/preview reads accept optional `width=N` and `mode=rgb|gray`.
+    if let Some((_, is_preview)) = resolve_display_watch_target(&path) {
+        let mut opts = if is_preview {
+            DisplayCaptureOptions::preview()
+        } else {
+            DisplayCaptureOptions::default()
+        };
+        let mut details = false;
+        let mut idx = 0usize;
+        let mut set_width = false;
+        let mut set_mode = false;
+
+        while idx < tail.len() {
+            let tok = &tail[idx];
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "details" | "--details") {
+                details = true;
+                idx += 1;
+            } else if let Some(val) = low
+                .strip_prefix("width=")
+                .or_else(|| low.strip_prefix("--width="))
+            {
+                opts.width = Some(parse_display_width_value(val)?);
+                set_width = true;
+                idx += 1;
+            } else if let Some(val) = low
+                .strip_prefix("mode=")
+                .or_else(|| low.strip_prefix("--mode="))
+            {
+                opts.mode = parse_display_mode_value(val)?;
+                set_mode = true;
+                idx += 1;
+            } else if matches!(low.as_str(), "width" | "--width") {
+                idx += 1;
+                let raw = tail.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: "`width` requires a pixel value between 32 and 3840".into(),
+                    hint: "Example: `width=320` or `width 640`.".into(),
+                })?;
+                opts.width = Some(parse_display_width_value(raw)?);
+                set_width = true;
+                idx += 1;
+            } else if matches!(low.as_str(), "mode" | "--mode") {
+                idx += 1;
+                let raw = tail.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: "`mode` requires `rgb` or `gray`".into(),
+                    hint: "Example: `mode=gray` or `mode rgb`.".into(),
+                })?;
+                opts.mode = parse_display_mode_value(raw)?;
+                set_mode = true;
+                idx += 1;
+            } else if !is_preview && !set_width && tok.chars().all(|c| c.is_ascii_digit()) {
+                opts.width = Some(parse_display_width_value(tok)?);
+                set_width = true;
+                idx += 1;
+            } else if !set_mode && DisplayColorMode::parse_str(tok).is_ok() {
+                opts.mode = parse_display_mode_value(tok)?;
+                set_mode = true;
+                idx += 1;
+            } else {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{tok}` for `get {}`", path.canonical),
+                    hint: "Supported options: `[width=32..=3840] [mode=rgb|gray]`.".into(),
+                });
+            }
+        }
+
+        return Ok(S2Command::NamespaceGet {
+            path,
+            mime_hint: None,
+            query: None,
+            details,
+            capture_opts: Some(opts),
+        });
+    }
+
     if tail.is_empty() {
         return Ok(S2Command::NamespaceGet {
             path,
             mime_hint: None,
             query: None,
             details: false,
+            capture_opts: None,
         });
     }
 
@@ -647,6 +737,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             mime_hint: None,
             query: Some(wire_query),
             details,
+            capture_opts: None,
         });
     }
 
@@ -697,6 +788,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
         mime_hint,
         query: None,
         details,
+        capture_opts: None,
     })
 }
 
@@ -1159,6 +1251,241 @@ fn parse_spectrum_watch_clauses(
             direction,
             options,
         }),
+        display: None,
+    })
+}
+
+/// Parses a display watch query string for a display namespace target (e.g. from Web `/api/watch`).
+pub fn parse_display_watch_query_str(
+    target_path: &str,
+    query_str: &str,
+) -> Result<WatchSpec, S2Error> {
+    let ns_path = parse_namespace_path(target_path)?;
+    let Some((monitor_key, is_preview)) = resolve_display_watch_target(&ns_path) else {
+        return Err(S2Error::Query {
+            domain: ns_path.canonical,
+            message: "target namespace is not a display capture stream".into(),
+            hint: "Use `display.screenshot`, `display.preview`, `display.monitors/<id>.screenshot`, or `display.monitors/<id>.preview`.".into(),
+        });
+    };
+    let tokens = tokenize_command_str(query_str)?;
+    parse_display_watch_clauses(monitor_key, is_preview, &tokens)
+}
+
+fn resolve_display_watch_target(path: &NamespacePath) -> Option<(Option<String>, bool)> {
+    if path.item_key.is_none() {
+        return match path.canonical.as_str() {
+            "system.display.screenshot" => Some((None, false)),
+            "system.display.preview" => Some((None, true)),
+            _ => None,
+        };
+    }
+    if let (Some(col), Some(item_key), Some(member)) =
+        (&path.collection, &path.item_key, &path.member)
+        && col == "system.display.monitors"
+    {
+        return match member.as_str() {
+            "screenshot" => Some((Some(item_key.clone()), false)),
+            "preview" => Some((Some(item_key.clone()), true)),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn parse_display_width_value(raw: &str) -> Result<u32, S2Error> {
+    let parsed: u32 = raw.trim().parse().map_err(|_| S2Error::Parse {
+        message: format!("invalid display `width` value `{raw}`"),
+        hint: "Specify an integer width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+    })?;
+    DisplayCaptureOptions::validate_width(parsed).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Specify an integer width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+    })
+}
+
+fn parse_display_mode_value(raw: &str) -> Result<DisplayColorMode, S2Error> {
+    DisplayColorMode::parse_str(raw).map_err(|message| S2Error::Parse {
+        message,
+        hint: "Supported modes: rgb | gray (e.g. `mode=rgb`, `mode=gray`).".into(),
+    })
+}
+
+fn parse_display_select_fields(
+    tokens: &[String],
+    mut idx: usize,
+    schema: &'static Schema,
+    domain: &str,
+) -> Result<(Vec<String>, usize), S2Error> {
+    let mut fields = Vec::new();
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let low = tok.to_ascii_lowercase();
+        if is_query_clause_keyword(tok)
+            || low.starts_with("width=")
+            || low.starts_with("--width=")
+            || low.starts_with("mode=")
+            || low.starts_with("--mode=")
+            || matches!(low.as_str(), "width" | "--width" | "mode" | "--mode")
+        {
+            break;
+        }
+        for part in tok.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canonical = if trimmed.eq_ignore_ascii_case("data_b64") {
+                "data_b64".to_owned()
+            } else {
+                resolve_schema_column(schema, domain, trimmed)?.0
+            };
+            if !fields.contains(&canonical) {
+                fields.push(canonical);
+            }
+        }
+        idx += 1;
+    }
+
+    if fields.is_empty() {
+        return Err(S2Error::Query {
+            domain: domain.to_owned(),
+            message: "`select` requires at least one field name".into(),
+            hint: format!(
+                "Valid fields for `{domain}`: data_b64, {}",
+                valid_fields_hint(schema)
+            ),
+        });
+    }
+    Ok((fields, idx))
+}
+
+fn parse_display_watch_clauses(
+    monitor_key: Option<String>,
+    is_preview: bool,
+    tokens: &[String],
+) -> Result<WatchSpec, S2Error> {
+    let schema = DisplayPreviewFrame::schema();
+    let domain_label = "system.display.screenshot";
+    let mut options = if is_preview {
+        DisplayCaptureOptions::preview()
+    } else {
+        DisplayCaptureOptions::stream_default()
+    };
+    let mut wire_query = WireQuery::default();
+    let mut take: Option<usize> = None;
+    let mut within: Option<Duration> = None;
+    let mut interval = default_display_watch_interval();
+    let mut no_initial = false;
+    let mut filters: Vec<WireFilter> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let low = tok.to_ascii_lowercase();
+
+        if let Some(val) = low
+            .strip_prefix("width=")
+            .or_else(|| low.strip_prefix("--width="))
+        {
+            options.width = Some(parse_display_width_value(val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = low
+            .strip_prefix("mode=")
+            .or_else(|| low.strip_prefix("--mode="))
+        {
+            options.mode = parse_display_mode_value(val)?;
+            idx += 1;
+            continue;
+        }
+
+        match low.as_str() {
+            "width" | "--width" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: "`width` requires a pixel value (32..=3840)".into(),
+                    hint: "Example: `width=256` or `width 128`.".into(),
+                })?;
+                options.width = Some(parse_display_width_value(raw)?);
+                idx += 1;
+            }
+            "mode" | "--mode" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: "`mode` requires a value (`rgb` or `gray`)".into(),
+                    hint: "Example: `mode=gray` or `mode rgb`.".into(),
+                })?;
+                options.mode = parse_display_mode_value(raw)?;
+                idx += 1;
+            }
+            "where" => {
+                idx += 1;
+                let (filter, next_idx) = parse_where_clause(tokens, idx, schema, domain_label)?;
+                filters.push(filter);
+                idx = next_idx;
+            }
+            "select" | "fields" => {
+                idx += 1;
+                let (fields, next_idx) =
+                    parse_display_select_fields(tokens, idx, schema, domain_label)?;
+                wire_query.select = Some(fields);
+                idx = next_idx;
+            }
+            "take" | "limit" | "top" => {
+                idx += 1;
+                let n = parse_usize_arg(tokens, idx, &low)?;
+                take = Some(n);
+                idx += 1;
+            }
+            "within" | "timeout" | "for" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{low}` requires a duration argument"),
+                    hint: "Example: `within 5s` or `within 500ms`.".into(),
+                })?;
+                within = Some(parse_duration(raw)?);
+                idx += 1;
+            }
+            "every" | "interval" => {
+                idx += 1;
+                let raw = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{low}` requires a duration argument"),
+                    hint: "Example: `every 500ms` or `every 1s`.".into(),
+                })?;
+                interval = parse_duration(raw)?;
+                idx += 1;
+            }
+            "--no-initial" | "no-initial" | "no_initial" | "--changes-only" | "changes-only"
+            | "changes_only" => {
+                no_initial = true;
+                idx += 1;
+            }
+            other => {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{other}` in `watch display.screenshot`"),
+                    hint: "Supported clauses: `[width=32..=3840] [mode=rgb|gray] [where <expr>] [select <f1,f2>] [every <dur>] [take <n>] [within <dur>]`.".into(),
+                });
+            }
+        }
+    }
+
+    wire_query.filter = combine_and(filters);
+    Ok(WatchSpec {
+        domain: CanonicalDomain::Capabilities,
+        point_key: None,
+        wire_query,
+        take,
+        within,
+        interval,
+        no_initial,
+        spectrum: None,
+        display: Some(DisplayWatchTarget {
+            monitor_key,
+            is_preview,
+            options,
+        }),
     })
 }
 
@@ -1184,6 +1511,7 @@ fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<Wat
         interval: default_watch_interval(),
         no_initial: false,
         spectrum: None,
+        display: None,
     };
 
     let mut idx = 0usize;

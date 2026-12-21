@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod devices;
+pub mod display;
 pub mod host;
 pub mod identity;
 pub mod memory;
@@ -15,12 +16,14 @@ pub use identity::InitSystem;
 
 use host::CpuStatSample;
 use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
-use s2_engine::{AudioCaptureInfo, HostFacts, PlatformAdapter, RawAudioChunk, S2Error};
+use s2_engine::{
+    AudioCaptureInfo, HostFacts, PlatformAdapter, RawAudioChunk, RawDisplayImage, S2Error,
+};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
-    MemoryPool, MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath,
-    NamespaceReadReport, NamespaceReceipt, ProcessRecord, ServiceDependency, ServiceRecord,
-    ServiceVerb, SocketBinding, StorageVolume,
+    DisplayCaptureOptions, DisplayMonitorRecord, MemoryPool, MetricSample, MutationReceipt,
+    NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt, ProcessRecord,
+    ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -203,6 +206,19 @@ impl PlatformAdapter for LinuxAdapter {
     ) -> Result<(AudioCaptureInfo, JoinHandle<()>), S2Error> {
         let host = self.host_label();
         namespaces::start_audio_capture(&self.ns_cache, &host, device_key, direction, tx, stop)
+    }
+
+    fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
+        display::namespace_display_monitors(&self.ns_cache)
+    }
+
+    fn capture_display_screenshot(
+        &self,
+        monitor_key: Option<&str>,
+        opts: DisplayCaptureOptions,
+    ) -> Result<RawDisplayImage, S2Error> {
+        let host = self.host_label();
+        display::capture_display_screenshot(&self.ns_cache, &host, monitor_key, opts)
     }
 }
 
