@@ -4,13 +4,18 @@ mod mcp;
 mod render;
 
 use futures_util::StreamExt;
-use s2_engine::{PlatformAdapter, S2Engine, S2Response, WatchSpec, assemble_machine_card};
+use s2_engine::{
+    PlatformAdapter, S2Command, S2Engine, S2OutputFormat, S2Response, WatchSpec, WireFormat,
+    assemble_machine_card, parse_tokens,
+};
 use s2_fleet::http_client;
 use s2_fleet::{KoiRegistrar, MdnsAdvertiser, MdnsFleetProvider};
-use s2_spec::{CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue};
+use s2_spec::{
+    CanonicalDomain, CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue,
+};
 use s2_web::ServeOptions;
 use serde_json::json;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -175,7 +180,9 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             let engine = Arc::new(native_engine());
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
-            execute_and_emit(&engine, &tokens, opts, &mut stdout, &mut stderr).await
+            let stdout_is_tty = stdout.is_terminal();
+            execute_and_emit_with_tty(&engine, &tokens, opts, &mut stdout, &mut stderr, stdout_is_tty)
+                .await
         }
     }
 }
@@ -1092,6 +1099,79 @@ fn try_execute_clipboard_set(
     None
 }
 
+fn try_parse_describe_proto(tokens: &[String]) -> Option<String> {
+    let mut slice = tokens;
+    if let Some(first) = slice.first()
+        && first.eq_ignore_ascii_case("this")
+    {
+        slice = &slice[1..];
+    }
+    if slice.len() < 3
+        || !(slice[0].eq_ignore_ascii_case("describe") || slice[0].eq_ignore_ascii_case("schema"))
+    {
+        return None;
+    }
+
+    let target = &slice[1];
+    let raw_fmt: &str = if slice.len() == 4
+        && (slice[2].eq_ignore_ascii_case("as")
+            || slice[2].eq_ignore_ascii_case("--as")
+            || slice[2].eq_ignore_ascii_case("format"))
+    {
+        &slice[3]
+    } else if slice.len() == 3 {
+        let tok = slice[2].as_str();
+        let (prefix, val) = tok.split_once('=')?;
+        if prefix.eq_ignore_ascii_case("as")
+            || prefix.eq_ignore_ascii_case("--as")
+            || prefix.eq_ignore_ascii_case("format")
+        {
+            val
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    if S2OutputFormat::parse(raw_fmt).ok() != Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) {
+        return None;
+    }
+
+    let entity = if let Some(domain) = CanonicalDomain::parse(target) {
+        domain.name().to_owned()
+    } else if let Ok(path) = NamespacePath::parse(target) {
+        path.canonical
+    } else {
+        target.clone()
+    };
+    Some(entity)
+}
+
+fn wire_extension(fmt: WireFormat) -> &'static str {
+    match fmt {
+        WireFormat::Protobuf => "pb",
+        WireFormat::Cbor => "cbor",
+        WireFormat::CborSeq => "cborseq",
+        WireFormat::Ndjson => "ndjson",
+        WireFormat::Json => "json",
+        WireFormat::ProtoSchema => "proto",
+        WireFormat::Sse => "sse",
+        WireFormat::MultipartMixedReplace => "mjpeg",
+    }
+}
+
+fn watch_entity_name(spec: &WatchSpec) -> &'static str {
+    if spec.display.is_some() {
+        "display.screenshot"
+    } else if spec.spectrum.is_some() {
+        "audio.spectrum"
+    } else {
+        spec.domain.name()
+    }
+}
+
+#[cfg(test)]
 async fn execute_and_emit<W: Write, E: Write>(
     engine: &Arc<S2Engine>,
     tokens: &[String],
@@ -1099,9 +1179,20 @@ async fn execute_and_emit<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
+    execute_and_emit_with_tty(engine, tokens, opts, stdout, stderr, false).await
+}
+
+async fn execute_and_emit_with_tty<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    tokens: &[String],
+    opts: CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+    stdout_is_tty: bool,
+) -> ExitCode {
     if let Some(intercepted) = try_execute_clipboard_set(engine.as_ref(), tokens, &opts) {
         return match intercepted {
-            Ok(resp) => emit_response(engine, resp, &opts, stdout, stderr).await,
+            Ok(resp) => emit_response(engine, resp, None, &opts, stdout, stderr, stdout_is_tty).await,
             Err((msg, Some(hint))) => {
                 let formatted = render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
                 let _ = writeln!(stderr, "{formatted}");
@@ -1114,7 +1205,40 @@ async fn execute_and_emit<W: Write, E: Write>(
         };
     }
 
-    let response = match engine.execute_tokens(tokens) {
+    if let Some(entity) = try_parse_describe_proto(tokens) {
+        return emit_proto_schema(engine.as_ref(), &entity, &opts, stdout, stderr);
+    }
+
+    let parsed = match parse_tokens(tokens) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            let formatted = render::render_error(&err, opts.json, opts.compact);
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let requested_format = match &parsed {
+        S2Command::Query(dq) => {
+            if dq.output_format == Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) {
+                return emit_proto_schema(engine.as_ref(), dq.domain.name(), &opts, stdout, stderr);
+            }
+            dq.output_format
+        }
+        S2Command::NamespaceGet {
+            path,
+            output_format,
+            ..
+        } => {
+            if *output_format == Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) {
+                return emit_proto_schema(engine.as_ref(), &path.canonical, &opts, stdout, stderr);
+            }
+            *output_format
+        }
+        _ => None,
+    };
+
+    let response = match engine.execute_command(parsed) {
         Ok(resp) => resp,
         Err(err) => {
             let formatted = render::render_error(&err, opts.json, opts.compact);
@@ -1123,7 +1247,16 @@ async fn execute_and_emit<W: Write, E: Write>(
         }
     };
 
-    emit_response(engine, response, &opts, stdout, stderr).await
+    emit_response(
+        engine,
+        response,
+        requested_format,
+        &opts,
+        stdout,
+        stderr,
+        stdout_is_tty,
+    )
+    .await
 }
 
 fn contains_watch(resp: &S2Response) -> bool {
@@ -1134,21 +1267,252 @@ fn contains_watch(resp: &S2Response) -> bool {
     }
 }
 
-async fn emit_response<W: Write, E: Write>(
-    engine: &Arc<S2Engine>,
-    response: S2Response,
+fn emit_proto_schema<W: Write, E: Write>(
+    engine: &S2Engine,
+    entity: &str,
     opts: &CliOptions,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
+    let schema = match engine.proto_schema(entity) {
+        Ok(s) => s,
+        Err(err) => {
+            let formatted = render::render_error(&err, opts.json, opts.compact);
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mime = WireFormat::ProtoSchema.as_mime();
+    if let Some(ref dest) = opts.out_path {
+        return write_wire_file_receipt(
+            dest,
+            schema.as_bytes(),
+            entity,
+            mime,
+            None,
+            opts,
+            stdout,
+            stderr,
+        );
+    }
+
+    write_raw_bytes(stdout, schema.as_bytes(), opts, stderr)
+}
+
+fn write_raw_bytes<W: Write, E: Write>(
+    stdout: &mut W,
+    payload: &[u8],
+    opts: &CliOptions,
+    stderr: &mut E,
+) -> ExitCode {
+    if let Err(err) = stdout.write_all(payload) {
+        if err.kind() != ErrorKind::BrokenPipe {
+            let formatted = render::render_cli_error(
+                &format!("failed to write output to stdout: {err}"),
+                None,
+                opts.json,
+                opts.compact,
+            );
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let Err(err) = stdout.flush()
+        && err.kind() != ErrorKind::BrokenPipe
+    {
+        let formatted = render::render_cli_error(
+            &format!("failed to flush stdout: {err}"),
+            None,
+            opts.json,
+            opts.compact,
+        );
+        let _ = writeln!(stderr, "{formatted}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_wire_file_receipt<W: Write, E: Write>(
+    dest: &str,
+    payload: &[u8],
+    entity: &str,
+    mime: &str,
+    rows: Option<usize>,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    if let Err(err) = std::fs::write(dest, payload) {
+        let formatted = render::render_cli_error(
+            &format!("failed to write output to `{dest}`: {err}"),
+            Some("Verify the destination directory exists and is writable."),
+            opts.json,
+            opts.compact,
+        );
+        let _ = writeln!(stderr, "{formatted}");
+        return ExitCode::FAILURE;
+    }
+
+    let receipt = if opts.json {
+        let mut obj = json!({
+            "kind": "wire_written",
+            "entity": entity,
+            "mime": mime,
+            "bytes": payload.len(),
+            "path": dest,
+        });
+        if let Some(count) = rows
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("rows".into(), json!(count));
+        }
+        obj.to_string()
+    } else {
+        format!("wrote {} B ({mime}) -> {dest}", payload.len())
+    };
+    let _ = write_and_flush(stdout, &receipt);
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_query_wire_format<W: Write, E: Write>(
+    engine: &S2Engine,
+    response: &S2Response,
+    domain: &str,
+    rows: &[serde_json::Value],
+    wire_fmt: WireFormat,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+    stdout_is_tty: bool,
+) -> ExitCode {
+    match wire_fmt {
+        WireFormat::ProtoSchema => emit_proto_schema(engine, domain, opts, stdout, stderr),
+        WireFormat::Json => {
+            let rendered = render::render_json(response, opts.compact);
+            if let Some(ref dest) = opts.out_path {
+                let mut bytes = rendered.into_bytes();
+                bytes.push(b'\n');
+                return write_wire_file_receipt(
+                    dest,
+                    &bytes,
+                    domain,
+                    wire_fmt.as_mime(),
+                    Some(rows.len()),
+                    opts,
+                    stdout,
+                    stderr,
+                );
+            }
+            let _ = write_and_flush(stdout, &rendered);
+            ExitCode::SUCCESS
+        }
+        WireFormat::Ndjson | WireFormat::Sse => {
+            let payload = match engine.encode_rows_for(domain, rows, wire_fmt) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let formatted = render::render_error(&err, opts.json, opts.compact);
+                    let _ = writeln!(stderr, "{formatted}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(ref dest) = opts.out_path {
+                return write_wire_file_receipt(
+                    dest,
+                    &payload,
+                    domain,
+                    wire_fmt.as_mime(),
+                    Some(rows.len()),
+                    opts,
+                    stdout,
+                    stderr,
+                );
+            }
+            write_raw_bytes(stdout, &payload, opts, stderr)
+        }
+        WireFormat::Cbor | WireFormat::CborSeq | WireFormat::Protobuf => {
+            let payload = match engine.encode_rows_for(domain, rows, wire_fmt) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let formatted = render::render_error(&err, opts.json, opts.compact);
+                    let _ = writeln!(stderr, "{formatted}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mime = wire_fmt.as_mime();
+            if let Some(ref dest) = opts.out_path {
+                return write_wire_file_receipt(
+                    dest,
+                    &payload,
+                    domain,
+                    mime,
+                    Some(rows.len()),
+                    opts,
+                    stdout,
+                    stderr,
+                );
+            }
+            if opts.raw || !stdout_is_tty {
+                return write_raw_bytes(stdout, &payload, opts, stderr);
+            }
+
+            let summary = if opts.json {
+                json!({
+                    "kind": "binary_wire_summary",
+                    "entity": domain,
+                    "mime": mime,
+                    "rows": rows.len(),
+                    "bytes": payload.len(),
+                    "hint": format!(
+                        "Pass --out {}.{} or --raw (or pipe stdout) to emit raw binary bytes.",
+                        domain.replace('.', "_"),
+                        wire_extension(wire_fmt)
+                    ),
+                })
+                .to_string()
+            } else {
+                render::render_binary_wire_summary(
+                    domain,
+                    mime,
+                    rows.len(),
+                    payload.len(),
+                    wire_extension(wire_fmt),
+                )
+            };
+            let _ = write_and_flush(stdout, &summary);
+            ExitCode::SUCCESS
+        }
+        WireFormat::MultipartMixedReplace => {
+            let err = engine
+                .encode_rows_for(domain, rows, wire_fmt)
+                .unwrap_err();
+            let formatted = render::render_error(&err, opts.json, opts.compact);
+            let _ = writeln!(stderr, "{formatted}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn emit_response<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    response: S2Response,
+    requested_format: Option<S2OutputFormat>,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+    stdout_is_tty: bool,
+) -> ExitCode {
     match response {
-        S2Response::WatchRequired(spec) => stream_watch_ndjson(engine, spec, opts, stdout, stderr).await,
+        S2Response::WatchRequired(spec) => stream_watch(engine, spec, opts, stdout, stderr).await,
         S2Response::Batch { mode, results } if results.iter().any(contains_watch) => {
             let _ = mode;
             for step in results {
                 match step {
                     S2Response::WatchRequired(spec) => {
-                        let code = stream_watch_ndjson(engine, spec, opts, stdout, stderr).await;
+                        let code = stream_watch(engine, spec, opts, stdout, stderr).await;
                         if code != ExitCode::SUCCESS {
                             return code;
                         }
@@ -1167,6 +1531,29 @@ async fn emit_response<W: Write, E: Write>(
                 }
             }
             ExitCode::SUCCESS
+        }
+        S2Response::QueryResult {
+            ref domain,
+            ref rows,
+            ..
+        } if requested_format
+            .and_then(S2OutputFormat::as_wire_format)
+            .is_some() =>
+        {
+            let wire_fmt = requested_format
+                .and_then(S2OutputFormat::as_wire_format)
+                .expect("checked is_some");
+            emit_query_wire_format(
+                engine.as_ref(),
+                &response,
+                domain,
+                rows,
+                wire_fmt,
+                opts,
+                stdout,
+                stderr,
+                stdout_is_tty,
+            )
         }
         S2Response::NamespaceRead(ref report)
             if (opts.out_path.is_some() || opts.raw)
@@ -1215,27 +1602,13 @@ async fn emit_response<W: Write, E: Write>(
                 }
 
                 if opts.raw {
-                    if let Err(err) = stdout.write_all(payload) {
-                        if err.kind() != ErrorKind::BrokenPipe {
-                            let formatted = render::render_cli_error(
-                                &format!("failed to write raw blob to stdout: {err}"),
-                                None,
-                                opts.json,
-                                opts.compact,
-                            );
-                            let _ = writeln!(stderr, "{formatted}");
-                            return ExitCode::FAILURE;
-                        }
-                        return ExitCode::SUCCESS;
-                    }
-                    let _ = stdout.flush();
-                    return ExitCode::SUCCESS;
+                    return write_raw_bytes(stdout, payload, opts, stderr);
                 }
             }
             ExitCode::SUCCESS
         }
         other => {
-            let rendered = if opts.json {
+            let rendered = if opts.json || requested_format == Some(S2OutputFormat::Wire(WireFormat::Json)) {
                 render::render_json(&other, opts.compact)
             } else {
                 render::render_response(&other)
@@ -1244,6 +1617,294 @@ async fn emit_response<W: Write, E: Write>(
             ExitCode::SUCCESS
         }
     }
+}
+
+enum StreamSink<'a, W: Write> {
+    Stdout(&'a mut W),
+    File(BufWriter<std::fs::File>),
+}
+
+impl<W: Write> StreamSink<'_, W> {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Stdout(w) => w.write_all(bytes),
+            Self::File(f) => f.write_all(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stdout(w) => w.flush(),
+            Self::File(f) => f.flush(),
+        }
+    }
+}
+
+async fn stream_watch<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    spec: WatchSpec,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    match spec.output_format {
+        Some(S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)) => {
+            stream_watch_multipart(engine, spec, opts, stdout, stderr).await
+        }
+        Some(S2OutputFormat::Wire(WireFormat::CborSeq | WireFormat::Cbor)) => {
+            stream_watch_binary(engine, spec, WireFormat::CborSeq, opts, stdout, stderr).await
+        }
+        Some(S2OutputFormat::Wire(WireFormat::Protobuf)) => {
+            stream_watch_binary(engine, spec, WireFormat::Protobuf, opts, stdout, stderr).await
+        }
+        Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) => {
+            emit_proto_schema(engine.as_ref(), watch_entity_name(&spec), opts, stdout, stderr)
+        }
+        None
+        | Some(S2OutputFormat::Wire(WireFormat::Sse | WireFormat::Ndjson | WireFormat::Json))
+        | Some(S2OutputFormat::ImagePng | S2OutputFormat::ImageJpeg) => {
+            stream_watch_ndjson(engine, spec, opts, stdout, stderr).await
+        }
+    }
+}
+
+async fn stream_watch_multipart<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    spec: WatchSpec,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let mut stream = engine.subscribe_display_raw(spec);
+    let mut file_sink: Option<BufWriter<std::fs::File>> = None;
+    if let Some(ref dest) = opts.out_path {
+        match std::fs::File::create(dest) {
+            Ok(f) => file_sink = Some(BufWriter::new(f)),
+            Err(err) => {
+                let formatted = render::render_cli_error(
+                    &format!("failed to create output file `{dest}`: {err}"),
+                    Some("Verify the destination directory exists and is writable."),
+                    opts.json,
+                    opts.compact,
+                );
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut frames: usize = 0;
+    let mut total_bytes: usize = 0;
+    {
+        let mut sink = match file_sink.take() {
+            Some(f) => StreamSink::File(f),
+            None => StreamSink::Stdout(stdout),
+        };
+
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(packet) => {
+                    let header = format!(
+                        "--s2-frame\r\n\
+                         Content-Type: {}\r\n\
+                         Content-Length: {}\r\n\
+                         X-S2-Encoder: {}\r\n\
+                         X-S2-Motion: {:.4}\r\n\
+                         X-S2-Dominant-Color: {}\r\n\
+                         \r\n",
+                        packet.frame.mime,
+                        packet.raw_bytes.len(),
+                        packet.frame.encoder,
+                        packet.frame.motion,
+                        packet.frame.dominant_color,
+                    );
+                    let write_res = sink
+                        .write_all(header.as_bytes())
+                        .and_then(|()| sink.write_all(&packet.raw_bytes))
+                        .and_then(|()| sink.write_all(b"\r\n"))
+                        .and_then(|()| sink.flush());
+                    if let Err(err) = write_res {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            return ExitCode::SUCCESS;
+                        }
+                        let formatted = render::render_cli_error(
+                            &format!("failed to write multipart frame: {err}"),
+                            None,
+                            opts.json,
+                            opts.compact,
+                        );
+                        let _ = writeln!(stderr, "{formatted}");
+                        return ExitCode::FAILURE;
+                    }
+                    frames += 1;
+                    total_bytes += header.len() + packet.raw_bytes.len() + 2;
+                }
+                Err(err) => {
+                    let formatted = render::render_error(&err, opts.json, opts.compact);
+                    let _ = writeln!(stderr, "{formatted}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    if let Some(ref dest) = opts.out_path {
+        let mime = WireFormat::MultipartMixedReplace.as_mime();
+        let receipt = if opts.json {
+            json!({
+                "kind": "stream_written",
+                "mime": mime,
+                "frames": frames,
+                "bytes": total_bytes,
+                "path": dest,
+            })
+            .to_string()
+        } else {
+            format!("wrote {total_bytes} B ({frames} frames, {mime}) -> {dest}")
+        };
+        let _ = write_and_flush(stdout, &receipt);
+    }
+
+    ExitCode::SUCCESS
+}
+
+async fn stream_watch_binary<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    spec: WatchSpec,
+    wire_fmt: WireFormat,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let entity = watch_entity_name(&spec);
+    let mut stream = engine.watch(spec);
+    let mut file_sink: Option<BufWriter<std::fs::File>> = None;
+    if let Some(ref dest) = opts.out_path {
+        match std::fs::File::create(dest) {
+            Ok(f) => file_sink = Some(BufWriter::new(f)),
+            Err(err) => {
+                let formatted = render::render_cli_error(
+                    &format!("failed to create output file `{dest}`: {err}"),
+                    Some("Verify the destination directory exists and is writable."),
+                    opts.json,
+                    opts.compact,
+                );
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut frames: usize = 0;
+    let mut total_bytes: usize = 0;
+    {
+        let mut sink = match file_sink.take() {
+            Some(f) => StreamSink::File(f),
+            None => StreamSink::Stdout(stdout),
+        };
+
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(event) => {
+                    let encoded = match wire_fmt {
+                        WireFormat::Protobuf => {
+                            let batch = match engine.encode_rows_for(
+                                entity,
+                                std::slice::from_ref(&event.row),
+                                WireFormat::Protobuf,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    let formatted =
+                                        render::render_error(&err, opts.json, opts.compact);
+                                    let _ = writeln!(stderr, "{formatted}");
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            // `encode_rows_for(..., Protobuf)` writes `0x0A <varint(len)> <msg>`.
+                            // Stripping the single-row batch tag `0x0A` yields a standard
+                            // varint length-delimited Protobuf streaming frame.
+                            if batch.first() == Some(&0x0A) {
+                                batch[1..].to_vec()
+                            } else {
+                                batch
+                            }
+                        }
+                        _ => {
+                            let ev_val = match serde_json::to_value(&event) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    let formatted = render::render_cli_error(
+                                        &format!("failed to serialize stream event: {err}"),
+                                        None,
+                                        opts.json,
+                                        opts.compact,
+                                    );
+                                    let _ = writeln!(stderr, "{formatted}");
+                                    return ExitCode::FAILURE;
+                                }
+                            };
+                            match engine.encode_rows_for(
+                                entity,
+                                std::slice::from_ref(&ev_val),
+                                WireFormat::CborSeq,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    let formatted =
+                                        render::render_error(&err, opts.json, opts.compact);
+                                    let _ = writeln!(stderr, "{formatted}");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        }
+                    };
+
+                    let write_res = sink.write_all(&encoded).and_then(|()| sink.flush());
+                    if let Err(err) = write_res {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            return ExitCode::SUCCESS;
+                        }
+                        let formatted = render::render_cli_error(
+                            &format!("failed to write binary stream frame: {err}"),
+                            None,
+                            opts.json,
+                            opts.compact,
+                        );
+                        let _ = writeln!(stderr, "{formatted}");
+                        return ExitCode::FAILURE;
+                    }
+                    frames += 1;
+                    total_bytes += encoded.len();
+                }
+                Err(err) => {
+                    let formatted = render::render_error(&err, opts.json, opts.compact);
+                    let _ = writeln!(stderr, "{formatted}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    if let Some(ref dest) = opts.out_path {
+        let mime = wire_fmt.as_mime();
+        let receipt = if opts.json {
+            json!({
+                "kind": "stream_written",
+                "entity": entity,
+                "mime": mime,
+                "frames": frames,
+                "bytes": total_bytes,
+                "path": dest,
+            })
+            .to_string()
+        } else {
+            format!("wrote {total_bytes} B ({frames} frames, {mime}) -> {dest}")
+        };
+        let _ = write_and_flush(stdout, &receipt);
+    }
+
+    ExitCode::SUCCESS
 }
 
 async fn stream_watch_ndjson<W: Write, E: Write>(
@@ -1782,5 +2443,509 @@ mod tests {
         assert!(!table.contains('\x1b'));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // Minimal RFC 8949 CBOR structural decoder for verifying CLI binary wire output.
+    fn decode_cbor_test_item(bytes: &[u8], pos: &mut usize) -> Result<Value, String> {
+        let head = *bytes.get(*pos).ok_or_else(|| "unexpected EOF".to_owned())?;
+        *pos += 1;
+        let major = head >> 5;
+        let ai = head & 0x1F;
+
+        let read_arg = |bytes: &[u8], pos: &mut usize, ai: u8| -> Result<u64, String> {
+            match ai {
+                0..=23 => Ok(u64::from(ai)),
+                24 => {
+                    let b = *bytes.get(*pos).ok_or_else(|| "EOF u8".to_owned())?;
+                    *pos += 1;
+                    Ok(u64::from(b))
+                }
+                25 => {
+                    let s = bytes.get(*pos..*pos + 2).ok_or_else(|| "EOF u16".to_owned())?;
+                    *pos += 2;
+                    Ok(u64::from(u16::from_be_bytes([s[0], s[1]])))
+                }
+                26 => {
+                    let s = bytes.get(*pos..*pos + 4).ok_or_else(|| "EOF u32".to_owned())?;
+                    *pos += 4;
+                    Ok(u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+                }
+                27 => {
+                    let s = bytes.get(*pos..*pos + 8).ok_or_else(|| "EOF u64".to_owned())?;
+                    *pos += 8;
+                    Ok(u64::from_be_bytes([
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    ]))
+                }
+                other => Err(format!("unsupported CBOR additional info {other}")),
+            }
+        };
+
+        match major {
+            0 => Ok(json!(read_arg(bytes, pos, ai)?)),
+            1 => {
+                let n = read_arg(bytes, pos, ai)?;
+                Ok(json!(-1_i128 - i128::from(n)))
+            }
+            2 => {
+                let len = read_arg(bytes, pos, ai)? as usize;
+                let s = bytes.get(*pos..*pos + len).ok_or_else(|| "EOF bytes".to_owned())?;
+                *pos += len;
+                Ok(json!(s))
+            }
+            3 => {
+                let len = read_arg(bytes, pos, ai)? as usize;
+                let s = bytes.get(*pos..*pos + len).ok_or_else(|| "EOF text".to_owned())?;
+                *pos += len;
+                let text = std::str::from_utf8(s).map_err(|e| e.to_string())?;
+                Ok(Value::String(text.to_owned()))
+            }
+            4 => {
+                let len = read_arg(bytes, pos, ai)? as usize;
+                let mut arr = Vec::with_capacity(len);
+                for _ in 0..len {
+                    arr.push(decode_cbor_test_item(bytes, pos)?);
+                }
+                Ok(Value::Array(arr))
+            }
+            5 => {
+                let len = read_arg(bytes, pos, ai)? as usize;
+                let mut map = serde_json::Map::with_capacity(len);
+                for _ in 0..len {
+                    let k = decode_cbor_test_item(bytes, pos)?;
+                    let v = decode_cbor_test_item(bytes, pos)?;
+                    let key_str = k.as_str().unwrap_or("").to_owned();
+                    map.insert(key_str, v);
+                }
+                Ok(Value::Object(map))
+            }
+            7 => match ai {
+                20 => Ok(Value::Bool(false)),
+                21 => Ok(Value::Bool(true)),
+                22 | 23 => Ok(Value::Null),
+                26 => {
+                    let s = bytes.get(*pos..*pos + 4).ok_or_else(|| "EOF f32".to_owned())?;
+                    *pos += 4;
+                    Ok(json!(f32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+                }
+                27 => {
+                    let s = bytes.get(*pos..*pos + 8).ok_or_else(|| "EOF f64".to_owned())?;
+                    *pos += 8;
+                    Ok(json!(f64::from_be_bytes([
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
+                    ])))
+                }
+                other => Err(format!("unsupported CBOR simple/float {other}")),
+            },
+            other => Err(format!("unsupported CBOR major type {other}")),
+        }
+    }
+
+    fn decode_protobuf_varint_test(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+        let mut value = 0_u64;
+        let mut shift = 0_u32;
+        for step in 0..10 {
+            let b = *bytes
+                .get(*pos)
+                .ok_or_else(|| "truncated varint".to_owned())?;
+            *pos += 1;
+            value |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(value);
+            }
+            if step == 9 {
+                return Err("varint overflow".to_owned());
+            }
+            shift += 7;
+        }
+        Err("varint overflow".to_owned())
+    }
+
+    fn count_protobuf_batch_rows(bytes: &[u8]) -> Result<usize, String> {
+        let mut pos = 0usize;
+        let mut rows = 0usize;
+        while pos < bytes.len() {
+            let tag = decode_protobuf_varint_test(bytes, &mut pos)?;
+            if tag != 0x0A {
+                return Err(format!("expected repeated field 1 tag 0x0A, got 0x{tag:02X}"));
+            }
+            let len = decode_protobuf_varint_test(bytes, &mut pos)? as usize;
+            if pos + len > bytes.len() {
+                return Err("truncated protobuf row message".to_owned());
+            }
+            if len == 0 {
+                return Err("empty protobuf row message".to_owned());
+            }
+            pos += len;
+            rows += 1;
+        }
+        Ok(rows)
+    }
+
+    fn count_protobuf_delimited_frames(bytes: &[u8]) -> Result<usize, String> {
+        let mut pos = 0usize;
+        let mut frames = 0usize;
+        while pos < bytes.len() {
+            let len = decode_protobuf_varint_test(bytes, &mut pos)? as usize;
+            if pos + len > bytes.len() {
+                return Err("truncated length-delimited protobuf frame".to_owned());
+            }
+            if len == 0 {
+                return Err("empty length-delimited protobuf frame".to_owned());
+            }
+            pos += len;
+            frames += 1;
+        }
+        Ok(frames)
+    }
+
+    #[tokio::test]
+    async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
+        let engine = fixture_engine();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("s2_cli_wire_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let expected_proc_rows = engine.adapter().processes().unwrap().len().min(2);
+        assert!(expected_proc_rows >= 1);
+
+        // 1. `s2 processes take 2 as cbor --raw` decodes valid RFC 8949 CBOR array of process maps
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["processes", "take", "2", "as", "cbor"]),
+            CliOptions {
+                raw: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(!out.is_empty());
+        let mut pos = 0usize;
+        let decoded = decode_cbor_test_item(&out, &mut pos).expect("valid CBOR");
+        assert_eq!(pos, out.len(), "expected exact CBOR consumption");
+        let arr = decoded.as_array().expect("CBOR array");
+        assert_eq!(arr.len(), expected_proc_rows);
+        assert!(arr[0].get("id").is_some());
+        assert!(arr[0].get("name").is_some());
+
+        // 2. `s2 services take 2 as cbor-seq --raw` decodes 2 sequential CBOR maps
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["services", "take", "2", "as", "cbor-seq"]),
+            CliOptions {
+                raw: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        while pos < out.len() {
+            let item = decode_cbor_test_item(&out, &mut pos).expect("valid cbor-seq item");
+            assert!(item.is_object());
+            count += 1;
+        }
+        assert_eq!(count, 2);
+
+        // 3. `s2 processes take 2 as protobuf --raw` produces valid non-empty Protobuf v3 batch
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["processes", "take", "2", "as", "protobuf"]),
+            CliOptions {
+                raw: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(!out.is_empty());
+        assert_eq!(
+            count_protobuf_batch_rows(&out).expect("valid protobuf batch"),
+            expected_proc_rows
+        );
+
+        // 4. `s2 processes take 2 as protobuf --out <file>` writes raw bytes & prints crisp receipt
+        let out_pb = tmp_dir.join("procs.pb");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["processes", "take", "2", "as", "protobuf"]),
+            CliOptions {
+                out_path: Some(out_pb.to_string_lossy().into_owned()),
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let pb_bytes = std::fs::read(&out_pb).unwrap();
+        assert_eq!(
+            count_protobuf_batch_rows(&pb_bytes).unwrap(),
+            expected_proc_rows
+        );
+        let receipt = String::from_utf8(out).unwrap();
+        assert!(
+            receipt.contains(&format!("wrote {} B (application/x-protobuf) -> ", pb_bytes.len())),
+            "unexpected receipt: {receipt}"
+        );
+
+        // 5. Interactive TTY guard suppresses raw binary garbage and shows MIME, bytes, and `next:`
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit_with_tty(
+            &engine,
+            &args(&["processes", "take", "2", "as", "protobuf"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+            true,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let tty_summary = String::from_utf8(out).expect("valid UTF-8 summary on TTY");
+        assert!(tty_summary.contains("application/x-protobuf"));
+        assert!(tty_summary.contains(&format!("{} B", pb_bytes.len())));
+        assert!(tty_summary.contains("next:"));
+        assert!(tty_summary.contains("--out"));
+        assert!(tty_summary.contains("--raw"));
+
+        // 6. `s2 services take 2 as ndjson` emits 2 clean JSON lines
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["services", "take", "2", "as", "ndjson"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let ndjson = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let row: Value = serde_json::from_str(line).expect("valid NDJSON row");
+            assert!(row.get("id").is_some());
+        }
+
+        // 7. `s2 processes as proto` and `s2 describe processes as proto` emit proto3 schema
+        for cmd_tokens in [
+            args(&["processes", "as", "proto"]),
+            args(&["describe", "processes", "as", "proto"]),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = execute_and_emit(
+                &engine,
+                &cmd_tokens,
+                CliOptions::default(),
+                &mut out,
+                &mut err,
+            )
+            .await;
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty());
+            let proto = String::from_utf8(out).unwrap();
+            assert!(proto.contains("syntax = \"proto3\";"), "proto:\n{proto}");
+            assert!(proto.contains("message ProcessRecordBatch"), "proto:\n{proto}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_and_emit_display_compression_jpeg_and_encoder_receipt() {
+        let engine = fixture_engine();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("s2_cli_display_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // 1. `s2 get display.preview compression=lossy --out <path>` writes encoded bytes cleanly
+        let out_lossy = tmp_dir.join("preview_lossy.jpg");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "display.preview", "compression=lossy"]),
+            CliOptions {
+                out_path: Some(out_lossy.to_string_lossy().into_owned()),
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let written = std::fs::read(&out_lossy).unwrap();
+        assert!(!written.is_empty());
+        let receipt = String::from_utf8(out).unwrap();
+        assert!(receipt.contains("wrote "), "receipt: {receipt}");
+
+        // 2. `s2 get display.preview as image/jpeg --out <path>` writes encoded bytes cleanly
+        let out_jpeg = tmp_dir.join("preview_as_jpeg.jpg");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "display.preview", "as", "image/jpeg"]),
+            CliOptions {
+                out_path: Some(out_jpeg.to_string_lossy().into_owned()),
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert!(!std::fs::read(&out_jpeg).unwrap().is_empty());
+
+        // 3. Human-readable receipt without `--out` displays encoder cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "display.preview"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let human = String::from_utf8(out).unwrap();
+        assert!(human.contains("encoder : rust/deflate-png"), "human:\n{human}");
+        assert!(human.contains("--out preview.png"), "human:\n{human}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_and_emit_streams_multipart_cbor_seq_and_protobuf_watches() {
+        let engine = fixture_engine();
+
+        // 1. `s2 watch display.screenshot width=160 compression=auto take 2 every 10ms as multipart/x-mixed-replace`
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&[
+                "watch",
+                "display.screenshot",
+                "width=160",
+                "compression=auto",
+                "take",
+                "2",
+                "every",
+                "10ms",
+                "as",
+                "multipart/x-mixed-replace",
+            ]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let lossy = String::from_utf8_lossy(&out);
+        assert_eq!(
+            lossy.matches("--s2-frame\r\n").count(),
+            2,
+            "expected 2 multipart boundaries"
+        );
+        assert!(lossy.contains("Content-Type: image/png\r\n"));
+        assert!(lossy.contains("Content-Length: "));
+        assert!(lossy.contains("X-S2-Encoder: rust/deflate-png\r\n"));
+        assert!(lossy.contains("X-S2-Motion: "));
+        assert!(lossy.contains("X-S2-Dominant-Color: #"));
+        // Verify real PNG magic signature is present inside raw frame bytes (zero Base64!)
+        let png_magic = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert!(
+            out.windows(png_magic.len()).any(|w| w == png_magic),
+            "expected raw PNG bytes in multipart frames"
+        );
+
+        // 2. `s2 watch services take 2 every 10ms as cbor-seq` streams valid RFC 8742 CBOR items
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&[
+                "watch",
+                "services",
+                "take",
+                "2",
+                "every",
+                "10ms",
+                "as",
+                "cbor-seq",
+            ]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let mut pos = 0usize;
+        let mut cbor_frames = 0usize;
+        while pos < out.len() {
+            let item = decode_cbor_test_item(&out, &mut pos).expect("valid cbor-seq watch frame");
+            assert_eq!(item["domain"], "services");
+            cbor_frames += 1;
+        }
+        assert_eq!(cbor_frames, 2);
+
+        // 3. `s2 watch services take 2 every 10ms as protobuf` streams length-delimited Protobuf frames
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&[
+                "watch",
+                "services",
+                "take",
+                "2",
+                "every",
+                "10ms",
+                "as",
+                "protobuf",
+            ]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        assert_eq!(
+            count_protobuf_delimited_frames(&out).expect("valid length-delimited protobuf stream"),
+            2
+        );
     }
 }

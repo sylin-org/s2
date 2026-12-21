@@ -825,6 +825,49 @@ impl fmt::Display for DisplayColorMode {
     }
 }
 
+/// Output compression strategy for `system.display.screenshot` and `system.display.preview`.
+///
+/// `Auto` defaults to lossless (OS lossless PNG -> pure-Rust fast deflate PNG), unless
+/// `Lossy` or `as image/jpeg` is explicitly requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayCompression {
+    #[default]
+    Auto,
+    Lossless,
+    Lossy,
+    None,
+}
+
+impl DisplayCompression {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Lossless => "lossless",
+            Self::Lossy => "lossy",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "lossless" | "png" => Ok(Self::Lossless),
+            "lossy" | "jpeg" | "jpg" => Ok(Self::Lossy),
+            "none" | "raw" => Ok(Self::None),
+            other => Err(format!(
+                "invalid display compression `{other}` (expected: auto | lossless | lossy | none)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for DisplayCompression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Connected display monitor record backing `system.display.monitors`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Queryable)]
 pub struct DisplayMonitorRecord {
@@ -841,13 +884,15 @@ pub struct DisplayMonitorRecord {
     pub primary: bool,
 }
 
-/// Capture options (`width` + `mode`) for `system.display.screenshot` / `preview`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Capture options (`width` + `mode` + `compression`) for `system.display.screenshot` / `preview`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DisplayCaptureOptions {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub width: Option<u32>,
     #[serde(default)]
     pub mode: DisplayColorMode,
+    #[serde(default)]
+    pub compression: DisplayCompression,
 }
 
 impl DisplayCaptureOptions {
@@ -856,6 +901,7 @@ impl DisplayCaptureOptions {
         Self {
             width: Some(320),
             mode: DisplayColorMode::Rgb,
+            compression: DisplayCompression::Auto,
         }
     }
 
@@ -864,6 +910,7 @@ impl DisplayCaptureOptions {
         Self {
             width: Some(256),
             mode: DisplayColorMode::Rgb,
+            compression: DisplayCompression::Auto,
         }
     }
 
@@ -891,6 +938,8 @@ pub struct DisplayPreviewScalar {
     pub native_height: u32,
     pub mode: String,
     pub mime: String,
+    #[serde(default)]
+    pub encoder: String,
     pub bytes: u64,
     pub motion: f64,
     pub changed_pct: f64,
@@ -898,7 +947,7 @@ pub struct DisplayPreviewScalar {
     pub dominant_color: String,
 }
 
-/// Streamed display preview frame with screen physics (motion, luma, dominant color) and PNG payload.
+/// Streamed display preview frame with screen physics (motion, luma, dominant color) and encoded image payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DisplayPreviewFrame {
     pub monitor_id: String,
@@ -909,6 +958,8 @@ pub struct DisplayPreviewFrame {
     pub native_height: u32,
     pub mode: String,
     pub mime: String,
+    #[serde(default)]
+    pub encoder: String,
     pub bytes: u64,
     pub motion: f64,
     pub changed_pct: f64,
@@ -934,6 +985,7 @@ impl DisplayPreviewFrame {
             native_height: self.native_height,
             mode: self.mode.clone(),
             mime: self.mime.clone(),
+            encoder: self.encoder.clone(),
             bytes: self.bytes,
             motion: self.motion,
             changed_pct: self.changed_pct,

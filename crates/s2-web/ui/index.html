@@ -78,9 +78,9 @@
       <section class="view" id="view-live" data-page="live" aria-label="Live Streams Showcase">
         <div class="page-heading">
           <div>
-            <span class="kicker">REAL-TIME SSE STREAMING SHOWCASE</span>
+            <span class="kicker">REAL-TIME SSE &amp; MULTIPART STREAMING</span>
             <h1 id="live-heading">Live</h1>
-            <p>Stream playback audio, microphone input, host metrics, OS events, and live screen preview simultaneously over native Server-Sent Events.</p>
+            <p>Stream playback audio, microphone input, host metrics, OS events, and live binary multipart or SSE screen preview simultaneously.</p>
           </div>
           <div class="page-heading-actions live-heading-actions">
             <span class="live-agg-stats" id="live-agg-stats" aria-live="polite">0 / 5 active · 0.0 fps · 0.0 KB/s</span>
@@ -352,6 +352,7 @@
               <div id="settings-daemon-rows">
                 <p class="muted-note">Loading daemon manifest…</p>
               </div>
+              <div class="codec-panel" id="settings-daemon-codec"></div>
             </section>
 
             <section class="settings-section" id="settings-policy" data-section="policy" aria-labelledby="settings-policy-title" hidden>

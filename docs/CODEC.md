@@ -1,0 +1,109 @@
+# S² Hot Query Codec (`linqr-codec`)
+
+S² boots **one** immutable, lock-free [`linqr-codec`](../../LinqR/adapters/linqr-codec/README.md) engine once per process (`OnceLock<Arc<HotCodecCache>>`) and shares it across CLI, HTTP, SSE, Multipart, and MCP.
+
+- **`linqr` core stays 100% pure** (`no tokio`, `no serde`, `no HTTP`, `no MIME`)—focused strictly on relational algebra, `Permit` governance, and multi-backend execution.
+- **`linqr-codec` owns the open, reusable codec engine**: full LinqR relational grammar (`where`, `orderby`, `select`, `distinct`, `skip`, `take`, `count`, `exists`), boot-time keyword collision checks, bidirectional formatting, `HotCodecCache` with `policy_epoch` invalidation, and zero-dependency binary wire encoders (CBOR, CBOR-Seq, Protobuf v3, and live `.proto3` schema synthesis).
+- **S² owns a ~100-line declarative bootloader** ([`crates/s2-engine/src/codec.rs`](../crates/s2-engine/src/codec.rs)) registering its 16 `#[derive(Queryable)]` entities and 13 host clauses (`as`, `every`, `within`, `width=`, `mode=`, `compression=`, `bins=`, `layout=`, `having`, `details`, `changes_only`, `dry_run`).
+
+---
+
+## How to Build Your Own Hot LinqR Codec
+
+```rust
+use linqr_codec::{Codec, HotCodecCache};
+use std::sync::{Arc, OnceLock};
+
+static CODEC: OnceLock<Arc<HotCodecCache>> = OnceLock::new();
+
+pub fn my_codec() -> &'static Arc<HotCodecCache> {
+    CODEC.get_or_init(|| {
+        let codec = Codec::builder()
+            .entity::<ProcessRecord>("processes")
+            .entity::<ServiceRecord>("services")
+            .entity_with_aliases::<ServiceDependency>("dependencies", &["deps"])
+            .flag("details", &["--details"])
+            .keyword("as", &["--as", "format"])
+            .keyword("every", &["--every", "interval"])
+            .kv("compression", &["--compression"])
+            .clause_values("compression", &["auto", "lossless", "lossy", "none"])
+            .nested_query("having", &[])
+            .build()
+            .expect("static dialect must never collide with LinqR keywords");
+
+        Arc::new(HotCodecCache::new(codec, 256))
+    })
+}
+```
+
+Once booted:
+- `decode_hot(entity, query, policy_epoch)` compiles text into `(WireQuery, ClauseBag)` once and serves repeat HTTP polls, fleet queries, and watch subscriptions straight from memory.
+- Flipping any ring in `Settings → Policy` bumps `policy_epoch`, invalidating stale cached decodes instantly.
+- `codec.describe()` exports the live grammar manifest; `GET /api/describe/codec` exposes it alongside live cache telemetry (`hits`, `misses`, `entries`, `hit_rate`) and detected display encoders.
+
+---
+
+## First-Class Wire Outputs (`as <format>` & `Accept:`)
+
+Every queryable S² domain and watch stream supports zero-dependency wire negotiation via `as <format>` (CLI/Exec), `?as=<format>` (HTTP), or the `Accept:` header:
+
+| Format | Clause / Alias | MIME Type | Notes |
+|---|---|---|---|
+| **JSON** | `as json` *(default)* | `application/json` | Human & AI agent default |
+| **NDJSON** | `as ndjson` | `application/x-ndjson` | 1 JSON object per line for `jq`/pipes |
+| **CBOR** | `as cbor` | `application/cbor` | RFC 8949 binary twin of JSON (zero Base64) |
+| **CBOR Sequences** | `as cbor-seq` | `application/cbor-seq` | RFC 8742 streaming binary frames (ESP8266/IoT friendly) |
+| **Protobuf v3** | `as protobuf` / `as pb` | `application/x-protobuf` | Schema-driven 1-based field tags, zero `protoc` |
+| **Proto3 Schema** | `as proto` | `text/x-protobuf` | Live synthesized `syntax = "proto3";` from LinqR `Schema` |
+| **Multipart Stream** | `as multipart` / `as mjpeg` | `multipart/x-mixed-replace` | Zero-Base64 live screen frames + `X-S2-*` physics headers |
+| **Image** | `as png` / `as jpeg` | `image/png`, `image/jpeg` | Direct display capture image bytes |
+
+### CLI Examples
+
+```powershell
+# Binary Protobuf v3 & CBOR straight from any LinqR query
+s2 processes orderby working_set_mb desc take 10 as protobuf --out procs.pb
+s2 services where state=running select id,state as cbor --out svcs.cbor
+
+# Synthesize a valid proto3 schema directly from LinqR's #[derive(Queryable)] Schema
+s2 describe processes as proto
+
+# Display capture with hardware-first compression ladder
+s2 get display.preview --out preview.png                      # compression=auto (lossless PNG)
+s2 get display.preview compression=lossy --out preview.jpg    # OS native JPEG (e.g. windows/wic-jpeg)
+
+# Live zero-Base64 multipart screen stream with motion gate
+s2 watch display.screenshot width=256 compression=auto where motion gt 0.01 every .5s as multipart/x-mixed-replace
+```
+
+### HTTP Examples
+
+```bash
+# Live codec manifest + hot cache stats + display encoder ladder
+curl http://127.0.0.1:7722/api/describe/codec
+
+# Live generated .proto3 contract for any registered S² entity
+curl http://127.0.0.1:7722/api/describe/proto/processes
+
+# Binary Protobuf / CBOR over HTTP (via ?as= or Accept:)
+curl -H "Accept: application/x-protobuf" "http://127.0.0.1:7722/api/this/processes?take=5" --output procs.pb
+curl "http://127.0.0.1:7722/api/this/processes?take=5&as=cbor" --output procs.cbor
+
+# Zero-JS live screen stream (works directly in <img src="...">, OBS, VLC, Home Assistant)
+# http://127.0.0.1:7722/api/watch/display.screenshot?width=256&compression=lossy&every=500ms&as=multipart/x-mixed-replace
+```
+
+---
+
+## Hardware-First Display Compression Ladder (`compression=`)
+
+S² probes host image codecs honestly and falls back cleanly to zero-dependency `#![forbid(unsafe_code)]` Rust:
+
+| Setting | Strategy | Windows (`leo-desktop-01`, `256×144`) | Linux |
+|---|---|---|---|
+| `compression=auto` *(default)* | **Lossless by default** (OS PNG → pure-Rust Sub+Deflate PNG) | `windows/wic-png` (~38 KB) | `rust/deflate-png` |
+| `compression=lossless` | Forced lossless PNG | `windows/wic-png` (~38 KB) | `rust/deflate-png` |
+| `compression=lossy` *(or `as jpeg`)* | OS SIMD JPEG → `rust/deflate-png` fallback | `windows/wic-jpeg` (~4.7 KB, **23.6× smaller** than raw!) | `linux/libjpeg-turbo` / `ffmpeg-jpeg` / `imagemagick-jpeg` → `rust/deflate-png` |
+| `compression=none` | Uncompressed stored-block PNG (`<0.1 ms` encode) | `rust/raw-png` (~111 KB) | `rust/raw-png` |
+
+Every stream frame is backed by the demand-activated **`DisplayCaptureHub`** (shared capture+encode across subscribers, **0% idle CPU** when zero viewers are connected) and reports its exact encoder via `X-S2-Encoder` (multipart/HTTP) and `frame.encoder` (SSE/JSON).

@@ -10,6 +10,7 @@ license.workspace = true
 s2-spec.workspace = true
 s2-engine.workspace = true
 linqr-wire.workspace = true
+linqr-codec.workspace = true
 axum.workspace = true
 tokio.workspace = true
 futures-core.workspace = true

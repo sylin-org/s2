@@ -14,10 +14,12 @@ pub mod storage;
 
 pub use identity::InitSystem;
 
+use display::DisplayEncoderProbe;
 use host::CpuStatSample;
 use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
 use s2_engine::{
-    AudioCaptureInfo, HostFacts, PlatformAdapter, RawAudioChunk, RawDisplayImage, S2Error,
+    AudioCaptureInfo, EncodedDisplayImage, HostFacts, PlatformAdapter, RawAudioChunk,
+    RawDisplayImage, S2Error,
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
@@ -26,7 +28,7 @@ use s2_spec::{
     ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
 };
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -38,6 +40,7 @@ pub struct LinuxAdapter {
     cpu_sample: Mutex<Option<CpuStatSample>>,
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
+    display_encoder_probe: OnceLock<DisplayEncoderProbe>,
 }
 
 impl LinuxAdapter {
@@ -53,6 +56,7 @@ impl LinuxAdapter {
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
+            display_encoder_probe: OnceLock::new(),
         }
     }
 
@@ -68,6 +72,7 @@ impl LinuxAdapter {
                 captured_at: Instant::now(),
             })),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
+            display_encoder_probe: OnceLock::new(),
         }
     }
 
@@ -219,6 +224,19 @@ impl PlatformAdapter for LinuxAdapter {
     ) -> Result<RawDisplayImage, S2Error> {
         let host = self.host_label();
         display::capture_display_screenshot(&self.ns_cache, &host, monitor_key, opts)
+    }
+
+    fn display_encoders(&self) -> Vec<String> {
+        display::display_encoders(&self.display_encoder_probe)
+    }
+
+    fn encode_display_image(
+        &self,
+        img: &RawDisplayImage,
+        opts: DisplayCaptureOptions,
+        prefer_jpeg: bool,
+    ) -> Option<EncodedDisplayImage> {
+        display::encode_display_image(&self.display_encoder_probe, img, opts, prefer_jpeg)
     }
 }
 

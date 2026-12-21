@@ -11,6 +11,7 @@ s2-spec.workspace = true
 linqr.workspace = true
 linqr-wire.workspace = true
 linqr-stream.workspace = true
+linqr-codec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

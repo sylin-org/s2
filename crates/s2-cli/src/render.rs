@@ -244,7 +244,7 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
-        "          [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists] [details]"
+        "          [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists] [details] [as <fmt>]"
     );
     let _ = writeln!(out, "  domains   : {}", guide.domains.join(", "));
     let _ = writeln!(
@@ -292,6 +292,10 @@ fn render_help(guide: &HelpGuide) -> String {
     let _ = writeln!(
         out,
         "  flags     : --json (deterministic JSON / NDJSON), --compact (single-line JSON), --in <path>, --out <path>, --raw"
+    );
+    let _ = writeln!(
+        out,
+        "  formats   : as json | ndjson | cbor | cbor-seq | protobuf | proto | multipart/x-mixed-replace | image/jpeg | image/png"
     );
 
     if !guide.examples.is_empty() {
@@ -1257,6 +1261,9 @@ fn render_watch_summary(spec: &WatchSpec) -> String {
     if spec.no_initial {
         parts.push("no_initial: true".to_owned());
     }
+    if let Some(fmt) = spec.output_format {
+        parts.push(format!("as: {}", fmt.as_mime()));
+    }
     let target = match &spec.point_key {
         Some(k) => format!("{}/{k}", spec.domain.name()),
         None => spec.domain.name().to_owned(),
@@ -1484,6 +1491,74 @@ fn is_text_blob_mime(mime: &str) -> bool {
         || base.ends_with("+xml")
 }
 
+/// Renders a safe human-readable summary when binary wire output (`protobuf`, `cbor`, `cbor-seq`)
+/// is requested on an interactive terminal without `--out` or `--raw`.
+pub fn render_binary_wire_summary(
+    entity: &str,
+    mime: &str,
+    rows: usize,
+    bytes: usize,
+    ext: &str,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "BINARY WIRE OUTPUT: {entity} ({mime})");
+    let _ = writeln!(out, "  rows  : {rows}");
+    let _ = writeln!(
+        out,
+        "  bytes : {} ({bytes} B)",
+        format_byte_size(bytes as u64)
+    );
+    let _ = writeln!(
+        out,
+        "  note  : binary payload suppressed on interactive terminal — pass --out <file> or --raw (or pipe stdout)"
+    );
+    out.push('\n');
+    let file_hint = format!(
+        "s2 {entity} ... --out {}.{ext}",
+        entity.replace('.', "_")
+    );
+    let raw_hint = format!("s2 {entity} ... --raw");
+    out.push_str(&format_next(&[&file_hint, &raw_hint]));
+    out
+}
+
+fn extract_blob_encoder(preview: &str) -> Option<&str> {
+    let open = preview.rfind('(')?;
+    let close = preview[open..].rfind(')')? + open;
+    let inner = &preview[open + 1..close];
+    let last = inner.rsplit(',').next()?.trim();
+    if !last.is_empty() && last.contains('/') && !last.contains(char::is_whitespace) {
+        Some(last)
+    } else {
+        None
+    }
+}
+
+fn suggested_blob_filename(namespace: &str, mime: &str) -> String {
+    let base = namespace
+        .rsplit('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output");
+    let ext = match mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    };
+    format!("{base}.{ext}")
+}
+
 fn format_byte_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -1586,8 +1661,18 @@ fn render_namespace_read(report: &NamespaceReadReport) -> String {
                     format_byte_size(*bytes)
                 );
                 let _ = writeln!(out, "  bytes   : {bytes}");
+                if let Some(encoder) = extract_blob_encoder(preview) {
+                    let _ = writeln!(out, "  encoder : {encoder}");
+                }
                 let _ = writeln!(out, "  preview : {preview}");
-                format_next(&["s2 get clipboard --out <file>", "s2 get clipboard.mime"])
+                if report.namespace == "system.clipboard" {
+                    format_next(&["s2 get clipboard --out <file>", "s2 get clipboard.mime"])
+                } else {
+                    let file_name = suggested_blob_filename(&report.namespace, mime);
+                    let out_cmd = format!("s2 get {} --out {file_name}", report.namespace);
+                    let raw_cmd = format!("s2 get {} --raw", report.namespace);
+                    format_next(&[&out_cmd, &raw_cmd, &desc_cmd])
+                }
             }
         }
         NamespaceValue::Subtree { entries } => {
@@ -2815,5 +2900,45 @@ mod tests {
         assert!(rendered_err.contains("available siblings: system.audio.volume, system.audio.muted"));
         assert!(rendered_err.contains("hint : inspect a sibling with `s2 describe system.audio.volume` or run `s2 capabilities`"));
         assert!(!rendered_err.contains('\x1b'));
+    }
+
+    #[test]
+    fn renders_display_blob_encoder_and_binary_wire_summary() {
+        use s2_spec::{NamespaceAccess, NamespaceKind, NamespaceSensitivity};
+
+        let jpeg_report = NamespaceReadReport {
+            namespace: "system.display.preview".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            backend: "win32/gdi".into(),
+            value: NamespaceValue::Blob {
+                mime: "image/jpeg".into(),
+                bytes: 2048,
+                text: None,
+                preview: "image/jpeg 320x180 (rgb, 2048 B, win32/wic-jpeg)".into(),
+                raw_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        };
+        let rendered = render_response(&S2Response::NamespaceRead(jpeg_report));
+        assert!(rendered.contains("mime    : image/jpeg (2.0 KiB)"));
+        assert!(rendered.contains("encoder : win32/wic-jpeg"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.ends_with('\n'));
+        assert_eq!(
+            rendered.lines().last(),
+            Some("next: s2 get system.display.preview --out preview.jpg  |  s2 get system.display.preview --raw  |  s2 describe system.display.preview")
+        );
+
+        let summary = render_binary_wire_summary("processes", "application/x-protobuf", 5, 412, "pb");
+        assert!(summary.contains("BINARY WIRE OUTPUT: processes (application/x-protobuf)"));
+        assert!(summary.contains("rows  : 5"));
+        assert!(summary.contains("bytes : 412 B (412 B)"));
+        assert!(!summary.contains('\x1b'));
+        assert!(!summary.ends_with('\n'));
+        assert_eq!(
+            summary.lines().last(),
+            Some("next: s2 processes ... --out processes.pb  |  s2 processes ... --raw")
+        );
     }
 }

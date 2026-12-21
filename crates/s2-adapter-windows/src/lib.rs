@@ -30,7 +30,7 @@ mod win32_util;
 
 use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 #[cfg(windows)]
-use s2_engine::{AudioCaptureInfo, RawAudioChunk, RawDisplayImage};
+use s2_engine::{AudioCaptureInfo, EncodedDisplayImage, RawAudioChunk, RawDisplayImage};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, ClipboardMimeEntry, DeviceExport, DeviceRecord, MemoryPool,
     MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
@@ -178,6 +178,24 @@ impl PlatformAdapter for WindowsAdapter {
         opts: DisplayCaptureOptions,
     ) -> Result<RawDisplayImage, S2Error> {
         display::capture_display_screenshot(monitor_key, opts)
+    }
+
+    fn display_encoders(&self) -> Vec<String> {
+        vec![
+            "windows/wic-png".into(),
+            "windows/wic-jpeg".into(),
+            "rust/deflate-png".into(),
+            "rust/raw-png".into(),
+        ]
+    }
+
+    fn encode_display_image(
+        &self,
+        img: &RawDisplayImage,
+        opts: DisplayCaptureOptions,
+        prefer_jpeg: bool,
+    ) -> Option<EncodedDisplayImage> {
+        display::encode_with_wic(img, opts, prefer_jpeg)
     }
 }
 
@@ -1364,5 +1382,42 @@ mod tests {
             },
             other => panic!("expected NamespaceRead for get display.preview, got {other:?}"),
         }
+
+        // 6. Display encoder catalog and compression ladder select Windows WIC PNG & JPEG.
+        assert_eq!(
+            adapter.display_encoders(),
+            vec![
+                "windows/wic-png".to_owned(),
+                "windows/wic-jpeg".to_owned(),
+                "rust/deflate-png".to_owned(),
+                "rust/raw-png".to_owned(),
+            ]
+        );
+        let ladder_png = s2_engine::display::encode_display_with_ladder(
+            &adapter,
+            &img,
+            DisplayCaptureOptions::preview(),
+            false,
+        );
+        assert_eq!(ladder_png.encoder, "windows/wic-png");
+        assert_eq!(ladder_png.mime, "image/png");
+        assert_eq!(
+            &ladder_png.bytes[..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
+
+        let ladder_jpeg = s2_engine::display::encode_display_with_ladder(
+            &adapter,
+            &img,
+            DisplayCaptureOptions::preview(),
+            true,
+        );
+        assert_eq!(ladder_jpeg.encoder, "windows/wic-jpeg");
+        assert_eq!(ladder_jpeg.mime, "image/jpeg");
+        assert_eq!(&ladder_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(
+            &ladder_jpeg.bytes[ladder_jpeg.bytes.len() - 2..],
+            &[0xFF, 0xD9]
+        );
     }
 }

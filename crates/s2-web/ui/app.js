@@ -508,6 +508,9 @@
     policyState: null, // { policy, read_only_clamp, caller_ring, policy_path }
     policyError: null,
     policyBusy: false,
+    codecInfo: null, // { descriptor, stats, display_encoders }
+    codecError: null,
+    codecLoading: false,
 
     // Cards view state
     selectedMachine: "this", // "this" | "all" | "peer:<id>" | "uninstrumented:<name>"
@@ -766,7 +769,8 @@
       apiJson("/api/this/doctor"),
       apiJson("/api/lan/cards"),
       apiJson("/api/koi"),
-      apiJson("/api/policy")
+      apiJson("/api/policy"),
+      apiJson("/api/describe/codec")
     ]);
 
     if (results[0].status === "fulfilled") state.manifest = results[0].value;
@@ -796,7 +800,15 @@
       state.policyError = results[7].reason?.error || null;
     }
 
-    const allFailed = results.every((r) => r.status === "rejected");
+    if (results[8].status === "fulfilled" && results[8].value && typeof results[8].value === "object") {
+      state.codecInfo = results[8].value;
+      state.codecError = null;
+    } else {
+      state.codecInfo = null;
+      state.codecError = results[8]?.reason?.error || null;
+    }
+
+    const allFailed = results.slice(0, 8).every((r) => r.status === "rejected");
     state.offline = allFailed;
 
     updateLampAndRibbon();
@@ -874,6 +886,8 @@
     }
     if (sectionName === "policy") {
       loadPolicyState();
+    } else if (sectionName === "daemon") {
+      loadCodecInfo();
     }
   }
 
@@ -4989,6 +5003,187 @@
         el("span", { class: "settings-acts" })
       ));
     }
+
+    renderCodecSettings();
+  }
+
+  async function loadCodecInfo() {
+    if (state.codecLoading) return;
+    state.codecLoading = true;
+    renderCodecSettings();
+    try {
+      const data = await apiJson("/api/describe/codec");
+      if (data && typeof data === "object") {
+        state.codecInfo = data;
+        state.codecError = null;
+      }
+    } catch (e) {
+      state.codecError = e?.error || "Hot codec telemetry unavailable";
+    } finally {
+      state.codecLoading = false;
+      renderCodecSettings();
+    }
+  }
+
+  function formatCodecHitRate(stats) {
+    const hits = Number(stats?.hits ?? 0);
+    const misses = Number(stats?.misses ?? 0);
+    const total = hits + misses;
+    if (total === 0) return "0.0% (cold)";
+    const raw = stats?.hit_rate;
+    if (raw !== undefined && raw !== null && Number.isFinite(Number(raw))) {
+      const n = Number(raw);
+      const pct = n > 1 ? n : n * 100;
+      return `${pct.toFixed(1)}% hit rate`;
+    }
+    return `${((hits / total) * 100).toFixed(1)}% hit rate`;
+  }
+
+  function renderCodecSettings() {
+    const host = $("settings-daemon-codec");
+    if (!host) return;
+    clearNode(host);
+
+    const refreshBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      disabled: state.codecLoading,
+      text: state.codecLoading ? "Refreshing…" : "Refresh",
+      on: { click: () => loadCodecInfo() }
+    });
+
+    host.appendChild(el("div", { class: "codec-panel-head" },
+      el("div", { class: "codec-panel-title" },
+        el("h3", { text: "Hot Query Codec" }),
+        el("span", { class: "codec-panel-sub", text: "linqr-codec · GET /api/describe/codec" })
+      ),
+      refreshBtn
+    ));
+
+    const info = state.codecInfo;
+    if (!info) {
+      host.appendChild(el("p", {
+        class: "muted-note",
+        text: state.codecLoading
+          ? "Loading hot query codec telemetry…"
+          : "Hot query codec telemetry unavailable on this daemon."
+      }));
+      return;
+    }
+
+    const descriptor = info.descriptor || {};
+    const stats = info.stats || {};
+    const entitiesList = Array.isArray(descriptor.entities) ? descriptor.entities : [];
+    const clausesList = Array.isArray(descriptor.clauses) ? descriptor.clauses : [];
+    const entityCount = Number(stats.entities ?? entitiesList.length);
+    const clauseCount = Number(stats.clauses ?? clausesList.length);
+
+    const entityNames = entitiesList
+      .map((item) => (typeof item === "string" ? item : (item?.name || item?.id || "")))
+      .filter(Boolean);
+    const entitySummary = entityNames.length > 0
+      ? `Entities: ${entityNames.slice(0, 8).join(", ")}${entityNames.length > 8 ? ` (+${entityNames.length - 8} more)` : ""}`
+      : "Compiled schema descriptors ready for binary encoding.";
+
+    const entries = Number(stats.entries ?? 0);
+    const capacity = Number(stats.capacity ?? 0);
+    const hits = Number(stats.hits ?? 0);
+    const misses = Number(stats.misses ?? 0);
+    const cacheMain = capacity > 0
+      ? `${entries} / ${capacity} entries · ${formatCodecHitRate(stats)}`
+      : `${entries} entries · ${formatCodecHitRate(stats)}`;
+    const cacheDetail = `${hits} hits · ${misses} misses`;
+
+    const encoders = Array.isArray(info.display_encoders)
+      ? info.display_encoders.map((e) => String(e)).filter(Boolean)
+      : [];
+    const encoderLadder = encoders.length > 0 ? encoders.join(" → ") : "None detected";
+
+    host.appendChild(el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Schema registry" }),
+      el("span", { class: "settings-state" },
+        el("b", { text: `${entityCount} ${entityCount === 1 ? "entity" : "entities"} · ${clauseCount} ${clauseCount === 1 ? "clause" : "clauses"}` }),
+        el("small", { class: "settings-detail", text: entitySummary })
+      ),
+      el("span", { class: "settings-acts" })
+    ));
+
+    host.appendChild(el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Plan cache" }),
+      el("span", { class: "settings-state" },
+        el("b", { text: cacheMain }),
+        el("small", { class: "settings-detail", text: cacheDetail })
+      ),
+      el("span", { class: "settings-acts" })
+    ));
+
+    host.appendChild(el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Display encoders" }),
+      el("span", { class: "settings-state" },
+        el("b", { class: "codec-ladder", text: encoderLadder }),
+        el("small", {
+          class: "settings-detail",
+          text: "Compression ladder: auto (lossless) · lossy (JPEG) · lossless (PNG) · none (raw)"
+        })
+      ),
+      el("span", { class: "settings-acts" })
+    ));
+
+    const protoPath = "/api/describe/proto/processes";
+    const protoFullUrl = buildLiveFullUrl(protoPath);
+    const examples = [
+      {
+        code: "s2 processes take 5 as protobuf",
+        copyVal: "s2 processes take 5 as protobuf",
+        toast: "Copied Protobuf CLI example",
+        btnLabel: "Copy"
+      },
+      {
+        code: "s2 services where status=up as cbor",
+        copyVal: "s2 services where status=up as cbor",
+        toast: "Copied CBOR CLI example",
+        btnLabel: "Copy"
+      },
+      {
+        code: protoPath,
+        copyVal: protoFullUrl,
+        toast: "Copied Proto3 schema URL",
+        btnLabel: "Copy URL",
+        openHref: protoPath
+      }
+    ];
+
+    const exampleRows = el("div", { class: "codec-examples" },
+      examples.map((ex) => {
+        const acts = el("span", { class: "codec-example-acts" });
+        if (ex.openHref) {
+          acts.appendChild(el("a", {
+            class: "codec-example-link",
+            href: ex.openHref,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            title: "Open raw .proto3 schema",
+            text: ".proto3"
+          }));
+        }
+        acts.appendChild(el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          text: ex.btnLabel,
+          on: { click: () => copyText(ex.copyVal, ex.toast) }
+        }));
+        return el("div", { class: "codec-example-row" },
+          el("code", { class: "codec-example-code", title: ex.code, text: ex.code }),
+          acts
+        );
+      })
+    );
+
+    host.appendChild(el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Binary wire examples" }),
+      el("span", { class: "settings-state" }, exampleRows),
+      el("span", { class: "settings-acts" })
+    ));
   }
 
   // ---------------------------- Settings → Policy (Ghostlight-style) -------
@@ -5547,6 +5742,18 @@
     { value: "1s", label: "1s" }
   ];
 
+  const LIVE_SCREEN_COMPRESSIONS = [
+    { value: "auto", label: "Auto" },
+    { value: "lossy", label: "Lossy (JPEG)" },
+    { value: "lossless", label: "Lossless (PNG)" },
+    { value: "none", label: "Raw" }
+  ];
+
+  const LIVE_SCREEN_WIRES = [
+    { value: "multipart", label: "Multipart (raw)" },
+    { value: "sse", label: "SSE (JSON)" }
+  ];
+
   function createLiveAudioChannel(opts) {
     return {
       key: opts.key,
@@ -5677,9 +5884,15 @@
     screen: {
       active: false,
       es: null,
+      abortCtrl: null,
+      streamGen: 0,
+      objectUrl: null,
+      prevObjectUrl: null,
       monitorPath: "display.screenshot",
       width: 256,
       mode: "rgb",
+      compression: "auto",
+      wire: "multipart",
       cadence: "500ms",
       motionGate: false,
       lastFrame: null,
@@ -5699,6 +5912,8 @@
       monitorSelect: null,
       widthSelect: null,
       modeSelect: null,
+      compressionSelect: null,
+      wireSelect: null,
       cadenceSelect: null,
       motionInput: null,
       motionLabel: null,
@@ -5712,7 +5927,9 @@
       lumaValEl: null,
       lumaBarEl: null,
       resStatEl: null,
+      encoderStatEl: null,
       modeStatEl: null,
+      wireStatEl: null,
       bytesStatEl: null,
       monStatEl: null
     }
@@ -7358,17 +7575,100 @@
     return `${r}, ${g}, ${b}`;
   }
 
+  function sanitizePreviewMime(mime) {
+    const base = String(mime || "image/png").split(";")[0].trim().toLowerCase();
+    if (base === "image/png" || base === "image/jpeg" || base === "image/webp") {
+      return base;
+    }
+    return "image/png";
+  }
+
   function sanitizePreviewDataUrl(mime, b64) {
     if (typeof b64 !== "string" || !b64) return "";
     const trimmed = b64.replace(/\s+/g, "");
     if (!trimmed || !/^[A-Za-z0-9+/=]+$/.test(trimmed)) return "";
-    const lowMime = String(mime || "image/png").trim().toLowerCase();
-    const safeMime = (lowMime === "image/png" || lowMime === "image/jpeg" || lowMime === "image/webp")
-      ? lowMime
-      : "image/png";
+    const safeMime = sanitizePreviewMime(mime);
     const dataUrl = `data:${safeMime};base64,${trimmed}`;
     if (!dataUrl.startsWith("data:image/") || !dataUrl.includes(";base64,")) return "";
     return dataUrl;
+  }
+
+  function formatMimeShort(mime) {
+    const base = String(mime || "").split(";")[0].trim().toLowerCase();
+    if (base === "image/jpeg") return "jpeg";
+    if (base === "image/webp") return "webp";
+    if (base === "image/png") return "png";
+    return "";
+  }
+
+  function parseMultipartBoundary(contentType) {
+    const raw = String(contentType || "");
+    const m = raw.match(/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+    const found = (m && (m[1] || m[2]) || "").trim();
+    if (!found) return "s2-frame";
+    return found.startsWith("--") ? found.slice(2) : found;
+  }
+
+  function findSubarray(haystack, needle, fromIndex = 0) {
+    const nLen = needle.length;
+    const limit = haystack.length - nLen;
+    if (nLen === 0 || limit < fromIndex) return -1;
+    const first = needle[0];
+    outer: for (let i = fromIndex; i <= limit; i++) {
+      if (haystack[i] !== first) continue;
+      for (let j = 1; j < nLen; j++) {
+        if (haystack[i + j] !== needle[j]) continue outer;
+      }
+      return i;
+    }
+    return -1;
+  }
+
+  function parseMultipartHeaders(headerText) {
+    const headers = Object.create(null);
+    const lines = String(headerText || "").split(/\r?\n/);
+    for (const line of lines) {
+      const colon = line.indexOf(":");
+      if (colon <= 0) continue;
+      const key = line.slice(0, colon).trim().toLowerCase();
+      const val = line.slice(colon + 1).trim();
+      if (key) headers[key] = val;
+    }
+    return headers;
+  }
+
+  function revokeLiveScreenObjectUrls(s) {
+    if (s.objectUrl) {
+      URL.revokeObjectURL(s.objectUrl);
+      s.objectUrl = null;
+    }
+    if (s.prevObjectUrl) {
+      URL.revokeObjectURL(s.prevObjectUrl);
+      s.prevObjectUrl = null;
+    }
+  }
+
+  function applyLiveScreenBlob(s, blob) {
+    if (!s.imgEl) return;
+    const nextUrl = URL.createObjectURL(blob);
+    if (s.prevObjectUrl) {
+      URL.revokeObjectURL(s.prevObjectUrl);
+      s.prevObjectUrl = null;
+    }
+    const previousUrl = s.objectUrl;
+    s.objectUrl = nextUrl;
+    s.prevObjectUrl = previousUrl;
+
+    const releasePrev = () => {
+      if (s.prevObjectUrl === previousUrl && previousUrl) {
+        URL.revokeObjectURL(previousUrl);
+        s.prevObjectUrl = null;
+      }
+    };
+    s.imgEl.onload = releasePrev;
+    s.imgEl.onerror = releasePrev;
+    s.imgEl.setAttribute("src", nextUrl);
+    s.imgEl.hidden = false;
   }
 
   function fmtBytesCompact(bytes) {
@@ -7406,10 +7706,14 @@
     const parts = [
       `width=${encodeURIComponent(String(s.width))}`,
       `mode=${encodeURIComponent(s.mode)}`,
+      `compression=${encodeURIComponent(s.compression || "auto")}`,
       `every=${encodeURIComponent(s.cadence)}`
     ];
     if (s.motionGate) {
       parts.push(`q=${encodeURIComponent("where motion gt 0.01")}`);
+    }
+    if (s.wire === "multipart") {
+      parts.push("as=multipart/x-mixed-replace");
     }
     return `/api/watch/${encodeSpectrumWatchPath(target)}?${parts.join("&")}`;
   }
@@ -7468,7 +7772,9 @@
       ph.appendChild(el("span", {
         text: s.motionGate
           ? "Live · waiting for screen motion > 1%…"
-          : "Connecting to display.screenshot stream…"
+          : s.wire === "multipart"
+            ? "Connecting to multipart/x-mixed-replace stream…"
+            : "Connecting to display.screenshot SSE stream…"
       }));
       return;
     }
@@ -7495,7 +7801,12 @@
       if (s.lumaValEl) s.lumaValEl.textContent = "Luma —";
       if (s.lumaBarEl) s.lumaBarEl.style.width = "0%";
       if (s.resStatEl) s.resStatEl.textContent = `${s.width}px · idle`;
-      if (s.modeStatEl) s.modeStatEl.textContent = s.mode;
+      if (s.encoderStatEl) {
+        s.encoderStatEl.textContent = `${s.compression} · idle`;
+        s.encoderStatEl.title = "";
+      }
+      if (s.modeStatEl) s.modeStatEl.textContent = `${s.mode} · ${s.compression}`;
+      if (s.wireStatEl) s.wireStatEl.textContent = s.wire === "multipart" ? "multipart/raw" : "sse/json";
       if (s.bytesStatEl) s.bytesStatEl.textContent = "—";
       if (s.monStatEl) s.monStatEl.textContent = selectedLiveScreenMonitorLabel();
       if (s.panelEl) s.panelEl.style.removeProperty("--ds-ambient-rgb");
@@ -7550,8 +7861,22 @@
       s.resStatEl.textContent = resLabel;
       s.resStatEl.title = resLabel;
     }
-    if (s.modeStatEl) s.modeStatEl.textContent = String(frame.mode || s.mode);
-    if (s.bytesStatEl) s.bytesStatEl.textContent = fmtBytesCompact(frame.bytes);
+    if (s.encoderStatEl) {
+      const encLabel = String(frame.encoder || "").trim() || `${s.compression}`;
+      s.encoderStatEl.textContent = encLabel;
+      s.encoderStatEl.title = encLabel;
+    }
+    if (s.modeStatEl) {
+      s.modeStatEl.textContent = `${String(frame.mode || s.mode)} · ${s.compression}`;
+    }
+    if (s.wireStatEl) {
+      s.wireStatEl.textContent = s.wire === "multipart" ? "multipart/raw" : "sse/json";
+    }
+    if (s.bytesStatEl) {
+      const mimeTag = formatMimeShort(frame.mime);
+      const sizeStr = fmtBytesCompact(frame.bytes);
+      s.bytesStatEl.textContent = mimeTag ? `${sizeStr} · ${mimeTag}` : sizeStr;
+    }
     if (s.monStatEl) s.monStatEl.textContent = String(frame.monitor_id || selectedLiveScreenMonitorLabel());
   }
 
@@ -7584,6 +7909,11 @@
     }
     if (s.copyBtn) {
       s.copyBtn.disabled = !available;
+      const isMultipart = s.wire === "multipart";
+      s.copyBtn.textContent = isMultipart ? "Copy MJPEG URL" : "Copy SSE";
+      s.copyBtn.title = isMultipart
+        ? "Copy raw multipart/x-mixed-replace URL for <img src>, OBS, or Home Assistant"
+        : "Copy Server-Sent Events stream URL";
     }
     if (s.motionLabel) {
       s.motionLabel.classList.toggle("is-checked", Boolean(s.motionGate));
@@ -7621,7 +7951,7 @@
 
     if (!s.active) {
       host.appendChild(el("span", null,
-        `Idle · 0% CPU · ${s.width}px ${s.mode} · every ${s.cadence} · `,
+        `Idle · 0% CPU · ${s.width}px ${s.mode} · ${s.compression} · ${s.wire} · every ${s.cadence} · `,
         policySpan
       ));
       host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s · 0 frames" }));
@@ -7629,8 +7959,8 @@
     }
 
     const leftPrefix = s.motionGate
-      ? `Motion > 1% gate · every ${s.cadence} · `
-      : `Streaming ${s.width}px ${s.mode} · every ${s.cadence} · `;
+      ? `Motion > 1% gate · ${s.compression} · ${s.wire} · every ${s.cadence} · `
+      : `Streaming ${s.width}px ${s.mode} · ${s.compression} · ${s.wire} · every ${s.cadence} · `;
     host.appendChild(el("span", null, leftPrefix, policySpan));
     host.appendChild(el("span", {
       class: "live-foot-rate",
@@ -7681,6 +8011,11 @@
 
   function stopLiveScreen(statusLabel = "idle", policyMsg = "") {
     const s = liveState.screen;
+    s.streamGen += 1;
+    if (s.abortCtrl) {
+      s.abortCtrl.abort();
+      s.abortCtrl = null;
+    }
     if (s.es) {
       s.es.close();
       s.es = null;
@@ -7695,9 +8030,12 @@
     s.kbps = 0;
 
     if (s.imgEl) {
+      s.imgEl.onload = null;
+      s.imgEl.onerror = null;
       s.imgEl.removeAttribute("src");
       s.imgEl.hidden = true;
     }
+    revokeLiveScreenObjectUrls(s);
     renderLiveScreenTelemetry(null);
     syncLiveScreenUi(statusLabel);
     updateLiveScreenFoot();
@@ -7708,9 +8046,259 @@
     }
   }
 
+  async function startLiveScreenMultipart(url, gen, ctrl) {
+    const s = liveState.screen;
+    let reader = null;
+    try {
+      const res = await fetch(url, {
+        signal: ctrl.signal,
+        cache: "no-store",
+        headers: {
+          Accept: "multipart/x-mixed-replace, */*"
+        }
+      });
+
+      if (s.streamGen !== gen || !s.active) return;
+
+      if (!res.ok) {
+        let msg = `Screen preview stream failed (HTTP ${res.status})`;
+        let kind = "";
+        try {
+          const parsed = await res.json();
+          msg = parsed?.error || parsed?.message || msg;
+          kind = parsed?.kind || parsed?.code || "";
+        } catch (_) {
+          // Non-JSON error body
+        }
+        if (s.streamGen !== gen || !s.active) return;
+        if (res.status === 403 || isPolicyDenialError(msg, kind)) {
+          stopLiveScreen("local-only", "Local-only stream — widen system.display.screenshot in Settings → Policy");
+        } else {
+          stopLiveScreen("error", "");
+          showToast(msg, true);
+        }
+        return;
+      }
+
+      if (!res.body || typeof res.body.getReader !== "function") {
+        stopLiveScreen("error", "");
+        showToast("Browser ReadableStream unavailable for multipart preview", true);
+        return;
+      }
+
+      const boundary = parseMultipartBoundary(res.headers.get("content-type"));
+      const textEncoder = new TextEncoder();
+      const headerDecoder = new TextDecoder("utf-8");
+      const boundaryNeedle = textEncoder.encode(`--${boundary}`);
+      const headerEndNeedle = new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a]);
+
+      let buf = new Uint8Array(0);
+      let head = 0;
+      let tail = 0;
+
+      const appendChunk = (chunk) => {
+        const avail = tail - head;
+        const needed = avail + chunk.byteLength;
+        if (tail + chunk.byteLength > buf.length) {
+          if (needed <= buf.length) {
+            buf.copyWithin(0, head, tail);
+            head = 0;
+            tail = avail;
+          } else {
+            let nextCap = buf.length > 0 ? buf.length : 16384;
+            while (nextCap < needed) nextCap *= 2;
+            const next = new Uint8Array(nextCap);
+            if (avail > 0) next.set(buf.subarray(head, tail), 0);
+            buf = next;
+            head = 0;
+            tail = avail;
+          }
+        }
+        buf.set(chunk, tail);
+        tail += chunk.byteLength;
+      };
+
+      const consumeBytes = (n) => {
+        head += n;
+        if (head >= tail) {
+          head = 0;
+          tail = 0;
+          if (buf.length > 512 * 1024) {
+            buf = new Uint8Array(0);
+          }
+        }
+      };
+
+      const numHeader = (headers, key, fallback = 0) => {
+        const raw = headers[key];
+        if (raw === undefined || raw === "") return fallback;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : fallback;
+      };
+
+      const dispatchBinaryFrame = (headers, frameBytes) => {
+        if (s.streamGen !== gen || !s.active) return;
+        if (!frameBytes || frameBytes.byteLength === 0) return;
+
+        const safeMime = sanitizePreviewMime(headers["content-type"]);
+        s.framesInWindow += 1;
+        s.framesTotal += 1;
+
+        const frame = {
+          seq: numHeader(headers, "x-s2-seq", s.framesTotal),
+          monitor_id: headers["x-s2-monitor"] || selectedLiveScreenMonitorLabel(),
+          width: numHeader(headers, "x-s2-width", s.width),
+          height: numHeader(headers, "x-s2-height", 0),
+          native_width: numHeader(headers, "x-s2-native-width", 0),
+          native_height: numHeader(headers, "x-s2-native-height", 0),
+          mode: headers["x-s2-mode"] || s.mode,
+          encoder: headers["x-s2-encoder"] || "",
+          mime: safeMime,
+          bytes: frameBytes.byteLength,
+          motion: numHeader(headers, "x-s2-motion", 0),
+          changed_pct: numHeader(headers, "x-s2-changed-pct", 0),
+          luma: numHeader(headers, "x-s2-luma", 0),
+          dominant_color: headers["x-s2-dominant-color"] || ""
+        };
+
+        s.lastFrame = frame;
+        const blob = new Blob([frameBytes], { type: safeMime });
+        applyLiveScreenBlob(s, blob);
+        updateLiveScreenPlaceholder();
+        renderLiveScreenTelemetry(frame);
+        updateLiveScreenFoot();
+      };
+
+      reader = res.body.getReader();
+      let streamClosed = false;
+
+      while (!streamClosed && s.streamGen === gen && s.active) {
+        const { value, done } = await reader.read();
+        if (s.streamGen !== gen || !s.active) break;
+
+        if (value && value.byteLength > 0) {
+          s.bytesInWindow += value.byteLength;
+          appendChunk(value);
+
+          while (s.streamGen === gen && s.active) {
+            const view = buf.subarray(head, tail);
+            const bIdx = findSubarray(view, boundaryNeedle, 0);
+            if (bIdx === -1) {
+              if (view.length > boundaryNeedle.length) {
+                consumeBytes(view.length - boundaryNeedle.length);
+              }
+              break;
+            }
+            if (bIdx > 0) {
+              consumeBytes(bIdx);
+              continue;
+            }
+
+            let afterB = boundaryNeedle.length;
+            if (view.length < afterB + 2) break;
+
+            // Closing boundary: --<boundary>--
+            if (view[afterB] === 0x2d && view[afterB + 1] === 0x2d) {
+              streamClosed = true;
+              break;
+            }
+
+            if (view[afterB] === 0x0d && view[afterB + 1] === 0x0a) {
+              afterB += 2;
+            } else if (view[afterB] === 0x0a) {
+              afterB += 1;
+            } else {
+              consumeBytes(1);
+              continue;
+            }
+
+            let hdrEnd = -1;
+            let sepLen = 4;
+            if (view.length >= afterB + 2 && view[afterB] === 0x0d && view[afterB + 1] === 0x0a) {
+              hdrEnd = afterB;
+              sepLen = 2;
+            } else {
+              hdrEnd = findSubarray(view, headerEndNeedle, afterB);
+            }
+
+            if (hdrEnd === -1) {
+              if (view.length - afterB > 65536) {
+                consumeBytes(afterB);
+                continue;
+              }
+              break;
+            }
+
+            const headerText = headerDecoder.decode(view.subarray(afterB, hdrEnd));
+            const headers = parseMultipartHeaders(headerText);
+            const bodyStart = hdrEnd + sepLen;
+            const clRaw = headers["content-length"];
+            const contentLength = clRaw !== undefined ? Number.parseInt(clRaw, 10) : NaN;
+
+            if (Number.isFinite(contentLength) && contentLength >= 0) {
+              if (view.length < bodyStart + contentLength) break;
+              const frameBytes = view.slice(bodyStart, bodyStart + contentLength);
+              let advance = bodyStart + contentLength;
+              if (advance + 2 <= view.length && view[advance] === 0x0d && view[advance + 1] === 0x0a) {
+                advance += 2;
+              }
+              consumeBytes(advance);
+              dispatchBinaryFrame(headers, frameBytes);
+            } else {
+              const nextB = findSubarray(view, boundaryNeedle, bodyStart);
+              if (nextB === -1) break;
+              let bodyEnd = nextB;
+              if (bodyEnd >= bodyStart + 2 && view[bodyEnd - 2] === 0x0d && view[bodyEnd - 1] === 0x0a) {
+                bodyEnd -= 2;
+              }
+              const frameBytes = view.slice(bodyStart, bodyEnd);
+              consumeBytes(nextB);
+              dispatchBinaryFrame(headers, frameBytes);
+            }
+          }
+        }
+
+        if (done) {
+          streamClosed = true;
+        }
+      }
+
+      if (s.streamGen === gen && s.active) {
+        stopLiveScreen("idle");
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || s.streamGen !== gen || !s.active) {
+        return;
+      }
+      const isRemoteCaller = Boolean(
+        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
+      );
+      if (s.framesTotal === 0 && (isRemoteCaller || isDisplayStreamBlockedByPolicy())) {
+        stopLiveScreen("local-only", "Local-only stream — widen system.display.screenshot in Settings → Policy");
+      } else {
+        stopLiveScreen("error", "");
+        showToast("Screen preview stream disconnected", true);
+      }
+    } finally {
+      if (reader) {
+        reader.cancel().catch(() => {});
+      }
+      if (s.abortCtrl === ctrl) {
+        s.abortCtrl = null;
+      }
+    }
+  }
+
   function startLiveScreen() {
     const s = liveState.screen;
     if (!isLiveScreenAvailable()) return;
+    s.streamGen += 1;
+    const gen = s.streamGen;
+
+    if (s.abortCtrl) {
+      s.abortCtrl.abort();
+      s.abortCtrl = null;
+    }
     if (s.es) {
       s.es.close();
       s.es = null;
@@ -7726,16 +8314,32 @@
     s.kbps = 0;
 
     if (s.imgEl) {
+      s.imgEl.onload = null;
+      s.imgEl.onerror = null;
       s.imgEl.removeAttribute("src");
       s.imgEl.hidden = true;
     }
+    revokeLiveScreenObjectUrls(s);
 
     const url = buildLiveScreenRelUrl();
+
+    if (s.wire === "multipart") {
+      const ctrl = new AbortController();
+      s.abortCtrl = ctrl;
+      syncLiveScreenUi("live");
+      renderLiveScreenTelemetry(null);
+      updateLiveScreenFoot();
+      syncLiveStatsTimer();
+      updateLampAndRibbon();
+      startLiveScreenMultipart(url, gen, ctrl);
+      return;
+    }
+
     const es = new EventSource(url);
     s.es = es;
 
     const onFrameEvent = (ev) => {
-      if (!s.active || s.es !== es) return;
+      if (!s.active || s.es !== es || s.streamGen !== gen) return;
       s.framesInWindow += 1;
       s.framesTotal += 1;
       s.bytesInWindow += ev.data ? ev.data.length : 0;
@@ -7753,6 +8357,8 @@
       const rawB64 = frame.data_b64 || frame.png_base64 || "";
       const dataUrl = sanitizePreviewDataUrl(frame.mime, rawB64);
       if (dataUrl && s.imgEl) {
+        s.imgEl.onload = null;
+        s.imgEl.onerror = null;
         s.imgEl.setAttribute("src", dataUrl);
         s.imgEl.hidden = false;
       }
@@ -7766,12 +8372,12 @@
     }
 
     es.addEventListener("heartbeat", (ev) => {
-      if (!s.active || s.es !== es) return;
+      if (!s.active || s.es !== es || s.streamGen !== gen) return;
       s.bytesInWindow += ev.data ? ev.data.length : 0;
     });
 
     es.addEventListener("s2_error", (ev) => {
-      if (s.es !== es) return;
+      if (s.es !== es || s.streamGen !== gen) return;
       let msg = "Screen preview stream denied or unavailable";
       let kind = "";
       try {
@@ -7790,11 +8396,11 @@
     });
 
     es.addEventListener("done", () => {
-      if (s.es === es) stopLiveScreen("idle");
+      if (s.es === es && s.streamGen === gen) stopLiveScreen("idle");
     });
 
     es.onerror = () => {
-      if (!s.active || s.es !== es) return;
+      if (!s.active || s.es !== es || s.streamGen !== gen) return;
       const isRemoteCaller = Boolean(
         state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
       );
@@ -7877,6 +8483,51 @@
       }))
     );
 
+    const compressionSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": "Preview compression",
+      title: "Compression ladder (auto defaults to lossless PNG)",
+      on: {
+        change: (ev) => {
+          s.compression = ev.target.value || "auto";
+          if (s.active) startLiveScreen();
+          else {
+            renderLiveScreenTelemetry(null);
+            updateLiveScreenFoot();
+          }
+        }
+      }
+    },
+      LIVE_SCREEN_COMPRESSIONS.map((opt) => el("option", {
+        value: opt.value,
+        selected: opt.value === s.compression ? true : undefined,
+        text: opt.label
+      }))
+    );
+
+    const wireSelect = el("select", {
+      class: "ctrl-select live-select-sm",
+      "aria-label": "Preview wire transport",
+      title: "Zero-Base64 multipart/x-mixed-replace or SSE JSON",
+      on: {
+        change: (ev) => {
+          s.wire = ev.target.value || "multipart";
+          if (s.active) startLiveScreen();
+          else {
+            renderLiveScreenTelemetry(null);
+            syncLiveScreenUi(s.statusLabel);
+            updateLiveScreenFoot();
+          }
+        }
+      }
+    },
+      LIVE_SCREEN_WIRES.map((opt) => el("option", {
+        value: opt.value,
+        selected: opt.value === s.wire ? true : undefined,
+        text: opt.label
+      }))
+    );
+
     const cadenceSelect = el("select", {
       class: "ctrl-select live-select-sm",
       "aria-label": "Preview cadence",
@@ -7928,11 +8579,14 @@
     const copyBtn = el("button", {
       class: "ghost-button sm",
       type: "button",
-      text: "Copy SSE",
+      text: s.wire === "multipart" ? "Copy MJPEG URL" : "Copy SSE",
       on: {
         click: () => {
           if (!isLiveScreenAvailable()) return;
-          copyText(buildLiveFullUrl(buildLiveScreenRelUrl()), "Copied Screen Preview SSE URL");
+          const toast = s.wire === "multipart"
+            ? "Copied Screen Preview MJPEG URL"
+            : "Copied Screen Preview SSE URL";
+          copyText(buildLiveFullUrl(buildLiveScreenRelUrl()), toast);
         }
       }
     });
@@ -7975,9 +8629,11 @@
     );
 
     const resStatEl = el("span", { class: "live-ds-stat-val", text: `${s.width}px · idle` });
-    const modeStatEl = el("span", { class: "live-ds-stat-val", text: s.mode });
+    const encoderStatEl = el("span", { class: "live-ds-stat-val is-encoder", text: `${s.compression} · idle` });
     const bytesStatEl = el("span", { class: "live-ds-stat-val", text: "—" });
     const monStatEl = el("span", { class: "live-ds-stat-val", text: "Primary" });
+    const modeStatEl = el("span", { class: "live-ds-stat-val", text: `${s.mode} · ${s.compression}` });
+    const wireStatEl = el("span", { class: "live-ds-stat-val", text: s.wire === "multipart" ? "multipart/raw" : "sse/json" });
 
     const statsBlock = el("div", { class: "live-ds-stats" },
       el("div", { class: "live-ds-stat" },
@@ -7985,8 +8641,8 @@
         resStatEl
       ),
       el("div", { class: "live-ds-stat" },
-        el("span", { class: "live-ds-label", text: "Color mode" }),
-        modeStatEl
+        el("span", { class: "live-ds-label", text: "Encoder" }),
+        encoderStatEl
       ),
       el("div", { class: "live-ds-stat" },
         el("span", { class: "live-ds-label", text: "Payload" }),
@@ -7995,6 +8651,14 @@
       el("div", { class: "live-ds-stat" },
         el("span", { class: "live-ds-label", text: "Monitor" }),
         monStatEl
+      ),
+      el("div", { class: "live-ds-stat" },
+        el("span", { class: "live-ds-label", text: "Color mode" }),
+        modeStatEl
+      ),
+      el("div", { class: "live-ds-stat" },
+        el("span", { class: "live-ds-label", text: "Wire" }),
+        wireStatEl
       )
     );
 
@@ -8022,6 +8686,8 @@
           monitorSelect,
           widthSelect,
           modeSelect,
+          compressionSelect,
+          wireSelect,
           cadenceSelect,
           motionLabel,
           toggleBtn,
@@ -8041,6 +8707,8 @@
     s.monitorSelect = monitorSelect;
     s.widthSelect = widthSelect;
     s.modeSelect = modeSelect;
+    s.compressionSelect = compressionSelect;
+    s.wireSelect = wireSelect;
     s.cadenceSelect = cadenceSelect;
     s.motionInput = motionInput;
     s.motionLabel = motionLabel;
@@ -8054,7 +8722,9 @@
     s.lumaValEl = lumaValEl;
     s.lumaBarEl = lumaBarEl;
     s.resStatEl = resStatEl;
+    s.encoderStatEl = encoderStatEl;
     s.modeStatEl = modeStatEl;
+    s.wireStatEl = wireStatEl;
     s.bytesStatEl = bytesStatEl;
     s.monStatEl = monStatEl;
 

@@ -912,20 +912,90 @@ mod tests {
         assert_eq!(DisplayColorMode::parse_str("grayscale").unwrap(), DisplayColorMode::Gray);
         assert!(DisplayColorMode::parse_str("cmyk").is_err());
 
+        // DisplayCompression
+        assert_eq!(DisplayCompression::default(), DisplayCompression::Auto);
+        assert_eq!(DisplayCompression::Auto.as_str(), "auto");
+        assert_eq!(DisplayCompression::Lossless.as_str(), "lossless");
+        assert_eq!(DisplayCompression::Lossy.as_str(), "lossy");
+        assert_eq!(DisplayCompression::None.as_str(), "none");
+        assert_eq!(
+            DisplayCompression::parse_str("auto").unwrap(),
+            DisplayCompression::Auto
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("lossless").unwrap(),
+            DisplayCompression::Lossless
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("PNG").unwrap(),
+            DisplayCompression::Lossless
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("lossy").unwrap(),
+            DisplayCompression::Lossy
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("jpeg").unwrap(),
+            DisplayCompression::Lossy
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("jpg").unwrap(),
+            DisplayCompression::Lossy
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("none").unwrap(),
+            DisplayCompression::None
+        );
+        assert_eq!(
+            DisplayCompression::parse_str("raw").unwrap(),
+            DisplayCompression::None
+        );
+        assert!(DisplayCompression::parse_str("webp").is_err());
+
         // DisplayCaptureOptions
         let def = DisplayCaptureOptions::default();
         assert_eq!(def.width, None);
         assert_eq!(def.mode, DisplayColorMode::Rgb);
+        assert_eq!(def.compression, DisplayCompression::Auto);
         let prev = DisplayCaptureOptions::preview();
         assert_eq!(prev.width, Some(320));
         assert_eq!(prev.mode, DisplayColorMode::Rgb);
+        assert_eq!(prev.compression, DisplayCompression::Auto);
         let stream_def = DisplayCaptureOptions::stream_default();
         assert_eq!(stream_def.width, Some(256));
         assert_eq!(stream_def.mode, DisplayColorMode::Rgb);
+        assert_eq!(stream_def.compression, DisplayCompression::Auto);
         assert_eq!(DisplayCaptureOptions::validate_width(32).unwrap(), 32);
         assert_eq!(DisplayCaptureOptions::validate_width(3840).unwrap(), 3840);
         assert!(DisplayCaptureOptions::validate_width(31).is_err());
         assert!(DisplayCaptureOptions::validate_width(3841).is_err());
+
+        // DisplayPreviewFrame -> DisplayPreviewScalar preserves encoder column for LinqR
+        let sample_frame = DisplayPreviewFrame {
+            monitor_id: "mon-1".into(),
+            ts_ms: 42,
+            width: 320,
+            height: 180,
+            native_width: 1920,
+            native_height: 1080,
+            mode: "rgb".into(),
+            mime: "image/png".into(),
+            encoder: "rust/deflate-png".into(),
+            bytes: 1234,
+            motion: 0.05,
+            changed_pct: 12.5,
+            luma: 0.5,
+            dominant_color: "#224466".into(),
+            data_b64: String::new(),
+        };
+        let scalar = sample_frame.to_scalar();
+        assert_eq!(scalar.encoder, "rust/deflate-png");
+        assert!(
+            DisplayPreviewFrame::schema()
+                .columns
+                .iter()
+                .any(|c| c.path == ["encoder"])
+        );
 
         // NamespacePath::parse for display.* & singular display.monitor
         assert_eq!(

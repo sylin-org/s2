@@ -1,9 +1,10 @@
 use crate::adapter::S2Error;
-use crate::display::ScreenPhysicsTracker;
+use crate::codec::S2OutputFormat;
+use crate::display::{DisplayCaptureSubscription, DisplayStreamPacket};
 use crate::dsp::AnalyzedTapSubscription;
 use crate::S2Engine;
 use futures_core::Stream;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use linqr::entity::Queryable;
 use linqr_stream::Feed;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery};
@@ -149,6 +150,8 @@ pub struct WatchSpec {
     pub spectrum: Option<SpectrumWatchTarget>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub display: Option<DisplayWatchTarget>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub output_format: Option<S2OutputFormat>,
 }
 
 impl WatchSpec {
@@ -163,6 +166,7 @@ impl WatchSpec {
             no_initial: false,
             spectrum: None,
             display: None,
+            output_format: None,
         }
     }
 
@@ -177,6 +181,7 @@ impl WatchSpec {
             no_initial: false,
             spectrum: Some(target),
             display: None,
+            output_format: None,
         }
     }
 
@@ -191,6 +196,7 @@ impl WatchSpec {
             no_initial: false,
             spectrum: None,
             display: Some(target),
+            output_format: None,
         }
     }
 }
@@ -634,26 +640,40 @@ pub fn stream_audio_spectrum(
     }))
 }
 
-fn project_display_frame(
+fn matches_display_filter(
     frame: &DisplayPreviewFrame,
     wire_query: &WireQuery,
-) -> Result<Option<Value>, S2Error> {
-    if wire_query.filter.is_some() {
-        let filter_query = WireQuery {
-            filter: wire_query.filter.clone(),
-            ..WireQuery::default()
-        };
-        let scalar = vec![frame.to_scalar()];
-        let matched = filter_query
-            .execute_sync(&scalar, None, WATCH_LIMITS)
-            .map_err(|e| map_wire_exec_err("system.display.screenshot", e))?;
-        if matched.is_empty() {
-            return Ok(None);
-        }
+) -> Result<bool, S2Error> {
+    if wire_query.filter.is_none() {
+        return Ok(true);
     }
+    let filter_query = WireQuery {
+        filter: wire_query.filter.clone(),
+        ..WireQuery::default()
+    };
+    let scalar = vec![frame.to_scalar()];
+    let matched = filter_query
+        .execute_sync(&scalar, None, WATCH_LIMITS)
+        .map_err(|e| map_wire_exec_err("system.display.screenshot", e))?;
+    Ok(!matched.is_empty())
+}
 
-    let mut val = serde_json::to_value(frame)
-        .map_err(|e| S2Error::Adapter(format!("failed to serialize display frame: {e}")))?;
+fn serialize_display_packet(
+    packet: &DisplayStreamPacket,
+    wire_query: &WireQuery,
+) -> Result<Value, S2Error> {
+    let needs_b64 = wire_query
+        .select
+        .as_ref()
+        .is_none_or(|fields| fields.iter().any(|f| f == "data_b64"));
+
+    let mut val = if needs_b64 {
+        let with_b64 = packet.frame_with_b64();
+        serde_json::to_value(&with_b64)
+    } else {
+        serde_json::to_value(&packet.frame)
+    }
+    .map_err(|e| S2Error::Adapter(format!("failed to serialize display frame: {e}")))?;
 
     if let Some(ref select_fields) = wire_query.select
         && let Some(obj) = val.as_object_mut()
@@ -667,27 +687,28 @@ fn project_display_frame(
         val = Value::Object(projected);
     }
 
-    Ok(Some(val))
+    Ok(val)
 }
 
-struct DisplayWatchState {
-    engine: Arc<S2Engine>,
-    target: DisplayWatchTarget,
+struct DisplayRawWatchState {
+    sub: Option<DisplayCaptureSubscription>,
     spec: WatchSpec,
-    tracker: ScreenPhysicsTracker,
-    captured: u64,
-    seq: u64,
+    seen: u64,
     emitted: usize,
     deadline: Option<tokio::time::Instant>,
+    pending_err: Option<S2Error>,
     done: bool,
 }
 
-/// Starts a reactive display capture stream with motion, changed percentage, luma,
-/// dominant color, and base64 PNG payloads (`system.display.screenshot` / `preview`).
-pub fn stream_display_screenshot(
+/// Starts a demand-activated raw display stream backed by [`crate::display::DisplayCaptureHub`].
+///
+/// Emits [`DisplayStreamPacket`] with full LinqR `where` filtering, `take`, `within`,
+/// `changes_only`, and **zero Base64 encoding** — ideal for `multipart/x-mixed-replace`
+/// and binary frame streaming.
+pub fn stream_display_raw(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
-) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
     let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
     let target = match spec.display.clone() {
         Some(t) => t,
@@ -701,21 +722,35 @@ pub fn stream_display_screenshot(
         }
     };
 
-    let init = DisplayWatchState {
-        engine,
-        target,
+    let prefer_jpeg = spec.output_format.is_some_and(S2OutputFormat::prefers_jpeg);
+    let (sub, pending_err) = match engine.display_capture_hub().subscribe(
+        engine.adapter(),
+        target.monitor_key.as_deref(),
+        target.options,
+        prefer_jpeg,
+        spec.interval,
+    ) {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    let init = DisplayRawWatchState {
+        sub,
         spec,
-        tracker: ScreenPhysicsTracker::new(),
-        captured: 0,
-        seq: 0,
+        seen: 0,
         emitted: 0,
         deadline,
+        pending_err,
         done: false,
     };
 
     Box::pin(stream::unfold(init, |mut st| async move {
         if st.done {
             return None;
+        }
+        if let Some(err) = st.pending_err.take() {
+            st.done = true;
+            return Some((Err(err), st));
         }
 
         loop {
@@ -728,81 +763,92 @@ pub fn stream_display_screenshot(
                 return None;
             }
 
-            if st.captured > 0 {
-                let mut wait_dur = st.spec.interval.max(Duration::from_millis(10));
-                if let Some(dl) = st.deadline {
-                    let now = tokio::time::Instant::now();
-                    if now >= dl {
-                        return None;
-                    }
-                    wait_dur = wait_dur.min(dl.saturating_duration_since(now));
+            let sub = st.sub.as_mut()?;
+            let recv_outcome = if let Some(dl) = st.deadline {
+                match tokio::time::timeout_at(dl, sub.rx.recv()).await {
+                    Ok(res) => res,
+                    Err(_) => return None,
                 }
-                tokio::time::sleep(wait_dur).await;
-                if let Some(dl) = st.deadline
-                    && tokio::time::Instant::now() >= dl
-                {
-                    return None;
-                }
-            }
+            } else {
+                sub.rx.recv().await
+            };
 
-            let adapter = Arc::clone(st.engine.adapter());
-            let monitor_key = st.target.monitor_key.clone();
-            let opts = st.target.options;
+            let item = match recv_outcome {
+                Ok(it) => it,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            };
 
-            let capture_res = tokio::task::spawn_blocking(move || {
-                adapter.capture_display_screenshot(monitor_key.as_deref(), opts)
-            })
-            .await
-            .map_err(|e| S2Error::Adapter(format!("display watch task join error: {e}")));
-
-            let raw = match capture_res {
-                Ok(Ok(img)) => img,
-                Ok(Err(e)) => {
-                    st.done = true;
-                    return Some((Err(e), st));
-                }
+            let packet = match item.as_ref() {
+                Ok(pkt) => pkt.clone(),
                 Err(e) => {
                     st.done = true;
-                    return Some((Err(e), st));
+                    st.sub = None;
+                    return Some((Err(e.clone()), st));
                 }
             };
 
-            st.captured += 1;
-            let ts_ms = now_epoch_ms();
-            let (frame, _png) = st.tracker.process(&raw, opts, ts_ms);
-
-            if st.spec.no_initial && st.captured == 1 {
+            st.seen += 1;
+            if st.spec.no_initial && st.seen == 1 {
                 continue;
             }
 
-            let row = match project_display_frame(&frame, &st.spec.wire_query) {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
+            match matches_display_filter(&packet.frame, &st.spec.wire_query) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(e) => {
                     st.done = true;
+                    st.sub = None;
                     return Some((Err(e), st));
                 }
-            };
+            }
 
-            st.seq += 1;
             st.emitted += 1;
-            let event = if st.seq == 1 {
-                StreamEventKind::snapshot
-            } else {
-                StreamEventKind::changed
-            };
-            let ev = S2StreamEvent {
-                seq: st.seq,
-                timestamp_ms: frame.ts_ms,
-                domain: "system.display.screenshot".to_owned(),
-                event,
-                key: frame.monitor_id,
-                changed_fields: Vec::new(),
-                row,
-            };
-            return Some((Ok(ev), st));
+            return Some((Ok(packet), st));
         }
     }))
+}
+
+/// Starts a reactive display capture stream with motion, changed percentage, luma,
+/// dominant color, encoder metadata, and lazy base64 payloads (`system.display.screenshot` / `preview`).
+pub fn stream_display_screenshot(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    let wire_query = spec.wire_query.clone();
+    let raw_stream = stream_display_raw(engine, spec);
+
+    Box::pin(stream::unfold(
+        (raw_stream, wire_query, 0u64),
+        |(mut raw_stream, wire_query, mut seq)| async move {
+            let item = raw_stream.next().await?;
+            match item {
+                Err(e) => Some((Err(e), (raw_stream, wire_query, seq))),
+                Ok(packet) => {
+                    let row = match serialize_display_packet(&packet, &wire_query) {
+                        Ok(v) => v,
+                        Err(e) => return Some((Err(e), (raw_stream, wire_query, seq))),
+                    };
+                    seq += 1;
+                    let event = if seq == 1 {
+                        StreamEventKind::snapshot
+                    } else {
+                        StreamEventKind::changed
+                    };
+                    let ev = S2StreamEvent {
+                        seq,
+                        timestamp_ms: packet.frame.ts_ms,
+                        domain: "system.display.screenshot".to_owned(),
+                        event,
+                        key: packet.frame.monitor_id,
+                        changed_fields: Vec::new(),
+                        row,
+                    };
+                    Some((Ok(ev), (raw_stream, wire_query, seq)))
+                }
+            }
+        },
+    ))
 }
 
 /// Starts a reactive stream over `spec.domain`, filtering each snapshot through `linqr_stream::Feed`

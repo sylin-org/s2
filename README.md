@@ -175,6 +175,7 @@ All 9 active domains (`this`, `doctor`, `memory`, `storage`, `devices`, `service
 S² uses the sibling [`LinqR`](../LinqR) workspace as its unified query, policy, and reactive spine:
 - **`#[derive(Queryable)]`** generates compile-time field schemas that power `s2 describe`, zero-quote literal coercion, and self-correcting enum diagnostics with zero schema drift.
 - **`linqr-wire` (`WireQuery`)** provides the canonical JSON AST shared by Shell-Native LINQ lowering, `POST /api/query/{domain}`, `POST /api/exec`, and `s2 mcp`.
+- **`linqr-codec` (`HotCodecCache`)** boots once per process ([`crates/s2-engine/src/codec.rs`](crates/s2-engine/src/codec.rs)) to parse all 16 S² entities + 13 host clauses (`as`, `every`, `within`, `compression=`, `having`), cache compiled queries by `policy_epoch`, and encode zero-`protoc` **CBOR**, **CBOR-Seq**, **Protobuf v3**, and live **`.proto3` schemas** directly from LinqR `Schema`s.
 - **`#[rules]` + `#[must(...)]`** compiles domain health invariants (`MEM_POOL_HEADROOM`, `STORAGE_VOLUME_HEADROOM`, `DEVICE_DRIVER_HEALTHY`, `DEVICE_LINK_FULL_SPEED`, `SERVICE_NOT_CRASHED`, `SENSITIVE_PORT_EXPOSURE`) directly into `s2 doctor`.
 - **`linqr-stream`** underpins reactive watch diffs across CLI NDJSON and Web SSE streams.
 
@@ -233,6 +234,7 @@ s2 explain s2
 ## Documentation
 
 - **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, Koi `explain`/trust filtering, and stdio + HTTP MCP setup.
+- **[Hot Query Codec & Binary Wire Outputs (`docs/CODEC.md`)](docs/CODEC.md)** — How to build your own load-once `linqr-codec` dialect, zero-`protoc` CBOR / Protobuf v3 / `.proto3` synthesis, hardware-first display compression ladder, and zero-JS `multipart/x-mixed-replace` streaming.
 - **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, S² × Koi Mesh HTTPS & `explain`, and embedding S² as a Rust `sysinfo` library.
 - **[Multi-Vendor Remediation Benchmark (`bench/REMEDIATION_RESULTS.md`)](bench/REMEDIATION_RESULTS.md)** — 77-run evaluation across Claude, Codex, GLM, and local 24 GB GPU models + [raw dataset (`bench/REMEDIATION_RAW_DATA.md`)](bench/REMEDIATION_RAW_DATA.md).
 - **[Architecture & Product RFC (`s2_semantic_substrate_rfc.md`)](s2_semantic_substrate_rfc.md)** — Design principles, red-team audit, and roadmap.

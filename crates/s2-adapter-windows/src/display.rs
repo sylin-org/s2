@@ -1,15 +1,19 @@
-//! Native Win32 GDI display monitor enumeration and screenshot capture (`system.display.*`).
+//! Native Win32 GDI display monitor enumeration, screenshot capture, and WIC image encoding
+//! (`system.display.*`).
 //!
 //! Uses `EnumDisplayMonitors`, `GetMonitorInfoW`, `EnumDisplaySettingsW`, `EnumDisplayDevicesW`,
-//! and RAII-guarded GDI `GetDC`/`CreateCompatibleDC`/`CreateDIBSection`/`BitBlt`/`StretchBlt`
-//! with localized, invariant-documented `unsafe` blocks and zero handle leaks.
+//! RAII-guarded GDI `GetDC`/`CreateCompatibleDC`/`CreateDIBSection`/`BitBlt`/`StretchBlt`,
+//! and Windows Imaging Component (WIC) `IWICImagingFactory` for native PNG/JPEG encoding
+//! with localized, invariant-documented `unsafe` blocks and zero handle/COM leaks.
 
 use crate::win32_util::{from_wide_slice, to_wide};
-use s2_engine::{RawDisplayImage, S2Error};
-use s2_spec::{DisplayCaptureOptions, DisplayMonitorRecord};
+use s2_engine::display::rgb_to_gray;
+use s2_engine::{EncodedDisplayImage, RawDisplayImage, S2Error};
+use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
+use std::borrow::Cow;
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HGLOBAL, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DEVMODEW, DeleteDC, DeleteObject,
@@ -17,8 +21,22 @@ use windows::Win32::Graphics::Gdi::{
     GdiFlush, GetDC, GetMonitorInfoW, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
     MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB,
+    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, IWICBitmapEncoder,
+    IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
+};
+use windows::Win32::System::Com::StructuredStorage::{
+    CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IStream, STATFLAG_NONAME, STATSTG, STGC_DEFAULT, STREAM_SEEK_SET,
+};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 const HOST_LABEL: &str = "windows";
 
@@ -636,6 +654,245 @@ pub fn capture_display_screenshot(
     })
 }
 
+// ============================================================================
+// Native Windows Imaging Component (WIC) PNG & JPEG Encoding
+// ============================================================================
+
+/// RAII guard for COM apartment initialization on the calling thread.
+///
+/// Calls `CoUninitialize` on drop ONLY when this guard actually incremented the thread's
+/// COM init count (`S_OK` or `S_FALSE`). If COM was already initialized with a different
+/// apartment model (`RPC_E_CHANGED_MODE`), proceeds safely without calling `CoUninitialize`.
+struct CoUninitGuard {
+    should_uninit: bool,
+}
+
+impl CoUninitGuard {
+    fn init_multithreaded() -> Option<Self> {
+        // SAFETY: Standard per-thread COM initialization with `COINIT_MULTITHREADED`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Some(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Some(Self {
+                should_uninit: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for CoUninitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired 1:1 with a successful `CoInitializeEx` on the same thread;
+            // all COM interfaces are dropped before this guard via `encode_with_wic_inner`.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Converts tightly packed RGB24 pixels into tightly packed BGR24 pixels (`R <-> B` swap).
+pub(crate) fn rgb24_to_bgr24(rgb: &[u8]) -> Vec<u8> {
+    let mut bgr = Vec::with_capacity(rgb.len());
+    for px in rgb.as_chunks::<3>().0 {
+        bgr.push(px[2]); // B
+        bgr.push(px[1]); // G
+        bgr.push(px[0]); // R
+    }
+    bgr
+}
+
+/// Encodes a [`RawDisplayImage`] into PNG (`windows/wic-png`) or JPEG (`windows/wic-jpeg`)
+/// using Windows Imaging Component (WIC) in memory.
+///
+/// Returns `None` on any COM/WIC error so `s2_engine::encode_display_with_ladder` falls back
+/// cleanly to `rust/deflate-png` with zero panics.
+pub fn encode_with_wic(
+    img: &RawDisplayImage,
+    opts: DisplayCaptureOptions,
+    prefer_jpeg: bool,
+) -> Option<EncodedDisplayImage> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let expected_rgb_len = (img.width as usize)
+        .checked_mul(img.height as usize)?
+        .checked_mul(3)?;
+    if img.rgb.len() < expected_rgb_len {
+        return None;
+    }
+
+    // Hold `_com` strictly outside `encode_with_wic_inner` so every COM pointer
+    // (`IWICBitmapFrameEncode`, `IPropertyBag2`, `IWICBitmapEncoder`, `IStream`,
+    // `IWICImagingFactory`) is released BEFORE `CoUninitialize()` runs.
+    let _com = CoUninitGuard::init_multithreaded()?;
+    encode_with_wic_inner(img, &img.rgb[..expected_rgb_len], opts, prefer_jpeg)
+}
+
+fn encode_with_wic_inner(
+    img: &RawDisplayImage,
+    rgb: &[u8],
+    opts: DisplayCaptureOptions,
+    prefer_jpeg: bool,
+) -> Option<EncodedDisplayImage> {
+    // SAFETY: COM is initialized on this thread via `CoUninitGuard`.
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
+
+    // SAFETY: `HGLOBAL::default()` allocates a fresh auto-freed in-memory global handle.
+    let stream: IStream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.ok()?;
+
+    let (container_guid, mime, encoder_name) = if prefer_jpeg {
+        (GUID_ContainerFormatJpeg, "image/jpeg", "windows/wic-jpeg")
+    } else {
+        (GUID_ContainerFormatPng, "image/png", "windows/wic-png")
+    };
+
+    // SAFETY: `factory` is a valid `IWICImagingFactory`; `null()` accepts any preferred vendor.
+    let encoder: IWICBitmapEncoder =
+        unsafe { factory.CreateEncoder(&container_guid, std::ptr::null()) }.ok()?;
+
+    // SAFETY: `stream` is a valid empty in-memory `IStream`.
+    unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }.ok()?;
+
+    let mut frame_opt: Option<IWICBitmapFrameEncode> = None;
+    let mut props_opt: Option<IPropertyBag2> = None;
+    // SAFETY: Out-parameters are initialized to `None` and populated by `CreateNewFrame`.
+    unsafe { encoder.CreateNewFrame(&mut frame_opt, &mut props_opt) }.ok()?;
+    let frame = frame_opt?;
+
+    if prefer_jpeg && let Some(ref bag) = props_opt {
+        let mut prop_name = to_wide("ImageQuality");
+        let prop = PROPBAG2 {
+            pstrName: PWSTR(prop_name.as_mut_ptr()),
+            ..Default::default()
+        };
+        let quality = VARIANT::from(0.80_f32);
+        // SAFETY: `prop_name` stays alive across `bag.Write`; `prop` and `quality` are valid
+        // single-element pointers matching `cproperties = 1`. Best-effort hint only.
+        let _ = unsafe { bag.Write(1, &prop, &quality) };
+    }
+
+    // SAFETY: `frame` is newly created; `props_opt.as_ref()` is optional per WIC contract.
+    unsafe { frame.Initialize(props_opt.as_ref()) }.ok()?;
+    // SAFETY: `img.width > 0` and `img.height > 0` verified by caller.
+    unsafe { frame.SetSize(img.width, img.height) }.ok()?;
+
+    let (stride, pixels): (u32, Cow<'_, [u8]>) = match opts.mode {
+        DisplayColorMode::Gray => {
+            let gray = rgb_to_gray(rgb);
+            let mut pixel_format = GUID_WICPixelFormat8bppGray;
+            // SAFETY: `SetPixelFormat` negotiates and returns the closest encoder-supported format.
+            unsafe { frame.SetPixelFormat(&mut pixel_format) }.ok()?;
+
+            if pixel_format == GUID_WICPixelFormat8bppGray {
+                (img.width, Cow::Owned(gray))
+            } else if pixel_format == GUID_WICPixelFormat24bppBGR
+                || pixel_format == GUID_WICPixelFormat24bppRGB
+            {
+                let mut expanded = Vec::with_capacity(gray.len().checked_mul(3)?);
+                for g in gray {
+                    expanded.push(g);
+                    expanded.push(g);
+                    expanded.push(g);
+                }
+                (img.width.checked_mul(3)?, Cow::Owned(expanded))
+            } else {
+                return None;
+            }
+        }
+        DisplayColorMode::Rgb => {
+            let mut pixel_format = GUID_WICPixelFormat24bppRGB;
+            // SAFETY: `SetPixelFormat` writes back the format the encoder actually accepted
+            // (WIC PNG/JPEG commonly negotiate `24bppRGB` -> `24bppBGR`).
+            unsafe { frame.SetPixelFormat(&mut pixel_format) }.ok()?;
+
+            if pixel_format == GUID_WICPixelFormat24bppRGB {
+                (img.width.checked_mul(3)?, Cow::Borrowed(rgb))
+            } else if pixel_format == GUID_WICPixelFormat24bppBGR {
+                (img.width.checked_mul(3)?, Cow::Owned(rgb24_to_bgr24(rgb)))
+            } else if pixel_format == GUID_WICPixelFormat32bppBGR
+                || pixel_format == GUID_WICPixelFormat32bppBGRA
+            {
+                let px_count = (img.width as usize).checked_mul(img.height as usize)?;
+                let mut bgra = Vec::with_capacity(px_count.checked_mul(4)?);
+                for px in rgb.as_chunks::<3>().0 {
+                    bgra.push(px[2]);
+                    bgra.push(px[1]);
+                    bgra.push(px[0]);
+                    bgra.push(255);
+                }
+                (img.width.checked_mul(4)?, Cow::Owned(bgra))
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let required_bytes = (stride as usize).checked_mul(img.height as usize)?;
+    if pixels.len() < required_bytes {
+        return None;
+    }
+
+    // SAFETY: `pixels` contains at least `stride * img.height` bytes in the negotiated pixel format.
+    unsafe { frame.WritePixels(img.height, stride, &pixels[..required_bytes]) }.ok()?;
+    // SAFETY: Finalizes the encoded image frame, container, and backing in-memory stream.
+    unsafe { frame.Commit() }.ok()?;
+    unsafe { encoder.Commit() }.ok()?;
+    unsafe { stream.Commit(STGC_DEFAULT) }.ok()?;
+
+    let mut stat = STATSTG::default();
+    // SAFETY: `STATFLAG_NONAME` avoids allocating a `pwcsName` COM string.
+    unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.ok()?;
+    let total_len = usize::try_from(stat.cbSize).ok()?;
+    if total_len == 0 {
+        return None;
+    }
+
+    // SAFETY: Rewinds the in-memory stream cursor back to byte offset 0 before reading.
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.ok()?;
+
+    let mut bytes = vec![0u8; total_len];
+    let mut read_total = 0usize;
+    while read_total < total_len {
+        let remaining = total_len - read_total;
+        let chunk_len = u32::try_from(remaining).unwrap_or(u32::MAX);
+        let mut bytes_read = 0u32;
+        // SAFETY: `bytes[read_total..]` has at least `chunk_len` writable bytes.
+        let hr = unsafe {
+            stream.Read(
+                bytes[read_total..].as_mut_ptr().cast::<c_void>(),
+                chunk_len,
+                Some(&mut bytes_read),
+            )
+        };
+        if hr.is_err() {
+            return None;
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        read_total += bytes_read as usize;
+    }
+
+    if read_total == 0 {
+        return None;
+    }
+    bytes.truncate(read_total);
+
+    Some(EncodedDisplayImage {
+        mime: mime.to_owned(),
+        encoder: encoder_name.to_owned(),
+        bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +1057,211 @@ mod tests {
         // Empty monitor list returns CapabilityUnavailable cleanly
         let empty_err = resolve_target_monitor(&[], None).unwrap_err();
         assert!(matches!(empty_err, S2Error::CapabilityUnavailable { .. }));
+    }
+
+    #[test]
+    fn rgb24_to_bgr24_swaps_red_and_blue_channels() {
+        let rgb = vec![255, 0, 16, 10, 20, 30];
+        assert_eq!(rgb24_to_bgr24(&rgb), vec![16, 0, 255, 30, 20, 10]);
+    }
+
+    #[test]
+    fn wic_rejects_empty_or_truncated_images_cleanly() {
+        let empty = RawDisplayImage {
+            monitor_id: "mon-1".into(),
+            width: 0,
+            height: 10,
+            native_width: 0,
+            native_height: 10,
+            rgb: Vec::new(),
+        };
+        assert!(encode_with_wic(&empty, DisplayCaptureOptions::default(), false).is_none());
+        assert!(encode_with_wic(&empty, DisplayCaptureOptions::default(), true).is_none());
+
+        let truncated = RawDisplayImage {
+            monitor_id: "mon-1".into(),
+            width: 4,
+            height: 4,
+            native_width: 4,
+            native_height: 4,
+            rgb: vec![0u8; 10],
+        };
+        assert!(encode_with_wic(&truncated, DisplayCaptureOptions::default(), false).is_none());
+    }
+
+    /// Test-only helper: decodes PNG/JPEG bytes via WIC into tightly packed 24-bit RGB
+    /// (`GUID_WICPixelFormat24bppRGB`) so tests can verify exact decoded channels.
+    fn decode_image_bytes_to_rgb24_with_wic(encoded: &[u8]) -> (u32, u32, Vec<u8>) {
+        use windows::Win32::Graphics::Imaging::{
+            IWICBitmapDecoder, IWICFormatConverter, WICBitmapDitherTypeNone,
+            WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+        };
+
+        let _com = CoUninitGuard::init_multithreaded().expect("COM init for WIC decode");
+
+        // Inner block guarantees COM interfaces release before `_com` drops.
+        let result = (|| -> windows::core::Result<(u32, u32, Vec<u8>)> {
+            let factory: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+            let stream: IStream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true)? };
+            let mut written = 0u32;
+            unsafe {
+                stream
+                    .Write(
+                        encoded.as_ptr().cast::<c_void>(),
+                        encoded.len() as u32,
+                        Some(&mut written),
+                    )
+                    .ok()?;
+                stream.Seek(0, STREAM_SEEK_SET, None)?;
+            }
+            assert_eq!(written as usize, encoded.len());
+
+            let decoder: IWICBitmapDecoder = unsafe {
+                factory.CreateDecoderFromStream(
+                    &stream,
+                    std::ptr::null(),
+                    WICDecodeMetadataCacheOnLoad,
+                )?
+            };
+            let frame = unsafe { decoder.GetFrame(0)? };
+            let mut w = 0u32;
+            let mut h = 0u32;
+            unsafe { frame.GetSize(&mut w, &mut h)? };
+
+            let converter: IWICFormatConverter = unsafe { factory.CreateFormatConverter()? };
+            unsafe {
+                converter.Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat24bppRGB,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )?;
+            }
+
+            let stride = w * 3;
+            let mut rgb = vec![0u8; (stride as usize) * (h as usize)];
+            unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut rgb)? };
+            Ok((w, h, rgb))
+        })();
+
+        result.expect("WIC decode to RGB24")
+    }
+
+    #[test]
+    fn live_wic_encodes_valid_png_and_jpeg_rgb_and_gray() {
+        const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        let rgb_opts = DisplayCaptureOptions {
+            width: Some(256),
+            mode: DisplayColorMode::Rgb,
+            ..DisplayCaptureOptions::default()
+        };
+        let img = capture_display_screenshot(None, rgb_opts)
+            .expect("capture 256px live desktop preview");
+        let raw_bytes = img.rgb.len();
+        assert_eq!(raw_bytes, (img.width as usize) * (img.height as usize) * 3);
+
+        // 1. WIC PNG (RGB)
+        let wic_png =
+            encode_with_wic(&img, rgb_opts, false).expect("WIC PNG encode on live preview");
+        assert_eq!(wic_png.mime, "image/png");
+        assert_eq!(wic_png.encoder, "windows/wic-png");
+        assert!(wic_png.bytes.len() > 8);
+        assert_eq!(&wic_png.bytes[..8], &PNG_SIG);
+        assert!(
+            wic_png.bytes.len() < raw_bytes,
+            "expected WIC PNG ({} B) < raw RGB ({raw_bytes} B)",
+            wic_png.bytes.len()
+        );
+
+        // 2. WIC JPEG (RGB)
+        let wic_jpeg =
+            encode_with_wic(&img, rgb_opts, true).expect("WIC JPEG encode on live preview");
+        assert_eq!(wic_jpeg.mime, "image/jpeg");
+        assert_eq!(wic_jpeg.encoder, "windows/wic-jpeg");
+        assert!(wic_jpeg.bytes.len() > 5);
+        assert_eq!(&wic_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(&wic_jpeg.bytes[wic_jpeg.bytes.len() - 2..], &[0xFF, 0xD9]);
+        assert!(
+            wic_jpeg.bytes.len() < wic_png.bytes.len(),
+            "expected WIC JPEG ({} B) < WIC PNG ({} B)",
+            wic_jpeg.bytes.len(),
+            wic_png.bytes.len()
+        );
+
+        eprintln!(
+            "[WIC live {}x{}] raw={} B | wic-png={} B | wic-jpeg={} B",
+            img.width,
+            img.height,
+            raw_bytes,
+            wic_png.bytes.len(),
+            wic_jpeg.bytes.len()
+        );
+
+        // 3. Grayscale mode for both PNG and JPEG
+        let gray_opts = DisplayCaptureOptions {
+            width: Some(256),
+            mode: DisplayColorMode::Gray,
+            ..DisplayCaptureOptions::default()
+        };
+        let gray_png =
+            encode_with_wic(&img, gray_opts, false).expect("WIC PNG encode (gray)");
+        assert_eq!(gray_png.mime, "image/png");
+        assert_eq!(gray_png.encoder, "windows/wic-png");
+        assert_eq!(&gray_png.bytes[..8], &PNG_SIG);
+
+        let gray_jpeg =
+            encode_with_wic(&img, gray_opts, true).expect("WIC JPEG encode (gray)");
+        assert_eq!(gray_jpeg.mime, "image/jpeg");
+        assert_eq!(gray_jpeg.encoder, "windows/wic-jpeg");
+        assert_eq!(&gray_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(&gray_jpeg.bytes[gray_jpeg.bytes.len() - 2..], &[0xFF, 0xD9]);
+
+        // 4. Synthetic pure-red (255, 0, 0) image must preserve non-inverted RGB channels!
+        let red_w = 16u32;
+        let red_h = 16u32;
+        let mut red_rgb = Vec::with_capacity((red_w * red_h * 3) as usize);
+        for _ in 0..(red_w * red_h) {
+            red_rgb.extend_from_slice(&[255, 0, 0]);
+        }
+        let red_img = RawDisplayImage {
+            monitor_id: "synthetic-red".into(),
+            width: red_w,
+            height: red_h,
+            native_width: red_w,
+            native_height: red_h,
+            rgb: red_rgb,
+        };
+        let red_opts = DisplayCaptureOptions {
+            width: None,
+            mode: DisplayColorMode::Rgb,
+            ..DisplayCaptureOptions::default()
+        };
+
+        let red_png = encode_with_wic(&red_img, red_opts, false).expect("WIC PNG pure red");
+        assert_eq!(&red_png.bytes[..8], &PNG_SIG);
+        let (dec_w, dec_h, dec_rgb) = decode_image_bytes_to_rgb24_with_wic(&red_png.bytes);
+        assert_eq!((dec_w, dec_h), (red_w, red_h));
+        for px in dec_rgb.as_chunks::<3>().0 {
+            assert_eq!(
+                px,
+                &[255, 0, 0],
+                "WIC PNG must preserve pure red (255, 0, 0) without R<->B channel inversion"
+            );
+        }
+
+        let red_jpeg = encode_with_wic(&red_img, red_opts, true).expect("WIC JPEG pure red");
+        assert_eq!(&red_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        let (jw, jh, jrgb) = decode_image_bytes_to_rgb24_with_wic(&red_jpeg.bytes);
+        assert_eq!((jw, jh), (red_w, red_h));
+        for px in jrgb.as_chunks::<3>().0 {
+            assert!(
+                px[0] > 230 && px[1] < 25 && px[2] < 25,
+                "WIC JPEG must preserve red channel without R<->B swap, got {px:?}"
+            );
+        }
     }
 }

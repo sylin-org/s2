@@ -1,4 +1,4 @@
-use crate::display::RawDisplayImage;
+use crate::display::{EncodedDisplayImage, RawDisplayImage};
 use crate::dsp::{AudioCaptureInfo, RawAudioChunk};
 use crate::S2Response;
 use s2_spec::{
@@ -224,6 +224,23 @@ pub trait PlatformAdapter: Send + Sync + 'static {
             reason: "display screenshot capture is not supported by this host adapter".into(),
             siblings: Vec::new(),
         })
+    }
+
+    /// Advertises display image encoders available on this host adapter (ordered by preference).
+    fn display_encoders(&self) -> Vec<String> {
+        vec!["rust/deflate-png".into(), "rust/raw-png".into()]
+    }
+
+    /// Optional OS-native display image encoder hook (e.g. Windows WIC PNG/JPEG or Linux encoder).
+    ///
+    /// Returns `None` to fall back cleanly to S²'s pure-Rust fast deflate PNG (`rust/deflate-png`).
+    fn encode_display_image(
+        &self,
+        _img: &RawDisplayImage,
+        _opts: DisplayCaptureOptions,
+        _prefer_jpeg: bool,
+    ) -> Option<EncodedDisplayImage> {
+        None
     }
 }
 

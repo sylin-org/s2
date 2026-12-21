@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod ask;
+pub mod codec;
 pub mod display;
 pub mod dsp;
 pub mod linq_parser;
@@ -13,9 +14,15 @@ pub use adapter::{
     enrich_machine_card_with_koi, evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
+pub use codec::{
+    CodecDescriptor, DecodedQuery, HotCodecCache, HotCodecStats, S2OutputFormat, WireFormat,
+    codec_err_to_s2, s2_codec,
+};
 pub use display::{
-    RawDisplayImage, ScreenPhysicsTracker, encode_base64, encode_png_gray, encode_png_rgb,
-    resize_rgb_aspect, rgb_to_gray,
+    DisplayCaptureHub, DisplayCaptureSubscription, DisplayHubKey, DisplayStreamPacket,
+    EncodedDisplayImage, RawDisplayImage, ScreenPhysicsTracker, encode_base64,
+    encode_display_with_ladder, encode_png_deflate_gray, encode_png_deflate_rgb, encode_png_gray,
+    encode_png_rgb, resize_rgb_aspect, rgb_to_gray,
 };
 pub use dsp::{
     AudioCaptureInfo, AudioTapHub, AudioTapSubscription, BeatDetector, FFT_SIZE, RawAudioChunk,
@@ -30,7 +37,7 @@ pub use linq_parser::{
 };
 pub use watch::{
     DisplayWatchTarget, SpectrumWatchTarget, WatchSpec, default_display_watch_interval,
-    default_spectrum_interval, default_watch_interval, stream_audio_spectrum,
+    default_spectrum_interval, default_watch_interval, stream_audio_spectrum, stream_display_raw,
     stream_display_screenshot, stream_watch,
 };
 
@@ -39,7 +46,7 @@ use linqr::entity::{Queryable, Schema};
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
 use s2_spec::{
     AdapterInfo, Archetype, AudioDirection, CanonicalDomain, CapabilityPolicy, CardMode,
-    DisplayCaptureOptions, DisplayColorMode, DoctorReport, DomainDescriptor, ExplainReport,
+    DisplayCaptureOptions, DoctorReport, DomainDescriptor, ExplainReport,
     ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary, MachineCard,
     MutationReceipt, NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor, NamespaceKind,
     NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
@@ -148,6 +155,7 @@ pub struct S2Engine {
     fleet: Arc<dyn FleetProvider>,
     policy: Arc<RwLock<CapabilityPolicy>>,
     audio_tap_hub: Arc<AudioTapHub>,
+    display_capture_hub: Arc<DisplayCaptureHub>,
 }
 
 impl S2Engine {
@@ -172,6 +180,7 @@ impl S2Engine {
             fleet,
             policy: Arc::new(RwLock::new(policy)),
             audio_tap_hub: Arc::new(AudioTapHub::new()),
+            display_capture_hub: Arc::new(DisplayCaptureHub::new()),
         }
     }
 
@@ -220,6 +229,44 @@ impl S2Engine {
     /// Returns the demand-activated shared [`AudioTapHub`] backing `watch audio.spectrum`.
     pub fn audio_tap_hub(&self) -> &Arc<AudioTapHub> {
         &self.audio_tap_hub
+    }
+
+    /// Returns the demand-activated shared [`DisplayCaptureHub`] backing `watch display.screenshot`.
+    pub fn display_capture_hub(&self) -> &Arc<DisplayCaptureHub> {
+        &self.display_capture_hub
+    }
+
+    /// Returns S²'s self-describing LinqR query dialect manifest (entities, schemas, clauses).
+    pub fn codec_descriptor(&self) -> CodecDescriptor {
+        s2_codec().codec().describe()
+    }
+
+    /// Returns live hit/miss/eviction telemetry for S²'s process-wide hot query codec cache.
+    pub fn codec_stats(&self) -> HotCodecStats {
+        s2_codec().stats()
+    }
+
+    /// Generates a standards-compliant `syntax = "proto3";` schema for a registered S² entity.
+    pub fn proto_schema(&self, entity: &str) -> Result<String, S2Error> {
+        s2_codec()
+            .codec()
+            .proto_schema(entity, Some("s2.v1"))
+            .ok_or_else(|| S2Error::UnknownDomain {
+                requested: entity.to_owned(),
+            })
+    }
+
+    /// Encodes JSON query result rows for `entity` into the requested binary or streaming [`WireFormat`].
+    pub fn encode_rows_for(
+        &self,
+        entity: &str,
+        rows: &[Value],
+        format: WireFormat,
+    ) -> Result<Vec<u8>, S2Error> {
+        s2_codec()
+            .codec()
+            .encode_rows(entity, rows, format)
+            .map_err(codec_err_to_s2)
     }
 
     /// Cold, zero-hardware-I/O adapter identity and caller privilege level.
@@ -410,7 +457,15 @@ impl S2Engine {
                 query,
                 details,
                 capture_opts,
-            } => self.execute_namespace_get(&path, mime_hint.as_deref(), query, details, capture_opts),
+                output_format,
+            } => self.execute_namespace_get(
+                &path,
+                mime_hint.as_deref(),
+                query,
+                details,
+                capture_opts,
+                output_format,
+            ),
             S2Command::NamespaceSet {
                 path,
                 args,
@@ -443,6 +498,15 @@ impl S2Engine {
         spec: WatchSpec,
     ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
         stream_watch(Arc::clone(self), spec)
+    }
+
+    /// Starts a zero-Base64 raw display stream emitting [`DisplayStreamPacket`]s with full
+    /// LinqR `where` filtering, `take`, `within`, and shared [`DisplayCaptureHub`] fan-out.
+    pub fn subscribe_display_raw(
+        self: &Arc<Self>,
+        spec: WatchSpec,
+    ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
+        stream_display_raw(Arc::clone(self), spec)
     }
 
     fn execute_batch(
@@ -1445,6 +1509,7 @@ impl S2Engine {
         query: Option<WireQuery>,
         details: bool,
         capture_opts: Option<DisplayCaptureOptions>,
+        output_format: Option<S2OutputFormat>,
     ) -> Result<S2Response, S2Error> {
         if path.item_key.is_none() {
             match path.canonical.as_str() {
@@ -1565,10 +1630,22 @@ impl S2Engine {
                     );
                 }
                 "system.display.screenshot" => {
-                    return self.execute_display_capture(path, None, false, capture_opts);
+                    return self.execute_display_capture(
+                        path,
+                        None,
+                        false,
+                        capture_opts,
+                        output_format,
+                    );
                 }
                 "system.display.preview" => {
-                    return self.execute_display_capture(path, None, true, capture_opts);
+                    return self.execute_display_capture(
+                        path,
+                        None,
+                        true,
+                        capture_opts,
+                        output_format,
+                    );
                 }
                 _ => {}
             }
@@ -1615,12 +1692,20 @@ impl S2Engine {
                         value: NamespaceValue::Subtree { entries },
                     }))
                 }
-                Some("screenshot") => {
-                    self.execute_display_capture(path, Some(item_key), false, capture_opts)
-                }
-                Some("preview") => {
-                    self.execute_display_capture(path, Some(item_key), true, capture_opts)
-                }
+                Some("screenshot") => self.execute_display_capture(
+                    path,
+                    Some(item_key),
+                    false,
+                    capture_opts,
+                    output_format,
+                ),
+                Some("preview") => self.execute_display_capture(
+                    path,
+                    Some(item_key),
+                    true,
+                    capture_opts,
+                    output_format,
+                ),
                 Some(other) => Err(self.enrich_capability_unavailable(
                     S2Error::CapabilityUnavailable {
                         namespace: path.canonical.clone(),
@@ -1646,6 +1731,7 @@ impl S2Engine {
         monitor_key: Option<&str>,
         is_preview: bool,
         capture_opts: Option<DisplayCaptureOptions>,
+        output_format: Option<S2OutputFormat>,
     ) -> Result<S2Response, S2Error> {
         let mut opts = capture_opts.unwrap_or_else(|| {
             if is_preview {
@@ -1674,16 +1760,25 @@ impl S2Engine {
             }
             _ => (raw.width, raw.height, raw.rgb),
         };
-
-        let png = match opts.mode {
-            DisplayColorMode::Gray => {
-                let gray = display::rgb_to_gray(&rgb);
-                display::encode_png_gray(w, h, &gray)
-            }
-            DisplayColorMode::Rgb => display::encode_png_rgb(w, h, &rgb),
+        let sized = RawDisplayImage {
+            monitor_id: raw.monitor_id,
+            width: w,
+            height: h,
+            native_width: raw.native_width,
+            native_height: raw.native_height,
+            rgb,
         };
 
-        let len = png.len();
+        let prefer_jpeg = output_format.is_some_and(S2OutputFormat::prefers_jpeg);
+        let encode_opts = DisplayCaptureOptions {
+            width: None,
+            mode: opts.mode,
+            compression: opts.compression,
+        };
+        let encoded =
+            display::encode_display_with_ladder(self.adapter.as_ref(), &sized, encode_opts, prefer_jpeg);
+
+        let len = encoded.bytes.len();
         let mode = opts.mode.as_str();
         let backend = self
             .adapter
@@ -1700,11 +1795,11 @@ impl S2Engine {
             sensitivity: NamespaceSensitivity::Secret,
             backend,
             value: NamespaceValue::Blob {
-                mime: "image/png".into(),
+                mime: encoded.mime.clone(),
                 bytes: len as u64,
                 text: None,
-                preview: format!("image/png {w}x{h} ({mode}, {len} B)"),
-                raw_bytes: png,
+                preview: format!("{} {w}x{h} ({mode}, {len} B, {})", encoded.mime, encoded.encoder),
+                raw_bytes: encoded.bytes,
             },
         }))
     }
@@ -2595,6 +2690,7 @@ mod tests {
             no_initial: false,
             spectrum: None,
             display: None,
+            output_format: None,
         };
         let mem_events: Vec<_> = engine
             .watch(spec_short)
@@ -2745,6 +2841,7 @@ mod tests {
             no_initial: true,
             spectrum: None,
             display: None,
+            output_format: None,
         };
         let events: Vec<_> = engine
             .watch(spec)
@@ -4654,5 +4751,166 @@ mod tests {
         assert!(ask_shot.matches.iter().any(|m| m.cli.contains("display.screenshot")));
         let ask_mon = engine.ask("list connected monitors resolution refresh hz");
         assert!(ask_mon.matches.iter().any(|m| m.cli.contains("display.monitors")));
+    }
+
+    #[tokio::test]
+    async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
+        use futures_util::StreamExt;
+        use s2_spec::DisplayCompression;
+
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+
+        // 1. `as <format>` on DomainQuery
+        match parse_command_str("processes take 5 as protobuf").unwrap() {
+            S2Command::Query(dq) => {
+                assert_eq!(dq.domain, CanonicalDomain::Processes);
+                assert_eq!(dq.wire_query.take, Some(5));
+                assert_eq!(dq.output_format, Some(S2OutputFormat::Wire(WireFormat::Protobuf)));
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+        match parse_command_str("services where status=up as ndjson").unwrap() {
+            S2Command::Query(dq) => {
+                assert_eq!(dq.output_format, Some(S2OutputFormat::Wire(WireFormat::Ndjson)));
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+
+        // 2. `compression=` and `as <format>` on NamespaceGet
+        match parse_command_str("get display.preview compression=lossy as image/jpeg").unwrap() {
+            S2Command::NamespaceGet {
+                capture_opts,
+                output_format,
+                ..
+            } => {
+                let opts = capture_opts.expect("capture_opts");
+                assert_eq!(opts.compression, DisplayCompression::Lossy);
+                assert_eq!(output_format, Some(S2OutputFormat::ImageJpeg));
+            }
+            other => panic!("expected NamespaceGet, got {other:?}"),
+        }
+        match parse_command_str("get clipboard as image/png").unwrap() {
+            S2Command::NamespaceGet {
+                mime_hint,
+                output_format,
+                ..
+            } => {
+                assert_eq!(mime_hint.as_deref(), Some("image/png"));
+                assert_eq!(output_format, Some(S2OutputFormat::ImagePng));
+            }
+            other => panic!("expected NamespaceGet, got {other:?}"),
+        }
+
+        // 3. `compression=` and `as <format>` on WatchSpec (display & audio.spectrum)
+        match parse_command_str(
+            "watch display.screenshot width=256 compression=auto every .5s as multipart/x-mixed-replace",
+        )
+        .unwrap()
+        {
+            S2Command::Watch(spec) => {
+                let target = spec.display.expect("display target");
+                assert_eq!(target.options.width, Some(256));
+                assert_eq!(target.options.compression, DisplayCompression::Auto);
+                assert_eq!(spec.interval, Duration::from_millis(500));
+                assert_eq!(
+                    spec.output_format,
+                    Some(S2OutputFormat::Wire(WireFormat::MultipartMixedReplace))
+                );
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+        match parse_command_str("watch audio.spectrum bins=32 every 16ms as cbor").unwrap() {
+            S2Command::Watch(spec) => {
+                let target = spec.spectrum.expect("spectrum target");
+                assert_eq!(target.options.bins, 32);
+                assert_eq!(spec.interval, Duration::from_millis(16));
+                assert_eq!(spec.output_format, Some(S2OutputFormat::Wire(WireFormat::Cbor)));
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+
+        // 4. S2Engine codec descriptor, stats, proto3 schema, and binary wire row encoding
+        let desc = engine.codec_descriptor();
+        assert!(desc.entities.len() >= 16);
+        let stats = engine.codec_stats();
+        assert!(stats.entities >= 16);
+        assert!(stats.clauses >= 13);
+
+        let proto = engine.proto_schema("processes").unwrap();
+        assert!(proto.contains("syntax = \"proto3\";"));
+        assert!(proto.contains("message ProcessRecord"));
+
+        let S2Response::QueryResult { rows, .. } =
+            engine.execute_str("processes take 3").unwrap()
+        else {
+            panic!("expected QueryResult");
+        };
+        let pb_bytes = engine
+            .encode_rows_for("processes", &rows, WireFormat::Protobuf)
+            .unwrap();
+        let cbor_bytes = engine
+            .encode_rows_for("processes", &rows, WireFormat::Cbor)
+            .unwrap();
+        let ndjson_bytes = engine
+            .encode_rows_for("processes", &rows, WireFormat::Ndjson)
+            .unwrap();
+        assert!(!pb_bytes.is_empty());
+        assert!(!cbor_bytes.is_empty());
+        assert_eq!(ndjson_bytes.iter().filter(|&&b| b == b'\n').count(), rows.len());
+
+        // 5. `get display.preview` (auto -> rust/deflate-png) compresses far smaller than `compression=none` (rust/raw-png)
+        let auto_bytes = match engine.execute_str("get display.preview").unwrap() {
+            S2Response::NamespaceRead(rep) => match rep.value {
+                NamespaceValue::Blob {
+                    bytes, preview, ..
+                } => {
+                    assert!(preview.contains("rust/deflate-png"), "preview: {preview}");
+                    bytes
+                }
+                other => panic!("expected Blob, got {other:?}"),
+            },
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        };
+        let raw_bytes = match engine
+            .execute_str("get display.preview compression=none")
+            .unwrap()
+        {
+            S2Response::NamespaceRead(rep) => match rep.value {
+                NamespaceValue::Blob {
+                    bytes, preview, ..
+                } => {
+                    assert!(preview.contains("rust/raw-png"), "preview: {preview}");
+                    bytes
+                }
+                other => panic!("expected Blob, got {other:?}"),
+            },
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        };
+        assert!(
+            auto_bytes < raw_bytes,
+            "expected deflate PNG ({auto_bytes} B) < raw PNG ({raw_bytes} B)"
+        );
+
+        // 6. Zero-Base64 `subscribe_display_raw` with `where motion gt 0.0` + hub auto-shutdown
+        let raw_spec = parse_display_watch_query_str(
+            "display.screenshot",
+            "width=128 compression=auto where motion gt 0.0 take 1 every 15ms within 2s as multipart/x-mixed-replace",
+        )
+        .unwrap();
+        let mut raw_stream = engine.subscribe_display_raw(raw_spec);
+        let mut packets = Vec::new();
+        while let Some(item) = raw_stream.next().await {
+            packets.push(item.unwrap());
+        }
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].frame.encoder, "rust/deflate-png");
+        assert!(packets[0].frame.motion > 0.0);
+        assert!(
+            packets[0].frame.data_b64.is_empty(),
+            "subscribe_display_raw must skip Base64 encoding"
+        );
+        assert!(!packets[0].raw_bytes.is_empty());
+        drop(raw_stream);
+        assert_eq!(engine.display_capture_hub().active_stream_count(), 0);
     }
 }

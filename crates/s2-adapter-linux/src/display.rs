@@ -3,17 +3,24 @@ use crate::namespaces::{
     resolve_probe, run_cmd_capture_bounded,
 };
 use s2_engine::S2Error;
-use s2_engine::display::{RawDisplayImage, resize_rgb_aspect};
-use s2_spec::{DisplayCaptureOptions, DisplayMonitorRecord};
+use s2_engine::display::{EncodedDisplayImage, RawDisplayImage, resize_rgb_aspect, rgb_to_gray};
+use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
 use serde::Deserialize;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const MONITOR_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MONITOR_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound for raw RGB24 / PPM P6 frame stdout (128 MiB handles up to 8K captures cleanly).
 const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound for encoded JPEG output captured from external Linux encoders.
+const MAX_ENCODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_JPEG_QUALITY: u8 = 80;
 
 // ============================================================================
 // SESSION & BACKEND DETECTION
@@ -893,6 +900,370 @@ pub fn capture_display_screenshot(
 }
 
 // ============================================================================
+// DISPLAY IMAGE ENCODER CAPABILITY LADDER (CJPEG / FFMPEG / CONVERT -> RUST PNG)
+// ============================================================================
+
+/// Cached PATH availability of external Linux JPEG display image encoders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayEncoderProbe {
+    pub has_ffmpeg: bool,
+    pub has_cjpeg: bool,
+    pub has_convert: bool,
+}
+
+/// Performs a fast `PATH` lookup for supported Linux JPEG encoders (`cjpeg`, `ffmpeg`, `convert`).
+pub fn probe_display_encoders() -> DisplayEncoderProbe {
+    DisplayEncoderProbe {
+        has_ffmpeg: command_in_path("ffmpeg"),
+        has_cjpeg: command_in_path("cjpeg"),
+        has_convert: command_in_path("convert"),
+    }
+}
+
+/// Builds the ordered list of advertised Linux display image encoders from PATH availability.
+///
+/// Mirrors the runtime JPEG try order (`cjpeg` -> `ffmpeg` -> `convert`) and always appends
+/// the guaranteed pure-Rust PNG fallbacks (`rust/deflate-png`, `rust/raw-png`).
+pub fn build_linux_display_encoders(
+    has_ffmpeg: bool,
+    has_cjpeg: bool,
+    has_convert: bool,
+) -> Vec<String> {
+    let mut encoders = Vec::with_capacity(5);
+    if has_cjpeg {
+        encoders.push("linux/libjpeg-turbo".to_owned());
+    }
+    if has_ffmpeg {
+        encoders.push("linux/ffmpeg-jpeg".to_owned());
+    }
+    if has_convert {
+        encoders.push("linux/imagemagick-jpeg".to_owned());
+    }
+    encoders.push("rust/deflate-png".to_owned());
+    encoders.push("rust/raw-png".to_owned());
+    encoders
+}
+
+/// Returns the cached list of display image encoders available on this Linux host.
+pub fn display_encoders(cache: &OnceLock<DisplayEncoderProbe>) -> Vec<String> {
+    let probe = *cache.get_or_init(probe_display_encoders);
+    build_linux_display_encoders(probe.has_ffmpeg, probe.has_cjpeg, probe.has_convert)
+}
+
+/// Encodes a [`RawDisplayImage`] into a binary Netpbm buffer suitable for stdin piping:
+/// - `DisplayColorMode::Rgb` -> binary PPM `P6` (`width * height * 3` bytes)
+/// - `DisplayColorMode::Gray` -> binary PGM `P5` (`width * height` bytes via BT.709 `rgb_to_gray`)
+///
+/// Returns `None` if dimensions are zero, overflow, or `img.rgb` is shorter than `width * height * 3`.
+pub fn encode_pnm_for_stdin(img: &RawDisplayImage, mode: DisplayColorMode) -> Option<Vec<u8>> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let expected_rgb = (img.width as usize)
+        .checked_mul(img.height as usize)?
+        .checked_mul(3)?;
+    let rgb = img.rgb.get(..expected_rgb)?;
+
+    match mode {
+        DisplayColorMode::Rgb => {
+            let header = format!("P6\n{} {}\n255\n", img.width, img.height);
+            let mut out = Vec::with_capacity(header.len() + rgb.len());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(rgb);
+            Some(out)
+        }
+        DisplayColorMode::Gray => {
+            let gray = rgb_to_gray(rgb);
+            let header = format!("P5\n{} {}\n255\n", img.width, img.height);
+            let mut out = Vec::with_capacity(header.len() + gray.len());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(&gray);
+            Some(out)
+        }
+    }
+}
+
+/// Builds `cjpeg` (libjpeg-turbo) CLI arguments for stdin PNM -> stdout JPEG encoding.
+pub fn build_cjpeg_args(quality: u8) -> Vec<String> {
+    vec!["-quality".to_owned(), quality.clamp(1, 100).to_string()]
+}
+
+/// Builds `ffmpeg` CLI arguments for raw stdin (`rgb24` or `gray`) -> single-frame MJPEG stdout.
+pub fn build_ffmpeg_mjpeg_args(width: u32, height: u32, mode: DisplayColorMode) -> Vec<String> {
+    let pix_fmt = match mode {
+        DisplayColorMode::Rgb => "rgb24",
+        DisplayColorMode::Gray => "gray",
+    };
+    vec![
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-f".to_owned(),
+        "rawvideo".to_owned(),
+        "-pix_fmt".to_owned(),
+        pix_fmt.to_owned(),
+        "-s".to_owned(),
+        format!("{width}x{height}"),
+        "-i".to_owned(),
+        "pipe:0".to_owned(),
+        "-frames:v".to_owned(),
+        "1".to_owned(),
+        "-f".to_owned(),
+        "image2pipe".to_owned(),
+        "-vcodec".to_owned(),
+        "mjpeg".to_owned(),
+        "-q:v".to_owned(),
+        "4".to_owned(),
+        "pipe:1".to_owned(),
+    ]
+}
+
+/// Builds ImageMagick `convert` CLI arguments for stdin PNM -> stdout JPEG encoding.
+pub fn build_convert_jpeg_args(mode: DisplayColorMode, quality: u8) -> Vec<String> {
+    let input_spec = match mode {
+        DisplayColorMode::Rgb => "ppm:-",
+        DisplayColorMode::Gray => "pgm:-",
+    };
+    vec![
+        input_spec.to_owned(),
+        "-quality".to_owned(),
+        quality.clamp(1, 100).to_string(),
+        "jpeg:-".to_owned(),
+    ]
+}
+
+/// Validates that `bytes` begins with the JPEG Start-Of-Image (SOI) marker `0xFF 0xD8`.
+pub fn is_valid_jpeg_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8])
+}
+
+fn run_cmd_with_stdin_capture_bounded(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
+
+    let payload = stdin_bytes.to_vec();
+    let stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let writer_handle = thread::spawn(move || {
+        if let Some(mut pipe) = stdin_pipe {
+            let _ = pipe.write_all(&payload);
+            let _ = pipe.flush();
+        }
+    });
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.take(max_stdout_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer_handle.join();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "`{program}` timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer_handle.join();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("failed waiting for `{program}`: {e}"));
+            }
+        }
+    };
+
+    let _ = writer_handle.join();
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let err_text = String::from_utf8_lossy(&stderr);
+        return Err(format!("`{program}` exited with error: {}", err_text.trim()));
+    }
+
+    Ok(stdout)
+}
+
+fn encode_display_image_with_probe(
+    probe: DisplayEncoderProbe,
+    img: &RawDisplayImage,
+    opts: DisplayCaptureOptions,
+    prefer_jpeg: bool,
+) -> Option<EncodedDisplayImage> {
+    // For lossless (`Auto` / `Lossless`), return `None` immediately so S² uses the zero-subprocess,
+    // sub-millisecond in-process `rust/deflate-png` encoder.
+    if !prefer_jpeg {
+        return None;
+    }
+
+    if !probe.has_cjpeg && !probe.has_ffmpeg && !probe.has_convert {
+        return None;
+    }
+
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let expected_src_rgb = (img.width as usize)
+        .checked_mul(img.height as usize)?
+        .checked_mul(3)?;
+    if img.rgb.len() < expected_src_rgb {
+        return None;
+    }
+
+    let owned_resized: Option<RawDisplayImage> = if let Some(target_w) = opts.width
+        && target_w > 0
+        && target_w < img.width
+    {
+        let (rw, rh, rgb) =
+            resize_rgb_aspect(&img.rgb[..expected_src_rgb], img.width, img.height, target_w);
+        Some(RawDisplayImage {
+            monitor_id: img.monitor_id.clone(),
+            width: rw,
+            height: rh,
+            native_width: img.native_width,
+            native_height: img.native_height,
+            rgb,
+        })
+    } else {
+        None
+    };
+    let target = owned_resized.as_ref().unwrap_or(img);
+    let expected_rgb = (target.width as usize)
+        .checked_mul(target.height as usize)?
+        .checked_mul(3)?;
+    let rgb_slice = target.rgb.get(..expected_rgb)?;
+
+    let mut pnm_cache: Option<Vec<u8>> = None;
+
+    // 1. Prefer `cjpeg` (libjpeg-turbo): fast, lightweight native JPEG encoder via PNM stdin.
+    if probe.has_cjpeg
+        && let Some(pnm) = encode_pnm_for_stdin(target, opts.mode)
+    {
+        let owned_args = build_cjpeg_args(DEFAULT_JPEG_QUALITY);
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        if let Ok(bytes) = run_cmd_with_stdin_capture_bounded(
+            "cjpeg",
+            &arg_refs,
+            &pnm,
+            ENCODE_TIMEOUT,
+            MAX_ENCODED_IMAGE_BYTES,
+        ) && is_valid_jpeg_bytes(&bytes)
+        {
+            return Some(EncodedDisplayImage {
+                mime: "image/jpeg".to_owned(),
+                encoder: "linux/libjpeg-turbo".to_owned(),
+                bytes,
+            });
+        }
+        pnm_cache = Some(pnm);
+    }
+
+    // 2. Fallback to `ffmpeg` MJPEG encoder via rawvideo stdin (`rgb24` or `gray`).
+    if probe.has_ffmpeg {
+        let owned_gray: Option<Vec<u8>> = match opts.mode {
+            DisplayColorMode::Rgb => None,
+            DisplayColorMode::Gray => Some(rgb_to_gray(rgb_slice)),
+        };
+        let raw_input = owned_gray.as_deref().unwrap_or(rgb_slice);
+        let owned_args = build_ffmpeg_mjpeg_args(target.width, target.height, opts.mode);
+        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        if let Ok(bytes) = run_cmd_with_stdin_capture_bounded(
+            "ffmpeg",
+            &arg_refs,
+            raw_input,
+            ENCODE_TIMEOUT,
+            MAX_ENCODED_IMAGE_BYTES,
+        ) && is_valid_jpeg_bytes(&bytes)
+        {
+            return Some(EncodedDisplayImage {
+                mime: "image/jpeg".to_owned(),
+                encoder: "linux/ffmpeg-jpeg".to_owned(),
+                bytes,
+            });
+        }
+    }
+
+    // 3. Fallback to ImageMagick `convert` via PNM stdin -> JPEG stdout.
+    if probe.has_convert {
+        let pnm = match pnm_cache {
+            Some(buf) => Some(buf),
+            None => encode_pnm_for_stdin(target, opts.mode),
+        };
+        if let Some(pnm_bytes) = pnm {
+            let owned_args = build_convert_jpeg_args(opts.mode, DEFAULT_JPEG_QUALITY);
+            let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            if let Ok(bytes) = run_cmd_with_stdin_capture_bounded(
+                "convert",
+                &arg_refs,
+                &pnm_bytes,
+                ENCODE_TIMEOUT,
+                MAX_ENCODED_IMAGE_BYTES,
+            ) && is_valid_jpeg_bytes(&bytes)
+            {
+                return Some(EncodedDisplayImage {
+                    mime: "image/jpeg".to_owned(),
+                    encoder: "linux/imagemagick-jpeg".to_owned(),
+                    bytes,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Optional Linux-native JPEG display encoder hook (`cjpeg` -> `ffmpeg` -> `convert`).
+///
+/// Returns `None` immediately when `prefer_jpeg` is `false` (or when no JPEG encoder succeeds)
+/// so S² falls back cleanly to in-process `rust/deflate-png`.
+pub fn encode_display_image(
+    cache: &OnceLock<DisplayEncoderProbe>,
+    img: &RawDisplayImage,
+    opts: DisplayCaptureOptions,
+    prefer_jpeg: bool,
+) -> Option<EncodedDisplayImage> {
+    if !prefer_jpeg {
+        return None;
+    }
+    let probe = *cache.get_or_init(probe_display_encoders);
+    encode_display_image_with_probe(probe, img, opts, true)
+}
+
+// ============================================================================
 // UNIT TESTS (PURE RUST — RUNS ON BOTH WINDOWS & LINUX)
 // ============================================================================
 
@@ -1189,6 +1560,7 @@ eDP-1 \"Sharp Built-in\"
             DisplayCaptureOptions {
                 width: Some(8),
                 mode: DisplayColorMode::Rgb,
+                ..DisplayCaptureOptions::default()
             },
         );
         assert_eq!(scaled.monitor_id, "mon-1");
@@ -1281,5 +1653,255 @@ eDP-1 \"Sharp Built-in\"
             .collect();
         assert_eq!(x11_disp.len(), 4);
         assert!(x11_disp.iter().all(|d| d.backend == "linux/x11"));
+    }
+
+    #[test]
+    fn build_linux_display_encoders_covers_all_probe_combinations() {
+        assert_eq!(
+            build_linux_display_encoders(false, false, false),
+            vec!["rust/deflate-png", "rust/raw-png"]
+        );
+        assert_eq!(
+            build_linux_display_encoders(false, true, false),
+            vec!["linux/libjpeg-turbo", "rust/deflate-png", "rust/raw-png"]
+        );
+        assert_eq!(
+            build_linux_display_encoders(true, false, false),
+            vec!["linux/ffmpeg-jpeg", "rust/deflate-png", "rust/raw-png"]
+        );
+        assert_eq!(
+            build_linux_display_encoders(false, false, true),
+            vec!["linux/imagemagick-jpeg", "rust/deflate-png", "rust/raw-png"]
+        );
+        assert_eq!(
+            build_linux_display_encoders(true, false, true),
+            vec![
+                "linux/ffmpeg-jpeg",
+                "linux/imagemagick-jpeg",
+                "rust/deflate-png",
+                "rust/raw-png",
+            ]
+        );
+        assert_eq!(
+            build_linux_display_encoders(true, true, true),
+            vec![
+                "linux/libjpeg-turbo",
+                "linux/ffmpeg-jpeg",
+                "linux/imagemagick-jpeg",
+                "rust/deflate-png",
+                "rust/raw-png",
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_pnm_for_stdin_generates_valid_ppm_p6_and_pgm_p5_and_rejects_invalid() {
+        let pixels: Vec<u8> = vec![
+            255, 0, 0, // pure red
+            0, 255, 0, // pure green
+            0, 0, 255, // pure blue
+            128, 128, 128, // mid gray
+        ];
+        let img = RawDisplayImage {
+            monitor_id: "mon-1".into(),
+            width: 2,
+            height: 2,
+            native_width: 2,
+            native_height: 2,
+            rgb: pixels.clone(),
+        };
+
+        // RGB -> PPM P6 (round-trips through parse_ppm_p6)
+        let ppm = encode_pnm_for_stdin(&img, DisplayColorMode::Rgb).unwrap();
+        assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
+        let (pw, ph, parsed_rgb) = parse_ppm_p6(&ppm).unwrap();
+        assert_eq!((pw, ph), (2, 2));
+        assert_eq!(parsed_rgb, pixels);
+
+        // Gray -> PGM P5 matching BT.709 rgb_to_gray
+        let pgm = encode_pnm_for_stdin(&img, DisplayColorMode::Gray).unwrap();
+        let header = b"P5\n2 2\n255\n";
+        assert!(pgm.starts_with(header));
+        let expected_gray = rgb_to_gray(&pixels);
+        assert_eq!(&pgm[header.len()..], expected_gray.as_slice());
+
+        // Reject zero dimensions or truncated RGB buffers
+        let zero_img = RawDisplayImage {
+            width: 0,
+            height: 2,
+            ..img.clone()
+        };
+        assert!(encode_pnm_for_stdin(&zero_img, DisplayColorMode::Rgb).is_none());
+
+        let short_img = RawDisplayImage {
+            rgb: vec![1, 2, 3],
+            ..img
+        };
+        assert!(encode_pnm_for_stdin(&short_img, DisplayColorMode::Rgb).is_none());
+        assert!(encode_pnm_for_stdin(&short_img, DisplayColorMode::Gray).is_none());
+    }
+
+    #[test]
+    fn encoder_command_arg_builders_and_jpeg_soi_validation() {
+        assert_eq!(build_cjpeg_args(80), vec!["-quality", "80"]);
+        assert_eq!(build_cjpeg_args(0), vec!["-quality", "1"]);
+        assert_eq!(build_cjpeg_args(255), vec!["-quality", "100"]);
+
+        assert_eq!(
+            build_ffmpeg_mjpeg_args(256, 144, DisplayColorMode::Rgb),
+            vec![
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                "256x144",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "4",
+                "pipe:1",
+            ]
+        );
+        assert_eq!(
+            build_ffmpeg_mjpeg_args(320, 180, DisplayColorMode::Gray),
+            vec![
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-s",
+                "320x180",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "4",
+                "pipe:1",
+            ]
+        );
+
+        assert_eq!(
+            build_convert_jpeg_args(DisplayColorMode::Rgb, 80),
+            vec!["ppm:-", "-quality", "80", "jpeg:-"]
+        );
+        assert_eq!(
+            build_convert_jpeg_args(DisplayColorMode::Gray, 80),
+            vec!["pgm:-", "-quality", "80", "jpeg:-"]
+        );
+
+        assert!(is_valid_jpeg_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(is_valid_jpeg_bytes(&[0xFF, 0xD8]));
+        assert!(!is_valid_jpeg_bytes(&[0x89, b'P', b'N', b'G']));
+        assert!(!is_valid_jpeg_bytes(&[0xFF]));
+        assert!(!is_valid_jpeg_bytes(&[]));
+    }
+
+    #[test]
+    fn encode_display_image_lossless_short_circuits_and_ladder_falls_back_to_deflate_png() {
+        use s2_engine::encode_display_with_ladder;
+        use s2_spec::DisplayCompression;
+
+        let img = RawDisplayImage {
+            monitor_id: "mon-1".into(),
+            width: 8,
+            height: 4,
+            native_width: 8,
+            native_height: 4,
+            rgb: [0x20u8, 0x60u8, 0xA0u8].repeat(8 * 4),
+        };
+
+        // Even if every external encoder were available, `prefer_jpeg == false` returns `None`
+        // immediately so S² uses zero-subprocess in-process `rust/deflate-png`.
+        let all_present = DisplayEncoderProbe {
+            has_ffmpeg: true,
+            has_cjpeg: true,
+            has_convert: true,
+        };
+        assert!(
+            encode_display_image_with_probe(
+                all_present,
+                &img,
+                DisplayCaptureOptions::default(),
+                false,
+            )
+            .is_none()
+        );
+
+        // When no external JPEG encoder is installed, `prefer_jpeg == true` returns `None` cleanly.
+        let none_present = DisplayEncoderProbe {
+            has_ffmpeg: false,
+            has_cjpeg: false,
+            has_convert: false,
+        };
+        assert!(
+            encode_display_image_with_probe(
+                none_present,
+                &img,
+                DisplayCaptureOptions {
+                    compression: DisplayCompression::Lossy,
+                    ..DisplayCaptureOptions::default()
+                },
+                true,
+            )
+            .is_none()
+        );
+
+        // Trait integration on LinuxAdapter: always advertises rust fallbacks at tail,
+        // returns `None` for lossless hook, and cleanly integrates with `encode_display_with_ladder`.
+        let adapter = LinuxAdapter::with_init_system(InitSystem::Systemd);
+        let advertised = adapter.display_encoders();
+        assert!(advertised.len() >= 2);
+        assert_eq!(
+            &advertised[advertised.len() - 2..],
+            &["rust/deflate-png".to_owned(), "rust/raw-png".to_owned()]
+        );
+
+        assert!(
+            adapter
+                .encode_display_image(&img, DisplayCaptureOptions::default(), false)
+                .is_none()
+        );
+
+        let lossless = encode_display_with_ladder(
+            &adapter,
+            &img,
+            DisplayCaptureOptions {
+                compression: DisplayCompression::Auto,
+                ..DisplayCaptureOptions::default()
+            },
+            false,
+        );
+        assert_eq!(lossless.mime, "image/png");
+        assert_eq!(lossless.encoder, "rust/deflate-png");
+        assert!(lossless.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let raw = encode_display_with_ladder(
+            &adapter,
+            &img,
+            DisplayCaptureOptions {
+                compression: DisplayCompression::None,
+                ..DisplayCaptureOptions::default()
+            },
+            false,
+        );
+        assert_eq!(raw.mime, "image/png");
+        assert_eq!(raw.encoder, "rust/raw-png");
+        assert!(raw.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

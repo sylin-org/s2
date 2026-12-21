@@ -8,16 +8,19 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::StreamExt;
+use linqr_codec::wire::{cbor, protobuf};
 use linqr_wire::WireQuery;
 use s2_engine::{
-    S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str,
-    parse_display_watch_query_str, parse_domain_query_str, parse_duration,
-    parse_spectrum_watch_query_str, parse_watch_query_str,
+    CodecDescriptor, HotCodecStats, S2Command, S2Engine, S2Error, S2OutputFormat, S2Response,
+    WatchSpec, WireFormat, parse_command_str, parse_display_watch_query_str,
+    parse_domain_query_str, parse_duration, parse_spectrum_watch_query_str, parse_watch_query_str,
+    s2_codec,
 };
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
-    DisplayColorMode, KoiSpaceSummary, NamespacePath, NamespaceRule, NamespaceValue, PolicyDenial,
-    PolicyPosture, PolicyVerb, SpectrumOptions, StreamEventKind, TrustRing,
+    DisplayColorMode, DisplayCompression, KoiSpaceSummary, NamespacePath, NamespaceRule,
+    NamespaceValue, PolicyDenial, PolicyPosture, PolicyVerb, SpectrumOptions, StreamEventKind,
+    TrustRing,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +68,8 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api", get(help_handler))
         .route("/api/help", get(help_handler))
         .route("/api/describe", get(describe_overview_handler))
+        .route("/api/describe/codec", get(describe_codec_handler))
+        .route("/api/describe/proto/{*entity}", get(describe_proto_handler))
         .route("/api/describe/{domain}", get(describe_domain_handler))
         .route("/api/ask", get(ask_get_handler).post(ask_post_handler))
         .route("/api/this", get(this_handler))
@@ -143,6 +148,8 @@ struct ErrorBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     available_domains: Option<Vec<&'static str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    available_entities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     watch_url: Option<String>,
 }
 
@@ -157,6 +164,7 @@ impl ErrorBody {
             required_ring: None,
             caller_ring: None,
             available_domains: None,
+            available_entities: None,
             watch_url: None,
         }
     }
@@ -240,6 +248,7 @@ impl ApiError {
                     required_ring: Some(denial.required_ring),
                     caller_ring: Some(denial.caller_ring),
                     available_domains: None,
+                    available_entities: None,
                     watch_url: None,
                 },
             ),
@@ -354,6 +363,14 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Cold zero-I/O overview of all S² domains, aliases, capabilities, and elevation",
         ),
         (
+            "GET /api/describe/codec",
+            "Cold hot-codec manifest: registered LinqR entities, clauses, hot cache hit/miss stats, and active display encoders",
+        ),
+        (
+            "GET /api/describe/proto/{entity}",
+            "Zero-protoc generated syntax=\"proto3\" schema (text/x-protobuf; package s2.v1) for any registered S² entity",
+        ),
+        (
             "GET /api/describe/{domain}",
             "Cold typed schema, enum variants, verbs, examples, and JSON Schema for one domain",
         ),
@@ -387,11 +404,11 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             "GET /api/this/ns/display.preview",
-            "Capture compact 320px display preview (Accept: image/png, Accept: image/*, or ?format=raw returns raw PNG with Cache-Control: no-store; default JSON; local-only by default)",
+            "Capture compact 320px display preview (supports ?compression=auto|lossless|lossy|none, ?as=image/png|image/jpeg, Accept: image/png|image/jpeg|image/*, or ?format=raw; returns raw image with Cache-Control: no-store and X-S2-Encoder; default JSON; local-only by default)",
         ),
         (
             "GET /api/this/ns/display.screenshot?width=320&mode=rgb|gray",
-            "Capture display screenshot with optional width (32..=3840) and mode (rgb|gray), or per-monitor display.monitors/<id>.screenshot|preview (Accept: image/png or ?format=raw; local-only by default)",
+            "Capture display screenshot with optional width (32..=3840), mode (rgb|gray), compression=auto|lossless|lossy|none, and as=image/png|image/jpeg, or per-monitor display.monitors/<id>.screenshot|preview (Accept: image/png|image/jpeg or ?format=raw; local-only by default)",
         ),
         (
             "GET /api/this/ns/{path}",
@@ -407,7 +424,7 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             "GET /api/this/{domain}",
-            "Query domain via ?q=<shell-native-linq> OR individual ?where=&having=&orderby=&skip=&take=&select=",
+            "Query domain via ?q=<shell-native-linq> OR individual ?where=&having=&orderby=&skip=&take=&select=&as=json|ndjson|cbor|cbor-seq|protobuf|proto (also honors Accept: application/cbor, application/cbor-seq, application/x-protobuf, application/x-ndjson, text/x-protobuf)",
         ),
         (
             "GET /api/this/{domain}/{key}",
@@ -443,7 +460,7 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             "POST /api/exec",
-            "Agnostic executor accepting {\"cmd\": \"...\"} (incl. then/also/--dry-run) OR {\"domain\": \"...\", \"wire_query\": {...}}",
+            "Agnostic executor accepting {\"cmd\": \"...\"} (incl. then/also/--dry-run/as cbor|protobuf|proto) OR {\"domain\": \"...\", \"wire_query\": {...}}; honors `as` clause and Accept: binary wire negotiation",
         ),
         (
             "POST /api/query/{domain}",
@@ -451,15 +468,15 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             "GET /api/watch/audio.spectrum",
-            "Live FFT audio spectrum Server-Sent Events stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&q=...; enforces Stream capability policy)",
+            "Live FFT audio spectrum stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&as=sse|cbor-seq|protobuf&q=...; honors Accept: binary negotiation; enforces Stream capability policy)",
         ),
         (
             "GET /api/watch/display.screenshot?width=256&mode=rgb|gray&every=500ms&q=...",
-            "Live SSE display screenshot/preview stream with motion, changed_pct, luma, dominant_color, and base64 PNG frames (supports ?monitor=<id> or display.monitors/<id>.screenshot|preview; enforces Stream capability policy)",
+            "Live display screenshot/preview stream with motion, changed_pct, luma, dominant_color, and encoder metadata (?compression=auto|lossless|lossy|none&as=sse|multipart/x-mixed-replace|cbor-seq|protobuf; zero-Base64 multipart/x-mixed-replace with X-S2-* headers; supports ?monitor=<id> or display.monitors/<id>.screenshot|preview; enforces Stream capability policy)",
         ),
         (
             "GET /api/watch/{domain}",
-            "Live Server-Sent Events (text/event-stream) reactive watch stream (?q=&where=&select=&take=&within=&every=&changes_only=&no_initial=); initial matching `snapshot` rows count toward `take` unless `changes_only=true` / `no_initial=true` is passed",
+            "Live reactive watch stream: SSE (text/event-stream, default), CBOR-Seq (as=cbor-seq / Accept: application/cbor-seq), or delimited Protobuf v3 (as=protobuf / Accept: application/x-protobuf); supports ?q=&where=&select=&take=&within=&every=&changes_only=&no_initial=&as=; initial matching `snapshot` rows count toward `take` unless `changes_only=true` / `no_initial=true` is passed",
         ),
         (
             "POST /mcp",
@@ -491,6 +508,9 @@ fn build_watch_url(spec: &WatchSpec) -> String {
             parts.push(format!("width={w}"));
         }
         parts.push(format!("mode={}", disp.options.mode.as_str()));
+        if disp.options.compression != DisplayCompression::Auto {
+            parts.push(format!("compression={}", disp.options.compression.as_str()));
+        }
         if spec.interval != s2_engine::default_display_watch_interval() {
             parts.push(format!("every={}ms", spec.interval.as_millis()));
         }
@@ -518,6 +538,12 @@ fn build_watch_url(spec: &WatchSpec) -> String {
     }
     if spec.no_initial {
         parts.push("no_initial=true".into());
+    }
+    if let Some(fmt) = spec.output_format {
+        parts.push(format!(
+            "as={}",
+            percent_encode_query_component(fmt.as_mime())
+        ));
     }
     if parts.is_empty() {
         format!("/api/watch/{base_target}")
@@ -696,6 +722,55 @@ async fn describe_overview_handler(State(state): State<AppState>) -> impl IntoRe
     Json(state.engine.describe_overview())
 }
 
+#[derive(Debug, Serialize)]
+struct DescribeCodecResponse {
+    descriptor: CodecDescriptor,
+    stats: HotCodecStats,
+    display_encoders: Vec<String>,
+}
+
+async fn describe_codec_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(DescribeCodecResponse {
+        descriptor: state.engine.codec_descriptor(),
+        stats: state.engine.codec_stats(),
+        display_encoders: state.engine.adapter().display_encoders(),
+    })
+}
+
+async fn describe_proto_handler(
+    State(state): State<AppState>,
+    Path(raw_entity): Path<String>,
+) -> Result<Response, ApiError> {
+    let entity = raw_entity.trim().trim_start_matches('/');
+    match state.engine.proto_schema(entity) {
+        Ok(proto) => Ok((
+            [(header::CONTENT_TYPE, "text/x-protobuf; charset=utf-8")],
+            proto,
+        )
+            .into_response()),
+        Err(_) => {
+            let entities: Vec<String> = state
+                .engine
+                .codec_descriptor()
+                .entities
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            let hint = format!(
+                "Registered entities: {}. Inspect GET /api/describe/codec for aliases and schemas.",
+                entities.join(", ")
+            );
+            let mut body = ErrorBody::simple(
+                "unknown_entity",
+                format!("unknown proto3 entity `{entity}`"),
+                hint,
+            );
+            body.available_entities = Some(entities);
+            Err(ApiError::new(StatusCode::NOT_FOUND, body))
+        }
+    }
+}
+
 async fn describe_domain_handler(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -748,14 +823,20 @@ async fn doctor_handler(State(state): State<AppState>) -> Result<impl IntoRespon
 async fn capabilities_handler(
     State(state): State<AppState>,
     Query(params): Query<DomainQueryParams>,
-) -> Result<impl IntoResponse, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let linq = params.to_linq_string();
     let dq = parse_domain_query_str(CanonicalDomain::Capabilities, &linq)?;
-    let resp = run_engine_blocking(state.engine, move |eng| {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let wire_fmt = resolve_domain_wire_format(params.r#as.as_deref(), dq.output_format, accept)?;
+    if wire_fmt == Some(WireFormat::ProtoSchema) {
+        return proto_schema_response(state.engine.as_ref(), "capabilities");
+    }
+    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
         eng.execute_command(S2Command::Query(dq))
     })
     .await?;
-    Ok(Json(resp))
+    encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -776,6 +857,9 @@ struct NamespaceGetParams {
     raw: Option<String>,
     width: Option<String>,
     mode: Option<String>,
+    compression: Option<String>,
+    #[serde(rename = "as")]
+    r#as: Option<String>,
 }
 
 impl NamespaceGetParams {
@@ -791,6 +875,7 @@ impl NamespaceGetParams {
             count: self.count,
             exists: self.exists,
             details: self.details,
+            r#as: None,
         };
         dqp.to_linq_string()
     }
@@ -798,7 +883,7 @@ impl NamespaceGetParams {
     fn raw_override(&self) -> Option<bool> {
         if let Some(ref fmt) = self.format {
             let low = fmt.trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "raw" | "png" | "image" | "binary") {
+            if matches!(low.as_str(), "raw" | "png" | "jpeg" | "jpg" | "image" | "binary") {
                 return Some(true);
             }
             if low == "json" {
@@ -876,6 +961,127 @@ fn parse_display_mode_param(raw: &str) -> Result<DisplayColorMode, ApiError> {
             hint: "Supported modes: rgb | gray (e.g. `?mode=rgb`, `?mode=gray`).".into(),
         })
     })
+}
+
+fn parse_display_compression_param(raw: &str) -> Result<DisplayCompression, ApiError> {
+    DisplayCompression::parse_str(raw).map_err(|message| {
+        ApiError::from_s2(S2Error::Parse {
+            message,
+            hint: "Supported compression tiers: auto | lossless | lossy | none (e.g. `?compression=auto`)."
+                .into(),
+        })
+    })
+}
+
+fn extract_encoder_from_blob_preview(preview: &str) -> Option<&str> {
+    let inner = preview.rsplit_once('(')?.1.strip_suffix(')')?;
+    let last = inner.rsplit(',').next()?.trim();
+    if last.contains('/') && !last.is_empty() {
+        Some(last)
+    } else {
+        None
+    }
+}
+
+fn parse_wire_format_param(raw: &str) -> Result<WireFormat, ApiError> {
+    WireFormat::parse(raw).ok_or_else(|| {
+        ApiError::bad_request(
+            "parse",
+            format!("unsupported wire output format `{raw}`"),
+            "Supported wire formats: json, ndjson, cbor, cbor-seq, protobuf (pb), proto.",
+        )
+    })
+}
+
+fn resolve_domain_wire_format(
+    query_as: Option<&str>,
+    cmd_output_format: Option<S2OutputFormat>,
+    accept_header: Option<&str>,
+) -> Result<Option<WireFormat>, ApiError> {
+    if let Some(raw_as) = query_as.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(parse_wire_format_param(raw_as)?));
+    }
+    if let Some(wf) = cmd_output_format.and_then(S2OutputFormat::as_wire_format) {
+        return Ok(Some(wf));
+    }
+    Ok(accept_header.and_then(WireFormat::from_accept_header))
+}
+
+fn proto_schema_response(engine: &S2Engine, entity: &str) -> Result<Response, ApiError> {
+    let proto = engine.proto_schema(entity)?;
+    Ok((
+        [(header::CONTENT_TYPE, "text/x-protobuf; charset=utf-8")],
+        proto,
+    )
+        .into_response())
+}
+
+fn binary_wire_response(mime: &'static str, bytes: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
+    resp
+}
+
+fn encode_s2_response_wire(
+    engine: &S2Engine,
+    resp: S2Response,
+    wire_fmt: Option<WireFormat>,
+) -> Result<Response, ApiError> {
+    match wire_fmt {
+        None | Some(WireFormat::Json | WireFormat::Sse | WireFormat::MultipartMixedReplace) => {
+            Ok(Json(resp).into_response())
+        }
+        Some(WireFormat::ProtoSchema) => match &resp {
+            S2Response::QueryResult { domain, .. } => proto_schema_response(engine, domain),
+            S2Response::Card(_) => proto_schema_response(engine, "lan"),
+            _ => Err(ApiError::bad_request(
+                "parse",
+                "proto3 schema output requires a typed entity domain",
+                "Fetch a schema directly via GET /api/describe/proto/{entity} (e.g. processes, services, metrics).",
+            )),
+        },
+        Some(wf @ (WireFormat::Cbor | WireFormat::CborSeq | WireFormat::Protobuf | WireFormat::Ndjson)) => {
+            match &resp {
+                S2Response::QueryResult { domain, rows, .. } => {
+                    let bytes = engine.encode_rows_for(domain, rows, wf)?;
+                    Ok(binary_wire_response(wf.as_mime(), bytes))
+                }
+                S2Response::Card(card) if wf == WireFormat::Protobuf => {
+                    let val = serde_json::to_value(card).map_err(|e| {
+                        ApiError::from_s2(S2Error::Adapter(format!(
+                            "failed to serialize MachineCard for protobuf: {e}"
+                        )))
+                    })?;
+                    let bytes = engine.encode_rows_for("lan", &[val], wf)?;
+                    Ok(binary_wire_response(wf.as_mime(), bytes))
+                }
+                _ if matches!(wf, WireFormat::Cbor | WireFormat::CborSeq) => {
+                    let val = serde_json::to_value(&resp).map_err(|e| {
+                        ApiError::from_s2(S2Error::Adapter(format!(
+                            "failed to serialize response for CBOR: {e}"
+                        )))
+                    })?;
+                    let bytes = cbor::encode_cbor_value(&val);
+                    Ok(binary_wire_response(wf.as_mime(), bytes))
+                }
+                _ if wf == WireFormat::Ndjson => {
+                    let mut bytes = serde_json::to_vec(&resp).map_err(|e| {
+                        ApiError::from_s2(S2Error::Adapter(format!(
+                            "failed to serialize response for NDJSON: {e}"
+                        )))
+                    })?;
+                    bytes.push(b'\n');
+                    Ok(binary_wire_response(wf.as_mime(), bytes))
+                }
+                _ => Err(ApiError::bad_request(
+                    "parse",
+                    "protobuf encoding requires a typed entity query result",
+                    "Query a typed domain (e.g. GET /api/this/processes?as=protobuf) or use `as=cbor`.",
+                )),
+            }
+        }
+    }
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -1188,6 +1394,19 @@ async fn namespace_get_handler(
         Some(raw_m) => Some(parse_display_mode_param(raw_m)?),
         None => None,
     };
+    let parsed_compression = match params
+        .compression
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_c) => Some(parse_display_compression_param(raw_c)?),
+        None => None,
+    };
+    let parsed_as = match params.r#as.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_as) => Some(S2OutputFormat::parse(raw_as)?),
+        None => None,
+    };
 
     let capture_opts = display_capture_kind(&parsed_path).map(|is_preview| {
         if is_preview {
@@ -1195,18 +1414,53 @@ async fn namespace_get_handler(
             DisplayCaptureOptions {
                 width: parsed_width.or(defaults.width),
                 mode: parsed_mode.unwrap_or(defaults.mode),
+                compression: parsed_compression.unwrap_or(defaults.compression),
             }
         } else {
             DisplayCaptureOptions {
                 width: parsed_width,
                 mode: parsed_mode.unwrap_or(DisplayColorMode::Rgb),
+                compression: parsed_compression.unwrap_or(DisplayCompression::Auto),
             }
         }
     });
 
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let (mime_hint, wants_raw) =
-        negotiate_namespace_mime(accept, params.mime.as_deref(), params.raw_override());
+    let raw_override = match parsed_as {
+        Some(S2OutputFormat::ImagePng | S2OutputFormat::ImageJpeg) => Some(true),
+        Some(S2OutputFormat::Wire(_)) => Some(false),
+        None => params.raw_override(),
+    };
+    let (negotiated_mime, wants_raw) =
+        negotiate_namespace_mime(accept, params.mime.as_deref(), raw_override);
+
+    let mime_hint = match parsed_as {
+        Some(S2OutputFormat::ImageJpeg) => Some("image/jpeg".to_owned()),
+        Some(S2OutputFormat::ImagePng) => Some("image/png".to_owned()),
+        _ => negotiated_mime,
+    };
+
+    let output_format = if let Some(fmt) = parsed_as {
+        Some(fmt)
+    } else if wants_raw
+        && mime_hint
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("image/jpeg"))
+    {
+        Some(S2OutputFormat::ImageJpeg)
+    } else if wants_raw
+        && mime_hint
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("image/png"))
+    {
+        Some(S2OutputFormat::ImagePng)
+    } else if params.format.as_deref().is_some_and(|f| {
+        matches!(f.trim().to_ascii_lowercase().as_str(), "jpeg" | "jpg")
+    }) {
+        Some(S2OutputFormat::ImageJpeg)
+    } else {
+        None
+    };
 
     let linq = params.to_linq_string();
     let cmd = if !linq.is_empty() && capture_opts.is_none() {
@@ -1218,28 +1472,51 @@ async fn namespace_get_handler(
             query: None,
             details: params.details.unwrap_or(false),
             capture_opts,
+            output_format,
         }
     };
 
-    let resp = run_engine_blocking(state.engine, move |eng| eng.execute_command(cmd)).await?;
+    let cmd_output_format = match &cmd {
+        S2Command::NamespaceGet { output_format, .. } => *output_format,
+        _ => output_format,
+    };
+
+    let resp =
+        run_engine_blocking(Arc::clone(&state.engine), move |eng| eng.execute_command(cmd))
+            .await?;
 
     if wants_raw
         && let S2Response::NamespaceRead(report) = &resp
         && let NamespaceValue::Blob {
-            mime, raw_bytes, ..
+            mime,
+            preview,
+            raw_bytes,
+            ..
         } = &report.value
     {
         let mut http_resp = Response::new(Body::from(raw_bytes.clone()));
         if let Ok(ct) = header::HeaderValue::from_str(mime) {
             http_resp.headers_mut().insert(header::CONTENT_TYPE, ct);
         }
-        if mime == "image/png" {
+        if mime.starts_with("image/") {
             http_resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 header::HeaderValue::from_static("no-store"),
             );
         }
+        if let Some(encoder) = extract_encoder_from_blob_preview(preview)
+            && let Ok(val) = header::HeaderValue::from_str(encoder)
+        {
+            http_resp
+                .headers_mut()
+                .insert(header::HeaderName::from_static("x-s2-encoder"), val);
+        }
         return Ok(http_resp);
+    }
+
+    if matches!(resp, S2Response::QueryResult { .. }) {
+        let wire_fmt = resolve_domain_wire_format(None, cmd_output_format, accept)?;
+        return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
     }
 
     Ok(Json(resp).into_response())
@@ -1484,6 +1761,8 @@ struct DomainQueryParams {
     count: Option<bool>,
     exists: Option<bool>,
     details: Option<bool>,
+    #[serde(rename = "as")]
+    r#as: Option<String>,
 }
 
 impl DomainQueryParams {
@@ -1539,39 +1818,52 @@ async fn domain_query_handler(
     State(state): State<AppState>,
     Path(domain): Path<String>,
     Query(params): Query<DomainQueryParams>,
-) -> Result<impl IntoResponse, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let canonical = parse_domain_or_404(&domain)?;
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
 
     match canonical {
         CanonicalDomain::This => {
-            let resp = run_engine_blocking(state.engine, |eng| {
+            let wire_fmt = resolve_domain_wire_format(params.r#as.as_deref(), None, accept)?;
+            let resp = run_engine_blocking(Arc::clone(&state.engine), |eng| {
                 eng.execute_command(S2Command::HostRollup)
             })
             .await?;
-            Ok(Json(resp))
+            encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
         }
         CanonicalDomain::Card => {
-            let resp = run_engine_blocking(state.engine, |eng| {
+            let wire_fmt = resolve_domain_wire_format(params.r#as.as_deref(), None, accept)?;
+            if wire_fmt == Some(WireFormat::ProtoSchema) {
+                return proto_schema_response(state.engine.as_ref(), "lan");
+            }
+            let resp = run_engine_blocking(Arc::clone(&state.engine), |eng| {
                 eng.execute_command(S2Command::Card)
             })
             .await?;
-            Ok(Json(resp))
+            encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
         }
         CanonicalDomain::Doctor => {
-            let resp = run_engine_blocking(state.engine, |eng| {
+            let wire_fmt = resolve_domain_wire_format(params.r#as.as_deref(), None, accept)?;
+            let resp = run_engine_blocking(Arc::clone(&state.engine), |eng| {
                 eng.execute_command(S2Command::Doctor)
             })
             .await?;
-            Ok(Json(resp))
+            encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
         }
         other => {
             let linq = params.to_linq_string();
             let dq = parse_domain_query_str(other, &linq)?;
-            let resp = run_engine_blocking(state.engine, move |eng| {
+            let wire_fmt =
+                resolve_domain_wire_format(params.r#as.as_deref(), dq.output_format, accept)?;
+            if wire_fmt == Some(WireFormat::ProtoSchema) {
+                return proto_schema_response(state.engine.as_ref(), other.name());
+            }
+            let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
                 eng.execute_command(S2Command::Query(dq))
             })
             .await?;
-            Ok(Json(resp))
+            encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
         }
     }
 }
@@ -1579,7 +1871,8 @@ async fn domain_query_handler(
 async fn domain_point_lookup_handler(
     State(state): State<AppState>,
     Path((domain, key)): Path<(String, String)>,
-) -> Result<impl IntoResponse, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let canonical = parse_domain_or_404(&domain)?;
     if matches!(
         canonical,
@@ -1595,24 +1888,35 @@ async fn domain_point_lookup_handler(
         }));
     }
 
-    let resp = run_engine_blocking(state.engine, move |eng| {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let wire_fmt = resolve_domain_wire_format(None, None, accept)?;
+    if wire_fmt == Some(WireFormat::ProtoSchema) {
+        return proto_schema_response(state.engine.as_ref(), canonical.name());
+    }
+    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
         eng.execute_wire_query(canonical, WireQuery::default(), Some(&key))
     })
     .await?;
-    Ok(Json(resp))
+    encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
 }
 
 async fn lan_query_handler(
     State(state): State<AppState>,
     Query(params): Query<DomainQueryParams>,
-) -> Result<impl IntoResponse, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let linq = params.to_linq_string();
     let dq = parse_domain_query_str(CanonicalDomain::Lan, &linq)?;
-    let resp = run_engine_blocking(state.engine, move |eng| {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let wire_fmt = resolve_domain_wire_format(params.r#as.as_deref(), dq.output_format, accept)?;
+    if wire_fmt == Some(WireFormat::ProtoSchema) {
+        return proto_schema_response(state.engine.as_ref(), "lan");
+    }
+    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
         eng.execute_command(S2Command::Query(dq))
     })
     .await?;
-    Ok(Json(resp))
+    encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1914,8 +2218,9 @@ async fn exec_handler(
     connect_info: MaybeConnectInfo,
     headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let Json(val) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
             rej,
@@ -1930,6 +2235,8 @@ async fn exec_handler(
             "Send {\"cmd\": \"...\"} or {\"domain\": \"...\", \"wire_query\": {...}}.",
         ));
     };
+
+    let explicit_as = obj.get("as").and_then(Value::as_str);
 
     if let Some(cmd_val) = obj.get("cmd") {
         let Some(cmd_str) = cmd_val.as_str() else {
@@ -1949,15 +2256,29 @@ async fn exec_handler(
         if state.opts.read_only && command_contains_mutation(&parsed) {
             return Err(ApiError::read_only());
         }
-        let resp =
-            run_engine_blocking(state.engine, move |eng| eng.execute_command(parsed)).await?;
+        let cmd_output_format = match &parsed {
+            S2Command::Query(dq) => dq.output_format,
+            S2Command::NamespaceGet { output_format, .. } => *output_format,
+            _ => None,
+        };
+        let wire_fmt = resolve_domain_wire_format(explicit_as, cmd_output_format, accept)?;
+        if wire_fmt == Some(WireFormat::ProtoSchema)
+            && let S2Command::Query(ref dq) = parsed
+        {
+            return proto_schema_response(state.engine.as_ref(), dq.domain.name());
+        }
+        let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+            eng.execute_command(parsed)
+        })
+        .await?;
         if let S2Response::WatchRequired(spec) = resp {
             return Err(ApiError::watch_required(&spec));
         }
-        return Ok(Json(resp));
+        return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
     }
 
     if obj.contains_key("domain") {
+        let wire_fmt = resolve_domain_wire_format(explicit_as, None, accept)?;
         let wire_req: WireExecPayload = serde_json::from_value(val).map_err(|e| {
             ApiError::bad_request(
                 "parse",
@@ -1966,11 +2287,14 @@ async fn exec_handler(
             )
         })?;
         let canonical = parse_domain_or_404(&wire_req.domain)?;
-        let resp = run_engine_blocking(state.engine, move |eng| {
+        if wire_fmt == Some(WireFormat::ProtoSchema) {
+            return proto_schema_response(state.engine.as_ref(), canonical.name());
+        }
+        let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
             eng.execute_wire_query(canonical, wire_req.wire_query, wire_req.point_key.as_deref())
         })
         .await?;
-        return Ok(Json(resp));
+        return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
     }
 
     Err(ApiError::bad_request(
@@ -1983,20 +2307,26 @@ async fn exec_handler(
 async fn wire_query_handler(
     State(state): State<AppState>,
     Path(domain): Path<String>,
+    headers: HeaderMap,
     payload: Result<Json<WireQuery>, JsonRejection>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let canonical = parse_domain_or_404(&domain)?;
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let wire_fmt = resolve_domain_wire_format(None, None, accept)?;
     let Json(wire_query) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
             rej,
             "Send a valid linqr-wire WireQuery JSON object (e.g. {\"take\": 10}).",
         )
     })?;
-    let resp = run_engine_blocking(state.engine, move |eng| {
+    if wire_fmt == Some(WireFormat::ProtoSchema) {
+        return proto_schema_response(state.engine.as_ref(), canonical.name());
+    }
+    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
         eng.execute_wire_query(canonical, wire_query, None)
     })
     .await?;
-    Ok(Json(resp))
+    encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2015,7 +2345,10 @@ struct WatchQueryParams {
     layout: Option<String>,
     width: Option<String>,
     mode: Option<String>,
+    compression: Option<String>,
     monitor: Option<String>,
+    #[serde(rename = "as")]
+    r#as: Option<String>,
 }
 
 impl WatchQueryParams {
@@ -2056,6 +2389,237 @@ fn stream_event_kind_str(kind: StreamEventKind) -> &'static str {
     }
 }
 
+fn watch_codec_entity(spec: &WatchSpec) -> &'static str {
+    if spec.spectrum.is_some() {
+        "audio.spectrum"
+    } else if spec.display.is_some() {
+        "display.screenshot"
+    } else {
+        spec.domain.name()
+    }
+}
+
+fn streaming_response_with_headers(content_type: &'static str, body: Body) -> Response {
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    response
+}
+
+fn build_multipart_display_response(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Result<Response, ApiError> {
+    if spec.display.is_none() {
+        return Err(ApiError::bad_request(
+            "parse",
+            "multipart/x-mixed-replace streaming is only supported for display capture targets",
+            "Use GET /api/watch/display.screenshot?as=multipart/x-mixed-replace or /api/watch/display.preview?as=multipart/x-mixed-replace.",
+        ));
+    }
+
+    let raw_stream = engine.subscribe_display_raw(spec);
+    let byte_stream = futures_util::stream::unfold(
+        (raw_stream, 0u64),
+        |(mut raw_stream, mut seq)| async move {
+            let item = raw_stream.next().await?;
+            match item {
+                Ok(packet) => {
+                    seq += 1;
+                    let frame = &packet.frame;
+                    let header_block = format!(
+                        "--s2-frame\r\n\
+                         Content-Type: {}\r\n\
+                         Content-Length: {}\r\n\
+                         X-S2-Seq: {}\r\n\
+                         X-S2-Monitor: {}\r\n\
+                         X-S2-Width: {}\r\n\
+                         X-S2-Height: {}\r\n\
+                         X-S2-Native-Width: {}\r\n\
+                         X-S2-Native-Height: {}\r\n\
+                         X-S2-Mode: {}\r\n\
+                         X-S2-Encoder: {}\r\n\
+                         X-S2-Motion: {:.4}\r\n\
+                         X-S2-Changed-Pct: {:.2}\r\n\
+                         X-S2-Luma: {:.4}\r\n\
+                         X-S2-Dominant-Color: {}\r\n\
+                         \r\n",
+                        frame.mime,
+                        packet.raw_bytes.len(),
+                        seq,
+                        frame.monitor_id,
+                        frame.width,
+                        frame.height,
+                        frame.native_width,
+                        frame.native_height,
+                        frame.mode,
+                        frame.encoder,
+                        frame.motion,
+                        frame.changed_pct,
+                        frame.luma,
+                        frame.dominant_color,
+                    );
+                    let mut chunk =
+                        Vec::with_capacity(header_block.len() + packet.raw_bytes.len() + 2);
+                    chunk.extend_from_slice(header_block.as_bytes());
+                    chunk.extend_from_slice(&packet.raw_bytes);
+                    chunk.extend_from_slice(b"\r\n");
+                    Some((Ok::<Bytes, Infallible>(Bytes::from(chunk)), (raw_stream, seq)))
+                }
+                Err(_) => None,
+            }
+        },
+    );
+
+    Ok(streaming_response_with_headers(
+        "multipart/x-mixed-replace; boundary=s2-frame",
+        Body::from_stream(byte_stream),
+    ))
+}
+
+fn build_cbor_seq_watch_response(engine: Arc<S2Engine>, spec: WatchSpec) -> Response {
+    if spec.display.is_some() {
+        let raw_stream = engine.subscribe_display_raw(spec);
+        let byte_stream = futures_util::stream::unfold(
+            (raw_stream, 0u64),
+            |(mut raw_stream, mut seq)| async move {
+                let item = raw_stream.next().await?;
+                match item {
+                    Ok(packet) => {
+                        seq += 1;
+                        let mut meta = match serde_json::to_value(&packet.frame) {
+                            Ok(Value::Object(map)) => map,
+                            _ => serde_json::Map::new(),
+                        };
+                        meta.remove("data_b64");
+                        meta.insert("seq".into(), json!(seq));
+                        meta.insert("domain".into(), json!("system.display.screenshot"));
+                        meta.insert(
+                            "event".into(),
+                            json!(if seq == 1 { "snapshot" } else { "changed" }),
+                        );
+                        let bytes = cbor::encode_cbor_map_with_bytes(
+                            &meta,
+                            &[("data", packet.raw_bytes.as_slice())],
+                        );
+                        Some((Ok::<Bytes, Infallible>(Bytes::from(bytes)), (raw_stream, seq)))
+                    }
+                    Err(_) => None,
+                }
+            },
+        );
+        return streaming_response_with_headers(
+            WireFormat::CborSeq.as_mime(),
+            Body::from_stream(byte_stream),
+        );
+    }
+
+    let raw_stream = engine.watch(spec);
+    let byte_stream = futures_util::stream::unfold(raw_stream, |mut raw_stream| async move {
+        let item = raw_stream.next().await?;
+        match item {
+            Ok(ev) => {
+                let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
+                let bytes = cbor::encode_cbor_seq_item(&val);
+                Some((Ok::<Bytes, Infallible>(Bytes::from(bytes)), raw_stream))
+            }
+            Err(_) => None,
+        }
+    });
+
+    streaming_response_with_headers(WireFormat::CborSeq.as_mime(), Body::from_stream(byte_stream))
+}
+
+fn build_protobuf_watch_response(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Result<Response, ApiError> {
+    let entity = watch_codec_entity(&spec);
+    let Some(schema) = s2_codec().codec().schema(entity) else {
+        return Err(ApiError::bad_request(
+            "parse",
+            format!("protobuf streaming is not supported for `{entity}`"),
+            "Inspect registered protobuf entities via GET /api/describe/codec.",
+        ));
+    };
+
+    if spec.display.is_some() {
+        let raw_stream = engine.subscribe_display_raw(spec);
+        let byte_stream = futures_util::stream::unfold(raw_stream, move |mut raw_stream| async move {
+            loop {
+                let item = raw_stream.next().await?;
+                match item {
+                    Ok(packet) => {
+                        let scalar_val = match serde_json::to_value(packet.frame.to_scalar()) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        if let Ok(encoded) = protobuf::encode_protobuf_row(schema, &scalar_val) {
+                            let framed = protobuf::encode_protobuf_delimited(&encoded);
+                            return Some((
+                                Ok::<Bytes, Infallible>(Bytes::from(framed)),
+                                raw_stream,
+                            ));
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        });
+        return Ok(streaming_response_with_headers(
+            WireFormat::Protobuf.as_mime(),
+            Body::from_stream(byte_stream),
+        ));
+    }
+
+    let raw_stream = engine.watch(spec);
+    let byte_stream = futures_util::stream::unfold(raw_stream, move |mut raw_stream| async move {
+        loop {
+            let item = raw_stream.next().await?;
+            match item {
+                Ok(ev) => {
+                    if let Ok(encoded) = protobuf::encode_protobuf_row(schema, &ev.row) {
+                        let framed = protobuf::encode_protobuf_delimited(&encoded);
+                        return Some((Ok::<Bytes, Infallible>(Bytes::from(framed)), raw_stream));
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    });
+
+    Ok(streaming_response_with_headers(
+        WireFormat::Protobuf.as_mime(),
+        Body::from_stream(byte_stream),
+    ))
+}
+
+fn build_ndjson_watch_response(engine: Arc<S2Engine>, spec: WatchSpec) -> Response {
+    let raw_stream = engine.watch(spec);
+    let byte_stream = futures_util::stream::unfold(raw_stream, |mut raw_stream| async move {
+        let item = raw_stream.next().await?;
+        match item {
+            Ok(ev) => {
+                let mut line = serde_json::to_vec(&ev).unwrap_or_else(|_| b"{}".to_vec());
+                line.push(b'\n');
+                Some((Ok::<Bytes, Infallible>(Bytes::from(line)), raw_stream))
+            }
+            Err(_) => None,
+        }
+    });
+    streaming_response_with_headers(WireFormat::Ndjson.as_mime(), Body::from_stream(byte_stream))
+}
+
 async fn watch_handler(
     State(state): State<AppState>,
     connect_info: MaybeConnectInfo,
@@ -2065,6 +2629,20 @@ async fn watch_handler(
 ) -> Result<Response, ApiError> {
     let target_raw = raw_domain.trim().trim_start_matches('/');
     let base_q = params.base_watch_query();
+
+    let parsed_compression = match params
+        .compression
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_c) => Some(parse_display_compression_param(raw_c)?),
+        None => None,
+    };
+    let parsed_as = match params.r#as.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_as) => Some(S2OutputFormat::parse(raw_as)?),
+        None => None,
+    };
 
     let mut spec = if let Some(canonical) = CanonicalDomain::parse(target_raw) {
         let mut s = parse_watch_query_str(canonical, &base_q)?;
@@ -2088,6 +2666,9 @@ async fn watch_handler(
                     && !raw_m.trim().is_empty()
                 {
                     disp.options.mode = parse_display_mode_param(raw_m)?;
+                }
+                if let Some(comp) = parsed_compression {
+                    disp.options.compression = comp;
                 }
                 if let Some(ref mon) = params.monitor
                     && !mon.trim().is_empty()
@@ -2144,8 +2725,11 @@ async fn watch_handler(
         spec.no_initial =
             params.no_initial.unwrap_or(false) || params.changes_only.unwrap_or(false);
     }
+    if let Some(fmt) = parsed_as {
+        spec.output_format = Some(fmt);
+    }
 
-    // Enforce Stream capability policy BEFORE opening any audio tap or polling loop.
+    // Enforce Stream capability policy BEFORE opening ANY stream (SSE, Multipart, CBOR-Seq, or Protobuf).
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
     let policy_target = watch_policy_target(&spec);
     state.engine.check_policy(
@@ -2154,6 +2738,31 @@ async fn watch_handler(
         caller_ring,
         state.opts.read_only,
     )?;
+
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let resolved_wire = spec
+        .output_format
+        .and_then(S2OutputFormat::as_wire_format)
+        .or_else(|| accept.and_then(WireFormat::from_accept_header));
+
+    match resolved_wire {
+        Some(WireFormat::MultipartMixedReplace) => {
+            return build_multipart_display_response(state.engine, spec);
+        }
+        Some(WireFormat::CborSeq | WireFormat::Cbor) => {
+            return Ok(build_cbor_seq_watch_response(state.engine, spec));
+        }
+        Some(WireFormat::Protobuf) => {
+            return build_protobuf_watch_response(state.engine, spec);
+        }
+        Some(WireFormat::Ndjson) => {
+            return Ok(build_ndjson_watch_response(state.engine, spec));
+        }
+        Some(WireFormat::ProtoSchema) => {
+            return proto_schema_response(state.engine.as_ref(), watch_codec_entity(&spec));
+        }
+        None | Some(WireFormat::Sse | WireFormat::Json) => {}
+    }
 
     let raw_stream = state.engine.watch(spec);
     let sse_stream = raw_stream
@@ -2737,10 +3346,11 @@ mod tests {
         body_bytes: Vec<u8>,
     }
 
-    fn decode_chunked(raw: &str) -> String {
-        let mut out = String::new();
+    fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
         let mut rest = raw;
-        while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+        while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            let size_line = std::str::from_utf8(&rest[..pos]).unwrap_or("");
             let hex_len = size_line.split(';').next().unwrap_or("").trim();
             let Ok(len) = usize::from_str_radix(hex_len, 16) else {
                 break;
@@ -2748,12 +3358,14 @@ mod tests {
             if len == 0 {
                 break;
             }
+            let after_size = &rest[pos + 2..];
             if after_size.len() < len {
-                out.push_str(after_size);
+                out.extend_from_slice(after_size);
                 break;
             }
-            out.push_str(&after_size[..len]);
-            rest = after_size[len..].strip_prefix("\r\n").unwrap_or(&after_size[len..]);
+            out.extend_from_slice(&after_size[..len]);
+            let trailing = &after_size[len..];
+            rest = trailing.strip_prefix(b"\r\n").unwrap_or(trailing);
         }
         out
     }
@@ -2807,16 +3419,12 @@ mod tests {
         let is_chunked = headers
             .get("transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let decoded_body = if is_chunked {
-            decode_chunked(&String::from_utf8_lossy(raw_body_bytes))
-        } else {
-            String::from_utf8_lossy(raw_body_bytes).into_owned()
-        };
         let body_bytes = if is_chunked {
-            decoded_body.as_bytes().to_vec()
+            decode_chunked_bytes(raw_body_bytes)
         } else {
             raw_body_bytes.to_vec()
         };
+        let decoded_body = String::from_utf8_lossy(&body_bytes).into_owned();
 
         HttpResponse {
             status,
@@ -4698,5 +5306,513 @@ mod tests {
         assert_eq!(lan_frames.len(), 2);
         assert_eq!(lan_frames[0].0, "snapshot");
         assert_eq!(lan_frames[1].0, "done");
+    }
+
+    fn parse_multipart_parts(
+        body: &[u8],
+        boundary: &str,
+    ) -> Vec<(BTreeMap<String, String>, Vec<u8>)> {
+        let delim = format!("--{boundary}\r\n");
+        let delim_bytes = delim.as_bytes();
+        let mut parts = Vec::new();
+        let mut pos = 0usize;
+
+        while let Some(rel) = body[pos..]
+            .windows(delim_bytes.len())
+            .position(|w| w == delim_bytes)
+        {
+            let head_start = pos + rel + delim_bytes.len();
+            let Some(head_rel) = body[head_start..].windows(4).position(|w| w == b"\r\n\r\n")
+            else {
+                break;
+            };
+            let head_str = std::str::from_utf8(&body[head_start..head_start + head_rel])
+                .expect("UTF-8 multipart part headers");
+            let mut hdrs = BTreeMap::new();
+            for line in head_str.split("\r\n") {
+                if let Some((k, v)) = line.split_once(':') {
+                    hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                }
+            }
+            let payload_start = head_start + head_rel + 4;
+            let content_len: usize = hdrs
+                .get("content-length")
+                .expect("multipart Content-Length header")
+                .parse()
+                .expect("numeric Content-Length");
+            let payload_end = payload_start + content_len;
+            assert!(
+                payload_end <= body.len(),
+                "multipart part truncated: need {payload_end}, have {}",
+                body.len()
+            );
+            let payload = body[payload_start..payload_end].to_vec();
+            parts.push((hdrs, payload));
+            pos = payload_end;
+            if body[pos..].starts_with(b"\r\n") {
+                pos += 2;
+            }
+        }
+        parts
+    }
+
+    #[tokio::test]
+    async fn codec_describe_and_proto_schema_endpoints_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 0. Root manifest advertises /api/describe/codec & /api/describe/proto/{entity}
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"]["GET /api/describe/codec"].is_string());
+        assert!(manifest["endpoints"]["GET /api/describe/proto/{entity}"].is_string());
+
+        // 1. GET /api/describe/codec -> descriptor (entities, clauses), stats, display_encoders
+        let codec_res = http_request(srv.addr, "GET", "/api/describe/codec", &[], None).await;
+        assert_eq!(codec_res.status, 200, "body: {}", codec_res.body);
+        let codec_v: Value = serde_json::from_str(&codec_res.body).unwrap();
+        let entities = codec_v["descriptor"]["entities"]
+            .as_array()
+            .expect("descriptor.entities array");
+        assert!(entities.iter().any(|e| e["name"] == "processes"));
+        assert!(entities.iter().any(|e| e["name"] == "services"));
+        assert!(entities.iter().any(|e| e["name"] == "display.screenshot"));
+        let clauses = codec_v["descriptor"]["clauses"]
+            .as_array()
+            .expect("descriptor.clauses array");
+        assert!(clauses.iter().any(|c| c["name"] == "as"));
+        assert!(clauses.iter().any(|c| c["name"] == "compression"));
+        assert!(codec_v["stats"]["capacity"].as_u64().unwrap() > 0);
+        let encoders = codec_v["display_encoders"]
+            .as_array()
+            .expect("display_encoders array");
+        assert!(encoders.iter().any(|e| e == "rust/deflate-png"));
+        assert!(encoders.iter().any(|e| e == "rust/raw-png"));
+
+        // 2. GET /api/describe/proto/processes -> 200 OK text/x-protobuf; charset=utf-8
+        let proto_res =
+            http_request(srv.addr, "GET", "/api/describe/proto/processes", &[], None).await;
+        assert_eq!(proto_res.status, 200, "body: {}", proto_res.body);
+        assert_eq!(
+            proto_res.headers.get("content-type").map(String::as_str),
+            Some("text/x-protobuf; charset=utf-8")
+        );
+        assert!(proto_res.body.contains("syntax = \"proto3\";"));
+        assert!(proto_res.body.contains("package s2.v1;"));
+        assert!(proto_res.body.contains("message ProcessRecord {"));
+        assert!(proto_res.body.contains("message ProcessRecordBatch {"));
+
+        // 3. GET /api/describe/proto/nonexistent -> 404 JSON listing registered entities
+        let missing =
+            http_request(srv.addr, "GET", "/api/describe/proto/nonexistent", &[], None).await;
+        assert_eq!(missing.status, 404, "body: {}", missing.body);
+        let err_v: Value = serde_json::from_str(&missing.body).unwrap();
+        assert_eq!(err_v["kind"], "unknown_entity");
+        let avail = err_v["available_entities"]
+            .as_array()
+            .expect("available_entities list");
+        assert!(avail.iter().any(|e| e == "processes"));
+        assert!(avail.iter().any(|e| e == "services"));
+    }
+
+    #[tokio::test]
+    async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. GET /api/this/processes?take=3&as=cbor -> valid RFC 8949 CBOR array of 3 rows
+        let cbor_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/processes?take=3&as=cbor",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(cbor_res.status, 200, "body: {}", cbor_res.body);
+        assert_eq!(
+            cbor_res.headers.get("content-type").map(String::as_str),
+            Some("application/cbor")
+        );
+        let (decoded_cbor, consumed) =
+            cbor::decode_cbor_value(&cbor_res.body_bytes).expect("valid CBOR payload");
+        assert_eq!(consumed, cbor_res.body_bytes.len());
+        let rows = decoded_cbor.as_array().expect("CBOR array of process rows");
+        assert!(!rows.is_empty() && rows.len() <= 3);
+        assert!(rows[0]["name"].is_string());
+
+        // Also test multi-row CBOR batch on services (FixtureAdapter has 4 services)
+        let svc_cbor = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/services?take=3&as=cbor",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(svc_cbor.status, 200);
+        assert_eq!(
+            svc_cbor.headers.get("content-type").map(String::as_str),
+            Some("application/cbor")
+        );
+        let (svc_decoded, svc_consumed) =
+            cbor::decode_cbor_value(&svc_cbor.body_bytes).expect("valid services CBOR payload");
+        assert_eq!(svc_consumed, svc_cbor.body_bytes.len());
+        assert_eq!(svc_decoded.as_array().unwrap().len(), 3);
+
+        // 2. GET /api/this/processes?take=3&as=protobuf -> valid Protobuf v3 ProcessRecordBatch
+        let pb_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/processes?take=3&as=protobuf",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(pb_res.status, 200);
+        assert_eq!(
+            pb_res.headers.get("content-type").map(String::as_str),
+            Some("application/x-protobuf")
+        );
+        assert!(!pb_res.body_bytes.is_empty());
+        // Count length-delimited field 1 entries (tag 0x0A) in ProcessRecordBatch
+        let mut cursor = 0usize;
+        let mut pb_count = 0usize;
+        while cursor < pb_res.body_bytes.len() {
+            assert_eq!(pb_res.body_bytes[cursor], 0x0A, "expected repeated field 1 tag");
+            cursor += 1;
+            let (msg_len, varint_len) =
+                protobuf::decode_varint(&pb_res.body_bytes[cursor..]).expect("row len varint");
+            cursor += varint_len;
+            let end = cursor + (msg_len as usize);
+            assert!(end <= pb_res.body_bytes.len());
+            cursor = end;
+            pb_count += 1;
+        }
+        assert_eq!(pb_count, rows.len());
+
+        // Multi-row Protobuf v3 ServiceRecordBatch
+        let svc_pb = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/services?take=3&as=protobuf",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(svc_pb.status, 200);
+        let mut sc = 0usize;
+        let mut svc_pb_count = 0usize;
+        while sc < svc_pb.body_bytes.len() {
+            assert_eq!(svc_pb.body_bytes[sc], 0x0A);
+            sc += 1;
+            let (msg_len, vlen) =
+                protobuf::decode_varint(&svc_pb.body_bytes[sc..]).expect("svc row varint");
+            sc += vlen + (msg_len as usize);
+            svc_pb_count += 1;
+        }
+        assert_eq!(svc_pb_count, 3);
+
+        // 3. Accept: application/x-protobuf header negotiation
+        let accept_pb = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/processes?take=2",
+            &[("Accept", "application/x-protobuf")],
+            None,
+        )
+        .await;
+        assert_eq!(accept_pb.status, 200);
+        assert_eq!(
+            accept_pb.headers.get("content-type").map(String::as_str),
+            Some("application/x-protobuf")
+        );
+        assert!(!accept_pb.body_bytes.is_empty());
+
+        // 4. POST /api/exec with `cmd: "processes take 2 as protobuf"`
+        let exec_pb = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"cmd":"processes take 2 as protobuf"}"#),
+        )
+        .await;
+        assert_eq!(exec_pb.status, 200);
+        assert_eq!(
+            exec_pb.headers.get("content-type").map(String::as_str),
+            Some("application/x-protobuf")
+        );
+        assert_eq!(exec_pb.body_bytes, accept_pb.body_bytes);
+
+        // 5. GET /api/this/processes?as=proto -> .proto3 schema
+        let proto_q = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/processes?as=proto",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(proto_q.status, 200);
+        assert_eq!(
+            proto_q.headers.get("content-type").map(String::as_str),
+            Some("text/x-protobuf; charset=utf-8")
+        );
+        assert!(proto_q.body.contains("message ProcessRecordBatch"));
+
+        // 6. Display capture compression ladder & X-S2-Encoder header + invalid compression -> 400
+        let raw_none = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.screenshot?width=128&compression=none&as=png",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(raw_none.status, 200);
+        assert_eq!(
+            raw_none.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            raw_none.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(
+            raw_none.headers.get("x-s2-encoder").map(String::as_str),
+            Some("rust/raw-png")
+        );
+        assert_eq!(parse_png_ihdr(&raw_none.body_bytes).0, 128);
+
+        let auto_def = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.screenshot?width=128&compression=auto",
+            &[("Accept", "image/jpeg")],
+            None,
+        )
+        .await;
+        assert_eq!(auto_def.status, 200);
+        assert_eq!(
+            auto_def.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(
+            auto_def.headers.get("x-s2-encoder").map(String::as_str),
+            Some("rust/deflate-png")
+        );
+
+        let bad_comp = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/display.screenshot?compression=webp",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(bad_comp.status, 400);
+        let bad_v: Value = serde_json::from_str(&bad_comp.body).unwrap();
+        assert_eq!(bad_v["kind"], "parse");
+    }
+
+    #[tokio::test]
+    async fn display_multipart_mixed_replace_stream_and_policy_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. Simulated Lan caller gets 403 policy_denied BEFORE opening the multipart stream
+        let denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?width=160&compression=auto&every=20ms&take=2&as=multipart/x-mixed-replace",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(denied.status, 403, "body: {}", denied.body);
+        let den_v: Value = serde_json::from_str(&denied.body).unwrap();
+        assert_eq!(den_v["kind"], "policy_denied");
+        assert_eq!(den_v["namespace"], "system.display.screenshot");
+        assert_eq!(den_v["verb"], "stream");
+        assert_eq!(den_v["caller_ring"], "lan");
+
+        // 2. Local caller streams 2 zero-Base64 multipart/x-mixed-replace frames
+        let mp_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?width=160&compression=auto&every=20ms&take=2&within=3s&as=multipart/x-mixed-replace",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(mp_res.status, 200, "body: {}", mp_res.body);
+        assert_eq!(
+            mp_res.headers.get("content-type").map(String::as_str),
+            Some("multipart/x-mixed-replace; boundary=s2-frame")
+        );
+        assert_eq!(
+            mp_res.headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        assert_eq!(
+            mp_res.headers.get("x-accel-buffering").map(String::as_str),
+            Some("no")
+        );
+
+        let parts = parse_multipart_parts(&mp_res.body_bytes, "s2-frame");
+        assert_eq!(parts.len(), 2, "expected 2 multipart display frames");
+        for (idx, (hdrs, payload)) in parts.iter().enumerate() {
+            assert_eq!(
+                hdrs.get("content-type").map(String::as_str),
+                Some("image/png")
+            );
+            assert_eq!(
+                hdrs.get("content-length").map(String::as_str),
+                Some(payload.len().to_string().as_str())
+            );
+            assert_eq!(
+                hdrs.get("x-s2-seq").map(String::as_str),
+                Some((idx + 1).to_string().as_str())
+            );
+            assert_eq!(hdrs.get("x-s2-monitor").map(String::as_str), Some("mon-1"));
+            assert_eq!(hdrs.get("x-s2-width").map(String::as_str), Some("160"));
+            assert_eq!(hdrs.get("x-s2-mode").map(String::as_str), Some("rgb"));
+            assert_eq!(
+                hdrs.get("x-s2-encoder").map(String::as_str),
+                Some("rust/deflate-png")
+            );
+            assert!(
+                hdrs.get("x-s2-motion")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .is_some()
+            );
+            assert!(
+                hdrs.get("x-s2-changed-pct")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .is_some()
+            );
+            assert!(
+                hdrs.get("x-s2-luma")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .is_some()
+            );
+            assert!(
+                hdrs.get("x-s2-dominant-color")
+                    .is_some_and(|c| c.starts_with('#') && c.len() == 7)
+            );
+            let (w, h, color_type) = parse_png_ihdr(payload);
+            assert_eq!(w, 160);
+            assert!(h > 0);
+            assert_eq!(color_type, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_binary_cbor_seq_and_protobuf_streams_work() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. CBOR-Seq watch stream over metrics (RFC 8742 concatenated CBOR items)
+        let cbor_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/metrics?every=20ms&take=2&within=3s&as=cbor-seq",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(cbor_res.status, 200, "body: {}", cbor_res.body);
+        assert_eq!(
+            cbor_res.headers.get("content-type").map(String::as_str),
+            Some("application/cbor-seq")
+        );
+        assert_eq!(
+            cbor_res.headers.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        let mut cursor = 0usize;
+        let mut cbor_items = Vec::new();
+        while cursor < cbor_res.body_bytes.len() {
+            let (val, consumed) = cbor::decode_cbor_value(&cbor_res.body_bytes[cursor..])
+                .expect("valid CBOR-Seq item");
+            assert!(consumed > 0);
+            cursor += consumed;
+            cbor_items.push(val);
+        }
+        assert_eq!(cbor_items.len(), 2);
+        for item in &cbor_items {
+            assert_eq!(item["domain"], "metrics");
+            assert!(item["row"]["id"].is_string());
+        }
+
+        // 2. Delimited Protobuf v3 watch stream over metrics
+        let pb_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/metrics?every=20ms&take=2&within=3s&as=protobuf",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(pb_res.status, 200);
+        assert_eq!(
+            pb_res.headers.get("content-type").map(String::as_str),
+            Some("application/x-protobuf")
+        );
+        let mut pb_cursor = 0usize;
+        let mut pb_frames = 0usize;
+        while pb_cursor < pb_res.body_bytes.len() {
+            let (msg_len, vlen) =
+                protobuf::decode_varint(&pb_res.body_bytes[pb_cursor..]).expect("frame varint");
+            pb_cursor += vlen;
+            assert!(msg_len > 0);
+            let end = pb_cursor + (msg_len as usize);
+            assert!(end <= pb_res.body_bytes.len());
+            pb_cursor = end;
+            pb_frames += 1;
+        }
+        assert_eq!(pb_frames, 2);
+
+        // 3. CBOR-Seq watch stream over display.screenshot uses raw CBOR byte string ("data", zero Base64)
+        let disp_cbor = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.screenshot?width=96&every=20ms&take=1&within=3s&as=cbor-seq",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(disp_cbor.status, 200);
+        assert_eq!(
+            disp_cbor.headers.get("content-type").map(String::as_str),
+            Some("application/cbor-seq")
+        );
+        let (item, consumed) =
+            cbor::decode_cbor_item(&disp_cbor.body_bytes).expect("valid display CBOR item");
+        assert_eq!(consumed, disp_cbor.body_bytes.len());
+        let cbor::CborItem::Map(pairs) = item else {
+            panic!("expected CBOR map for display stream item");
+        };
+        assert!(
+            !pairs
+                .iter()
+                .any(|(k, _)| matches!(k, cbor::CborItem::Text(s) if s == "data_b64")),
+            "display CBOR-Seq must not include Base64 `data_b64`"
+        );
+        let raw_png = pairs
+            .iter()
+            .find_map(|(k, v)| match (k, v) {
+                (cbor::CborItem::Text(key), cbor::CborItem::Bytes(bytes)) if key == "data" => {
+                    Some(bytes.as_slice())
+                }
+                _ => None,
+            })
+            .expect("expected raw CBOR major-2 `data` byte string");
+        assert_eq!(parse_png_ihdr(raw_png).0, 96);
     }
 }
