@@ -171,3 +171,15 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/namespaces.rs`: `LinuxNamespaceProbe`, `capabilities_for_probe`
   - `crates/s2-engine/src/policy.rs` & `crates/s2-engine/src/pipeline.rs`: `CapabilityPolicy`, strictest-ring pipeline composition
   - Unit tests: `honest_capability_lattice_headless_vs_desktop`, `headless_s2_engine_returns_sibling_hint_and_reads_clock_and_tty_appearance`
+
+---
+
+### 11. `gsettings` Shadowing KDE Plasma 6 Over Bare SSH & Plasma 6 `ColorSchemeHash`
+
+- **OS Quirk / Trap:** On KDE Plasma 6 distros (such as CachyOS / Arch), GTK dependencies install `gsettings` alongside `kreadconfig6`. Over bare SSH or inside a background `s2 serve` daemon where `XDG_CURRENT_DESKTOP` is unset, preferring `gsettings` over KDE tools hijacks `system.appearance` and returns stale GNOME defaults (`adwaita-d.jxl`, `#023c88`). Additionally, Plasma 6 frequently writes `ColorSchemeHash=` under `[General]` in `~/.config/kdeglobals` without a plain `ColorScheme=` key.
+- **Observed Live Symptom:** On `test-01` (CachyOS KDE Plasma 6), bare-SSH `s2 appearance` reported `backend=linux/gnome-gsettings` with GNOME Adwaita defaults instead of KDE's actual CachyOS wallpaper (`/usr/share/wallpapers/cachyos-wallpapers/north.png`) and dark Breeze/CachyOS window colors (`32,35,38` / `252,252,252`).
+- **Adapter Decision:** When `XDG_CURRENT_DESKTOP` is unset, passively scan `/proc/<pid>/comm` (`detect_running_desktop_from_proc` / `infer_desktop_from_process_names`) for live compositor processes (`plasmashell`/`kwin_wayland` → `KDE`, `gnome-shell` → `GNOME`, `Hyprland` → `Hyprland`, `sway` → `sway`) with zero subprocesses. For `KdePlasma`, when `ColorScheme` is empty, derive `dark`/`light` from `[Colors:Window] BackgroundNormal` BT.709 luminance (`infer_theme_from_rgb_hex`). Verified live on `test-01`: bare-SSH `s2 appearance` reports `backend=linux/kde-plasma`, `background.image=/usr/share/wallpapers/cachyos-wallpapers/north.png`, `background.color=#202326`, `foreground.color=#fcfcfc`, `theme=dark`.
+- **Capability Handle:** `linux_display_subadapters` *(KDE Plasma 6 appearance facet)*
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `infer_desktop_from_process_names`, `detect_running_desktop_from_proc`, `infer_theme_from_rgb_hex`, `read_desktop_theme`
+  - Unit test: `passive_proc_desktop_inference_prevents_gsettings_shadowing_kde_plasma`
