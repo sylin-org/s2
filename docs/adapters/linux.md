@@ -4,6 +4,7 @@
 **Verified Silicon Targets:**
 - `test-01` — CachyOS desktop, `systemd`, KDE Plasma 6 (Wayland), PipeWire, Btrfs 7-subvolume root (`/dev/sda2`), NVIDIA GeForce RTX 3050 (8 GiB), GLIBC 2.44
 - `bluefin` — Bluefin 44 (Fedora Silverblue Atomic / immutable `composefs`), `systemd`, GNOME Wayland (`Gateway 2000 22" 1920x1080@60`), PipeWire, `wl-clipboard`, `chronyc`, `ffmpeg`
+- `test-03` — Alpine Linux v3.24, `OpenRC` (`supervise-daemon`), KDE Plasma 6 (Wayland, `HDMI-A-1 1920x1080@60`), `dbus-run-session`, BusyBox `ntpd`, `musl` (zero `ffmpeg`/ImageMagick)
 - `stone-obsidian-summit` — Debian 13 server, Intel Core i5-13500, `systemd`, LVM `dm-0` over NVMe (`CT500P5PSSD8`), root-owned MongoDB on `tcp/27017`, GLIBC 2.41
 - `stone-topaz-butte` — Dell Wyse 5070 thin client, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash, headless low-power Stone (Debian 13)
 
@@ -184,3 +185,44 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/namespaces.rs`: `infer_desktop_from_process_names`, `detect_running_desktop_from_proc`
   - `crates/s2-adapter-linux/src/desktop/kde.rs`: `KdePlasmaDesktop`, `infer_theme_from_rgb_hex`
   - Unit test: `passive_proc_desktop_inference_prevents_gsettings_shadowing_kde_plasma`
+
+---
+
+### 12. OpenRC `supervise-daemon` Brackets Embed Uptime & Respawn Count (`[ started 00:04:27 (0) ]`)
+
+- **OS Quirk / Trap:** Standard OpenRC init scripts print `[  started  ]` in `rc-status -a`, but services managed by OpenRC's `supervise-daemon` append uptime and respawn count inside the status brackets (for example, `[  started 00:04:27 (0) ]`). Exact string matching on the bracket contents misclassifies active supervised daemons as `down`.
+- **Observed Live Symptom:** On `test-03` (Alpine Linux v3.24), both `koi` (`[  started 00:04:27 (0) ]`) and `sddm` (`[  started 00:04:27 (0) ]`) were reported as `status: down` in `s2 services` despite running cleanly.
+- **Adapter Decision:** Extract the leading whitespace-delimited state token inside `[ ... ]` (`started`, `starting`, `stopping`, `crashed`/`failed`, `stopped`/`inactive`) in `parse_openrc_status`. Verified live on `test-03`: `koi`, `sddm`, `sshd`, and `ntpd` all report `up` accurately.
+- **Capability Handle:** `openrc`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/services.rs`: `parse_openrc_status`
+  - Unit test: `parses_alpine_324_openrc_supervise_daemon_status_rows`
+
+---
+
+### 13. Non-`systemd` (`dbus-run-session`) Session Bus Lives at `/tmp/dbus-*` & `/proc/<pid>/environ`
+
+- **OS Quirk / Trap:** On `systemd` distributions, `systemd --user` binds the session bus deterministically at `/run/user/<uid>/bus`. On non-`systemd` distros (Alpine OpenRC, Void `runit`, Gentoo OpenRC, Artix, Devuan), display managers launch `dbus-run-session`, creating a randomized socket like `/tmp/dbus-lV0kl07vpH` and exporting `DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-...,guid=...` only inside the desktop session's process tree.
+- **Observed Live Symptom:** Over bare SSH on `test-03` (Alpine 3.24 + KDE Plasma 6), `s2 get screen.preview` failed because neither `/run/user/1000/bus` nor `DBUS_SESSION_BUS_ADDRESS` existed, preventing `spectacle` and `desktop/dbus_portal.rs` from connecting to KWin / `xdg-desktop-portal-kde`.
+- **Adapter Decision:** When `DBUS_SESSION_BUS_ADDRESS` is unset and `/run/user/<uid>/bus` is absent, scan same-UID live desktop processes (`plasmashell`, `kwin_wayland`, `gnome-shell`, `Hyprland`, `sway`, `dbus-run-session`) via `/proc/<pid>/environ` (`parse_proc_environ_desktop_vars` / `discover_desktop_proc_environ`), falling back to live current-UID `/tmp/dbus-*` Unix sockets (`find_tmp_dbus_socket`), and propagate the discovered `DBUS_SESSION_BUS_ADDRESS` into `display_child_env()` and `dbus_portal::resolve_dbus_session_socket_path()`. Verified live on `test-03` over bare SSH with zero manual env vars.
+- **Capability Handle:** `linux_display_subadapters`, `linux_dbus_portal`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/desktop/mod.rs`: `DesktopProcEnv`, `parse_proc_environ_desktop_vars`, `discover_desktop_proc_environ`, `find_tmp_dbus_socket`, `display_child_env`
+  - `crates/s2-adapter-linux/src/desktop/dbus_portal.rs`: `resolve_dbus_session_socket_path`
+  - Unit test: `parse_proc_environ_desktop_vars_extracts_alpine_plasma6_dbus_run_session`
+
+---
+
+### 14. Zero-`ffmpeg` Pure-Rust RFC-1951 PNG Decoding & Alpine BusyBox `ntpd` Clock Telemetry
+
+- **OS Quirk / Trap:** Minimal Linux installations (like Alpine Linux v3.24) ship without `ffmpeg`, ImageMagick (`convert`), `timedatectl`, or `chronyc`. KDE `spectacle` writes dynamic-Huffman PNGs even when passed a `.ppm` filename, and Alpine runs BusyBox `ntpd` via OpenRC (`/run/openrc/started/ntpd`, `/etc/conf.d/ntpd` `NTPD_OPTS="-N -p pool.ntp.org"`).
+- **Observed Live Symptom:** On `test-03` (Alpine 3.24, zero `ffmpeg`/`convert`), `spectacle` captured the live `1920×1080` screen successfully into a PNG temp file, then `decode_image_file_with_probe` failed demanding `ffmpeg`/`convert`; meanwhile `s2 clock` reported `ntp.synced: false` and empty `ntp.server` even though OpenRC `ntpd` was running against `pool.ntp.org`.
+- **Adapter Decision:**
+  1. Implemented a `#![forbid(unsafe_code)]`, zero-dependency, full RFC-1950/1951 PNG decoder (`s2_engine::decode_png_rgb24` supporting stored, fixed, and dynamic Huffman `BTYPE=2`, all 5 PNG scanline filters, and 8-bit Gray/RGB/Palette/GrayAlpha/RGBA with strict zip-bomb caps) and wired it as an in-process fast-path in `s2_adapter_linux::media::decode_image_file_with_probe` (also eliminating per-frame `ffmpeg` spawns on Bluefin GNOME portal PNGs).
+  2. Added `/run/openrc/started/ntpd` + `/etc/conf.d/ntpd` / `/etc/ntp.conf` parsers under `ClockBackend::PosixClock`. Verified live on `test-03`: bare-SSH `s2 get screen.preview` (`62.0 KiB` PNG), live 2-frame `mjpeg` (`124.3 KiB`), and `s2 clock` (`ntp.synced: true`, `ntp.server: pool.ntp.org`) all succeed with zero `ffmpeg` installed.
+- **Capability Handle:** `linux_media_pipeline`, `linux_display_subadapters`
+- **Code & Test Anchor:**
+  - `crates/s2-engine/src/display.rs`: `decode_png_rgb24`
+  - `crates/s2-adapter-linux/src/media.rs`: `try_decode_png_in_process`, `decode_image_file_with_probe`
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `parse_alpine_confd_ntpd_server`, `parse_ntp_conf_server`, `read_host_ntp_status`
+  - Unit tests: `decode_png_rgb24_decodes_real_libz_dynamic_huffman_rgba_png`, `decode_png_works_in_process_without_ffmpeg_or_convert`, `alpine_busybox_openrc_ntpd_parsers_and_posix_clock_status`
