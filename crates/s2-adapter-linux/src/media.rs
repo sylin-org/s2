@@ -136,6 +136,8 @@ pub fn build_ffmpeg_h264_args(width: u32, height: u32, fps: u32) -> Vec<String> 
         fps.to_string(),
         "-bf".to_owned(),
         "0".to_owned(),
+        "-flush_packets".to_owned(),
+        "1".to_owned(),
         "-f".to_owned(),
         "h264".to_owned(),
         "pipe:1".to_owned(),
@@ -656,14 +658,25 @@ impl FfmpegH264Encoder {
         let (even_w, even_h) = align_even_dims(width.max(2), height.max(2));
         let args = build_ffmpeg_h264_args(even_w, even_h, fps.max(1));
         let proc = FfmpegPipeProcess::spawn("linux/ffmpeg-h264", &args)?;
-        Ok(Self {
+        let mut enc = Self {
             proc,
             width: even_w,
             height: even_h,
             sps: Vec::new(),
             pps: Vec::new(),
             frames_written: 0,
-        })
+        };
+        // Bootstrap one black frame so `track_config()` immediately exposes real SPS & PPS
+        // before `Fmp4Muxer::init_segment()` is called.
+        let black = vec![0u8; (even_w as usize) * (even_h as usize) * 3];
+        let _ = enc.encode_rgb(&black, even_w, even_h, 3_000, true)?;
+        if enc.sps.len() < 4 || enc.pps.is_empty() {
+            return Err(S2Error::Adapter(
+                "linux/ffmpeg-h264 did not emit H.264 SPS/PPS parameter sets during bootstrap"
+                    .to_owned(),
+            ));
+        }
+        Ok(enc)
     }
 }
 
@@ -1278,6 +1291,8 @@ mod tests {
                 "1",
                 "-bf",
                 "0",
+                "-flush_packets",
+                "1",
                 "-f",
                 "h264",
                 "pipe:1",
