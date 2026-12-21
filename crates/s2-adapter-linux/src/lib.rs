@@ -5,6 +5,7 @@ pub mod display;
 pub mod events;
 pub mod host;
 pub mod identity;
+pub mod media;
 pub mod memory;
 pub mod metrics;
 pub mod namespaces;
@@ -17,10 +18,11 @@ pub use identity::InitSystem;
 
 use display::DisplayEncoderProbe;
 use host::CpuStatSample;
+use media::LinuxMediaProbe;
 use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
 use s2_engine::{
-    AudioCaptureInfo, EncodedDisplayImage, HostFacts, PlatformAdapter, RawAudioChunk,
-    RawDisplayImage, S2Error,
+    AudioCaptureInfo, AudioEncoderSession, EncodedDisplayImage, HostFacts, PlatformAdapter,
+    RawAudioChunk, RawDisplayImage, S2Error, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
@@ -43,6 +45,7 @@ pub struct LinuxAdapter {
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
     display_encoder_probe: OnceLock<DisplayEncoderProbe>,
+    media_probe: OnceLock<LinuxMediaProbe>,
 }
 
 impl LinuxAdapter {
@@ -59,6 +62,7 @@ impl LinuxAdapter {
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             display_encoder_probe: OnceLock::new(),
+            media_probe: OnceLock::new(),
         }
     }
 
@@ -75,6 +79,7 @@ impl LinuxAdapter {
             })),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             display_encoder_probe: OnceLock::new(),
+            media_probe: OnceLock::new(),
         }
     }
 
@@ -252,6 +257,43 @@ impl PlatformAdapter for LinuxAdapter {
     ) -> Option<EncodedDisplayImage> {
         display::encode_display_image(&self.display_encoder_probe, img, opts, prefer_jpeg)
     }
+
+    fn media_codecs(&self) -> Vec<String> {
+        media::media_codecs(&self.media_probe)
+    }
+
+    fn decode_image_file(&self, path: &str) -> Result<RawDisplayImage, S2Error> {
+        let host = self.host_label();
+        media::decode_image_file(&self.media_probe, &host, path)
+    }
+
+    fn open_h264_encoder(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
+        let host = self.host_label();
+        media::open_h264_encoder(&self.media_probe, &host, width, height, fps)
+    }
+
+    fn open_aac_encoder(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
+        let host = self.host_label();
+        media::open_aac_encoder(&self.media_probe, &host, sample_rate, channels)
+    }
+
+    fn open_mp3_encoder(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
+        let host = self.host_label();
+        media::open_mp3_encoder(&self.media_probe, &host, sample_rate, channels)
+    }
 }
 
 #[cfg(test)]
@@ -278,5 +320,14 @@ mod tests {
         let dyn_ref: &dyn PlatformAdapter = &adapter;
         assert!(dyn_ref.subscribe_system_events().is_some());
         assert!(!dyn_ref.wait_namespace_event("system.audio.devices", Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn linux_adapter_wires_media_codecs_with_rust_baselines() {
+        let adapter = LinuxAdapter::with_init_system(InitSystem::Systemd);
+        let dyn_ref: &dyn PlatformAdapter = &adapter;
+        let codecs = dyn_ref.media_codecs();
+        assert!(codecs.iter().any(|c| c == "rust/fmp4-muxer"));
+        assert!(codecs.iter().any(|c| c == "rust/wav"));
     }
 }

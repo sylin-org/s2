@@ -14,6 +14,8 @@ mod host;
 #[cfg(windows)]
 mod identity;
 #[cfg(windows)]
+mod media;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod metrics;
@@ -33,7 +35,8 @@ mod win32_util;
 use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 #[cfg(windows)]
 use s2_engine::{
-    AudioCaptureInfo, DisplayCaptureSession, EncodedDisplayImage, RawAudioChunk, RawDisplayImage,
+    AudioCaptureInfo, AudioEncoderSession, DisplayCaptureSession, EncodedDisplayImage,
+    RawAudioChunk, RawDisplayImage, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, ClipboardMimeEntry, DeviceExport, DeviceRecord, MemoryPool,
@@ -216,6 +219,53 @@ impl PlatformAdapter for WindowsAdapter {
         prefer_jpeg: bool,
     ) -> Option<EncodedDisplayImage> {
         display::encode_with_wic(img, opts, prefer_jpeg)
+    }
+
+    fn media_codecs(&self) -> Vec<String> {
+        let mut codecs = vec![
+            "windows/mf-h264".into(),
+            "windows/mf-aac".into(),
+            "windows/wic-decode".into(),
+            "rust/fmp4-muxer".into(),
+            "rust/wav".into(),
+        ];
+        if media::is_ffmpeg_available() {
+            codecs.push("ffmpeg/mp3".into());
+        }
+        codecs
+    }
+
+    fn decode_image_file(&self, path: &str) -> Result<RawDisplayImage, S2Error> {
+        let normalized = s2_engine::pipeline::normalize_file_path(path);
+        if normalized.to_ascii_lowercase().ends_with(".ppm") {
+            return s2_engine::pipeline::decode_ppm_p6_file(&normalized);
+        }
+        display::decode_image_file_with_wic(&normalized)
+    }
+
+    fn open_h264_encoder(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
+        media::open_h264_encoder(width, height, fps)
+    }
+
+    fn open_aac_encoder(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
+        media::open_aac_encoder(sample_rate, channels)
+    }
+
+    fn open_mp3_encoder(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
+        media::open_mp3_encoder(sample_rate, channels)
     }
 }
 

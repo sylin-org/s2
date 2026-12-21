@@ -5100,6 +5100,25 @@
       : [];
     const encoderLadder = encoders.length > 0 ? encoders.join(" → ") : "None detected";
 
+    const mediaCodecs = Array.isArray(info.media_codecs)
+      ? info.media_codecs.map((c) => String(c)).filter(Boolean)
+      : [];
+    const mediaLadder = mediaCodecs.length > 0 ? mediaCodecs.join(" → ") : "None detected";
+
+    const taps = info.active_taps && typeof info.active_taps === "object" ? info.active_taps : null;
+    const audioTaps = Number(taps?.audio_taps ?? 0);
+    const displayCaptures = Number(taps?.display_captures ?? 0);
+    const mediaPipelines = Number(taps?.media_pipelines ?? 0);
+    const totalSubscribers = Number(taps?.total_subscribers ?? 0);
+    const activeTapCount = audioTaps + displayCaptures + mediaPipelines;
+    const hasActiveTaps = activeTapCount > 0 || totalSubscribers > 0;
+    const tapsMain = hasActiveTaps
+      ? `${activeTapCount} active ${activeTapCount === 1 ? "tap" : "taps"}${totalSubscribers > 0 ? ` · ${totalSubscribers} ${totalSubscribers === 1 ? "subscriber" : "subscribers"}` : ""}`
+      : "0 active · 0% idle";
+    const tapsDetail = taps
+      ? `${audioTaps} audio · ${displayCaptures} display · ${mediaPipelines} media · ${totalSubscribers} ${totalSubscribers === 1 ? "subscriber" : "subscribers"}`
+      : "No active capture taps — zero background polling when idle.";
+
     host.appendChild(el("div", { class: "settings-row" },
       el("span", { class: "settings-label", text: "Schema registry" }),
       el("span", { class: "settings-state" },
@@ -5130,6 +5149,29 @@
       el("span", { class: "settings-acts" })
     ));
 
+    host.appendChild(el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Media pipelines" }),
+      el("span", { class: "settings-state" },
+        el("b", { class: "codec-ladder", text: mediaLadder }),
+        el("small", {
+          class: "settings-detail",
+          text: mediaCodecs.length > 0
+            ? `${mediaCodecs.length} ${mediaCodecs.length === 1 ? "codec" : "codecs"} · live fMP4 H.264/AAC muxing & audio pipelines`
+            : "No live media pipelines reported by this daemon."
+        })
+      ),
+      el("span", { class: "settings-acts" })
+    ));
+
+    host.appendChild(el("div", { class: "settings-row" },
+      el("span", { class: "settings-label", text: "Active taps" }),
+      el("span", { class: "settings-state" },
+        el("b", { class: hasActiveTaps ? "codec-taps-live" : undefined, text: tapsMain }),
+        el("small", { class: "settings-detail", text: tapsDetail })
+      ),
+      el("span", { class: "settings-acts" })
+    ));
+
     const protoPath = "/api/describe/proto/processes";
     const protoFullUrl = buildLiveFullUrl(protoPath);
     const examples = [
@@ -5143,6 +5185,12 @@
         code: "s2 services where status=up as cbor",
         copyVal: "s2 services where status=up as cbor",
         toast: "Copied CBOR CLI example",
+        btnLabel: "Copy"
+      },
+      {
+        code: "s2 watch screen.capture width=1280 every 30hz + audio as mp4 --out clip.mp4",
+        copyVal: "s2 watch screen.capture width=1280 every 30hz + audio as mp4 --out clip.mp4",
+        toast: "Copied MP4 live capture CLI example",
         btnLabel: "Copy"
       },
       {
@@ -5743,7 +5791,9 @@
     { value: 160, label: "160px" },
     { value: 256, label: "256px" },
     { value: 320, label: "320px" },
-    { value: 480, label: "480px" }
+    { value: 480, label: "480px" },
+    { value: 640, label: "640px" },
+    { value: 1280, label: "1280px" }
   ];
 
   const LIVE_SCREEN_MODES = [
@@ -5772,6 +5822,7 @@
 
   const LIVE_SCREEN_WIRES = [
     { value: "multipart", label: "Multipart (raw)" },
+    { value: "mp4", label: "MP4 (H.264)" },
     { value: "sse", label: "SSE (JSON)" }
   ];
 
@@ -5917,16 +5968,28 @@
       streamGen: 0,
       objectUrl: null,
       pendingObjectUrl: null,
+      mediaSource: null,
+      mediaSourceUrl: null,
+      sourceBuffer: null,
       bitmapDecoding: false,
       queuedBlob: null,
       hasRenderedFrame: false,
       monitorId: "",
       width: 256,
+      dsWidth: 256,
+      mp4Width: 640,
       mode: "rgb",
       compression: "auto",
       wire: "multipart",
       cadence: "500ms",
+      dsCadence: "500ms",
+      mp4Cadence: "30hz",
       motionGate: false,
+      withAudio: false,
+      mp4Encoder: "",
+      mp4TotalBytes: 0,
+      mp4ChunksTotal: 0,
+      mp4LastDecodedFrames: 0,
       lastFrame: null,
       lastTelemetryTs: 0,
       telemetryTimer: null,
@@ -5937,12 +6000,14 @@
       fps: 0,
       kbps: 0,
       policyMessage: "",
+      warnMessage: "",
       statusLabel: "idle",
       panelEl: null,
       viewportEl: null,
       canvasEl: null,
       canvasCtx: null,
       imgEl: null,
+      videoEl: null,
       placeholderEl: null,
       dotEl: null,
       statusEl: null,
@@ -5954,6 +6019,8 @@
       cadenceSelect: null,
       motionInput: null,
       motionLabel: null,
+      audioInput: null,
+      audioLabel: null,
       toggleBtn: null,
       copyBtn: null,
       footEl: null,
@@ -6160,6 +6227,19 @@
         const now = performance.now();
         const dtSec = Math.max(0.2, (now - liveState.lastStatsTs) / 1000);
         liveState.lastStatsTs = now;
+
+        const scr = liveState.screen;
+        if (scr.active && scr.wire === "mp4" && scr.videoEl) {
+          if (typeof scr.videoEl.getVideoPlaybackQuality === "function") {
+            const decoded = Number(scr.videoEl.getVideoPlaybackQuality()?.totalVideoFrames || 0);
+            if (Number.isFinite(decoded) && decoded >= scr.mp4LastDecodedFrames) {
+              scr.framesInWindow += (decoded - scr.mp4LastDecodedFrames);
+              scr.mp4LastDecodedFrames = decoded;
+              scr.framesTotal = decoded;
+            }
+          }
+          renderLiveScreenMp4Telemetry();
+        }
 
         for (const ch of getLiveAllChannels()) {
           if (ch.active) {
@@ -8036,6 +8116,17 @@
     if (s.monitorId) {
       parts.push(`monitor=${encodeURIComponent(s.monitorId)}`);
     }
+    if (s.wire === "mp4") {
+      parts.push(
+        `width=${encodeURIComponent(String(s.width))}`,
+        `every=${encodeURIComponent(s.cadence)}`
+      );
+      if (s.withAudio) {
+        parts.push("audio=playback");
+      }
+      parts.push("as=mp4");
+      return `/api/watch/display.capture?${parts.join("&")}`;
+    }
     parts.push(
       `width=${encodeURIComponent(String(s.width))}`,
       `mode=${encodeURIComponent(s.mode)}`,
@@ -8062,7 +8153,7 @@
     const ph = s.placeholderEl;
     if (!ph) return;
 
-    if (!s.policyMessage && isLiveScreenAvailable() && s.active && s.hasRenderedFrame) {
+    if (!s.policyMessage && !s.warnMessage && isLiveScreenAvailable() && s.active && s.hasRenderedFrame) {
       if (!ph.hidden) {
         clearNode(ph);
         ph.hidden = true;
@@ -8090,6 +8181,13 @@
       return;
     }
 
+    if (s.warnMessage) {
+      ph.className = "live-ds-placeholder is-warn";
+      ph.hidden = false;
+      ph.appendChild(el("span", { text: s.warnMessage }));
+      return;
+    }
+
     if (!isLiveScreenAvailable()) {
       ph.className = "live-ds-placeholder";
       ph.hidden = false;
@@ -8101,7 +8199,9 @@
       ph.className = "live-ds-placeholder";
       ph.hidden = false;
       ph.appendChild(el("span", {
-        text: "Stopped — local-only by default. Click Start for live DS preview."
+        text: s.wire === "mp4"
+          ? "Stopped — local-only by default. Click Start for live H.264 MP4 stream."
+          : "Stopped — local-only by default. Click Start for live DS preview."
       }));
       return;
     }
@@ -8110,16 +8210,54 @@
       ph.className = "live-ds-placeholder";
       ph.hidden = false;
       ph.appendChild(el("span", {
-        text: s.motionGate
-          ? "Live · waiting for screen motion > 1%…"
-          : s.wire === "multipart"
-            ? "Connecting to multipart/x-mixed-replace stream…"
-            : "Connecting to display.capture SSE stream…"
+        text: s.wire === "mp4"
+          ? (s.withAudio
+              ? "Connecting to video/mp4 (H.264 + AAC) stream…"
+              : "Connecting to video/mp4 (H.264) stream…")
+          : s.motionGate
+            ? "Live · waiting for screen motion > 1%…"
+            : s.wire === "multipart"
+              ? "Connecting to multipart/x-mixed-replace stream…"
+              : "Connecting to display.capture SSE stream…"
       }));
       return;
     }
 
     ph.hidden = true;
+  }
+
+  function renderLiveScreenMp4Telemetry() {
+    const s = liveState.screen;
+    if (!s.resStatEl) return;
+
+    const vw = Number(s.videoEl?.videoWidth || 0);
+    const vh = Number(s.videoEl?.videoHeight || 0);
+    const resLabel = vw > 0 && vh > 0
+      ? `${vw}×${vh}`
+      : `${s.width}px · ${s.active ? "connecting" : "idle"}`;
+    s.resStatEl.textContent = resLabel;
+    s.resStatEl.title = resLabel;
+
+    if (s.encoderStatEl) {
+      const enc = s.mp4Encoder || (s.withAudio ? "H.264 + AAC" : "H.264");
+      const encLabel = s.active ? enc : `${enc} · idle`;
+      s.encoderStatEl.textContent = encLabel;
+      s.encoderStatEl.title = encLabel;
+    }
+    if (s.modeStatEl) {
+      s.modeStatEl.textContent = s.withAudio ? "H.264 + AAC" : "H.264 video";
+    }
+    if (s.wireStatEl) {
+      s.wireStatEl.textContent = s.withAudio ? "video/mp4 + audio" : "video/mp4";
+    }
+    if (s.bytesStatEl) {
+      s.bytesStatEl.textContent = s.mp4TotalBytes > 0
+        ? `${fmtBytesCompact(s.mp4TotalBytes)} · MP4`
+        : "—";
+    }
+    if (s.monStatEl) {
+      s.monStatEl.textContent = selectedLiveScreenMonitorLabel();
+    }
   }
 
   function renderLiveScreenTelemetry(frame, opts) {
@@ -8149,11 +8287,23 @@
       if (s.lumaBarEl) s.lumaBarEl.style.width = "0%";
       if (s.resStatEl) s.resStatEl.textContent = `${s.width}px · idle`;
       if (s.encoderStatEl) {
-        s.encoderStatEl.textContent = `${s.compression} · idle`;
+        s.encoderStatEl.textContent = s.wire === "mp4"
+          ? (s.withAudio ? "H.264 + AAC · idle" : "H.264 · idle")
+          : `${s.compression} · idle`;
         s.encoderStatEl.title = "";
       }
-      if (s.modeStatEl) s.modeStatEl.textContent = `${s.mode} · ${s.compression}`;
-      if (s.wireStatEl) s.wireStatEl.textContent = s.wire === "multipart" ? "multipart/raw" : "sse/json";
+      if (s.modeStatEl) {
+        s.modeStatEl.textContent = s.wire === "mp4"
+          ? (s.withAudio ? "H.264 + AAC" : "H.264 video")
+          : `${s.mode} · ${s.compression}`;
+      }
+      if (s.wireStatEl) {
+        s.wireStatEl.textContent = s.wire === "multipart"
+          ? "multipart/raw"
+          : s.wire === "mp4"
+            ? (s.withAudio ? "video/mp4 + audio" : "video/mp4")
+            : "sse/json";
+      }
       if (s.bytesStatEl) s.bytesStatEl.textContent = "—";
       if (s.monStatEl) s.monStatEl.textContent = selectedLiveScreenMonitorLabel();
       if (s.panelEl) s.panelEl.style.removeProperty("--ds-ambient-rgb");
@@ -8266,7 +8416,7 @@
     if (s.dotEl) {
       const tone = active
         ? "live"
-        : label === "local-only"
+        : (label === "local-only" || label === "unavailable")
           ? "warn"
           : label === "error"
             ? "crit"
@@ -8275,6 +8425,7 @@
     }
     if (s.statusEl) s.statusEl.textContent = label;
     const available = isLiveScreenAvailable();
+    const isMp4 = s.wire === "mp4";
     if (s.toggleBtn) {
       s.toggleBtn.disabled = !available;
       s.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
@@ -8284,17 +8435,40 @@
     }
     if (s.copyBtn) {
       s.copyBtn.disabled = !available;
-      const isMultipart = s.wire === "multipart";
-      s.copyBtn.textContent = isMultipart ? "Copy MJPEG URL" : "Copy SSE";
-      s.copyBtn.title = isMultipart
-        ? "Copy raw multipart/x-mixed-replace URL for <img src>, OBS, or Home Assistant"
-        : "Copy Server-Sent Events stream URL";
+      if (s.wire === "multipart") {
+        s.copyBtn.textContent = "Copy MJPEG URL";
+        s.copyBtn.title = "Copy raw multipart/x-mixed-replace URL for <img src>, OBS, or Home Assistant";
+      } else if (isMp4) {
+        s.copyBtn.textContent = "Copy MP4 URL";
+        s.copyBtn.title = "Copy live fragmented MP4 (H.264) stream URL for <video>, VLC, ffplay, or OBS";
+      } else {
+        s.copyBtn.textContent = "Copy SSE";
+        s.copyBtn.title = "Copy Server-Sent Events stream URL";
+      }
+    }
+    if (s.modeSelect) {
+      s.modeSelect.hidden = isMp4;
+      s.modeSelect.disabled = isMp4;
+    }
+    if (s.compressionSelect) {
+      s.compressionSelect.hidden = isMp4;
+      s.compressionSelect.disabled = isMp4;
     }
     if (s.motionLabel) {
+      s.motionLabel.hidden = isMp4;
       s.motionLabel.classList.toggle("is-checked", Boolean(s.motionGate));
     }
     if (s.motionInput) {
+      s.motionInput.disabled = isMp4;
       s.motionInput.checked = Boolean(s.motionGate);
+    }
+    if (s.audioLabel) {
+      s.audioLabel.hidden = !isMp4;
+      s.audioLabel.classList.toggle("is-checked", Boolean(s.withAudio));
+    }
+    if (s.audioInput) {
+      s.audioInput.disabled = !isMp4;
+      s.audioInput.checked = Boolean(s.withAudio);
     }
     updateLiveScreenPlaceholder();
   }
@@ -8313,8 +8487,8 @@
       text: `policy: ${ring}`
     });
 
-    if (s.policyMessage) {
-      host.appendChild(el("span", { class: "live-foot-policy", text: s.policyMessage }));
+    if (s.policyMessage || s.warnMessage) {
+      host.appendChild(el("span", { class: "live-foot-policy", text: s.policyMessage || s.warnMessage }));
       host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s · 0 frames" }));
       return;
     }
@@ -8330,17 +8504,26 @@
       : `every ${s.cadence}`;
 
     if (!s.active) {
-      host.appendChild(el("span", null,
-        `Idle · 0% CPU · ${s.width}px ${s.mode} · ${s.compression} · ${s.wire} · ${cadenceText} · `,
-        policySpan
-      ));
+      const idleDesc = s.wire === "mp4"
+        ? `Idle · 0% CPU · ${s.width}px · H.264${s.withAudio ? " + AAC" : ""} · mp4 · ${cadenceText} · `
+        : `Idle · 0% CPU · ${s.width}px ${s.mode} · ${s.compression} · ${s.wire} · ${cadenceText} · `;
+      host.appendChild(el("span", null, idleDesc, policySpan));
       host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 fps · 0.0 KB/s · 0 frames" }));
       return;
     }
 
-    const leftPrefix = s.motionGate
-      ? `Motion > 1% gate · ${s.compression} · ${s.wire} · ${cadenceText} · `
-      : `Streaming ${s.width}px ${s.mode} · ${s.compression} · ${s.wire} · ${cadenceText} · `;
+    let leftPrefix;
+    if (s.wire === "mp4") {
+      const vw = Number(s.videoEl?.videoWidth || 0);
+      const vh = Number(s.videoEl?.videoHeight || 0);
+      const resStr = vw > 0 && vh > 0 ? `${vw}×${vh}` : `${s.width}px`;
+      const encStr = s.mp4Encoder || (s.withAudio ? "H.264 + AAC" : "H.264");
+      leftPrefix = `Streaming ${resStr} · ${encStr}${s.withAudio ? " · + audio" : ""} · mp4 · ${cadenceText} · `;
+    } else {
+      leftPrefix = s.motionGate
+        ? `Motion > 1% gate · ${s.compression} · ${s.wire} · ${cadenceText} · `
+        : `Streaming ${s.width}px ${s.mode} · ${s.compression} · ${s.wire} · ${cadenceText} · `;
+    }
     host.appendChild(el("span", null, leftPrefix, policySpan));
     host.appendChild(el("span", {
       class: "live-foot-rate",
@@ -8390,7 +8573,49 @@
     updateLiveScreenFoot();
   }
 
-  function stopLiveScreen(statusLabel = "idle", policyMsg = "") {
+  function teardownLiveScreenVideo(s) {
+    if (s.sourceBuffer) {
+      s.sourceBuffer.onupdateend = null;
+      s.sourceBuffer.onerror = null;
+      s.sourceBuffer = null;
+    }
+    if (s.mediaSource) {
+      try {
+        if (s.mediaSource.readyState === "open") {
+          s.mediaSource.endOfStream();
+        }
+      } catch (_) {
+        // Ignore endOfStream errors during teardown
+      }
+      s.mediaSource = null;
+    }
+    if (s.videoEl) {
+      s.videoEl.onloadedmetadata = null;
+      s.videoEl.onloadeddata = null;
+      s.videoEl.onplaying = null;
+      s.videoEl.onresize = null;
+      s.videoEl.onerror = null;
+      try {
+        s.videoEl.pause();
+      } catch (_) {
+        // Ignore pause errors
+      }
+      s.videoEl.removeAttribute("src");
+      try {
+        s.videoEl.load();
+      } catch (_) {
+        // Detach media pipeline cleanly
+      }
+      s.videoEl.muted = true;
+      s.videoEl.hidden = true;
+    }
+    if (s.mediaSourceUrl) {
+      URL.revokeObjectURL(s.mediaSourceUrl);
+      s.mediaSourceUrl = null;
+    }
+  }
+
+  function stopLiveScreen(statusLabel = "idle", policyMsg = "", warnMsg = "") {
     const s = liveState.screen;
     s.streamGen += 1;
     s.queuedBlob = null;
@@ -8409,6 +8634,7 @@
     const wasActive = s.active;
     s.active = false;
     s.policyMessage = policyMsg;
+    s.warnMessage = warnMsg;
     s.lastFrame = null;
     s.hasRenderedFrame = false;
     s.lastTelemetryTs = 0;
@@ -8417,6 +8643,10 @@
     s.bytesInWindow = 0;
     s.fps = 0;
     s.kbps = 0;
+    s.mp4Encoder = "";
+    s.mp4TotalBytes = 0;
+    s.mp4ChunksTotal = 0;
+    s.mp4LastDecodedFrames = 0;
 
     clearLiveScreenCanvas(s);
     if (s.imgEl) {
@@ -8425,6 +8655,7 @@
       s.imgEl.removeAttribute("src");
       s.imgEl.hidden = true;
     }
+    teardownLiveScreenVideo(s);
     revokeLiveScreenObjectUrls(s);
     renderLiveScreenTelemetry(null);
     syncLiveScreenUi(statusLabel);
@@ -8433,6 +8664,366 @@
 
     if (wasActive) {
       updateLampAndRibbon();
+    }
+  }
+
+  async function startLiveScreenMp4(url, gen, ctrl) {
+    const s = liveState.screen;
+    const video = s.videoEl;
+    if (!video) {
+      stopLiveScreen("error", "", "Video element unavailable");
+      return;
+    }
+
+    let reader = null;
+    let mp4AutoStarted = false;
+    let drainResolve = null;
+
+    const wakeDrain = () => {
+      if (drainResolve) {
+        const fn = drainResolve;
+        drainResolve = null;
+        fn();
+      }
+    };
+
+    const wireVideoEvents = () => {
+      const onVideoReady = () => {
+        if (s.streamGen !== gen || !s.active) return;
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          s.hasRenderedFrame = true;
+          updateLiveScreenPlaceholder();
+        }
+        renderLiveScreenMp4Telemetry();
+        if ((performance.now() - s.lastFootTs) >= LIVE_SCREEN_FOOT_MIN_MS || s.lastFootTs === 0) {
+          updateLiveScreenFoot();
+        }
+      };
+
+      video.onloadedmetadata = onVideoReady;
+      video.onloadeddata = () => {
+        onVideoReady();
+        if (!mp4AutoStarted && video.paused) {
+          mp4AutoStarted = true;
+          video.play().catch(() => {});
+        }
+      };
+      video.onplaying = () => {
+        mp4AutoStarted = true;
+        onVideoReady();
+      };
+      video.onresize = onVideoReady;
+      video.onerror = () => {
+        if (s.streamGen !== gen || !s.active) return;
+        const code = video.error?.code;
+        if (!code) return;
+        stopLiveScreen("unavailable", "", "Browser could not decode the H.264 MP4 stream");
+      };
+    };
+
+    try {
+      const res = await fetch(url, {
+        signal: ctrl.signal,
+        cache: "no-store",
+        headers: {
+          Accept: "video/mp4, */*"
+        }
+      });
+
+      if (s.streamGen !== gen || !s.active) return;
+
+      if (!res.ok) {
+        let msg = `MP4 stream failed (HTTP ${res.status})`;
+        let kind = "";
+        try {
+          const parsed = await res.json();
+          msg = parsed?.error || parsed?.message || msg;
+          kind = parsed?.kind || parsed?.code || "";
+        } catch (_) {
+          // Non-JSON error body
+        }
+        if (s.streamGen !== gen || !s.active) return;
+        if (res.status === 403 || isPolicyDenialError(msg, kind)) {
+          stopLiveScreen("local-only", "Local-only stream — widen system.display.capture in Settings → Policy");
+        } else if (
+          res.status === 501 ||
+          res.status === 400 ||
+          String(kind).toLowerCase().includes("unavailable") ||
+          String(kind).toLowerCase().includes("unsupported")
+        ) {
+          stopLiveScreen("unavailable", "", msg);
+        } else {
+          stopLiveScreen("error", "", msg);
+          showToast(msg, true);
+        }
+        return;
+      }
+
+      const encoderHeader = String(res.headers.get("X-S2-Encoder") || "").trim();
+      s.mp4Encoder = encoderHeader || (s.withAudio ? "windows/mf-h264+windows/mf-aac" : "windows/mf-h264");
+      renderLiveScreenMp4Telemetry();
+      updateLiveScreenFoot();
+
+      const mimeCandidates = s.withAudio
+        ? [
+            'video/mp4; codecs="avc1.4d401f, mp4a.40.2"',
+            'video/mp4; codecs="avc1.42e01e, mp4a.40.2"'
+          ]
+        : [
+            'video/mp4; codecs="avc1.4d401f"',
+            'video/mp4; codecs="avc1.42e01e"'
+          ];
+      const hasMse = typeof window.MediaSource === "function"
+        && typeof window.MediaSource.isTypeSupported === "function";
+      const supportedMime = hasMse
+        ? (mimeCandidates.find((m) => window.MediaSource.isTypeSupported(m)) || "")
+        : "";
+
+      // Graceful fallback to direct <video src> if MediaSource / ReadableStream is unavailable
+      if (!supportedMime || !res.body || typeof res.body.getReader !== "function") {
+        if (res.body && typeof res.body.cancel === "function") {
+          res.body.cancel().catch(() => {});
+        }
+        if (s.streamGen !== gen || !s.active) return;
+        wireVideoEvents();
+        video.muted = true;
+        video.hidden = false;
+        video.src = url;
+        video.play().catch(() => {});
+        return;
+      }
+
+      const ms = new window.MediaSource();
+      const msUrl = URL.createObjectURL(ms);
+      s.mediaSource = ms;
+      s.mediaSourceUrl = msUrl;
+
+      wireVideoEvents();
+
+      const sourceOpenPromise = new Promise((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (ctrl.signal.aborted) {
+          onAbort();
+          return;
+        }
+        ctrl.signal.addEventListener("abort", onAbort, { once: true });
+        ms.addEventListener("sourceopen", () => {
+          ctrl.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, { once: true });
+      });
+
+      video.muted = true;
+      video.hidden = false;
+      video.src = msUrl;
+
+      await sourceOpenPromise;
+      if (s.streamGen !== gen || !s.active || s.mediaSource !== ms) return;
+
+      const sb = ms.addSourceBuffer(supportedMime);
+      try {
+        sb.mode = "segments";
+      } catch (_) {
+        // Default mode is acceptable if segments mode is read-only
+      }
+      s.sourceBuffer = sb;
+
+      const queue = [];
+      let queueBytes = 0;
+      let streamEnded = false;
+      let fatalMse = false;
+
+      const takeCoalescedChunk = () => {
+        if (queue.length === 0) return null;
+        if (queue.length === 1) {
+          const only = queue.shift();
+          queueBytes -= only.byteLength;
+          return only;
+        }
+        let total = 0;
+        let count = 0;
+        while (count < queue.length && (total === 0 || total + queue[count].byteLength <= 512 * 1024)) {
+          total += queue[count].byteLength;
+          count += 1;
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (let i = 0; i < count; i += 1) {
+          const part = queue.shift();
+          merged.set(part, offset);
+          offset += part.byteLength;
+          queueBytes -= part.byteLength;
+        }
+        return merged;
+      };
+
+      const pumpQueue = () => {
+        if (fatalMse || s.streamGen !== gen || !s.active || s.sourceBuffer !== sb || s.mediaSource !== ms) {
+          wakeDrain();
+          return;
+        }
+        if (sb.updating) return;
+
+        // Trim old buffer behind currentTime - 2s whenever buffered window > 5s
+        try {
+          if (sb.buffered && sb.buffered.length > 0) {
+            const start = sb.buffered.start(0);
+            const end = sb.buffered.end(sb.buffered.length - 1);
+            const ct = Number(video.currentTime || 0);
+            if ((end - start) > 5 && (ct - start) > 2.5) {
+              const removeEnd = Math.max(start + 0.1, ct - 2);
+              if (removeEnd > start) {
+                sb.remove(start, removeEnd);
+                return;
+              }
+            }
+          }
+        } catch (_) {
+          // Proceed to append if trim fails transiently
+        }
+
+        if (queue.length > 0) {
+          const nextChunk = takeCoalescedChunk();
+          if (queueBytes < 2 * 1024 * 1024) {
+            wakeDrain();
+          }
+          if (!nextChunk || nextChunk.byteLength === 0) {
+            pumpQueue();
+            return;
+          }
+          try {
+            sb.appendBuffer(nextChunk);
+            return;
+          } catch (err) {
+            if (err?.name === "QuotaExceededError" && sb.buffered && sb.buffered.length > 0) {
+              queue.unshift(nextChunk);
+              queueBytes += nextChunk.byteLength;
+              const start = sb.buffered.start(0);
+              const ct = Number(video.currentTime || 0);
+              const removeEnd = Math.max(start + 0.5, ct - 1);
+              try {
+                sb.remove(start, removeEnd);
+                return;
+              } catch (_) {
+                // Fall through to fatal error handling
+              }
+            }
+            fatalMse = true;
+            wakeDrain();
+            if (s.streamGen === gen && s.active) {
+              stopLiveScreen("unavailable", "", `MP4 MediaSource error: ${err?.message || "append failed"}`);
+            }
+            return;
+          }
+        }
+
+        if (streamEnded) {
+          try {
+            if (ms.readyState === "open") {
+              ms.endOfStream();
+            }
+          } catch (_) {
+            // Ignore endOfStream errors
+          }
+        }
+      };
+
+      sb.onupdateend = () => {
+        if (s.streamGen !== gen || !s.active || s.sourceBuffer !== sb) {
+          wakeDrain();
+          return;
+        }
+        try {
+          if (sb.buffered && sb.buffered.length > 0) {
+            const liveEnd = sb.buffered.end(sb.buffered.length - 1);
+            if (!mp4AutoStarted && video.readyState >= 2) {
+              mp4AutoStarted = true;
+              if (liveEnd > 0.3 && video.currentTime < liveEnd - 0.3) {
+                video.currentTime = Math.max(0, liveEnd - 0.1);
+              }
+              video.play().catch(() => {});
+            } else if (!video.paused && (liveEnd - video.currentTime) > 1.5) {
+              video.currentTime = Math.max(0, liveEnd - 0.15);
+            }
+          }
+        } catch (_) {
+          // Ignore seek/buffered edge errors
+        }
+        pumpQueue();
+      };
+
+      sb.onerror = () => {
+        if (fatalMse || s.streamGen !== gen || !s.active) return;
+        fatalMse = true;
+        wakeDrain();
+        stopLiveScreen("unavailable", "", "MP4 MediaSource buffer error");
+      };
+
+      const waitForDrain = () => new Promise((resolve) => {
+        if (queueBytes < 2 * 1024 * 1024 || fatalMse || ctrl.signal.aborted || s.streamGen !== gen || !s.active) {
+          resolve();
+          return;
+        }
+        drainResolve = resolve;
+        ctrl.signal.addEventListener("abort", wakeDrain, { once: true });
+      });
+
+      reader = res.body.getReader();
+
+      while (!fatalMse && s.streamGen === gen && s.active) {
+        if (queueBytes >= 6 * 1024 * 1024) {
+          await waitForDrain();
+          if (fatalMse || s.streamGen !== gen || !s.active) break;
+        }
+
+        const { value, done } = await reader.read();
+        if (fatalMse || s.streamGen !== gen || !s.active) break;
+
+        if (value && value.byteLength > 0) {
+          s.bytesInWindow += value.byteLength;
+          s.mp4TotalBytes += value.byteLength;
+          s.mp4ChunksTotal += 1;
+          queue.push(value);
+          queueBytes += value.byteLength;
+          pumpQueue();
+
+          if ((performance.now() - s.lastTelemetryTs) >= 250) {
+            s.lastTelemetryTs = performance.now();
+            renderLiveScreenMp4Telemetry();
+          }
+        }
+
+        if (done) {
+          streamEnded = true;
+          pumpQueue();
+          break;
+        }
+      }
+
+      if (!fatalMse && s.streamGen === gen && s.active) {
+        stopLiveScreen("idle");
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || s.streamGen !== gen || !s.active) {
+        return;
+      }
+      const isRemoteCaller = Boolean(
+        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
+      );
+      if (s.mp4TotalBytes === 0 && (isRemoteCaller || isDisplayStreamBlockedByPolicy())) {
+        stopLiveScreen("local-only", "Local-only stream — widen system.display.capture in Settings → Policy");
+      } else {
+        stopLiveScreen("error", "", "MP4 stream disconnected");
+        showToast("MP4 screen stream disconnected", true);
+      }
+    } finally {
+      wakeDrain();
+      if (reader) {
+        reader.cancel().catch(() => {});
+      }
+      if (s.abortCtrl === ctrl) {
+        s.abortCtrl = null;
+      }
     }
   }
 
@@ -8734,6 +9325,7 @@
 
     s.active = true;
     s.policyMessage = "";
+    s.warnMessage = "";
     s.lastFrame = null;
     s.hasRenderedFrame = false;
     s.queuedBlob = null;
@@ -8744,6 +9336,10 @@
     s.framesTotal = 0;
     s.fps = 0;
     s.kbps = 0;
+    s.mp4Encoder = "";
+    s.mp4TotalBytes = 0;
+    s.mp4ChunksTotal = 0;
+    s.mp4LastDecodedFrames = 0;
 
     clearLiveScreenCanvas(s);
     if (s.imgEl) {
@@ -8752,6 +9348,7 @@
       s.imgEl.removeAttribute("src");
       s.imgEl.hidden = true;
     }
+    teardownLiveScreenVideo(s);
     revokeLiveScreenObjectUrls(s);
 
     const url = buildLiveScreenRelUrl();
@@ -8765,6 +9362,19 @@
       syncLiveStatsTimer();
       updateLampAndRibbon();
       startLiveScreenMultipart(url, gen, ctrl);
+      return;
+    }
+
+    if (s.wire === "mp4") {
+      const ctrl = new AbortController();
+      s.abortCtrl = ctrl;
+      syncLiveScreenUi("live");
+      renderLiveScreenTelemetry(null);
+      renderLiveScreenMp4Telemetry();
+      updateLiveScreenFoot();
+      syncLiveStatsTimer();
+      updateLampAndRibbon();
+      startLiveScreenMp4(url, gen, ctrl);
       return;
     }
 
@@ -8868,6 +9478,7 @@
         change: (ev) => {
           s.monitorId = ev.target.value || "";
           s.policyMessage = "";
+          s.warnMessage = "";
           if (s.active) startLiveScreen();
           else {
             renderLiveScreenTelemetry(null);
@@ -8884,6 +9495,8 @@
       on: {
         change: (ev) => {
           s.width = Number(ev.target.value) || 256;
+          if (s.wire === "mp4") s.mp4Width = s.width;
+          else s.dsWidth = s.width;
           if (s.active) startLiveScreen();
           else {
             renderLiveScreenTelemetry(null);
@@ -8945,10 +9558,28 @@
     const wireSelect = el("select", {
       class: "ctrl-select live-select-sm",
       "aria-label": "Preview wire transport",
-      title: "Zero-Base64 multipart/x-mixed-replace or SSE JSON",
+      title: "Multipart MJPEG, live fMP4 (H.264), or SSE JSON",
       on: {
         change: (ev) => {
-          s.wire = ev.target.value || "multipart";
+          const prevWire = s.wire;
+          const nextWire = ev.target.value || "multipart";
+          if (prevWire !== "mp4" && nextWire === "mp4") {
+            s.dsWidth = s.width;
+            s.dsCadence = s.cadence;
+            s.width = s.mp4Width || 640;
+            s.cadence = s.mp4Cadence || "30hz";
+            widthSelect.value = String(s.width);
+            cadenceSelect.value = s.cadence;
+          } else if (prevWire === "mp4" && nextWire !== "mp4") {
+            s.mp4Width = s.width;
+            s.mp4Cadence = s.cadence;
+            s.width = s.dsWidth || 256;
+            s.cadence = s.dsCadence || "500ms";
+            widthSelect.value = String(s.width);
+            cadenceSelect.value = s.cadence;
+          }
+          s.wire = nextWire;
+          s.warnMessage = "";
           if (s.active) startLiveScreen();
           else {
             renderLiveScreenTelemetry(null);
@@ -8971,6 +9602,8 @@
       on: {
         change: (ev) => {
           s.cadence = ev.target.value || "500ms";
+          if (s.wire === "mp4") s.mp4Cadence = s.cadence;
+          else s.dsCadence = s.cadence;
           if (s.active) startLiveScreen();
           else updateLiveScreenFoot();
         }
@@ -9000,6 +9633,29 @@
       title: "Append q=where motion gt 0.01 so static screens send zero frames"
     }, motionInput, "Motion > 1%");
 
+    const audioInput = el("input", {
+      type: "checkbox",
+      checked: s.withAudio ? true : undefined,
+      on: {
+        change: (ev) => {
+          s.withAudio = Boolean(ev.target.checked);
+          audioLabel.classList.toggle("is-checked", s.withAudio);
+          if (s.active && s.wire === "mp4") {
+            startLiveScreen();
+          } else {
+            renderLiveScreenTelemetry(null);
+            syncLiveScreenUi(s.statusLabel);
+            updateLiveScreenFoot();
+          }
+        }
+      }
+    });
+    const audioLabel = el("label", {
+      class: `live-domain-toggle${s.withAudio ? " is-checked" : ""}`,
+      title: "Mux live system playback audio (AAC) into the fMP4 stream (&audio=playback); unmute in video controls to listen",
+      hidden: s.wire !== "mp4" ? true : undefined
+    }, audioInput, "+ Audio");
+
     const toggleBtn = el("button", {
       class: "primary-button sm",
       type: "button",
@@ -9016,13 +9672,15 @@
     const copyBtn = el("button", {
       class: "ghost-button sm",
       type: "button",
-      text: s.wire === "multipart" ? "Copy MJPEG URL" : "Copy SSE",
+      text: s.wire === "multipart" ? "Copy MJPEG URL" : s.wire === "mp4" ? "Copy MP4 URL" : "Copy SSE",
       on: {
         click: () => {
           if (!isLiveScreenAvailable()) return;
           const toast = s.wire === "multipart"
             ? "Copied Screen Preview MJPEG URL"
-            : "Copied Screen Preview SSE URL";
+            : s.wire === "mp4"
+              ? "Copied Screen Preview MP4 URL"
+              : "Copied Screen Preview SSE URL";
           copyText(buildLiveFullUrl(buildLiveScreenRelUrl()), toast);
         }
       }
@@ -9041,8 +9699,17 @@
       decoding: "async",
       hidden: true
     });
+    const videoEl = el("video", {
+      class: "live-ds-video",
+      autoplay: true,
+      muted: true,
+      playsinline: true,
+      controls: true,
+      hidden: true
+    });
+    videoEl.muted = true;
     const placeholderEl = el("div", { class: "live-ds-placeholder" });
-    const viewportEl = el("div", { class: "live-ds-viewport" }, canvasEl, imgEl, placeholderEl);
+    const viewportEl = el("div", { class: "live-ds-viewport" }, canvasEl, imgEl, videoEl, placeholderEl);
 
     // Right column: Screen Physics & Ambilight Telemetry
     const motionValEl = el("span", { class: "live-ds-val", text: "—" });
@@ -9135,6 +9802,7 @@
           wireSelect,
           cadenceSelect,
           motionLabel,
+          audioLabel,
           toggleBtn,
           copyBtn
         )
@@ -9148,6 +9816,7 @@
     s.canvasEl = canvasEl;
     s.canvasCtx = canvasCtx;
     s.imgEl = imgEl;
+    s.videoEl = videoEl;
     s.placeholderEl = placeholderEl;
     s.dotEl = dotEl;
     s.statusEl = statusEl;
@@ -9159,6 +9828,8 @@
     s.cadenceSelect = cadenceSelect;
     s.motionInput = motionInput;
     s.motionLabel = motionLabel;
+    s.audioInput = audioInput;
+    s.audioLabel = audioLabel;
     s.toggleBtn = toggleBtn;
     s.copyBtn = copyBtn;
     s.footEl = footEl;

@@ -5,12 +5,15 @@ pub mod ask;
 pub mod codec;
 pub mod display;
 pub mod dsp;
+pub mod fmp4;
 pub mod linq_parser;
+pub mod pipeline;
 pub mod watch;
 
 pub use adapter::{
-    FixtureAdapter, FixtureFleetProvider, FleetProvider, HostFacts, NoopFleetProvider,
-    PlatformAdapter, S2Error, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
+    AudioEncoderSession, EncodedAudioChunk, EncodedVideoChunk, FixtureAdapter,
+    FixtureFleetProvider, FleetProvider, HostFacts, NoopFleetProvider, PlatformAdapter, S2Error,
+    VideoEncoderSession, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
     enrich_machine_card_with_koi, evaluate_doctor,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
@@ -29,12 +32,25 @@ pub use dsp::{
     SpectrumProcessor, TapKey, compute_spectral_summary, fft_512_magnitudes,
     is_recoverable_audio_error, quantize_magnitudes,
 };
+pub use fmp4::{
+    AacTrackConfig, Fmp4Muxer, Fmp4Sample, H264Nal, H264TrackConfig, aac_lc_audio_specific_config,
+    align_even_dims, annex_b_to_avcc, extract_sps_pps, f32_pcm_to_i16le_bytes,
+    patch_wav_header_sizes, rgb24_to_nv12, split_annex_b_nals, wav_streaming_header,
+};
 pub use linq_parser::{
-    BatchMode, DomainQuery, HavingClause, S2Command, looks_like_namespace_token,
-    namespace_collection_schema, parse_command_str, parse_display_watch_query_str,
-    parse_domain_query_str, parse_duration, parse_namespace_watch_query_str,
-    parse_spectrum_watch_query_str, parse_tokens, parse_watch_query_str, resolve_schema_column,
-    schema_for_domain, tokenize_command_str, valid_fields_hint,
+    BatchMode, DomainQuery, HavingClause, S2Command, is_file_image_token,
+    looks_like_namespace_token, namespace_collection_schema, parse_command_str,
+    parse_display_watch_query_str, parse_domain_query_str, parse_duration,
+    parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
+    parse_tokens, parse_watch_query_str, resolve_schema_column, schema_for_domain,
+    tokenize_command_str, valid_fields_hint,
+};
+pub use pipeline::{
+    ActiveTapSummary, CanonicalPipelineSource, FILE_IMAGE_POLL_INTERVAL, MediaPipelineChunk,
+    MediaPipelineHub, MediaPipelineSubscription, PipelineKey, PipelineSource, PipelineSpec,
+    SignalKind, decode_ppm_p6_bytes, decode_ppm_p6_file, default_pipeline_audio_gain,
+    default_pipeline_video_interval, normalize_file_path, stream_file_image_raw,
+    validate_pipeline_slots,
 };
 pub use watch::{
     DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
@@ -158,6 +174,7 @@ pub struct S2Engine {
     policy: Arc<RwLock<CapabilityPolicy>>,
     audio_tap_hub: Arc<AudioTapHub>,
     display_capture_hub: Arc<DisplayCaptureHub>,
+    media_pipeline_hub: Arc<MediaPipelineHub>,
 }
 
 impl S2Engine {
@@ -183,6 +200,7 @@ impl S2Engine {
             policy: Arc::new(RwLock::new(policy)),
             audio_tap_hub: Arc::new(AudioTapHub::new()),
             display_capture_hub: Arc::new(DisplayCaptureHub::new()),
+            media_pipeline_hub: Arc::new(MediaPipelineHub::new()),
         }
     }
 
@@ -236,6 +254,38 @@ impl S2Engine {
     /// Returns the demand-activated shared [`DisplayCaptureHub`] backing `watch screen.capture` / `watch display.capture`.
     pub fn display_capture_hub(&self) -> &Arc<DisplayCaptureHub> {
         &self.display_capture_hub
+    }
+
+    /// Returns the demand-activated shared [`MediaPipelineHub`] backing composed audio/video pipelines.
+    pub fn media_pipeline_hub(&self) -> &Arc<MediaPipelineHub> {
+        &self.media_pipeline_hub
+    }
+
+    /// Subscribes to (or starts on demand) a shared typed media pipeline matching `spec`.
+    pub fn subscribe_media_pipeline(
+        &self,
+        spec: PipelineSpec,
+    ) -> Result<MediaPipelineSubscription, S2Error> {
+        self.media_pipeline_hub
+            .subscribe(&self.adapter, &self.audio_tap_hub, &spec)
+    }
+
+    /// Advertises audio/video media codecs and muxers available on this host adapter.
+    pub fn media_codecs(&self) -> Vec<String> {
+        self.adapter.media_codecs()
+    }
+
+    /// Returns live counts of active demand-activated audio taps, display hubs, and media pipelines.
+    pub fn active_tap_summary(&self) -> ActiveTapSummary {
+        let audio_taps = self.audio_tap_hub.active_tap_count();
+        let display_streams = self.display_capture_hub.active_stream_count();
+        let media_pipelines = self.media_pipeline_hub.active_pipeline_count();
+        ActiveTapSummary {
+            audio_taps,
+            display_streams,
+            media_pipelines,
+            total: audio_taps + display_streams + media_pipelines,
+        }
     }
 
     /// Returns S²'s self-describing LinqR query dialect manifest (entities, schemas, clauses).
@@ -2715,6 +2765,7 @@ mod tests {
             spectrum: None,
             display: None,
             namespace: None,
+            pipeline: None,
             output_format: None,
         };
         let mem_events: Vec<_> = engine
@@ -2867,6 +2918,7 @@ mod tests {
             spectrum: None,
             display: None,
             namespace: None,
+            pipeline: None,
             output_format: None,
         };
         let events: Vec<_> = engine

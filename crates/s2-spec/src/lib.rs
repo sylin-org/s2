@@ -1158,4 +1158,34 @@ mod tests {
         assert_eq!(desc.value_type, "stream<SystemEventRecord>");
         assert_eq!(desc.backend, "win32/events");
     }
+
+    #[test]
+    fn system_file_read_policy_is_strictly_local_across_all_postures() {
+        for posture in [
+            PolicyPosture::LocalOnly,
+            PolicyPosture::TrustedMesh,
+            PolicyPosture::OpenLanRead,
+        ] {
+            let policy = CapabilityPolicy::for_posture(posture);
+            assert_eq!(
+                policy.effective_ceiling("system.file.read", PolicyVerb::Read, false),
+                TrustRing::Local,
+                "expected Local read ceiling on system.file.read for {posture}"
+            );
+            assert_eq!(
+                policy.effective_ceiling("system.file.read", PolicyVerb::Stream, false),
+                TrustRing::Local,
+                "expected Local stream ceiling on system.file.read for {posture}"
+            );
+            assert!(policy
+                .check("system.file.read", PolicyVerb::Stream, TrustRing::Local, false)
+                .is_ok());
+            assert!(policy
+                .check("system.file.read", PolicyVerb::Stream, TrustRing::Mesh, false)
+                .is_err());
+            assert!(policy
+                .check("system.file.read", PolicyVerb::Stream, TrustRing::Lan, false)
+                .is_err());
+        }
+    }
 }

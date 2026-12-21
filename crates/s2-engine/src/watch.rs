@@ -4,6 +4,7 @@ use crate::display::{DisplayCaptureSubscription, DisplayStreamPacket};
 use crate::dsp::AnalyzedTapSubscription;
 pub use crate::linq_parser::parse_namespace_watch_query_str;
 use crate::linq_parser::{S2Command, namespace_collection_schema};
+use crate::pipeline::{PipelineSpec, stream_file_image_raw};
 use crate::{S2Engine, S2Response};
 use futures_core::Stream;
 use futures_util::{StreamExt, stream};
@@ -210,6 +211,8 @@ pub struct WatchSpec {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub namespace: Option<NamespaceWatchTarget>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pipeline: Option<PipelineSpec>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub output_format: Option<S2OutputFormat>,
 }
 
@@ -226,6 +229,7 @@ impl WatchSpec {
             spectrum: None,
             display: None,
             namespace: None,
+            pipeline: None,
             output_format: None,
         }
     }
@@ -242,6 +246,7 @@ impl WatchSpec {
             spectrum: Some(target),
             display: None,
             namespace: None,
+            pipeline: None,
             output_format: None,
         }
     }
@@ -258,6 +263,7 @@ impl WatchSpec {
             spectrum: None,
             display: Some(target),
             namespace: None,
+            pipeline: None,
             output_format: None,
         }
     }
@@ -279,7 +285,28 @@ impl WatchSpec {
             spectrum: None,
             display: None,
             namespace: Some(target),
+            pipeline: None,
             output_format: None,
+        }
+    }
+
+    pub fn for_pipeline(pipeline: PipelineSpec) -> Self {
+        let output_format = Some(pipeline.output);
+        let take = pipeline.take;
+        let within = pipeline.within;
+        Self {
+            domain: CanonicalDomain::Capabilities,
+            point_key: None,
+            wire_query: WireQuery::default(),
+            take,
+            within,
+            interval: default_display_watch_interval(),
+            no_initial: false,
+            spectrum: None,
+            display: None,
+            namespace: None,
+            pipeline: Some(pipeline),
+            output_format,
         }
     }
 }
@@ -798,6 +825,21 @@ pub fn stream_display_raw(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
+    if let Some(ref pipeline) = spec.pipeline
+        && let Some((path, width, mode)) = pipeline.single_file_image()
+    {
+        let prefer_jpeg = pipeline.output.prefers_jpeg();
+        return stream_file_image_raw(
+            Arc::clone(engine.adapter()),
+            path.to_owned(),
+            width,
+            mode,
+            prefer_jpeg,
+            spec.take.or(pipeline.take),
+            spec.within.or(pipeline.within),
+        );
+    }
+
     let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
     let target = match spec.display.clone() {
         Some(t) => t,
@@ -1965,6 +2007,20 @@ pub fn stream_watch(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    if let Some(ref pipeline) = spec.pipeline {
+        if pipeline.single_file_image().is_some() {
+            return stream_display_capture(engine, spec);
+        }
+        let mime = pipeline.output.as_mime();
+        return Box::pin(stream::once(async move {
+            Err(S2Error::Parse {
+                message: format!(
+                    "media pipeline targeting `{mime}` emits binary media frames and cannot be streamed as JSON `S2StreamEvent`s"
+                ),
+                hint: "Use `S2Engine::subscribe_media_pipeline(spec)` (or the binary media streaming endpoint).".into(),
+            })
+        }));
+    }
     if spec.spectrum.is_some() {
         return stream_audio_spectrum(engine, spec);
     }

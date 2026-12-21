@@ -103,7 +103,7 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             .keyword("as", &["--as", "format"])
             .clause_doc(
                 "as",
-                "Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, image/png, image/jpeg).",
+                "Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, image/png, image/jpeg, wav, aac, mp3, mp4).",
             )
             .clause_value_hint("as", "format|mime")
             .keyword("every", &["--every", "interval"])
@@ -133,6 +133,9 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             .kv("layout", &["--layout"])
             .clause_doc("layout", "Audio channel mixing layout for audio.spectrum.")
             .clause_values("layout", &["mono", "stereo", "quad", "5.1", "7.1", "native"])
+            .kv("gain", &["--gain"])
+            .clause_doc("gain", "Audio track linear gain multiplier (e.g. 0.0..=4.0, default 1.0).")
+            .clause_value_hint("gain", "0.0..=4.0")
             .nested_query("having", &[])
             .clause_doc(
                 "having",
@@ -147,14 +150,19 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
 
 /// Unified output format negotiated via S²'s `as <format>` clause.
 ///
-/// Encompasses both structured [`WireFormat`] encodings (JSON, NDJSON, CBOR,
-/// CBOR-Seq, Protobuf v3, Proto3 schema, SSE, Multipart MJPEG/PNG) and direct
-/// image MIME payloads (`image/png`, `image/jpeg`).
+/// Encompasses structured [`WireFormat`] encodings (JSON, NDJSON, CBOR,
+/// CBOR-Seq, Protobuf v3, Proto3 schema, SSE, Multipart MJPEG/PNG), direct
+/// image MIME payloads (`image/png`, `image/jpeg`), and live media streams
+/// (`audio/wav`, `audio/aac`, `audio/mpeg`, `video/mp4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum S2OutputFormat {
     ImagePng,
     ImageJpeg,
+    AudioWav,
+    AudioAac,
+    AudioMp3,
+    VideoMp4,
     Wire(WireFormat),
 }
 
@@ -170,9 +178,13 @@ impl S2OutputFormat {
         match base.as_str() {
             "png" | "image/png" => Ok(Self::ImagePng),
             "jpeg" | "jpg" | "image/jpeg" => Ok(Self::ImageJpeg),
+            "wav" | "wave" | "audio/wav" | "audio/x-wav" => Ok(Self::AudioWav),
+            "aac" | "audio/aac" | "audio/mp4" => Ok(Self::AudioAac),
+            "mp3" | "audio/mpeg" | "audio/mp3" => Ok(Self::AudioMp3),
+            "mp4" | "video/mp4" | "h264" | "fmp4" => Ok(Self::VideoMp4),
             _ => WireFormat::parse(&base).map(Self::Wire).ok_or_else(|| S2Error::Parse {
                 message: format!("unsupported output format `{raw}`"),
-                hint: "Supported `as` formats: json, ndjson, cbor, cbor-seq, protobuf (pb), proto, sse, multipart (mjpeg, multipart/x-mixed-replace), png (image/png), jpeg (image/jpeg)."
+                hint: "Supported `as` formats: json, ndjson, cbor, cbor-seq, protobuf (pb), proto, sse, multipart (mjpeg, multipart/x-mixed-replace), png (image/png), jpeg (image/jpeg), wav (audio/wav), aac (audio/aac), mp3 (audio/mpeg), mp4 (video/mp4, h264, fmp4)."
                     .into(),
             }),
         }
@@ -183,6 +195,10 @@ impl S2OutputFormat {
         match self {
             Self::ImagePng => "image/png",
             Self::ImageJpeg => "image/jpeg",
+            Self::AudioWav => "audio/wav",
+            Self::AudioAac => "audio/aac",
+            Self::AudioMp3 => "audio/mpeg",
+            Self::VideoMp4 => "video/mp4",
             Self::Wire(w) => w.as_mime(),
         }
     }
@@ -191,13 +207,26 @@ impl S2OutputFormat {
     pub const fn as_wire_format(self) -> Option<WireFormat> {
         match self {
             Self::Wire(w) => Some(w),
-            Self::ImagePng | Self::ImageJpeg => None,
+            Self::ImagePng
+            | Self::ImageJpeg
+            | Self::AudioWav
+            | Self::AudioAac
+            | Self::AudioMp3
+            | Self::VideoMp4 => None,
         }
     }
 
     /// Returns `true` when the caller explicitly requested lossy JPEG (`as image/jpeg` / `as jpeg`).
     pub const fn prefers_jpeg(self) -> bool {
         matches!(self, Self::ImageJpeg)
+    }
+
+    /// Returns `true` when this output format is a continuous audio or video media container/stream.
+    pub const fn is_media_stream(self) -> bool {
+        matches!(
+            self,
+            Self::AudioWav | Self::AudioAac | Self::AudioMp3 | Self::VideoMp4
+        )
     }
 }
 
@@ -488,13 +517,43 @@ mod tests {
         );
         assert_eq!(S2OutputFormat::ImagePng.as_mime(), "image/png");
         assert_eq!(S2OutputFormat::ImageJpeg.as_mime(), "image/jpeg");
+        assert_eq!(S2OutputFormat::parse("wav").unwrap(), S2OutputFormat::AudioWav);
+        assert_eq!(S2OutputFormat::parse("wave").unwrap(), S2OutputFormat::AudioWav);
+        assert_eq!(S2OutputFormat::parse("audio/wav").unwrap(), S2OutputFormat::AudioWav);
+        assert_eq!(S2OutputFormat::parse("audio/x-wav").unwrap(), S2OutputFormat::AudioWav);
+        assert_eq!(S2OutputFormat::AudioWav.as_mime(), "audio/wav");
+        assert_eq!(S2OutputFormat::parse("aac").unwrap(), S2OutputFormat::AudioAac);
+        assert_eq!(S2OutputFormat::parse("audio/aac").unwrap(), S2OutputFormat::AudioAac);
+        assert_eq!(S2OutputFormat::parse("audio/mp4").unwrap(), S2OutputFormat::AudioAac);
+        assert_eq!(S2OutputFormat::AudioAac.as_mime(), "audio/aac");
+        assert_eq!(S2OutputFormat::parse("mp3").unwrap(), S2OutputFormat::AudioMp3);
+        assert_eq!(S2OutputFormat::parse("audio/mpeg").unwrap(), S2OutputFormat::AudioMp3);
+        assert_eq!(S2OutputFormat::parse("audio/mp3").unwrap(), S2OutputFormat::AudioMp3);
+        assert_eq!(S2OutputFormat::AudioMp3.as_mime(), "audio/mpeg");
+        assert_eq!(S2OutputFormat::parse("mp4").unwrap(), S2OutputFormat::VideoMp4);
+        assert_eq!(S2OutputFormat::parse("video/mp4").unwrap(), S2OutputFormat::VideoMp4);
+        assert_eq!(S2OutputFormat::parse("h264").unwrap(), S2OutputFormat::VideoMp4);
+        assert_eq!(S2OutputFormat::parse("fmp4").unwrap(), S2OutputFormat::VideoMp4);
+        assert_eq!(S2OutputFormat::VideoMp4.as_mime(), "video/mp4");
+        assert!(S2OutputFormat::AudioWav.is_media_stream());
+        assert!(S2OutputFormat::VideoMp4.is_media_stream());
+        assert!(!S2OutputFormat::ImagePng.is_media_stream());
         assert!(S2OutputFormat::ImageJpeg.prefers_jpeg());
         assert!(!S2OutputFormat::ImagePng.prefers_jpeg());
         assert_eq!(S2OutputFormat::ImagePng.as_wire_format(), None);
+        assert_eq!(S2OutputFormat::VideoMp4.as_wire_format(), None);
         assert_eq!(
             S2OutputFormat::Wire(WireFormat::Cbor).as_wire_format(),
             Some(WireFormat::Cbor)
         );
         assert!(S2OutputFormat::parse("xml").is_err());
+        assert!(
+            s2_codec()
+                .codec()
+                .describe()
+                .clauses
+                .iter()
+                .any(|c| c.name == "gain")
+        );
     }
 }

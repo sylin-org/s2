@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::{
-    HGLOBAL, HMODULE, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE,
+    GENERIC_READ, HGLOBAL, HMODULE, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -55,8 +55,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB,
-    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, IWICBitmapEncoder,
-    IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
+    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA, IWICBitmapDecoder,
+    IWICBitmapEncoder, IWICBitmapFrameEncode, IWICFormatConverter, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeMedianCut,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::StructuredStorage::{
@@ -1912,6 +1914,113 @@ fn encode_with_wic_inner(
     })
 }
 
+/// Decodes a local image file (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.webp`, `.gif`, `.tif`, etc.)
+/// into tightly packed 24-bit RGB [`RawDisplayImage`] using the hot thread-local WIC
+/// `IWICImagingFactory` with zero external crates.
+pub fn decode_image_file_with_wic(path: &str) -> Result<RawDisplayImage, S2Error> {
+    let normalized = s2_engine::pipeline::normalize_file_path(path);
+    if normalized.is_empty() {
+        return Err(S2Error::Adapter(
+            "cannot decode empty image file path with WIC".into(),
+        ));
+    }
+
+    WIC_THREAD_STATE
+        .try_with(|state| {
+            let factory = state
+                .as_ref()
+                .and_then(WicThreadState::factory)
+                .ok_or_else(|| {
+                    S2Error::Adapter(
+                        "failed to initialize Windows Imaging Component (WIC) factory".into(),
+                    )
+                })?;
+            decode_image_file_with_wic_inner(factory, &normalized)
+        })
+        .map_err(|e| S2Error::Adapter(format!("WIC thread-local state unavailable: {e}")))?
+}
+
+fn decode_image_file_with_wic_inner(
+    factory: &IWICImagingFactory,
+    path: &str,
+) -> Result<RawDisplayImage, S2Error> {
+    let wide_path = to_wide(path);
+
+    // SAFETY: `factory` is a valid `IWICImagingFactory`; `wide_path` is NUL-terminated UTF-16.
+    let decoder: IWICBitmapDecoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+    }
+    .map_err(|e| S2Error::Adapter(format!("WIC CreateDecoderFromFilename(`{path}`) failed: {e}")))?;
+
+    // SAFETY: `decoder` succeeded and exposes at least frame 0 for all valid image containers.
+    let frame = unsafe { decoder.GetFrame(0) }
+        .map_err(|e| S2Error::Adapter(format!("WIC GetFrame(0) for `{path}` failed: {e}")))?;
+
+    let mut w = 0u32;
+    let mut h = 0u32;
+    // SAFETY: `w` and `h` are valid writable out-parameters.
+    unsafe { frame.GetSize(&mut w, &mut h) }
+        .map_err(|e| S2Error::Adapter(format!("WIC GetSize for `{path}` failed: {e}")))?;
+
+    if w == 0 || h == 0 {
+        return Err(S2Error::Adapter(format!(
+            "WIC decoded empty image dimensions ({w}x{h}) for `{path}`"
+        )));
+    }
+
+    let stride = w
+        .checked_mul(3)
+        .ok_or_else(|| S2Error::Adapter(format!("WIC row stride overflow for `{path}` ({w}x{h})")))?;
+    let total_bytes = (stride as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| S2Error::Adapter(format!("WIC pixel buffer overflow for `{path}` ({w}x{h})")))?;
+
+    // SAFETY: `factory` is valid; creates an `IWICFormatConverter` to convert any decoded pixel
+    // format (indexed, BGRA, grayscale, CMYK, etc.) into tightly packed 24-bit RGB.
+    let converter: IWICFormatConverter = unsafe { factory.CreateFormatConverter() }
+        .map_err(|e| S2Error::Adapter(format!("WIC CreateFormatConverter failed: {e}")))?;
+
+    // SAFETY: `frame` is a valid `IWICBitmapSource` and `GUID_WICPixelFormat24bppRGB` is a built-in
+    // WIC pixel format.
+    unsafe {
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat24bppRGB,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+    }
+    .map_err(|e| S2Error::Adapter(format!("WIC format conversion to RGB24 failed for `{path}`: {e}")))?;
+
+    let mut rgb = vec![0u8; total_bytes];
+    // SAFETY: `rgb` has length `stride * h`, matching the full unclipped image rect (`null()`).
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut rgb) }
+        .map_err(|e| S2Error::Adapter(format!("WIC CopyPixels failed for `{path}`: {e}")))?;
+
+    let monitor_id = std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_owned();
+
+    Ok(RawDisplayImage {
+        monitor_id,
+        width: w,
+        height: h,
+        native_width: w,
+        native_height: h,
+        rgb,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2418,6 +2527,82 @@ mod tests {
         assert!(
             loop_ms < 5_000.0,
             "30 capture iterations took unexpectedly long: {loop_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn live_wic_decodes_encoded_png_and_jpeg_files() {
+        let w = 64u32;
+        let h = 48u32;
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / (w - 1)) as u8;
+                let g = ((y * 255) / (h - 1)) as u8;
+                let b = 180u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let src = RawDisplayImage {
+            monitor_id: "synthetic-gradient".into(),
+            width: w,
+            height: h,
+            native_width: w,
+            native_height: h,
+            rgb,
+        };
+        let opts = DisplayCaptureOptions {
+            width: None,
+            mode: DisplayColorMode::Rgb,
+            ..DisplayCaptureOptions::default()
+        };
+
+        let encoded_png = encode_with_wic(&src, opts, false).expect("WIC PNG encode");
+        let encoded_jpg = encode_with_wic(&src, opts, true).expect("WIC JPEG encode");
+
+        let unique = format!(
+            "s2_wic_decode_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmp_dir = std::env::temp_dir();
+        let png_path = tmp_dir.join(format!("{unique}.png"));
+        let jpg_path = tmp_dir.join(format!("{unique}.jpg"));
+
+        std::fs::write(&png_path, &encoded_png.bytes).expect("write temp PNG");
+        std::fs::write(&jpg_path, &encoded_jpg.bytes).expect("write temp JPEG");
+
+        let png_res = decode_image_file_with_wic(png_path.to_str().unwrap());
+        let jpg_res = decode_image_file_with_wic(jpg_path.to_str().unwrap());
+
+        let _ = std::fs::remove_file(&png_path);
+        let _ = std::fs::remove_file(&jpg_path);
+
+        let dec_png = png_res.expect("WIC decode PNG file");
+        assert_eq!(dec_png.width, w);
+        assert_eq!(dec_png.height, h);
+        assert_eq!(dec_png.native_width, w);
+        assert_eq!(dec_png.native_height, h);
+        assert_eq!(dec_png.rgb.len(), (w * h * 3) as usize);
+        assert_eq!(dec_png.rgb, src.rgb, "lossless PNG roundtrip must match exact RGB");
+        assert!(dec_png.monitor_id.ends_with(".png"));
+
+        let dec_jpg = jpg_res.expect("WIC decode JPEG file");
+        assert_eq!(dec_jpg.width, w);
+        assert_eq!(dec_jpg.height, h);
+        assert_eq!(dec_jpg.native_width, w);
+        assert_eq!(dec_jpg.native_height, h);
+        assert_eq!(dec_jpg.rgb.len(), (w * h * 3) as usize);
+        assert!(dec_jpg.rgb.iter().any(|&v| v > 0));
+        assert!(dec_jpg.monitor_id.ends_with(".jpg"));
+        // Verify corner pixel (bottom-right: R~255, G~255, B~180) without R/B inversion
+        let br_idx = (((h - 1) * w + (w - 1)) * 3) as usize;
+        assert!(
+            dec_jpg.rgb[br_idx] > 220 && dec_jpg.rgb[br_idx + 1] > 220 && dec_jpg.rgb[br_idx + 2] > 140,
+            "JPEG bottom-right pixel mismatch: {:?}",
+            &dec_jpg.rgb[br_idx..br_idx + 3]
         );
     }
 }

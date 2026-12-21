@@ -5,8 +5,8 @@ mod render;
 
 use futures_util::StreamExt;
 use s2_engine::{
-    PlatformAdapter, S2Command, S2Engine, S2OutputFormat, S2Response, WatchSpec, WireFormat,
-    assemble_machine_card, parse_tokens,
+    PipelineSpec, PlatformAdapter, S2Command, S2Engine, S2OutputFormat, S2Response, WatchSpec,
+    WireFormat, assemble_machine_card, parse_tokens,
 };
 use s2_fleet::http_client;
 use s2_fleet::{KoiRegistrar, MdnsAdvertiser, MdnsFleetProvider};
@@ -15,7 +15,7 @@ use s2_spec::{
 };
 use s2_web::ServeOptions;
 use serde_json::json;
-use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -1161,6 +1161,18 @@ fn wire_extension(fmt: WireFormat) -> &'static str {
     }
 }
 
+fn media_output_extension(fmt: S2OutputFormat) -> &'static str {
+    match fmt {
+        S2OutputFormat::AudioWav => "wav",
+        S2OutputFormat::AudioAac => "aac",
+        S2OutputFormat::AudioMp3 => "mp3",
+        S2OutputFormat::VideoMp4 => "mp4",
+        S2OutputFormat::ImagePng => "png",
+        S2OutputFormat::ImageJpeg => "jpg",
+        S2OutputFormat::Wire(w) => wire_extension(w),
+    }
+}
+
 fn watch_entity_name(spec: &WatchSpec) -> &'static str {
     if spec.display.is_some() {
         "display.capture"
@@ -1506,13 +1518,16 @@ async fn emit_response<W: Write, E: Write>(
     stdout_is_tty: bool,
 ) -> ExitCode {
     match response {
-        S2Response::WatchRequired(spec) => stream_watch(engine, spec, opts, stdout, stderr).await,
+        S2Response::WatchRequired(spec) => {
+            stream_watch(engine, spec, opts, stdout, stderr, stdout_is_tty).await
+        }
         S2Response::Batch { mode, results } if results.iter().any(contains_watch) => {
             let _ = mode;
             for step in results {
                 match step {
                     S2Response::WatchRequired(spec) => {
-                        let code = stream_watch(engine, spec, opts, stdout, stderr).await;
+                        let code =
+                            stream_watch(engine, spec, opts, stdout, stderr, stdout_is_tty).await;
                         if code != ExitCode::SUCCESS {
                             return code;
                         }
@@ -1646,7 +1661,34 @@ async fn stream_watch<W: Write, E: Write>(
     opts: &CliOptions,
     stdout: &mut W,
     stderr: &mut E,
+    stdout_is_tty: bool,
 ) -> ExitCode {
+    if let Some(pipeline_output) = spec.pipeline.as_ref().map(|p| p.output) {
+        if pipeline_output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
+            return stream_watch_multipart(engine, spec, opts, stdout, stderr).await;
+        }
+        if pipeline_output.is_media_stream() {
+            let fallback_take = spec.take;
+            let fallback_within = spec.within;
+            let mut pipeline = spec.pipeline.expect("checked is_some");
+            if pipeline.take.is_none() {
+                pipeline.take = fallback_take;
+            }
+            if pipeline.within.is_none() {
+                pipeline.within = fallback_within;
+            }
+            return stream_watch_media_pipeline(
+                engine,
+                pipeline,
+                opts,
+                stdout,
+                stderr,
+                stdout_is_tty,
+            )
+            .await;
+        }
+    }
+
     match spec.output_format {
         Some(S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)) => {
             stream_watch_multipart(engine, spec, opts, stdout, stderr).await
@@ -1662,10 +1704,253 @@ async fn stream_watch<W: Write, E: Write>(
         }
         None
         | Some(S2OutputFormat::Wire(WireFormat::Sse | WireFormat::Ndjson | WireFormat::Json))
-        | Some(S2OutputFormat::ImagePng | S2OutputFormat::ImageJpeg) => {
+        | Some(
+            S2OutputFormat::ImagePng
+                | S2OutputFormat::ImageJpeg
+                | S2OutputFormat::AudioWav
+                | S2OutputFormat::AudioAac
+                | S2OutputFormat::AudioMp3
+                | S2OutputFormat::VideoMp4,
+        ) => {
             stream_watch_ndjson(engine, spec, opts, stdout, stderr).await
         }
     }
+}
+
+async fn wait_ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn patch_wav_file_header(dest: &str) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dest)?;
+    let total_len = file.metadata()?.len();
+    if total_len < 44 {
+        return Ok(());
+    }
+    if total_len <= 64 * 1024 * 1024 {
+        let mut buf = Vec::with_capacity(total_len as usize);
+        file.read_to_end(&mut buf)?;
+        s2_engine::fmp4::patch_wav_header_sizes(&mut buf);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&buf[..44])?;
+    } else {
+        let riff_size = u32::try_from(total_len - 8).unwrap_or(u32::MAX);
+        let data_size = u32::try_from(total_len - 44).unwrap_or(u32::MAX);
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&riff_size.to_le_bytes())?;
+        file.seek(SeekFrom::Start(40))?;
+        file.write_all(&data_size.to_le_bytes())?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+async fn stream_watch_media_pipeline<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    pipeline: PipelineSpec,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+    stdout_is_tty: bool,
+) -> ExitCode {
+    let output = pipeline.output;
+    let mime = output.as_mime();
+
+    // TTY binary safety guard: refuse cleanly BEFORE starting encoders or spewing raw bytes.
+    if opts.out_path.is_none() && !opts.raw && stdout_is_tty {
+        let ext = media_output_extension(output);
+        let example = match output {
+            S2OutputFormat::AudioWav => "s2 watch audio as wav --out clip.wav",
+            S2OutputFormat::AudioAac => "s2 watch audio as aac --out clip.aac",
+            S2OutputFormat::AudioMp3 => "s2 watch audio as mp3 --out clip.mp3",
+            S2OutputFormat::VideoMp4 => "s2 watch screen.capture as mp4 --out clip.mp4",
+            _ => "s2 watch audio as wav --out clip.wav",
+        };
+        let msg = format!(
+            "binary media stream ({mime}) requires --out <file> or --raw (or pipe stdout)"
+        );
+        let hint = format!(
+            "Record to a file with `--out clip.{ext}` (e.g. `{example}`) or pass `--raw` / pipe stdout."
+        );
+        let formatted = render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
+        let _ = writeln!(stderr, "{formatted}");
+        return ExitCode::FAILURE;
+    }
+
+    let take = pipeline.take;
+    let within = pipeline.within;
+
+    let mut sub = match engine.subscribe_media_pipeline(pipeline) {
+        Ok(sub) => sub,
+        Err(err) => {
+            let formatted = render::render_error(&err, opts.json, opts.compact);
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let sub_mime = sub.mime;
+    let encoder = sub.encoder.clone();
+
+    let mut file_sink: Option<BufWriter<std::fs::File>> = None;
+    if let Some(ref dest) = opts.out_path {
+        match std::fs::File::create(dest) {
+            Ok(f) => file_sink = Some(BufWriter::new(f)),
+            Err(err) => {
+                let formatted = render::render_cli_error(
+                    &format!("failed to create output file `{dest}`: {err}"),
+                    Some("Verify the destination directory exists and is writable."),
+                    opts.json,
+                    opts.compact,
+                );
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut chunks: usize = 0;
+    let mut total_bytes: usize = 0;
+    let mut broken_pipe = false;
+
+    {
+        let mut sink = match file_sink.take() {
+            Some(f) => StreamSink::File(f),
+            None => StreamSink::Stdout(stdout),
+        };
+
+        if !sub.init_segment.is_empty() {
+            let write_res = sink
+                .write_all(&sub.init_segment)
+                .and_then(|()| sink.flush());
+            if let Err(err) = write_res {
+                if err.kind() == ErrorKind::BrokenPipe {
+                    return ExitCode::SUCCESS;
+                }
+                let formatted = render::render_cli_error(
+                    &format!("failed to write media stream header: {err}"),
+                    None,
+                    opts.json,
+                    opts.compact,
+                );
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+            total_bytes += sub.init_segment.len();
+        }
+
+        let deadline = within.map(|d| tokio::time::Instant::now() + d);
+        let ctrl_c = wait_ctrl_c();
+        tokio::pin!(ctrl_c);
+        let deadline_sleep = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(deadline_sleep);
+
+        while take.is_none_or(|max| chunks < max) {
+            let recv_res = tokio::select! {
+                biased;
+                _ = &mut ctrl_c => break,
+                _ = &mut deadline_sleep => break,
+                res = sub.rx.recv() => res,
+            };
+
+            match recv_res {
+                Ok(item) => match item.as_ref() {
+                    Ok(chunk) => {
+                        if !chunk.bytes.is_empty() {
+                            let write_res =
+                                sink.write_all(&chunk.bytes).and_then(|()| sink.flush());
+                            if let Err(err) = write_res {
+                                if err.kind() == ErrorKind::BrokenPipe {
+                                    broken_pipe = true;
+                                    break;
+                                }
+                                let formatted = render::render_cli_error(
+                                    &format!("failed to write media stream chunk: {err}"),
+                                    None,
+                                    opts.json,
+                                    opts.compact,
+                                );
+                                let _ = writeln!(stderr, "{formatted}");
+                                return ExitCode::FAILURE;
+                            }
+                            total_bytes += chunk.bytes.len();
+                            chunks += 1;
+                        }
+                    }
+                    Err(err) => {
+                        let formatted = render::render_error(err, opts.json, opts.compact);
+                        let _ = writeln!(stderr, "{formatted}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+
+        if !broken_pipe
+            && let Err(err) = sink.flush()
+        {
+            if err.kind() == ErrorKind::BrokenPipe {
+                broken_pipe = true;
+            } else {
+                let formatted = render::render_cli_error(
+                    &format!("failed to flush media stream output: {err}"),
+                    None,
+                    opts.json,
+                    opts.compact,
+                );
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // Release subscription immediately so background encoders stop cleanly.
+    drop(sub);
+
+    if let Some(ref dest) = opts.out_path {
+        if output == S2OutputFormat::AudioWav
+            && let Err(err) = patch_wav_file_header(dest)
+        {
+            let formatted = render::render_cli_error(
+                &format!("failed to patch WAV header sizes in `{dest}`: {err}"),
+                None,
+                opts.json,
+                opts.compact,
+            );
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+
+        let receipt = if opts.json {
+            json!({
+                "kind": "media_stream_written",
+                "mime": sub_mime,
+                "encoder": encoder,
+                "chunks": chunks,
+                "bytes": total_bytes,
+                "path": dest,
+            })
+            .to_string()
+        } else {
+            format!("wrote {total_bytes} B ({chunks} chunks, {sub_mime}, {encoder}) -> {dest}")
+        };
+        let _ = write_and_flush(stdout, &receipt);
+    }
+
+    let _ = broken_pipe;
+    ExitCode::SUCCESS
 }
 
 async fn stream_watch_multipart<W: Write, E: Write>(
@@ -2947,5 +3232,189 @@ mod tests {
             count_protobuf_delimited_frames(&out).expect("valid length-delimited protobuf stream"),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn cli_watch_audio_as_wav_writes_valid_patched_wav_file() {
+        let engine = fixture_engine();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("s2_cli_wav_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let out_wav = tmp_dir.join("clip.wav");
+        let out_wav_str = out_wav.to_string_lossy().into_owned();
+
+        let (opts, action) = parse_cli_args(&args(&[
+            "watch",
+            "audio",
+            "take",
+            "2",
+            "within",
+            "1s",
+            "as",
+            "wav",
+            "--out",
+            &out_wav_str,
+        ]))
+        .unwrap();
+        let CliAction::Execute { tokens } = action else {
+            panic!("expected Execute action");
+        };
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(&engine, &tokens, opts, &mut out, &mut err).await;
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+
+        let bytes = std::fs::read(&out_wav).expect("temp WAV file exists");
+        assert!(bytes.len() > 44, "expected WAV header + PCM payload, got {} B", bytes.len());
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(&bytes[36..40], b"data");
+
+        let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let data_size = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+        assert_eq!(riff_size, (bytes.len() - 8) as u32);
+        assert_eq!(data_size, (bytes.len() - 44) as u32);
+
+        let receipt = String::from_utf8(out).expect("UTF-8 receipt");
+        assert!(
+            receipt.contains(&format!(
+                "wrote {} B (2 chunks, audio/wav, rust/wav) -> {out_wav_str}",
+                bytes.len()
+            )),
+            "unexpected receipt: {receipt}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
+        let engine = fixture_engine();
+
+        // Plain-text interactive TTY refusal for audio/wav
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit_with_tty(
+            &engine,
+            &args(&["watch", "audio", "as", "wav"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+            true,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty(), "must not emit raw binary bytes to interactive TTY stdout");
+        let err_str = String::from_utf8(err).expect("UTF-8 error guidance");
+        assert!(
+            err_str.contains(
+                "binary media stream (audio/wav) requires --out <file> or --raw (or pipe stdout)"
+            ),
+            "unexpected TTY error:\n{err_str}"
+        );
+        assert!(
+            err_str.contains("s2 watch audio as wav --out clip.wav"),
+            "expected ready-to-run example:\n{err_str}"
+        );
+
+        // Structured JSON interactive TTY refusal for video/mp4
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit_with_tty(
+            &engine,
+            &args(&["watch", "screen.capture", "as", "mp4"]),
+            CliOptions {
+                json: true,
+                compact: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+            true,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty(), "must not emit raw MP4 bytes to interactive TTY stdout");
+        let err_json: Value =
+            serde_json::from_str(std::str::from_utf8(&err).unwrap().trim()).expect("valid JSON");
+        assert_eq!(err_json["kind"], "cli");
+        assert!(
+            err_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("binary media stream (video/mp4) requires --out <file> or --raw (or pipe stdout)")
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_watch_reactive_ppm_file_as_multipart() {
+        let engine = fixture_engine();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("s2_cli_ppm_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let ppm_path = tmp_dir.join("frame.ppm");
+
+        // Write a tiny valid 4x4 P6 RGB PPM image
+        let mut ppm_bytes = b"P6\n4 4\n255\n".to_vec();
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                ppm_bytes.push(x.saturating_mul(60));
+                ppm_bytes.push(y.saturating_mul(60));
+                ppm_bytes.push(180);
+            }
+        }
+        std::fs::write(&ppm_path, &ppm_bytes).expect("write temp .ppm");
+        let ppm_str = ppm_path.to_string_lossy().into_owned();
+
+        let (opts, action) = parse_cli_args(&args(&[
+            "watch",
+            &ppm_str,
+            "take",
+            "1",
+            "as",
+            "multipart/x-mixed-replace",
+            "--raw",
+        ]))
+        .unwrap();
+        let CliAction::Execute { tokens } = action else {
+            panic!("expected Execute action");
+        };
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(&engine, &tokens, opts, &mut out, &mut err).await;
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+
+        let lossy = String::from_utf8_lossy(&out);
+        assert_eq!(
+            lossy.matches("--s2-frame\r\n").count(),
+            1,
+            "expected 1 multipart boundary"
+        );
+        assert!(
+            lossy.contains("Content-Type: image/png\r\n"),
+            "expected image/png part header:\n{lossy}"
+        );
+        let png_magic = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert!(
+            out.windows(png_magic.len()).any(|w| w == png_magic),
+            "expected raw PNG bytes inside multipart frame"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

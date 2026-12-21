@@ -11,10 +11,12 @@ use futures_util::StreamExt;
 use linqr_codec::wire::{cbor, protobuf};
 use linqr_wire::WireQuery;
 use s2_engine::{
-    CodecDescriptor, HotCodecStats, S2Command, S2Engine, S2Error, S2OutputFormat, S2Response,
-    WatchSpec, WireFormat, parse_command_str, parse_display_watch_query_str,
+    ActiveTapSummary, CodecDescriptor, DisplayWatchTarget, HotCodecStats,
+    MediaPipelineSubscription, PipelineSource, PipelineSpec, S2Command, S2Engine, S2Error,
+    S2OutputFormat, S2Response, WatchSpec, WireFormat, default_pipeline_audio_gain,
+    default_pipeline_video_interval, parse_command_str, parse_display_watch_query_str,
     parse_domain_query_str, parse_duration, parse_namespace_watch_query_str,
-    parse_spectrum_watch_query_str, parse_watch_query_str, s2_codec,
+    parse_pipeline_query_str, parse_spectrum_watch_query_str, parse_watch_query_str, s2_codec,
 };
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
@@ -273,7 +275,9 @@ impl ApiError {
 
     fn watch_required(spec: &WatchSpec) -> Self {
         let url = build_watch_url(spec);
-        let target_label = if let Some(ref sp) = spec.spectrum {
+        let target_label = if let Some(ref pipeline) = spec.pipeline {
+            pipeline.policy_targets().join(" + ")
+        } else if let Some(ref sp) = spec.spectrum {
             sp.policy_namespace()
         } else if let Some(ref disp) = spec.display {
             disp.policy_namespace()
@@ -366,7 +370,7 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             "GET /api/describe/codec",
-            "Cold hot-codec manifest: registered LinqR entities, clauses, hot cache hit/miss stats, and active display encoders",
+            "Cold hot-codec manifest: registered LinqR entities, clauses, hot cache hit/miss stats, display encoders, media codecs, and active taps",
         ),
         (
             "GET /api/describe/proto/events",
@@ -473,12 +477,24 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Direct linqr-wire WireQuery JSON AST execution against a domain",
         ),
         (
+            "GET /api/watch/audio?as=wav|aac|mp3",
+            "Live continuous audio stream (RIFF WAV, ADTS AAC, or MP3; aliases: audio/playback, audio/mic, audio.devices/playback, audio.devices/recording; supports ?gain=&channels=&take=&within=; enforces Stream capability policy)",
+        ),
+        (
             "GET /api/watch/audio.spectrum",
             "Live FFT audio spectrum stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&as=sse|cbor-seq|protobuf&q=...; honors Accept: binary negotiation; enforces Stream capability policy)",
         ),
         (
+            "GET /api/watch/display.capture?width=640&every=30hz&as=mp4",
+            "Live hardware/OS H.264 fragmented MP4 video stream (aliases: screen.capture, screen.capture/<id>, display.preview; optional &audio=playback|mic&gain= for muxed A/V video/mp4; enforces strictest-ring Stream capability policy)",
+        ),
+        (
             "GET /api/watch/display.capture?width=256&mode=rgb|gray&every=500ms&q=...",
             "Live display capture/preview stream with motion, changed_pct, luma, dominant_color, and encoder metadata (?compression=auto|lossless|lossy|none&as=sse|multipart/x-mixed-replace|cbor-seq|protobuf; zero-Base64 multipart/x-mixed-replace with X-S2-* headers; supports screen.capture/<id>, ?monitor=<id>, or display.monitors/<id>.capture|preview; enforces Stream capability policy)",
+        ),
+        (
+            "GET /api/watch/pipeline?src=...&as=mp4",
+            "Unified typed multi-track reactive media pipeline (?src=screen.capture+%2B+audio, ?src=file://./pic.png&as=mjpeg, or direct /api/watch/screen.capture+audio?as=mp4; supports video/mp4, audio/wav, audio/aac, audio/mpeg, multipart/x-mixed-replace; enforces strictest-ring Stream policy across all tracks)",
         ),
         (
             "GET /api/watch/system.events?q=where category=audio.device&as=sse|cbor-seq|protobuf",
@@ -497,7 +513,36 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
 
 fn build_watch_url(spec: &WatchSpec) -> String {
     let mut parts = Vec::new();
-    let base_target = if let Some(ref sp) = spec.spectrum {
+    let base_target = if let Some(ref pipeline) = spec.pipeline {
+        let src_parts: Vec<String> = pipeline
+            .sources
+            .iter()
+            .map(|src| match src {
+                PipelineSource::ScreenCapture { monitor_key, .. } => match monitor_key {
+                    Some(id) => format!("screen.capture/{id}"),
+                    None => "screen.capture".to_owned(),
+                },
+                PipelineSource::FileImage { path, .. } => path.clone(),
+                PipelineSource::Audio {
+                    device_key,
+                    direction,
+                    ..
+                } => match (device_key, direction) {
+                    (Some(id), AudioDirection::Recording) => format!("audio/mic/{id}"),
+                    (None, AudioDirection::Recording) => "audio/mic".to_owned(),
+                    (Some(id), AudioDirection::Playback) => format!("audio/playback/{id}"),
+                    (None, AudioDirection::Playback) => "audio".to_owned(),
+                },
+            })
+            .collect();
+        if !src_parts.is_empty() {
+            parts.push(format!(
+                "src={}",
+                percent_encode_query_component(&src_parts.join(" + "))
+            ));
+        }
+        "pipeline".to_owned()
+    } else if let Some(ref sp) = spec.spectrum {
         parts.push(format!("bins={}", sp.options.bins));
         parts.push(format!("layout={}", sp.options.layout.as_str()));
         if spec.interval != s2_engine::default_spectrum_interval() {
@@ -747,6 +792,8 @@ struct DescribeCodecResponse {
     descriptor: CodecDescriptor,
     stats: HotCodecStats,
     display_encoders: Vec<String>,
+    media_codecs: Vec<String>,
+    active_taps: ActiveTapSummary,
 }
 
 async fn describe_codec_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -754,6 +801,8 @@ async fn describe_codec_handler(State(state): State<AppState>) -> impl IntoRespo
         descriptor: state.engine.codec_descriptor(),
         stats: state.engine.codec_stats(),
         display_encoders: state.engine.adapter().display_encoders(),
+        media_codecs: state.engine.media_codecs(),
+        active_taps: state.engine.active_tap_summary(),
     })
 }
 
@@ -1258,6 +1307,18 @@ fn watch_policy_target(spec: &WatchSpec) -> String {
     }
 }
 
+fn check_pipeline_policy(
+    engine: &S2Engine,
+    pipeline: &PipelineSpec,
+    caller_ring: TrustRing,
+    read_only: bool,
+) -> Result<(), S2Error> {
+    for target in pipeline.policy_targets() {
+        engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)?;
+    }
+    Ok(())
+}
+
 fn check_command_policy(
     engine: &S2Engine,
     cmd: &S2Command,
@@ -1283,8 +1344,12 @@ fn check_command_policy(
             }
         }
         S2Command::Watch(spec) => {
-            let target = watch_policy_target(spec);
-            engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
+            if let Some(ref pipeline) = spec.pipeline {
+                check_pipeline_policy(engine, pipeline, caller_ring, read_only)
+            } else {
+                let target = watch_policy_target(spec);
+                engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
+            }
         }
         S2Command::Batch { clauses, .. } => {
             for clause in clauses {
@@ -1435,7 +1500,14 @@ async fn namespace_get_handler(
 
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let raw_override = match parsed_as {
-        Some(S2OutputFormat::ImagePng | S2OutputFormat::ImageJpeg) => Some(true),
+        Some(
+            S2OutputFormat::ImagePng
+            | S2OutputFormat::ImageJpeg
+            | S2OutputFormat::AudioWav
+            | S2OutputFormat::AudioAac
+            | S2OutputFormat::AudioMp3
+            | S2OutputFormat::VideoMp4,
+        ) => Some(true),
         Some(S2OutputFormat::Wire(_)) => Some(false),
         None => params.raw_override(),
     };
@@ -2340,6 +2412,10 @@ async fn wire_query_handler(
 #[derive(Debug, Default, Deserialize)]
 struct WatchQueryParams {
     q: Option<String>,
+    src: Option<String>,
+    audio: Option<String>,
+    gain: Option<f32>,
+    channels: Option<String>,
     key: Option<String>,
     #[serde(rename = "where")]
     where_clause: Option<String>,
@@ -2385,6 +2461,318 @@ impl WatchQueryParams {
         }
         parts.join(" ")
     }
+
+    fn pipeline_extra_query(&self) -> Result<String, ApiError> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref q) = self.q {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+        } else if let Some(ref w) = self.where_clause
+            && !w.trim().is_empty()
+        {
+            parts.push(format!("where {}", w.trim()));
+        }
+        if let Some(ref raw_w) = self.width
+            && !raw_w.trim().is_empty()
+        {
+            parts.push(format!("width={}", raw_w.trim()));
+        }
+        if let Some(ref raw_m) = self.mode
+            && !raw_m.trim().is_empty()
+        {
+            parts.push(format!("mode={}", raw_m.trim()));
+        }
+        if let Some(ref raw_e) = self.every
+            && !raw_e.trim().is_empty()
+        {
+            parts.push(format!("every {}", raw_e.trim()));
+        }
+        if let Some(g) = self.gain {
+            let valid = validate_gain_param(g)?;
+            parts.push(format!("gain={valid}"));
+        }
+        if let Some(raw_ch) = self
+            .channels
+            .as_deref()
+            .or(self.layout.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("channels={raw_ch}"));
+        }
+        if let Some(take) = self.take {
+            parts.push(format!("take {take}"));
+        }
+        if let Some(ref within) = self.within
+            && !within.trim().is_empty()
+        {
+            parts.push(format!("within {}", within.trim()));
+        }
+        if let Some(ref raw_as) = self.r#as
+            && !raw_as.trim().is_empty()
+        {
+            parts.push(format!("as {}", raw_as.trim()));
+        }
+        Ok(parts.join(" "))
+    }
+}
+
+fn validate_gain_param(gain: f32) -> Result<f32, ApiError> {
+    if !gain.is_finite() || !(0.0..=4.0).contains(&gain) {
+        return Err(ApiError::bad_request(
+            "parse",
+            format!("audio `gain` value `{gain}` out of range"),
+            "Specify a finite linear gain multiplier between 0.0 and 4.0 (e.g. `?gain=0.7`).",
+        ));
+    }
+    Ok(gain)
+}
+
+fn parse_channels_param(raw: Option<&str>) -> Result<Option<AudioChannelLayout>, ApiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    AudioChannelLayout::parse_str(trimmed)
+        .map(Some)
+        .map_err(|message| {
+            ApiError::from_s2(S2Error::Parse {
+                message,
+                hint: "Supported layouts: mono, stereo, quad, 5.1, 7.1, native (e.g. `?channels=stereo`)."
+                    .into(),
+            })
+        })
+}
+
+fn parse_audio_param(raw: &str) -> Result<Option<(Option<String>, AudioDirection)>, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let low = trimmed.to_ascii_lowercase();
+    match low.as_str() {
+        "false" | "none" | "off" | "0" => return Ok(None),
+        "true"
+        | "1"
+        | "yes"
+        | "on"
+        | "playback"
+        | "system"
+        | "loopback"
+        | "audio"
+        | "audio/playback"
+        | "audio.playback"
+        | "audio.devices/playback"
+        | "audio.devices.playback" => return Ok(Some((None, AudioDirection::Playback))),
+        "mic"
+        | "microphone"
+        | "recording"
+        | "input"
+        | "audio/mic"
+        | "audio/recording"
+        | "audio.mic"
+        | "audio.recording"
+        | "audio.devices/recording"
+        | "audio.devices/mic"
+        | "audio.devices.recording" => return Ok(Some((None, AudioDirection::Recording))),
+        _ => {}
+    }
+
+    for prefix in [
+        "playback/",
+        "audio/playback/",
+        "audio.devices/playback/",
+        "audio.devices.playback/",
+    ] {
+        if low.starts_with(prefix) {
+            let id = trimmed[prefix.len()..].trim();
+            if !id.is_empty() {
+                return Ok(Some((Some(id.to_owned()), AudioDirection::Playback)));
+            }
+        }
+    }
+    for prefix in [
+        "mic/",
+        "recording/",
+        "audio/mic/",
+        "audio/recording/",
+        "audio.devices/recording/",
+        "audio.devices/mic/",
+        "audio.devices.recording/",
+    ] {
+        if low.starts_with(prefix) {
+            let id = trimmed[prefix.len()..].trim();
+            if !id.is_empty() {
+                return Ok(Some((Some(id.to_owned()), AudioDirection::Recording)));
+            }
+        }
+    }
+
+    Err(ApiError::bad_request(
+        "parse",
+        format!("invalid `audio` parameter `{raw}`"),
+        "Supported values: `playback`, `mic`, `recording`, `true`, `none`, `playback/<id>`, or `mic/<id>`.",
+    ))
+}
+
+/// Parses an HTTP `/api/watch/{*domain}` path representing a continuous audio stream target.
+///
+/// Returns `(device_key, direction, is_explicit_audio_stream_path)` where `is_explicit_audio_stream_path`
+/// is `false` for paths that also double as structured Tier-0 topology watches (`audio`, `audio.devices`,
+/// `audio.devices.playback`, `audio.devices.recording`) so SSE/CBOR/Protobuf topology watches remain untouched
+/// unless a media format (`as=wav|aac|mp3|mp4`), `Accept` media MIME, or `gain` is requested.
+fn parse_watch_audio_target(target_raw: &str) -> Option<(Option<String>, AudioDirection, bool)> {
+    let trimmed = target_raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.ends_with(".spectrum") {
+        return None;
+    }
+
+    match low.as_str() {
+        "audio"
+        | "system.audio"
+        | "audio.devices"
+        | "system.audio.devices"
+        | "audio.devices.playback"
+        | "system.audio.devices.playback" => return Some((None, AudioDirection::Playback, false)),
+        "audio.devices.recording" | "system.audio.devices.recording" => {
+            return Some((None, AudioDirection::Recording, false));
+        }
+        "audio/playback"
+        | "audio.playback"
+        | "system.audio/playback"
+        | "audio.devices/playback"
+        | "system.audio.devices/playback" => return Some((None, AudioDirection::Playback, true)),
+        "audio/mic"
+        | "audio/recording"
+        | "audio.mic"
+        | "audio.recording"
+        | "system.audio/mic"
+        | "system.audio/recording"
+        | "audio.devices/recording"
+        | "audio.devices/mic"
+        | "system.audio.devices/recording"
+        | "system.audio.devices/mic" => return Some((None, AudioDirection::Recording, true)),
+        _ => {}
+    }
+
+    for prefix in [
+        "audio/playback/",
+        "system.audio/playback/",
+        "audio.devices/playback/",
+        "system.audio.devices/playback/",
+        "audio.devices.playback/",
+        "system.audio.devices.playback/",
+    ] {
+        if low.starts_with(prefix) {
+            let id = trimmed[prefix.len()..].trim();
+            if !id.is_empty() {
+                return Some((Some(id.to_owned()), AudioDirection::Playback, true));
+            }
+        }
+    }
+    for prefix in [
+        "audio/mic/",
+        "audio/recording/",
+        "system.audio/mic/",
+        "system.audio/recording/",
+        "audio.devices/recording/",
+        "audio.devices/mic/",
+        "system.audio.devices/recording/",
+        "system.audio.devices/mic/",
+        "audio.devices.recording/",
+        "system.audio.devices.recording/",
+    ] {
+        if low.starts_with(prefix) {
+            let id = trimmed[prefix.len()..].trim();
+            if !id.is_empty() {
+                return Some((Some(id.to_owned()), AudioDirection::Recording, true));
+            }
+        }
+    }
+    for prefix in ["audio/", "system.audio/"] {
+        if low.starts_with(prefix) {
+            let id = trimmed[prefix.len()..].trim();
+            if !id.is_empty() && !id.contains('/') {
+                return Some((Some(id.to_owned()), AudioDirection::Playback, true));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_pipeline_plus_separators(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                out.push(ch);
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    out.push(ch);
+                }
+                '+' => out.push_str(" + "),
+                _ => out.push(ch),
+            },
+        }
+    }
+    out
+}
+
+fn media_format_from_accept(accept_header: Option<&str>) -> Option<S2OutputFormat> {
+    let raw = accept_header?;
+    let mut best: Option<(S2OutputFormat, f32)> = None;
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let media = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0f32;
+        for param in segments {
+            let p = param.trim();
+            if let Some(val) = p
+                .strip_prefix("q=")
+                .or_else(|| p.strip_prefix("Q="))
+                && let Ok(parsed) = val.trim().parse::<f32>()
+            {
+                q = parsed;
+            }
+        }
+        if q <= 0.0 {
+            continue;
+        }
+        let fmt = match media.as_str() {
+            "video/mp4" => Some(S2OutputFormat::VideoMp4),
+            "audio/wav" | "audio/x-wav" => Some(S2OutputFormat::AudioWav),
+            "audio/aac" | "audio/mp4" => Some(S2OutputFormat::AudioAac),
+            "audio/mpeg" | "audio/mp3" => Some(S2OutputFormat::AudioMp3),
+            _ => None,
+        };
+        if let Some(f) = fmt
+            && best.is_none_or(|(_, cur_q)| q > cur_q)
+        {
+            best = Some((f, q));
+        }
+    }
+    best.map(|(f, _)| f)
+}
+
+fn query_mentions_every(query: &str) -> bool {
+    query.split_whitespace().any(|tok| {
+        let low = tok.to_ascii_lowercase();
+        matches!(low.as_str(), "every" | "--every" | "interval")
+            || low.starts_with("every=")
+            || low.starts_with("--every=")
+            || low.starts_with("interval=")
+    })
 }
 
 fn stream_event_kind_str(kind: StreamEventKind) -> &'static str {
@@ -2452,11 +2840,15 @@ fn build_multipart_display_response(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Result<Response, ApiError> {
-    if spec.display.is_none() {
+    let is_single_file = spec
+        .pipeline
+        .as_ref()
+        .is_some_and(|p| p.single_file_image().is_some());
+    if spec.display.is_none() && !is_single_file {
         return Err(ApiError::bad_request(
             "parse",
-            "multipart/x-mixed-replace streaming is only supported for display capture targets",
-            "Use GET /api/watch/display.capture?as=multipart/x-mixed-replace or /api/watch/screen.capture/mon-1?as=multipart/x-mixed-replace.",
+            "multipart/x-mixed-replace streaming is only supported for display capture or reactive image file targets",
+            "Use GET /api/watch/display.capture?as=multipart/x-mixed-replace or GET /api/watch/pipeline?src=file://./pic.ppm&as=mjpeg.",
         ));
     }
 
@@ -2655,6 +3047,150 @@ fn build_ndjson_watch_response(engine: Arc<S2Engine>, spec: WatchSpec) -> Respon
     streaming_response_with_headers(WireFormat::Ndjson.as_mime(), Body::from_stream(byte_stream))
 }
 
+struct MediaPipelineStreamState {
+    sub: MediaPipelineSubscription,
+    init_pending: Option<Arc<Vec<u8>>>,
+    take: Option<usize>,
+    emitted: usize,
+    deadline: Option<tokio::time::Instant>,
+}
+
+async fn stream_media_pipeline_response(
+    engine: Arc<S2Engine>,
+    pipeline: PipelineSpec,
+) -> Result<Response, ApiError> {
+    let take = pipeline.take;
+    let deadline = pipeline.within.map(|d| tokio::time::Instant::now() + d);
+    let sub =
+        run_engine_blocking(engine, move |eng| eng.subscribe_media_pipeline(pipeline)).await?;
+
+    let mime = sub.mime;
+    let encoder = sub.encoder.clone();
+    let init_pending = (!sub.init_segment.is_empty()).then(|| Arc::clone(&sub.init_segment));
+
+    let init_state = MediaPipelineStreamState {
+        sub,
+        init_pending,
+        take,
+        emitted: 0,
+        deadline,
+    };
+
+    let byte_stream = futures_util::stream::unfold(init_state, |mut st| async move {
+        if let Some(init) = st.init_pending.take() {
+            return Some((Ok::<Bytes, Infallible>(Bytes::copy_from_slice(&init)), st));
+        }
+        loop {
+            if st.take.is_some_and(|max| st.emitted >= max) {
+                return None;
+            }
+            if let Some(dl) = st.deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return None;
+            }
+
+            let recv_outcome = if let Some(dl) = st.deadline {
+                match tokio::time::timeout_at(dl, st.sub.rx.recv()).await {
+                    Ok(res) => res,
+                    Err(_) => return None,
+                }
+            } else {
+                st.sub.rx.recv().await
+            };
+
+            match recv_outcome {
+                Ok(chunk_arc) => match chunk_arc.as_ref() {
+                    Ok(chunk) => {
+                        if chunk.bytes.is_empty() {
+                            continue;
+                        }
+                        st.emitted += 1;
+                        return Some((
+                            Ok::<Bytes, Infallible>(Bytes::copy_from_slice(&chunk.bytes)),
+                            st,
+                        ));
+                    }
+                    Err(_) => return None,
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let mut response = Response::new(Body::from_stream(byte_stream));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    if let Ok(enc_val) = header::HeaderValue::from_str(&encoder) {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-s2-encoder"), enc_val);
+    }
+    Ok(response)
+}
+
+async fn dispatch_media_pipeline_response(
+    state: &AppState,
+    pipeline: PipelineSpec,
+    caller_ring: TrustRing,
+) -> Result<Response, ApiError> {
+    pipeline.validate()?;
+    check_pipeline_policy(
+        state.engine.as_ref(),
+        &pipeline,
+        caller_ring,
+        state.opts.read_only,
+    )?;
+
+    if pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
+        if pipeline.single_file_image().is_some() {
+            return build_multipart_display_response(
+                Arc::clone(&state.engine),
+                WatchSpec::for_pipeline(pipeline),
+            );
+        }
+        if pipeline.sources.len() == 1
+            && let PipelineSource::ScreenCapture {
+                monitor_key,
+                width,
+                mode,
+                interval,
+                motion_filter,
+            } = &pipeline.sources[0]
+        {
+            let mut disp_spec = WatchSpec::for_display(DisplayWatchTarget {
+                monitor_key: monitor_key.clone(),
+                is_preview: false,
+                options: DisplayCaptureOptions {
+                    width: *width,
+                    mode: *mode,
+                    compression: DisplayCompression::Auto,
+                },
+            });
+            disp_spec.interval = *interval;
+            disp_spec.take = pipeline.take;
+            disp_spec.within = pipeline.within;
+            if let Some(mf) = motion_filter {
+                disp_spec.wire_query = mf.clone();
+            }
+            disp_spec.output_format = Some(pipeline.output);
+            return build_multipart_display_response(Arc::clone(&state.engine), disp_spec);
+        }
+    }
+
+    stream_media_pipeline_response(Arc::clone(&state.engine), pipeline).await
+}
+
 async fn watch_handler(
     State(state): State<AppState>,
     connect_info: MaybeConnectInfo,
@@ -2664,6 +3200,8 @@ async fn watch_handler(
 ) -> Result<Response, ApiError> {
     let target_raw = raw_domain.trim().trim_start_matches('/');
     let base_q = params.base_watch_query();
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let accept_media = media_format_from_accept(accept);
 
     let parsed_compression = match params
         .compression
@@ -2678,6 +3216,135 @@ async fn watch_handler(
         Some(raw_as) => Some(S2OutputFormat::parse(raw_as)?),
         None => None,
     };
+    let parsed_within = match params
+        .within
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_w) => Some(parse_duration(raw_w)?),
+        None => None,
+    };
+
+    // Pattern A: `GET /api/watch/pipeline?src=...&as=mp4` (or `src` containing `as ...`)
+    if target_raw.eq_ignore_ascii_case("pipeline") {
+        let raw_src = params
+            .src
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "parse",
+                    "GET /api/watch/pipeline requires a `?src=...` pipeline source expression",
+                    "Example: GET /api/watch/pipeline?src=screen.capture%20%2B%20audio&as=mp4 or GET /api/watch/pipeline?src=file://./pic.ppm&as=mjpeg.",
+                )
+            })?;
+        let norm_src = normalize_pipeline_plus_separators(raw_src);
+        let extra_q = params.pipeline_extra_query()?;
+        let mut parsed_spec = parse_pipeline_query_str(&norm_src, &extra_q)?;
+        let mut pipeline = parsed_spec.pipeline.take().ok_or_else(|| {
+            ApiError::bad_request(
+                "parse",
+                "failed to resolve media pipeline specification",
+                "Specify a valid media source expression in `?src=...`.",
+            )
+        })?;
+        if let Some(mon) = params
+            .monitor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for src in &mut pipeline.sources {
+                if let PipelineSource::ScreenCapture { monitor_key, .. } = src
+                    && monitor_key.is_none()
+                {
+                    *monitor_key = Some(mon.to_owned());
+                }
+            }
+        }
+        if let Some(raw_audio) = params.audio.as_deref()
+            && let Some((device_key, direction)) = parse_audio_param(raw_audio)?
+        {
+            let gain = match params.gain {
+                Some(g) => validate_gain_param(g)?,
+                None => default_pipeline_audio_gain(),
+            };
+            let channels =
+                parse_channels_param(params.channels.as_deref().or(params.layout.as_deref()))?;
+            pipeline.sources.push(PipelineSource::Audio {
+                device_key,
+                direction,
+                gain,
+                channels,
+            });
+        }
+        let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+        return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
+    }
+
+    // Pattern D: Direct multi-track path containing `+` (e.g. `/api/watch/screen.capture+audio?width=640&every=30hz&as=mp4`)
+    if target_raw.contains('+') {
+        let norm_src = normalize_pipeline_plus_separators(target_raw);
+        let extra_q = params.pipeline_extra_query()?;
+        let mut parsed_spec = parse_pipeline_query_str(&norm_src, &extra_q)?;
+        let mut pipeline = parsed_spec.pipeline.take().ok_or_else(|| {
+            ApiError::bad_request(
+                "parse",
+                "failed to resolve composed media pipeline specification",
+                "Example: GET /api/watch/screen.capture+audio?width=640&every=30hz&as=mp4.",
+            )
+        })?;
+        if let Some(mon) = params
+            .monitor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for src in &mut pipeline.sources {
+                if let PipelineSource::ScreenCapture { monitor_key, .. } = src
+                    && monitor_key.is_none()
+                {
+                    *monitor_key = Some(mon.to_owned());
+                }
+            }
+        }
+        let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+        return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
+    }
+
+    // Pattern C: Continuous audio pipelines (`/api/watch/audio?as=wav|aac|mp3`, `audio/playback`, `audio/mic`,
+    // `audio.devices/playback`, `audio.devices/recording`, etc.)
+    if let Some((device_key, direction, is_explicit_audio_path)) =
+        parse_watch_audio_target(target_raw)
+    {
+        let requested_media = parsed_as
+            .filter(|f| f.is_media_stream())
+            .or_else(|| accept_media.filter(|f| f.is_media_stream()));
+        if is_explicit_audio_path || requested_media.is_some() || params.gain.is_some() {
+            let gain = match params.gain {
+                Some(g) => validate_gain_param(g)?,
+                None => default_pipeline_audio_gain(),
+            };
+            let channels =
+                parse_channels_param(params.channels.as_deref().or(params.layout.as_deref()))?;
+            let output = parsed_as.or(accept_media).unwrap_or(S2OutputFormat::AudioWav);
+            let pipeline = PipelineSpec {
+                sources: vec![PipelineSource::Audio {
+                    device_key,
+                    direction,
+                    gain,
+                    channels,
+                }],
+                output,
+                take: params.take,
+                within: parsed_within,
+            };
+            let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+            return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
+        }
+    }
 
     let mut spec = if let Some(canonical) = CanonicalDomain::parse(target_raw) {
         let mut s = parse_watch_query_str(canonical, &base_q)?;
@@ -2711,6 +3378,62 @@ async fn watch_handler(
                         disp.monitor_key = Some(mon.trim().to_owned());
                     }
                 }
+
+                // Pattern B: `GET /api/watch/display.capture?...&as=mp4` (and `screen.capture`,
+                // `screen.capture/mon-1`, `display.preview`) with optional `&audio=playback|mic`
+                let extra_audio = match params.audio.as_deref() {
+                    Some(raw_a) => parse_audio_param(raw_a)?,
+                    None => None,
+                };
+                let effective_display_as = parsed_as.or(s.output_format).or(accept_media);
+                if effective_display_as.is_some_and(S2OutputFormat::is_media_stream)
+                    || extra_audio.is_some()
+                {
+                    let disp = s.display.expect("display target present");
+                    let interval = if let Some(ref raw_every) = params.every
+                        && !raw_every.trim().is_empty()
+                    {
+                        parse_duration(raw_every)?
+                    } else if query_mentions_every(&base_q) {
+                        s.interval
+                    } else {
+                        default_pipeline_video_interval()
+                    };
+                    let motion_filter = s.wire_query.filter.as_ref().map(|_| s.wire_query.clone());
+                    let mut sources = vec![PipelineSource::ScreenCapture {
+                        monitor_key: disp.monitor_key,
+                        width: disp.options.width,
+                        mode: disp.options.mode,
+                        interval,
+                        motion_filter,
+                    }];
+                    if let Some((device_key, direction)) = extra_audio {
+                        let gain = match params.gain {
+                            Some(g) => validate_gain_param(g)?,
+                            None => default_pipeline_audio_gain(),
+                        };
+                        let channels = parse_channels_param(
+                            params.channels.as_deref().or(params.layout.as_deref()),
+                        )?;
+                        sources.push(PipelineSource::Audio {
+                            device_key,
+                            direction,
+                            gain,
+                            channels,
+                        });
+                    }
+                    let output = effective_display_as.unwrap_or(S2OutputFormat::VideoMp4);
+                    let pipeline = PipelineSpec {
+                        sources,
+                        output,
+                        take: params.take.or(s.take),
+                        within: parsed_within.or(s.within),
+                    };
+                    let caller_ring =
+                        resolve_caller_ring(&state.engine, connect_info, &headers).await;
+                    return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
+                }
+
                 s
             }
             Ok(ns_path) if is_spectrum_watch_path(&ns_path) => {
@@ -2761,10 +3484,8 @@ async fn watch_handler(
     if let Some(take) = params.take {
         spec.take = Some(take);
     }
-    if let Some(ref within) = params.within
-        && !within.trim().is_empty()
-    {
-        spec.within = Some(parse_duration(within)?);
+    if let Some(within) = parsed_within {
+        spec.within = Some(within);
     }
     if let Some(ref every) = params.every
         && !every.trim().is_empty()
@@ -2779,6 +3500,31 @@ async fn watch_handler(
         spec.output_format = Some(fmt);
     }
 
+    // Handle `GET /api/watch/audio?q=as%20wav` (where media format was supplied inside `?q=`)
+    if let Some(fmt) = spec.output_format.filter(|f| f.is_media_stream())
+        && let Some((device_key, direction, _)) = parse_watch_audio_target(target_raw)
+    {
+        let gain = match params.gain {
+            Some(g) => validate_gain_param(g)?,
+            None => default_pipeline_audio_gain(),
+        };
+        let channels =
+            parse_channels_param(params.channels.as_deref().or(params.layout.as_deref()))?;
+        let pipeline = PipelineSpec {
+            sources: vec![PipelineSource::Audio {
+                device_key,
+                direction,
+                gain,
+                channels,
+            }],
+            output: fmt,
+            take: spec.take,
+            within: spec.within,
+        };
+        let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+        return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
+    }
+
     // Enforce Stream capability policy BEFORE opening ANY stream (SSE, Multipart, CBOR-Seq, or Protobuf).
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
     let policy_target = watch_policy_target(&spec);
@@ -2789,7 +3535,6 @@ async fn watch_handler(
         state.opts.read_only,
     )?;
 
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let resolved_wire = spec
         .output_format
         .and_then(S2OutputFormat::as_wire_format)
@@ -3219,7 +3964,9 @@ fn find_mcp_watch_spec(resp: &S2Response) -> Option<&WatchSpec> {
 }
 
 fn mcp_watch_guidance_message(spec: &WatchSpec) -> String {
-    let domain = if let Some(ref ns) = spec.namespace {
+    let domain = if spec.pipeline.is_some() {
+        "pipeline"
+    } else if let Some(ref ns) = spec.namespace {
         ns.canonical.as_str()
     } else if spec.spectrum.is_some() {
         "audio.spectrum"
@@ -6182,5 +6929,258 @@ mod tests {
         assert_eq!(cm_v["kind"], "policy_denied");
         assert_eq!(cm_v["namespace"], "system.clipboard.mime");
         assert_eq!(cm_v["verb"], "stream");
+    }
+
+    #[tokio::test]
+    async fn codec_describe_includes_media_codecs_and_active_taps() {
+        let srv = spawn_fixture_server().await;
+
+        // 0. Root discovery manifest advertises the new media pipeline watch endpoints
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"]["GET /api/watch/audio?as=wav|aac|mp3"].is_string());
+        assert!(
+            manifest["endpoints"]["GET /api/watch/display.capture?width=640&every=30hz&as=mp4"]
+                .is_string()
+        );
+        assert!(manifest["endpoints"]["GET /api/watch/pipeline?src=...&as=mp4"].is_string());
+
+        // 1. GET /api/describe/codec includes `media_codecs` and `active_taps` alongside existing fields
+        let res = http_request(srv.addr, "GET", "/api/describe/codec", &[], None).await;
+        assert_eq!(res.status, 200, "body: {}", res.body);
+        let v: Value = serde_json::from_str(&res.body).unwrap();
+
+        assert!(v["descriptor"]["entities"].is_array());
+        assert!(v["stats"].is_object());
+        assert!(v["display_encoders"].is_array());
+
+        let codecs: Vec<&str> = v["media_codecs"]
+            .as_array()
+            .expect("media_codecs must be an array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            codecs.contains(&"rust/wav"),
+            "expected rust/wav in media_codecs, got {codecs:?}"
+        );
+        assert!(
+            codecs.contains(&"rust/fmp4-muxer"),
+            "expected rust/fmp4-muxer in media_codecs, got {codecs:?}"
+        );
+
+        assert_eq!(v["active_taps"]["audio_taps"], 0);
+        assert_eq!(v["active_taps"]["display_streams"], 0);
+        assert_eq!(v["active_taps"]["media_pipelines"], 0);
+        assert_eq!(v["active_taps"]["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn watch_audio_as_wav_streams_valid_riff_wav_and_enforces_policy() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. Local caller streaming `/api/watch/audio?take=2&within=1s&as=wav` gets valid RIFF/WAV + PCM bytes
+        let wav_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio?take=2&within=1s&as=wav",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(wav_res.status, 200, "body: {}", wav_res.body);
+        assert_eq!(
+            wav_res.headers.get("content-type").map(String::as_str),
+            Some("audio/wav")
+        );
+        assert_eq!(
+            wav_res.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(
+            wav_res.headers.get("x-accel-buffering").map(String::as_str),
+            Some("no")
+        );
+        assert_eq!(
+            wav_res.headers.get("x-s2-encoder").map(String::as_str),
+            Some("rust/wav")
+        );
+        assert!(
+            wav_res.body_bytes.len() > 44,
+            "expected 44-byte RIFF/WAV header + live PCM bytes, got {} bytes",
+            wav_res.body_bytes.len()
+        );
+        assert_eq!(&wav_res.body_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_res.body_bytes[8..16], b"WAVEfmt ");
+        assert_eq!(&wav_res.body_bytes[36..40], b"data");
+
+        // 2. Alias `/api/watch/audio/playback` and `/api/watch/audio.devices/playback` also stream valid WAV
+        for path in [
+            "/api/watch/audio/playback?take=1&within=1s&as=wav",
+            "/api/watch/audio.devices/playback?take=1&within=1s&as=wav",
+        ] {
+            let res = http_request(srv.addr, "GET", path, &[], None).await;
+            assert_eq!(res.status, 200, "{path} body: {}", res.body);
+            assert_eq!(
+                res.headers.get("content-type").map(String::as_str),
+                Some("audio/wav")
+            );
+            assert!(res.body_bytes.len() > 44, "{path} missing PCM payload");
+            assert_eq!(&res.body_bytes[0..4], b"RIFF");
+            assert_eq!(&res.body_bytes[8..16], b"WAVEfmt ");
+            assert_eq!(&res.body_bytes[36..40], b"data");
+        }
+
+        // 3. Simulated remote `Lan` caller requesting `/api/watch/audio/mic?as=wav` is strictly denied (403)
+        let mic_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio/mic?as=wav",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(mic_denied.status, 403, "body: {}", mic_denied.body);
+        let den_v: Value = serde_json::from_str(&mic_denied.body).unwrap();
+        assert_eq!(den_v["kind"], "policy_denied");
+        assert_eq!(den_v["namespace"], "system.audio.devices.recording");
+        assert_eq!(den_v["verb"], "stream");
+        assert_eq!(den_v["caller_ring"], "lan");
+
+        // Alias `/api/watch/audio.devices/recording?as=wav` is also denied for `Lan`
+        let rec_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/audio.devices/recording?as=wav",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(rec_denied.status, 403, "body: {}", rec_denied.body);
+        let rec_v: Value = serde_json::from_str(&rec_denied.body).unwrap();
+        assert_eq!(rec_v["kind"], "policy_denied");
+        assert_eq!(rec_v["namespace"], "system.audio.devices.recording");
+    }
+
+    #[tokio::test]
+    async fn watch_pipeline_file_source_strictly_blocks_remote_callers() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. Simulated `Lan` caller is strictly blocked on `system.file.read` BEFORE touching disk
+        let lan_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/pipeline?src=file://./pic.ppm&as=mjpeg",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_denied.status, 403, "body: {}", lan_denied.body);
+        let den_v: Value = serde_json::from_str(&lan_denied.body).unwrap();
+        assert_eq!(den_v["kind"], "policy_denied");
+        assert_eq!(den_v["namespace"], "system.file.read");
+        assert_eq!(den_v["verb"], "stream");
+        assert_eq!(den_v["required_ring"], "local");
+        assert_eq!(den_v["caller_ring"], "lan");
+
+        // 2. Local caller can stream a reactive `.ppm` image via `multipart/x-mixed-replace`
+        let tmp_path = std::env::temp_dir().join(format!(
+            "s2-web-pipeline-file-{}.ppm",
+            std::process::id()
+        ));
+        let mut ppm = b"P6\n4 4\n255\n".to_vec();
+        for _ in 0..16 {
+            ppm.extend_from_slice(&[0x22, 0x88, 0xEE]);
+        }
+        std::fs::write(&tmp_path, &ppm).expect("write temp ppm");
+
+        let slash_path = tmp_path.to_string_lossy().replace('\\', "/");
+        let file_uri = if slash_path.starts_with('/') {
+            format!("file://{slash_path}")
+        } else {
+            format!("file:///{slash_path}")
+        };
+        let encoded_src = percent_encode_query_component(&format!("\"{file_uri}\""));
+        let req_path = format!("/api/watch/pipeline?src={encoded_src}&take=1&within=2s&as=mjpeg");
+
+        let local_res = http_request(srv.addr, "GET", &req_path, &[], None).await;
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(local_res.status, 200, "body: {}", local_res.body);
+        assert_eq!(
+            local_res.headers.get("content-type").map(String::as_str),
+            Some("multipart/x-mixed-replace; boundary=s2-frame")
+        );
+        let parts = parse_multipart_parts(&local_res.body_bytes, "s2-frame");
+        assert_eq!(parts.len(), 1);
+        let (hdrs, payload) = &parts[0];
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("image/png"));
+        let (w, h, _) = parse_png_ihdr(payload);
+        assert_eq!((w, h), (4, 4));
+    }
+
+    #[tokio::test]
+    async fn watch_display_capture_as_mp4_enforces_local_policy_and_routes_cleanly() {
+        let srv = spawn_fixture_server().await;
+
+        // 1. Simulated `Lan` caller is denied on `system.display.capture` (403 policy_denied)
+        let lan_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/display.capture?width=640&every=30hz&as=mp4",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_denied.status, 403, "body: {}", lan_denied.body);
+        let den_v: Value = serde_json::from_str(&lan_denied.body).unwrap();
+        assert_eq!(den_v["kind"], "policy_denied");
+        assert_eq!(den_v["namespace"], "system.display.capture");
+        assert_eq!(den_v["verb"], "stream");
+        assert_eq!(den_v["caller_ring"], "lan");
+
+        // 2. Local caller routes cleanly through `subscribe_media_pipeline` and receives
+        //    `CapabilityUnavailable` (501) on FixtureAdapter with `multipart/x-mixed-replace` sibling hint
+        for path in [
+            "/api/watch/display.capture?width=640&every=30hz&as=mp4",
+            "/api/watch/screen.capture/mon-1?width=640&audio=playback&as=mp4",
+            "/api/watch/screen.capture+audio?width=640&every=30hz&as=mp4",
+            "/api/watch/pipeline?src=screen.capture%20%2B%20audio&width=640&every=30hz&as=mp4",
+        ] {
+            let res = http_request(srv.addr, "GET", path, &[], None).await;
+            assert_eq!(res.status, 501, "{path} body: {}", res.body);
+            let v: Value = serde_json::from_str(&res.body).unwrap();
+            assert_eq!(v["kind"], "capability_unavailable", "{path} body: {}", res.body);
+            assert!(
+                v["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("multipart/x-mixed-replace")),
+                "{path} expected multipart/x-mixed-replace sibling hint, got: {}",
+                res.body
+            );
+        }
+
+        // 3. Direct multi-track `+` path enforces strictest-ring policy across tracks for `Lan`
+        let combo_denied = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/screen.capture+audio?width=640&every=30hz&as=mp4",
+            &[("X-Forwarded-For", "192.168.1.250")],
+            None,
+        )
+        .await;
+        assert_eq!(combo_denied.status, 403, "body: {}", combo_denied.body);
+        let combo_v: Value = serde_json::from_str(&combo_denied.body).unwrap();
+        assert_eq!(combo_v["kind"], "policy_denied");
+        assert_eq!(combo_v["namespace"], "system.display.capture");
+        assert_eq!(combo_v["verb"], "stream");
     }
 }

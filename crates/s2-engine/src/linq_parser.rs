@@ -1,5 +1,9 @@
 use crate::adapter::S2Error;
-use crate::codec::{DecodedQuery, S2OutputFormat, codec_err_to_s2, s2_codec};
+use crate::codec::{DecodedQuery, S2OutputFormat, WireFormat, codec_err_to_s2, s2_codec};
+use crate::pipeline::{
+    PipelineSource, PipelineSpec, default_pipeline_audio_gain, default_pipeline_video_interval,
+    validate_pipeline_slots,
+};
 use crate::watch::{
     DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
     default_display_watch_interval, default_spectrum_interval, default_system_events_interval,
@@ -628,9 +632,12 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
     let Some(dom_tok) = tail.first() else {
         return Err(S2Error::Parse {
             message: "`watch` requires a target domain or stream namespace".into(),
-            hint: "Try `s2 watch services take 5 within 10s` or `s2 watch audio.spectrum bins=24 layout=mono`.".into(),
+            hint: "Try `s2 watch services take 5 within 10s`, `s2 watch audio.spectrum bins=24`, or `s2 watch audio as wav`.".into(),
         });
     };
+    if should_parse_as_media_pipeline(tail) {
+        return parse_media_pipeline_tokens(tail).map(S2Command::Watch);
+    }
     if looks_like_namespace_token(dom_tok) {
         let ns_path = parse_namespace_path(dom_tok)?;
         if let Some((device_key, direction)) = resolve_spectrum_watch_target(&ns_path)? {
@@ -1129,6 +1136,7 @@ fn parse_spectrum_watch_clauses(
         }),
         display: None,
         namespace: None,
+        pipeline: None,
         output_format,
     })
 }
@@ -1249,6 +1257,7 @@ fn parse_display_watch_clauses(
             options,
         }),
         namespace: None,
+        pipeline: None,
         output_format,
     })
 }
@@ -1332,6 +1341,7 @@ fn parse_namespace_watch_clauses(
             spectrum: None,
             display: None,
             namespace: Some(target),
+            pipeline: None,
             output_format,
         });
     }
@@ -1480,6 +1490,7 @@ fn parse_namespace_watch_clauses(
         spectrum: None,
         display: None,
         namespace: Some(target),
+        pipeline: None,
         output_format,
     })
 }
@@ -1533,6 +1544,7 @@ fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<Wat
         spectrum: None,
         display: None,
         namespace: None,
+        pipeline: None,
         output_format,
     })
 }
@@ -2040,6 +2052,7 @@ fn normalize_kv_clause_name(low: &str) -> Option<&'static str> {
         "bins" | "--bins" => Some("bins"),
         "layout" | "--layout" => Some("layout"),
         "channels" | "--channels" => Some("channels"),
+        "gain" | "--gain" => Some("gain"),
         _ => None,
     }
 }
@@ -2407,6 +2420,7 @@ fn is_query_clause_keyword(tok: &str) -> bool {
             | "--bins"
             | "--layout"
             | "--channels"
+            | "--gain"
     )
 }
 
@@ -2514,6 +2528,808 @@ pub fn resolve_schema_column(
             hint: format!("Valid fields for `{domain}`: {}", valid_fields_hint(schema)),
         }),
     }
+}
+
+// ============================================================================
+// Typed Multi-Track Media Pipeline Parser (`+` / `and` / `file://` / `wav` / `mp4`)
+// ============================================================================
+
+/// Returns `true` when `tok` looks like a local image file path or `file://` URI.
+pub fn is_file_image_token(tok: &str) -> bool {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("file://")
+        || low.starts_with("file:\\\\")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("..\\")
+        || trimmed.starts_with('/')
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    matches!(
+        low.rsplit_once('.').map(|(_, ext)| ext),
+        Some("jpg" | "jpeg" | "png" | "bmp" | "webp" | "ppm")
+    )
+}
+
+fn parse_audio_pipeline_source_token(tok: &str) -> Option<(Option<String>, AudioDirection)> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() || is_file_image_token(trimmed) {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_suffix(".spectrum")
+        .or_else(|| trimmed.strip_suffix(".SPECTRUM"))
+        .unwrap_or(trimmed);
+    let low = stripped.to_ascii_lowercase();
+
+    match low.as_str() {
+        "audio"
+        | "system.audio"
+        | "audio/playback"
+        | "audio.playback"
+        | "system.audio/playback"
+        | "audio.devices.playback"
+        | "system.audio.devices.playback" => return Some((None, AudioDirection::Playback)),
+        "audio/mic"
+        | "audio/recording"
+        | "audio.mic"
+        | "audio.recording"
+        | "system.audio/mic"
+        | "system.audio/recording"
+        | "audio.devices.recording"
+        | "system.audio.devices.recording" => return Some((None, AudioDirection::Recording)),
+        _ => {}
+    }
+
+    for prefix in [
+        "audio/playback/",
+        "system.audio/playback/",
+        "audio.devices.playback/",
+        "system.audio.devices.playback/",
+    ] {
+        if low.starts_with(prefix) {
+            let id = stripped[prefix.len()..].trim();
+            if !id.is_empty() {
+                return Some((Some(id.to_owned()), AudioDirection::Playback));
+            }
+        }
+    }
+    for prefix in [
+        "audio/mic/",
+        "audio/recording/",
+        "system.audio/mic/",
+        "system.audio/recording/",
+        "audio.devices.recording/",
+        "system.audio.devices.recording/",
+    ] {
+        if low.starts_with(prefix) {
+            let id = stripped[prefix.len()..].trim();
+            if !id.is_empty() {
+                return Some((Some(id.to_owned()), AudioDirection::Recording));
+            }
+        }
+    }
+    for prefix in ["audio/", "system.audio/"] {
+        if low.starts_with(prefix) {
+            let id = stripped[prefix.len()..].trim();
+            if !id.is_empty() && !id.contains('/') {
+                return Some((Some(id.to_owned()), AudioDirection::Playback));
+            }
+        }
+    }
+    None
+}
+
+fn parse_screen_pipeline_source_token(tok: &str) -> Option<Option<String>> {
+    if is_file_image_token(tok) {
+        return None;
+    }
+    let ns = NamespacePath::parse(tok).ok()?;
+    let (mon, _) = ns.display_capture_target()?;
+    Some(mon.map(str::to_owned))
+}
+
+fn is_media_source_token(tok: &str) -> bool {
+    is_file_image_token(tok)
+        || parse_audio_pipeline_source_token(tok).is_some()
+        || parse_screen_pipeline_source_token(tok).is_some()
+}
+
+fn scan_explicit_as_format(tokens: &[String]) -> Option<S2OutputFormat> {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let low = tokens[i].to_ascii_lowercase();
+        if matches!(low.as_str(), "as" | "--as" | "format") {
+            if let Some(val) = tokens.get(i + 1) {
+                return S2OutputFormat::parse(val).ok();
+            }
+            return None;
+        }
+        if let Some(val) = tokens[i]
+            .strip_prefix("as=")
+            .or_else(|| tokens[i].strip_prefix("--as="))
+            .or_else(|| tokens[i].strip_prefix("format="))
+        {
+            return S2OutputFormat::parse(val).ok();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_pipeline_combinator(tokens: &[String]) -> bool {
+    let mut depth = 0usize;
+    let mut in_where = false;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok == "(" {
+            depth += 1;
+            continue;
+        }
+        if tok == ")" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth > 0 {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if low == "where" {
+            in_where = true;
+            continue;
+        }
+        if tok == "+" {
+            return true;
+        }
+        if low == "and"
+            && !in_where
+            && tokens.get(i + 1).is_some_and(|n| is_media_source_token(n))
+        {
+            return true;
+        }
+        if is_query_clause_keyword(tok) {
+            in_where = false;
+        }
+    }
+    false
+}
+
+fn has_gain_clause(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        low == "gain"
+            || low == "--gain"
+            || low.starts_with("gain=")
+            || low.starts_with("--gain=")
+    })
+}
+
+fn should_parse_as_media_pipeline(tail: &[String]) -> bool {
+    let Some(first) = tail.first() else {
+        return false;
+    };
+    if is_file_image_token(first) || has_pipeline_combinator(tail) {
+        return true;
+    }
+    let explicit_fmt = scan_explicit_as_format(tail);
+    if explicit_fmt.is_some_and(S2OutputFormat::is_media_stream) {
+        return true;
+    }
+    if parse_audio_pipeline_source_token(first).is_some() {
+        let first_low = first.to_ascii_lowercase();
+        let is_shorthand_audio_track = first_low.starts_with("audio/")
+            || first_low.starts_with("system.audio/")
+            || matches!(
+                first_low.as_str(),
+                "audio.mic" | "audio.recording" | "audio.playback"
+            );
+        if is_shorthand_audio_track
+            || has_gain_clause(tail)
+            || matches!(
+                explicit_fmt,
+                Some(
+                    S2OutputFormat::ImagePng
+                        | S2OutputFormat::ImageJpeg
+                        | S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)
+                )
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_gain_value(raw: &str) -> Result<f32, S2Error> {
+    let v: f32 = raw.trim().parse().map_err(|_| S2Error::Parse {
+        message: format!("invalid audio `gain` value `{raw}`"),
+        hint: "Specify a non-negative linear gain multiplier between 0.0 and 4.0 (e.g. `gain=0.7`)."
+            .into(),
+    })?;
+    if !v.is_finite() || !(0.0..=4.0).contains(&v) {
+        return Err(S2Error::Parse {
+            message: format!("audio `gain` value `{raw}` out of range"),
+            hint: "Specify a gain multiplier between 0.0 and 4.0 (e.g. `gain=0.7`, `gain=1.0`)."
+                .into(),
+        });
+    }
+    Ok(v)
+}
+
+fn parse_take_value(raw: &str) -> Result<usize, S2Error> {
+    raw.trim().parse::<usize>().map_err(|_| S2Error::Parse {
+        message: format!("invalid `take` value `{raw}`"),
+        hint: "Specify a non-negative integer limit (e.g. `take 10`).".into(),
+    })
+}
+
+fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Error> {
+    let Some(head) = tokens.first() else {
+        return Err(S2Error::Parse {
+            message: "empty track in media pipeline".into(),
+            hint: "Provide a source before and after `+` / `and` (e.g. `screen.capture + audio as mp4`).".into(),
+        });
+    };
+    let rest = &tokens[1..];
+
+    if is_file_image_token(head) {
+        let mut width: Option<u32> = None;
+        let mut mode = DisplayColorMode::Rgb;
+        let mut idx = 0usize;
+        while idx < rest.len() {
+            let tok = &rest[idx];
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "width" | "--width") {
+                idx += 1;
+                let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires a pixel width value"),
+                    hint: "Example: `width=1280`.".into(),
+                })?;
+                width = Some(parse_display_width_value(val)?);
+                idx += 1;
+            } else if let Some(val) = tok
+                .strip_prefix("width=")
+                .or_else(|| tok.strip_prefix("--width="))
+            {
+                width = Some(parse_display_width_value(val)?);
+                idx += 1;
+            } else if matches!(low.as_str(), "mode" | "--mode") {
+                idx += 1;
+                let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires a color mode (`rgb` or `gray`)"),
+                    hint: "Example: `mode=gray`.".into(),
+                })?;
+                mode = parse_display_mode_value(val)?;
+                idx += 1;
+            } else if let Some(val) = tok
+                .strip_prefix("mode=")
+                .or_else(|| tok.strip_prefix("--mode="))
+            {
+                mode = parse_display_mode_value(val)?;
+                idx += 1;
+            } else {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{tok}` on image file track `{head}`"),
+                    hint: "Supported image file track options: `width=<32..=3840>`, `mode=rgb|gray`."
+                        .into(),
+                });
+            }
+        }
+        return Ok(PipelineSource::FileImage {
+            path: head.clone(),
+            width,
+            mode,
+        });
+    }
+
+    if let Some((device_key, direction)) = parse_audio_pipeline_source_token(head) {
+        let mut gain = default_pipeline_audio_gain();
+        let mut channels: Option<AudioChannelLayout> = None;
+        let mut idx = 0usize;
+        while idx < rest.len() {
+            let tok = &rest[idx];
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "gain" | "--gain") {
+                idx += 1;
+                let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires a numeric gain value"),
+                    hint: "Example: `gain=0.7`.".into(),
+                })?;
+                gain = parse_gain_value(val)?;
+                idx += 1;
+            } else if let Some(val) = tok
+                .strip_prefix("gain=")
+                .or_else(|| tok.strip_prefix("--gain="))
+            {
+                gain = parse_gain_value(val)?;
+                idx += 1;
+            } else if matches!(low.as_str(), "channels" | "--channels" | "layout" | "--layout") {
+                idx += 1;
+                let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires an audio channel layout"),
+                    hint: "Example: `channels=stereo` or `channels=mono`.".into(),
+                })?;
+                channels = Some(parse_spectrum_layout_value(val)?);
+                idx += 1;
+            } else if let Some(val) = tok
+                .strip_prefix("channels=")
+                .or_else(|| tok.strip_prefix("--channels="))
+                .or_else(|| tok.strip_prefix("layout="))
+                .or_else(|| tok.strip_prefix("--layout="))
+            {
+                channels = Some(parse_spectrum_layout_value(val)?);
+                idx += 1;
+            } else {
+                return Err(S2Error::Parse {
+                    message: format!("unexpected token `{tok}` on audio track `{head}`"),
+                    hint: "Supported audio track options: `gain=<0.0..=4.0>`, `channels=mono|stereo|quad|5.1|7.1|native`."
+                        .into(),
+                });
+            }
+        }
+        return Ok(PipelineSource::Audio {
+            device_key,
+            direction,
+            gain,
+            channels,
+        });
+    }
+
+    if let Some(monitor_key) = parse_screen_pipeline_source_token(head) {
+        let mut width: Option<u32> = None;
+        let mut mode = DisplayColorMode::Rgb;
+        let mut interval = default_pipeline_video_interval();
+        let mut motion_filter: Option<WireQuery> = None;
+
+        if !rest.is_empty() {
+            let decoded =
+                decode_with_s2_codec("display.capture", DisplayPreviewFrame::schema(), rest)?;
+            reject_disallowed_clauses(&decoded, &["width", "mode", "compression", "every"])?;
+            if let Some(raw_w) = decoded.clauses.value("width") {
+                width = Some(parse_display_width_value(raw_w)?);
+            }
+            if let Some(raw_m) = decoded.clauses.value("mode") {
+                mode = parse_display_mode_value(raw_m)?;
+            }
+            if let Some(raw_e) = decoded.clauses.value("every") {
+                interval = parse_duration(raw_e)?;
+            }
+            if decoded.query.filter.is_some() {
+                motion_filter = Some(decoded.query.clone());
+            }
+        }
+
+        return Ok(PipelineSource::ScreenCapture {
+            monitor_key,
+            width,
+            mode,
+            interval,
+            motion_filter,
+        });
+    }
+
+    Err(S2Error::Parse {
+        message: format!("unknown media pipeline source `{head}`"),
+        hint: "Valid pipeline sources: `screen.capture[/<id>]`, `audio[/playback|mic|recording][/<id>]`, or a local image path (`'.\\pic.jpg'`, `file://./pic.jpg`).".into(),
+    })
+}
+
+fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec, S2Error> {
+    let mut track_groups: Vec<Vec<String>> = Vec::new();
+    let mut current_track: Vec<String> = Vec::new();
+    let mut output: Option<S2OutputFormat> = None;
+    let mut take: Option<usize> = None;
+    let mut within: Option<Duration> = None;
+
+    let mut depth = 0usize;
+    let mut in_where = false;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "(" {
+            depth += 1;
+            current_track.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok == ")" {
+            depth = depth.saturating_sub(1);
+            current_track.push(tok.clone());
+            i += 1;
+            continue;
+        }
+
+        if depth == 0 {
+            let low = tok.to_ascii_lowercase();
+            if tok == "+" {
+                if current_track.is_empty() {
+                    return Err(S2Error::Parse {
+                        message: "empty track before `+` in media pipeline".into(),
+                        hint: "Example: `watch screen.capture + audio as mp4`.".into(),
+                    });
+                }
+                track_groups.push(std::mem::take(&mut current_track));
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if low == "and"
+                && !in_where
+                && tokens.get(i + 1).is_some_and(|n| is_media_source_token(n))
+            {
+                if current_track.is_empty() {
+                    return Err(S2Error::Parse {
+                        message: "empty track before `and` in media pipeline".into(),
+                        hint: "Example: `watch screen.capture and audio as mp4`.".into(),
+                    });
+                }
+                track_groups.push(std::mem::take(&mut current_track));
+                i += 1;
+                continue;
+            }
+
+            if matches!(low.as_str(), "as" | "--as" | "format") {
+                i += 1;
+                let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires an output format"),
+                    hint: "Example: `as wav`, `as aac`, `as mp3`, `as mp4`, `as mjpeg`.".into(),
+                })?;
+                output = Some(S2OutputFormat::parse(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if let Some(val) = tok
+                .strip_prefix("as=")
+                .or_else(|| tok.strip_prefix("--as="))
+                .or_else(|| tok.strip_prefix("format="))
+            {
+                output = Some(S2OutputFormat::parse(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+
+            if matches!(low.as_str(), "take" | "limit" | "top") {
+                i += 1;
+                let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires an integer limit"),
+                    hint: "Example: `take 10`.".into(),
+                })?;
+                take = Some(parse_take_value(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if let Some(val) = tok
+                .strip_prefix("take=")
+                .or_else(|| tok.strip_prefix("limit="))
+            {
+                take = Some(parse_take_value(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+
+            if matches!(low.as_str(), "within" | "--within" | "timeout" | "for") {
+                i += 1;
+                let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
+                    message: format!("`{tok}` requires a duration value"),
+                    hint: "Example: `within 10s`.".into(),
+                })?;
+                within = Some(parse_duration(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+            if let Some(val) = tok
+                .strip_prefix("within=")
+                .or_else(|| tok.strip_prefix("--within="))
+                .or_else(|| tok.strip_prefix("timeout="))
+            {
+                within = Some(parse_duration(val)?);
+                in_where = false;
+                i += 1;
+                continue;
+            }
+
+            if low == "where" {
+                in_where = true;
+            } else if is_query_clause_keyword(tok) {
+                in_where = false;
+            }
+        }
+
+        current_track.push(tok.clone());
+        i += 1;
+    }
+
+    if current_track.is_empty() {
+        return Err(S2Error::Parse {
+            message: "empty track after `+` / `and` in media pipeline".into(),
+            hint: "Provide a source after `+` or `and` (e.g. `watch screen.capture + audio as mp4`)."
+                .into(),
+        });
+    }
+    track_groups.push(current_track);
+
+    let mut sources = Vec::with_capacity(track_groups.len());
+    for group in &track_groups {
+        sources.push(parse_single_pipeline_track(group)?);
+    }
+
+    let resolved_output = output.unwrap_or_else(|| {
+        if sources.len() == 1 && matches!(sources[0], PipelineSource::FileImage { .. }) {
+            S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)
+        } else if sources
+            .iter()
+            .all(|s| matches!(s, PipelineSource::Audio { .. }))
+        {
+            S2OutputFormat::AudioWav
+        } else {
+            S2OutputFormat::VideoMp4
+        }
+    });
+
+    let pipeline = PipelineSpec {
+        sources,
+        output: resolved_output,
+        take,
+        within,
+    };
+    validate_pipeline_slots(&pipeline)?;
+    Ok(WatchSpec::for_pipeline(pipeline))
+}
+
+/// Parses a Web/HTTP media pipeline expression consisting of a source expression
+/// (e.g. `"screen.capture + audio/playback"`, `"audio/mic"`, `".\\cover.jpg + audio"`)
+/// and optional query/format tail (e.g. `"width=1280 every 30hz gain=0.7 as mp4"`).
+pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<WatchSpec, S2Error> {
+    let src_tokens = tokenize_command_str(src_expr)?;
+    let query_tokens = tokenize_command_str(query_str)?;
+    if src_tokens.is_empty() {
+        return Err(S2Error::Parse {
+            message: "empty media pipeline source expression".into(),
+            hint: "Provide a media source such as `audio`, `screen.capture + audio`, or `file://./pic.jpg`."
+                .into(),
+        });
+    }
+
+    // First try direct concatenation (works when options belong to the last track or single track).
+    let mut combined = src_tokens.clone();
+    combined.extend(query_tokens.iter().cloned());
+    if let Ok(spec) = parse_media_pipeline_tokens(&combined) {
+        return Ok(spec);
+    }
+
+    // Fallback for multi-track Web query params where image/audio options are passed flat in `query_str`
+    // (e.g. `src_expr = "screen.capture + audio"`, `query_str = "width=1280 every 30hz gain=0.7 as mp4"`).
+    let mut base_spec = parse_media_pipeline_tokens(&src_tokens)?;
+    let Some(ref mut pipeline) = base_spec.pipeline else {
+        return Ok(base_spec);
+    };
+
+    let mut idx = 0usize;
+    while idx < query_tokens.len() {
+        let tok = &query_tokens[idx];
+        let low = tok.to_ascii_lowercase();
+        if matches!(low.as_str(), "as" | "--as" | "format") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an output format"),
+                hint: "Example: `as wav`, `as aac`, `as mp3`, `as mp4`, `as mjpeg`.".into(),
+            })?;
+            pipeline.output = S2OutputFormat::parse(val)?;
+            base_spec.output_format = Some(pipeline.output);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("as=")
+            .or_else(|| tok.strip_prefix("--as="))
+            .or_else(|| tok.strip_prefix("format="))
+        {
+            pipeline.output = S2OutputFormat::parse(val)?;
+            base_spec.output_format = Some(pipeline.output);
+            idx += 1;
+        } else if matches!(low.as_str(), "width" | "--width") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a pixel width value"),
+                hint: "Example: `width=1280`.".into(),
+            })?;
+            let w = parse_display_width_value(val)?;
+            for src in &mut pipeline.sources {
+                match src {
+                    PipelineSource::ScreenCapture { width, .. }
+                    | PipelineSource::FileImage { width, .. } => {
+                        if width.is_none() {
+                            *width = Some(w);
+                        }
+                    }
+                    PipelineSource::Audio { .. } => {}
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("width=")
+            .or_else(|| tok.strip_prefix("--width="))
+        {
+            let w = parse_display_width_value(val)?;
+            for src in &mut pipeline.sources {
+                match src {
+                    PipelineSource::ScreenCapture { width, .. }
+                    | PipelineSource::FileImage { width, .. } => {
+                        if width.is_none() {
+                            *width = Some(w);
+                        }
+                    }
+                    PipelineSource::Audio { .. } => {}
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "mode" | "--mode") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a color mode"),
+                hint: "Example: `mode=gray`.".into(),
+            })?;
+            let m = parse_display_mode_value(val)?;
+            for src in &mut pipeline.sources {
+                match src {
+                    PipelineSource::ScreenCapture { mode, .. }
+                    | PipelineSource::FileImage { mode, .. } => *mode = m,
+                    PipelineSource::Audio { .. } => {}
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("mode=")
+            .or_else(|| tok.strip_prefix("--mode="))
+        {
+            let m = parse_display_mode_value(val)?;
+            for src in &mut pipeline.sources {
+                match src {
+                    PipelineSource::ScreenCapture { mode, .. }
+                    | PipelineSource::FileImage { mode, .. } => *mode = m,
+                    PipelineSource::Audio { .. } => {}
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "every" | "--every" | "interval") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a duration or frequency"),
+                hint: "Example: `every 30hz`.".into(),
+            })?;
+            let d = parse_duration(val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::ScreenCapture { interval, .. } = src {
+                    *interval = d;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("every=")
+            .or_else(|| tok.strip_prefix("--every="))
+            .or_else(|| tok.strip_prefix("interval="))
+        {
+            let d = parse_duration(val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::ScreenCapture { interval, .. } = src {
+                    *interval = d;
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "gain" | "--gain") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a numeric gain"),
+                hint: "Example: `gain=0.7`.".into(),
+            })?;
+            let g = parse_gain_value(val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::Audio { gain, .. } = src {
+                    *gain = g;
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("gain=")
+            .or_else(|| tok.strip_prefix("--gain="))
+        {
+            let g = parse_gain_value(val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::Audio { gain, .. } = src {
+                    *gain = g;
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "channels" | "--channels" | "layout" | "--layout") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an audio channel layout"),
+                hint: "Example: `channels=stereo`.".into(),
+            })?;
+            let layout = parse_spectrum_layout_value(val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::Audio { channels, .. } = src {
+                    *channels = Some(layout);
+                }
+            }
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("channels=")
+            .or_else(|| tok.strip_prefix("--channels="))
+            .or_else(|| tok.strip_prefix("layout="))
+            .or_else(|| tok.strip_prefix("--layout="))
+        {
+            let layout = parse_spectrum_layout_value(val)?;
+            for src in &mut pipeline.sources {
+                if let PipelineSource::Audio { channels, .. } = src {
+                    *channels = Some(layout);
+                }
+            }
+            idx += 1;
+        } else if matches!(low.as_str(), "take" | "limit" | "top") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an integer limit"),
+                hint: "Example: `take 10`.".into(),
+            })?;
+            let t = parse_take_value(val)?;
+            pipeline.take = Some(t);
+            base_spec.take = Some(t);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("take=")
+            .or_else(|| tok.strip_prefix("limit="))
+        {
+            let t = parse_take_value(val)?;
+            pipeline.take = Some(t);
+            base_spec.take = Some(t);
+            idx += 1;
+        } else if matches!(low.as_str(), "within" | "--within" | "timeout" | "for") {
+            idx += 1;
+            let val = query_tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a duration"),
+                hint: "Example: `within 10s`.".into(),
+            })?;
+            let w = parse_duration(val)?;
+            pipeline.within = Some(w);
+            base_spec.within = Some(w);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("within=")
+            .or_else(|| tok.strip_prefix("--within="))
+            .or_else(|| tok.strip_prefix("timeout="))
+        {
+            let w = parse_duration(val)?;
+            pipeline.within = Some(w);
+            base_spec.within = Some(w);
+            idx += 1;
+        } else {
+            return Err(S2Error::Parse {
+                message: format!("unexpected token `{tok}` in media pipeline query"),
+                hint: "Supported pipeline options: `width`, `mode`, `every`, `gain`, `channels`, `take`, `within`, `as <format>`.".into(),
+            });
+        }
+    }
+
+    validate_pipeline_slots(pipeline)?;
+    Ok(base_spec)
 }
 
 #[cfg(test)]

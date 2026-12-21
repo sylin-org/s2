@@ -1,6 +1,9 @@
 pub use crate::display::DisplayCaptureSession;
 use crate::display::{EncodedDisplayImage, RawDisplayImage};
 use crate::dsp::{AudioCaptureInfo, RawAudioChunk};
+pub use crate::pipeline::{
+    AudioEncoderSession, EncodedAudioChunk, EncodedVideoChunk, VideoEncoderSession,
+};
 use crate::S2Response;
 use s2_spec::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, AudioDeviceRecord, AudioDirection, BusFamily,
@@ -277,6 +280,84 @@ pub trait PlatformAdapter: Send + Sync + 'static {
         _prefer_jpeg: bool,
     ) -> Option<EncodedDisplayImage> {
         None
+    }
+
+    /// Advertises audio/video media codecs and muxers available on this host adapter.
+    fn media_codecs(&self) -> Vec<String> {
+        vec!["rust/wav".into(), "rust/fmp4-muxer".into()]
+    }
+
+    /// Decodes a local image file on disk into tightly packed RGB24 [`RawDisplayImage`].
+    ///
+    /// The portable default decodes binary `.ppm` (P6) images; platform adapters override
+    /// this with OS-native decoders (Windows WIC / Linux `ffmpeg` or `convert`) for
+    /// `.jpg`, `.png`, `.bmp`, and `.webp`.
+    fn decode_image_file(&self, path: &str) -> Result<RawDisplayImage, S2Error> {
+        let normalized = crate::pipeline::normalize_file_path(path);
+        let is_ppm_ext = normalized.to_ascii_lowercase().ends_with(".ppm");
+        if is_ppm_ext {
+            return crate::pipeline::decode_ppm_p6_file(&normalized);
+        }
+        if let Ok(bytes) = std::fs::read(&normalized)
+            && bytes.starts_with(b"P6")
+        {
+            return crate::pipeline::decode_ppm_p6_bytes(&normalized, &bytes);
+        }
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.file.read".into(),
+            host: self.info().adapter_id,
+            reason: format!(
+                "native image file decoding for `{normalized}` is not available on this host adapter (portable fallback supports `.ppm` P6; Windows WIC or Linux ffmpeg/ImageMagick is required for JPEG/PNG/BMP/WebP)"
+            ),
+            siblings: vec!["system.display.capture".into()],
+        })
+    }
+
+    /// Opens an OS/hardware H.264 video encoder session (`video/mp4` fMP4 streams).
+    fn open_h264_encoder(
+        &self,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+    ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "media.codec.h264".into(),
+            host: self.info().adapter_id,
+            reason: "H.264 video encoder is not available on this host adapter; try sibling formats `multipart/x-mixed-replace` (`as mjpeg`), `image/png` (`as png`), or `image/jpeg` (`as jpeg`)".into(),
+            siblings: vec![
+                "multipart/x-mixed-replace".into(),
+                "image/png".into(),
+                "image/jpeg".into(),
+            ],
+        })
+    }
+
+    /// Opens an OS/hardware AAC-LC audio encoder session (`audio/aac` and `video/mp4` audio tracks).
+    fn open_aac_encoder(
+        &self,
+        _sample_rate: u32,
+        _channels: u16,
+    ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "media.codec.aac".into(),
+            host: self.info().adapter_id,
+            reason: "AAC audio encoder is not available on this host adapter; try sibling format `audio/wav` (`as wav`)".into(),
+            siblings: vec!["audio/wav".into()],
+        })
+    }
+
+    /// Opens an MP3 audio encoder session (`audio/mpeg`).
+    fn open_mp3_encoder(
+        &self,
+        _sample_rate: u32,
+        _channels: u16,
+    ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "media.codec.mp3".into(),
+            host: self.info().adapter_id,
+            reason: "MP3 audio encoder is not available on this host adapter; try `as wav`, `as aac`, or install `ffmpeg` on PATH".into(),
+            siblings: vec!["audio/wav".into(), "audio/aac".into()],
+        })
     }
 }
 

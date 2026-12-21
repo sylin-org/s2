@@ -1,12 +1,12 @@
 use s2_engine::{
-    AskResponse, BatchMode, FleetHostFailure, FleetHostResponse, HelpGuide, S2Error, S2Response,
-    WatchSpec, namespace_collection_schema, schema_for_domain,
+    AskResponse, BatchMode, FleetHostFailure, FleetHostResponse, HelpGuide, PipelineSource,
+    S2Error, S2Response, WatchSpec, namespace_collection_schema, schema_for_domain,
 };
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, CanonicalDomain, DoctorReport, DomainDescriptor,
-    ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt, NamespaceDescriptor,
-    NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome, S2StreamEvent,
-    SubstrateOverview, ThisRollup,
+    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, DoctorReport,
+    DomainDescriptor, ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt,
+    NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome,
+    S2StreamEvent, SubstrateOverview, ThisRollup,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -278,6 +278,10 @@ fn render_help(guide: &HelpGuide) -> String {
         out,
         "  watch     : s2 watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]"
     );
+    let _ = writeln!(
+        out,
+        "  pipelines : s2 watch <src1> [+ <src2> ...] [take <n>] [within <dur>] as wav|aac|mp3|mp4|mjpeg [--out <file>]"
+    );
     out.push('\n');
 
     let _ = writeln!(out, "WEB SERVER & OUTPUT FLAGS:");
@@ -295,7 +299,7 @@ fn render_help(guide: &HelpGuide) -> String {
     );
     let _ = writeln!(
         out,
-        "  formats   : as json | ndjson | cbor | cbor-seq | protobuf | proto | multipart/x-mixed-replace | image/jpeg | image/png"
+        "  formats   : as json | ndjson | cbor | cbor-seq | protobuf | proto | multipart/x-mixed-replace (mjpeg) | image/jpeg | image/png | wav | aac | mp3 | mp4"
     );
 
     if !guide.examples.is_empty() {
@@ -306,6 +310,12 @@ fn render_help(guide: &HelpGuide) -> String {
         }
         if !guide.examples.iter().any(|e| e.contains(" also ")) {
             let _ = writeln!(out, "  s2 memory also storage");
+        }
+        if !guide.examples.iter().any(|e| e.contains(" as wav")) {
+            let _ = writeln!(out, "  s2 watch audio as wav --out clip.wav");
+        }
+        if !guide.examples.iter().any(|e| e.contains(" as mp4")) {
+            let _ = writeln!(out, "  s2 watch screen.capture + audio as mp4 --out clip.mp4");
         }
     }
 
@@ -1250,7 +1260,44 @@ fn render_batch(mode: BatchMode, results: &[S2Response]) -> String {
     trim_trailing_newline(out)
 }
 
+fn format_pipeline_source(src: &PipelineSource) -> String {
+    match src {
+        PipelineSource::ScreenCapture { monitor_key, .. } => match monitor_key {
+            Some(k) => format!("screen.capture/{k}"),
+            None => "screen.capture".to_owned(),
+        },
+        PipelineSource::FileImage { path, .. } => path.clone(),
+        PipelineSource::Audio {
+            device_key,
+            direction,
+            ..
+        } => match (direction, device_key) {
+            (AudioDirection::Recording, Some(k)) => format!("audio/mic/{k}"),
+            (AudioDirection::Recording, None) => "audio/mic".to_owned(),
+            (AudioDirection::Playback, Some(k)) => format!("audio/{k}"),
+            (AudioDirection::Playback, None) => "audio".to_owned(),
+        },
+    }
+}
+
 fn render_watch_summary(spec: &WatchSpec) -> String {
+    if let Some(ref pipeline) = spec.pipeline {
+        let target = pipeline
+            .sources
+            .iter()
+            .map(format_pipeline_source)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let mut parts = vec![format!("as: {}", pipeline.output.as_mime())];
+        if let Some(take) = pipeline.take.or(spec.take) {
+            parts.push(format!("take: {take}"));
+        }
+        if let Some(within) = pipeline.within.or(spec.within) {
+            parts.push(format!("within: {}ms", within.as_millis()));
+        }
+        return format!("WATCH PIPELINE: {target} ({})", parts.join(", "));
+    }
+
     let mut parts = vec![format!("interval: {}ms", spec.interval.as_millis())];
     if let Some(take) = spec.take {
         parts.push(format!("take: {take}"));
@@ -2957,6 +3004,33 @@ mod tests {
         assert_eq!(
             summary.lines().last(),
             Some("next: s2 processes ... --out processes.pb  |  s2 processes ... --raw")
+        );
+    }
+
+    #[test]
+    fn renders_help_and_watch_summary_for_media_pipelines() {
+        let engine = fixture_engine();
+
+        let help = render_response(&engine.execute_str("help").unwrap());
+        assert!(help.contains("as wav"), "help missing `as wav`:\n{help}");
+        assert!(help.contains("as mp4"), "help missing `as mp4`:\n{help}");
+        assert!(help.contains("[+ <src2> ...]"), "help missing multi-track `+`:\n{help}");
+        assert!(help.contains("screen.capture + audio as mp4"), "help:\n{help}");
+
+        let wav_resp = engine.execute_str("watch audio take 2 within 1s as wav").unwrap();
+        let wav_summary = render_response(&wav_resp);
+        assert_eq!(
+            wav_summary,
+            "WATCH PIPELINE: audio (as: audio/wav, take: 2, within: 1000ms)"
+        );
+
+        let av_resp = engine
+            .execute_str("watch screen.capture + audio within 5s as mp4")
+            .unwrap();
+        let av_summary = render_response(&av_resp);
+        assert_eq!(
+            av_summary,
+            "WATCH PIPELINE: screen.capture + audio (as: video/mp4, within: 5000ms)"
         );
     }
 }

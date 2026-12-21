@@ -3143,6 +3143,10 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   word-break: break-word;
 }
 
+.codec-taps-live {
+  color: var(--ok);
+}
+
 .codec-examples {
   display: flex;
   flex-direction: column;
@@ -3776,7 +3780,8 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 }
 
 .live-ds-canvas,
-.live-ds-img {
+.live-ds-img,
+.live-ds-video {
   display: block;
   width: 100%;
   height: 100%;
@@ -3799,7 +3804,8 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   text-align: center;
 }
 
-.live-ds-placeholder.is-policy {
+.live-ds-placeholder.is-policy,
+.live-ds-placeholder.is-warn {
   color: var(--amber);
 }
 
