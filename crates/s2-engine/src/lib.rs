@@ -23,9 +23,9 @@ pub use codec::{
 };
 pub use display::{
     DisplayCaptureHub, DisplayCaptureSession, DisplayCaptureSubscription, DisplayHubKey,
-    DisplayStreamPacket, EncodedDisplayImage, RawDisplayImage, ScreenPhysicsTracker, encode_base64,
-    encode_display_with_ladder, encode_png_deflate_gray, encode_png_deflate_rgb, encode_png_gray,
-    encode_png_rgb, resize_rgb_aspect, rgb_to_gray,
+    DisplayStreamPacket, EncodedDisplayImage, RawDisplayImage, ScreenPhysicsTracker,
+    decode_png_rgb24, encode_base64, encode_display_with_ladder, encode_png_deflate_gray,
+    encode_png_deflate_rgb, encode_png_gray, encode_png_rgb, resize_rgb_aspect, rgb_to_gray,
 };
 pub use dsp::{
     AudioCaptureInfo, AudioTapHub, AudioTapSubscription, BeatDetector, FFT_SIZE, RawAudioChunk,

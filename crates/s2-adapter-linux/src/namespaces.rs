@@ -1000,6 +1000,124 @@ pub fn parse_chronyc_tracking(output: &str) -> NtpStatus {
     NtpStatus { synced, server }
 }
 
+/// Parses Alpine/OpenRC `/etc/conf.d/ntpd` and extracts the first `-p <host>` server from
+/// `NTPD_OPTS=...`, handling single/double quotes and ignoring `#` comments.
+pub fn parse_alpine_confd_ntpd_server(content: &str) -> Option<String> {
+    let mut server = None;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some(raw_rhs) = line.strip_prefix("NTPD_OPTS=") else {
+            continue;
+        };
+        let rhs = raw_rhs.trim_start();
+        let opts = if let Some(after_q) = rhs.strip_prefix('"') {
+            after_q.split('"').next().unwrap_or("")
+        } else if let Some(after_q) = rhs.strip_prefix('\'') {
+            after_q.split('\'').next().unwrap_or("")
+        } else {
+            rhs.split('#').next().unwrap_or("").trim()
+        };
+
+        let mut tokens = opts.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "-p" {
+                if let Some(next_tok) = tokens.next() {
+                    let candidate = next_tok.trim_matches(|c| c == '"' || c == '\'');
+                    if !candidate.is_empty() && !candidate.starts_with('-') {
+                        server = Some(candidate.to_owned());
+                        break;
+                    }
+                }
+            } else if let Some(attached) = tok.strip_prefix("-p") {
+                let candidate = attached.trim_matches(|c| c == '"' || c == '\'');
+                if !candidate.is_empty() && !candidate.starts_with('-') {
+                    server = Some(candidate.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+    server
+}
+
+/// Parses `/etc/ntp.conf` and extracts the first non-comment `server <host>` or `pool <host>` entry.
+pub fn parse_ntp_conf_server(content: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(directive) = parts.next() else {
+            continue;
+        };
+        if !directive.eq_ignore_ascii_case("server") && !directive.eq_ignore_ascii_case("pool") {
+            continue;
+        }
+        let mut next = parts.next();
+        if matches!(next, Some("-4" | "-6")) {
+            next = parts.next();
+        }
+        if let Some(host) = next {
+            let candidate = host.trim_matches(|c| c == '"' || c == '\'');
+            if !candidate.is_empty() && !candidate.starts_with('-') {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_openrc_ntpd_status(
+    ntpd_running: bool,
+    confd_content: Option<&str>,
+    ntp_conf_content: Option<&str>,
+) -> NtpStatus {
+    if !ntpd_running {
+        return NtpStatus::default();
+    }
+    let server = confd_content
+        .and_then(parse_alpine_confd_ntpd_server)
+        .or_else(|| ntp_conf_content.and_then(parse_ntp_conf_server))
+        .unwrap_or_default();
+    NtpStatus {
+        synced: true,
+        server,
+    }
+}
+
+fn is_ntpd_process_running() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm"))
+            && comm.trim() == "ntpd"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_openrc_ntpd_running() -> bool {
+    std::path::Path::new("/run/openrc/started/ntpd").exists() || is_ntpd_process_running()
+}
+
 fn read_clock_timestamps() -> (String, String) {
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1057,7 +1175,10 @@ fn read_host_timezone() -> String {
 
 fn read_host_ntp_status() -> NtpStatus {
     let mut status = NtpStatus::default();
-    if command_in_path("timedatectl") {
+    let has_timedatectl = command_in_path("timedatectl");
+    let has_chronyc = command_in_path("chronyc");
+
+    if has_timedatectl {
         let show_out = run_cmd_capture("timedatectl", &["show"], PROBE_TIMEOUT)
             .ok()
             .filter(|o| o.success)
@@ -1074,7 +1195,7 @@ fn read_host_ntp_status() -> NtpStatus {
     }
 
     if (!status.synced || status.server.is_empty())
-        && command_in_path("chronyc")
+        && has_chronyc
         && let Ok(out) = run_cmd_capture("chronyc", &["tracking"], PROBE_TIMEOUT)
         && out.success
     {
@@ -1085,6 +1206,12 @@ fn read_host_ntp_status() -> NtpStatus {
         if !chrony.server.is_empty() {
             status.server = chrony.server;
         }
+    }
+
+    if !has_timedatectl && !has_chronyc && is_openrc_ntpd_running() {
+        let confd = fs::read_to_string("/etc/conf.d/ntpd").ok();
+        let ntp_conf = fs::read_to_string("/etc/ntp.conf").ok();
+        return resolve_openrc_ntpd_status(true, confd.as_deref(), ntp_conf.as_deref());
     }
 
     status
@@ -4697,6 +4824,94 @@ Source #21
         assert_eq!(
             crate::desktop::kde::infer_theme_from_rgb_hex("invalid"),
             None
+        );
+    }
+
+    #[test]
+    fn alpine_busybox_openrc_ntpd_parsers_and_posix_clock_status() {
+        // Standard Alpine `/etc/conf.d/ntpd`
+        let alpine_confd = "\
+# Configuration for /etc/init.d/ntpd
+# NTPD_OPTS=\"-N -p commented.example\"
+NTPD_OPTS=\"-N -p pool.ntp.org\"
+";
+        assert_eq!(
+            parse_alpine_confd_ntpd_server(alpine_confd),
+            Some("pool.ntp.org".to_owned())
+        );
+
+        // Single quotes, multiple -p flags, inline comment
+        let single_quoted = "NTPD_OPTS='-N -p 0.alpine.pool.ntp.org -p 1.alpine.pool.ntp.org' # upstream";
+        assert_eq!(
+            parse_alpine_confd_ntpd_server(single_quoted),
+            Some("0.alpine.pool.ntp.org".to_owned())
+        );
+
+        // Attached `-p<host>` and `export` form
+        assert_eq!(
+            parse_alpine_confd_ntpd_server("export NTPD_OPTS=\"-N -ptime.cloudflare.com\""),
+            Some("time.cloudflare.com".to_owned())
+        );
+
+        // Missing `-p` or empty
+        assert_eq!(parse_alpine_confd_ntpd_server("NTPD_OPTS=\"-N\""), None);
+        assert_eq!(parse_alpine_confd_ntpd_server("NTPD_OPTS=\"-N -p\""), None);
+        assert_eq!(parse_alpine_confd_ntpd_server("# comment only\n"), None);
+
+        // `/etc/ntp.conf` server / pool parsing
+        let ntp_conf = "\
+# /etc/ntp.conf
+driftfile /var/lib/ntp/ntp.drift
+# server ignored.example
+pool 0.alpine.pool.ntp.org iburst
+server time.cloudflare.com iburst
+";
+        assert_eq!(
+            parse_ntp_conf_server(ntp_conf),
+            Some("0.alpine.pool.ntp.org".to_owned())
+        );
+
+        let ntp_conf_server = "\
+# ipv4 server directive
+server -4 time.nist.gov iburst
+";
+        assert_eq!(
+            parse_ntp_conf_server(ntp_conf_server),
+            Some("time.nist.gov".to_owned())
+        );
+        assert_eq!(
+            parse_ntp_conf_server("# no active servers\ndriftfile /var/lib/ntp/drift\n"),
+            None
+        );
+
+        // PosixClock fallback resolution: conf.d -> ntp.conf -> empty (when running), false when stopped
+        assert_eq!(
+            resolve_openrc_ntpd_status(true, Some(alpine_confd), Some(ntp_conf)),
+            NtpStatus {
+                synced: true,
+                server: "pool.ntp.org".to_owned(),
+            }
+        );
+        assert_eq!(
+            resolve_openrc_ntpd_status(true, Some("NTPD_OPTS=\"-N\""), Some(ntp_conf)),
+            NtpStatus {
+                synced: true,
+                server: "0.alpine.pool.ntp.org".to_owned(),
+            }
+        );
+        assert_eq!(
+            resolve_openrc_ntpd_status(true, None, None),
+            NtpStatus {
+                synced: true,
+                server: String::new(),
+            }
+        );
+        assert_eq!(
+            resolve_openrc_ntpd_status(false, Some(alpine_confd), Some(ntp_conf)),
+            NtpStatus {
+                synced: false,
+                server: String::new(),
+            }
         );
     }
 }

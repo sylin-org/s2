@@ -368,7 +368,9 @@ pub fn parse_openrc_status(output: &str) -> Vec<OpenRcStatusRow> {
             current_runlevel = rl.trim().to_owned();
             continue;
         }
-        // Typical line: `sshd                                    [  started  ]`
+        // Typical lines:
+        //   `sshd                                    [  started  ]`
+        //   `koi                         [  started 00:04:27 (0) ]` (OpenRC supervise-daemon)
         let Some(bracket_start) = line.rfind('[') else {
             continue;
         };
@@ -382,14 +384,17 @@ pub fn parse_openrc_status(output: &str) -> Vec<OpenRcStatusRow> {
         if name.is_empty() {
             continue;
         }
-        let state_str = line[bracket_start + 1..bracket_end]
-            .trim()
+        let state_word = line[bracket_start + 1..bracket_end]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
             .to_ascii_lowercase();
-        let (status, crashed) = match state_str.as_str() {
+        let (status, crashed) = match state_word.as_str() {
             "started" => (ServiceStatus::up, false),
             "starting" => (ServiceStatus::starting, false),
             "stopping" => (ServiceStatus::stopping, false),
-            "crashed" => (ServiceStatus::down, true),
+            "crashed" | "failed" => (ServiceStatus::down, true),
+            "stopped" | "inactive" => (ServiceStatus::down, false),
             _ => (ServiceStatus::down, false),
         };
         rows.push(OpenRcStatusRow {
@@ -1237,5 +1242,55 @@ depend() {
             Vec::new(),
         );
         assert_eq!(enable_plan.native_action, "rc-update add docker default");
+    }
+
+    #[test]
+    fn parses_alpine_324_openrc_supervise_daemon_status_rows() {
+        let rc_status = "\
+Runlevel: default
+ sshd                                                              [  started  ]
+ koi                                                   [  started 00:04:27 (0) ]
+ sddm                                                  [  started 00:04:27 (0) ]
+ worker                                                [  crashed 00:00:12 (3) ]
+ updater                                              [  starting 00:00:02 (0) ]
+ exporter                                             [  stopping 00:00:01 (0) ]
+ chronyd                                                           [  stopped  ]
+ docker                                                           [  inactive  ]
+";
+        let rows = parse_openrc_status(rc_status);
+        assert_eq!(rows.len(), 8);
+
+        assert_eq!(rows[0].name, "sshd");
+        assert_eq!(rows[0].status, ServiceStatus::up);
+        assert!(!rows[0].crashed);
+        assert_eq!(rows[0].runlevel, "default");
+
+        assert_eq!(rows[1].name, "koi");
+        assert_eq!(rows[1].status, ServiceStatus::up);
+        assert!(!rows[1].crashed);
+
+        assert_eq!(rows[2].name, "sddm");
+        assert_eq!(rows[2].status, ServiceStatus::up);
+        assert!(!rows[2].crashed);
+
+        assert_eq!(rows[3].name, "worker");
+        assert_eq!(rows[3].status, ServiceStatus::down);
+        assert!(rows[3].crashed);
+
+        assert_eq!(rows[4].name, "updater");
+        assert_eq!(rows[4].status, ServiceStatus::starting);
+        assert!(!rows[4].crashed);
+
+        assert_eq!(rows[5].name, "exporter");
+        assert_eq!(rows[5].status, ServiceStatus::stopping);
+        assert!(!rows[5].crashed);
+
+        assert_eq!(rows[6].name, "chronyd");
+        assert_eq!(rows[6].status, ServiceStatus::down);
+        assert!(!rows[6].crashed);
+
+        assert_eq!(rows[7].name, "docker");
+        assert_eq!(rows[7].status, ServiceStatus::down);
+        assert!(!rows[7].crashed);
     }
 }

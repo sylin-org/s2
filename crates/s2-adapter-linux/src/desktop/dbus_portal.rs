@@ -664,7 +664,14 @@ pub fn resolve_dbus_session_socket_path() -> Option<PathBuf> {
         }
     }
 
-    None
+    if let Some(addr) = super::discover_desktop_proc_environ().dbus_session_bus_address
+        && let Some(path) = parse_dbus_unix_socket_path(&addr)
+        && path.exists()
+    {
+        return Some(path);
+    }
+
+    super::find_tmp_dbus_socket()
 }
 
 /// Non-Unix stub so `s2-adapter-linux` compiles cleanly on Windows/non-Unix targets.

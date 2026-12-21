@@ -1,4 +1,4 @@
-//! Linux media codec capability ladder, image file decoder (`ppm` in-process, `ffmpeg`,
+//! Linux media codec capability ladder, image file decoder (`ppm`/`png` in-process, `ffmpeg`,
 //! ImageMagick `convert`), and streaming `ffmpeg` subprocess encoders for H.264, AAC-LC, and MP3.
 
 use crate::desktop::parse_ppm_p6;
@@ -355,8 +355,10 @@ fn fit_rgb24_to_dims(
 }
 
 // ============================================================================
-// LINUX IMAGE FILE DECODER (IN-PROCESS PPM P6 -> FFMPEG -> IMAGEMAGICK CONVERT)
+// LINUX IMAGE FILE DECODER (IN-PROCESS PPM P6 / PNG -> FFMPEG -> IMAGEMAGICK CONVERT)
 // ============================================================================
+
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 fn image_label_from_path(path: &str) -> String {
     Path::new(path)
@@ -372,6 +374,43 @@ fn file_starts_with_ppm_p6(path: &str) -> bool {
     };
     let mut magic = [0u8; 2];
     file.read_exact(&mut magic).is_ok() && magic == *b"P6"
+}
+
+fn try_decode_png_in_process(path: &str) -> Option<Result<RawDisplayImage, String>> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() || magic != PNG_MAGIC {
+        return None;
+    }
+
+    let max_rest = MAX_DECODED_IMAGE_BYTES.saturating_sub(magic.len());
+    let mut bytes = Vec::new();
+    if let Ok(meta) = file.metadata() {
+        let hint = (meta.len() as usize).min(MAX_DECODED_IMAGE_BYTES);
+        bytes.reserve(hint);
+    }
+    bytes.extend_from_slice(&magic);
+
+    let mut limited = file.take((max_rest as u64).saturating_add(1));
+    if let Err(err) = limited.read_to_end(&mut bytes) {
+        return Some(Err(format!("failed to read PNG file `{path}`: {err}")));
+    }
+    if bytes.len() > MAX_DECODED_IMAGE_BYTES {
+        return Some(Err(format!(
+            "PNG file `{path}` exceeds {MAX_DECODED_IMAGE_BYTES}-byte in-process read limit"
+        )));
+    }
+
+    Some(
+        s2_engine::display::decode_png_rgb24(&bytes).map(|(width, height, rgb)| RawDisplayImage {
+            monitor_id: image_label_from_path(path),
+            width,
+            height,
+            native_width: width,
+            native_height: height,
+            rgb,
+        }),
+    )
 }
 
 fn decode_image_via_ffmpeg(path: &str) -> Result<RawDisplayImage, String> {
@@ -428,7 +467,9 @@ fn decode_image_via_convert(path: &str) -> Result<RawDisplayImage, String> {
 /// Decodes a local image file on disk using an explicit [`LinuxMediaProbe`] (deterministic for tests).
 ///
 /// - `.ppm` files (or any file whose magic starts with `P6`) are decoded in-process with zero subprocesses.
-/// - Other image formats (`.jpg`, `.png`, `.bmp`, `.webp`, etc.) decode via `ffmpeg` or `convert`.
+/// - Standard 8-bit non-interlaced `.png` files (magic `\x89PNG\r\n\x1a\n`) are decoded in-process with
+///   zero subprocesses; unsupported PNG variants (e.g. 16-bit or Adam7 interlaced) fall through cleanly.
+/// - Other image formats (`.jpg`, `.bmp`, `.webp`, etc.) decode via `ffmpeg` or `convert`.
 /// - Returns [`S2Error::CapabilityUnavailable`] with install hints when neither tool is available.
 pub fn decode_image_file_with_probe(
     probe: LinuxMediaProbe,
@@ -441,13 +482,28 @@ pub fn decode_image_file_with_probe(
         return decode_ppm_p6_file(&normalized);
     }
 
+    let mut in_process_png_err: Option<String> = None;
+    if let Some(png_res) = try_decode_png_in_process(&normalized) {
+        match png_res {
+            Ok(img) => return Ok(img),
+            Err(err) => in_process_png_err = Some(err),
+        }
+    }
+
     if !probe.has_ffmpeg && !probe.has_convert {
+        let reason = if let Some(png_err) = in_process_png_err {
+            format!(
+                "in-process PNG decode could not handle `{normalized}` ({png_err}), and fallback decoding requires `ffmpeg` or `imagemagick` (`convert`) in PATH (install e.g. `sudo apt install ffmpeg` or `sudo apt install imagemagick`); `.png` and `.ppm` (P6) files are decoded in-process"
+            )
+        } else {
+            format!(
+                "decoding image file `{normalized}` requires `ffmpeg` or `imagemagick` (`convert`) in PATH (install e.g. `sudo apt install ffmpeg` or `sudo apt install imagemagick`); `.png` and `.ppm` (P6) files are decoded in-process"
+            )
+        };
         return Err(S2Error::CapabilityUnavailable {
             namespace: "system.file.read".into(),
             host: host.to_owned(),
-            reason: format!(
-                "decoding image file `{normalized}` requires `ffmpeg` or `imagemagick` (`convert`) in PATH (install e.g. `sudo apt install ffmpeg` or `sudo apt install imagemagick`); `.ppm` (P6) files are decoded in-process"
-            ),
+            reason,
             siblings: vec!["system.display.capture".into()],
         });
     }
@@ -1399,6 +1455,8 @@ mod tests {
                 assert_eq!(host, "stone-01");
                 assert!(reason.contains("ffmpeg"));
                 assert!(reason.contains("imagemagick"));
+                assert!(reason.contains(".png"));
+                assert!(reason.contains(".ppm"));
             }
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }
@@ -1491,6 +1549,44 @@ mod tests {
         assert_eq!(decoded.width, 2);
         assert_eq!(decoded.height, 1);
         assert_eq!(decoded.rgb, vec![255, 0, 0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn decode_png_works_in_process_without_ffmpeg_or_convert() {
+        let none = LinuxMediaProbe {
+            has_ffmpeg: false,
+            has_convert: false,
+        };
+        let rgb = vec![
+            255, 0, 0, 0, 255, 0, 0, 0, 255, // row 0
+            10, 20, 30, 40, 50, 60, 200, 210, 220, // row 1
+        ];
+        let png = s2_engine::display::encode_png_deflate_rgb(3, 2, &rgb);
+
+        let uniq = format!(
+            "s2_linux_media_test_{}_{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let path = std::env::temp_dir().join(&uniq);
+        fs::write(&path, &png).expect("write temp png");
+
+        let decoded = decode_image_file_with_probe(
+            none,
+            "alpine-kde",
+            path.to_str().expect("utf8 temp path"),
+        )
+        .expect("decode png in-process without ffmpeg/convert");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(decoded.monitor_id, uniq);
+        assert_eq!(decoded.width, 3);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.native_width, 3);
+        assert_eq!(decoded.native_height, 2);
+        assert_eq!(decoded.rgb, rgb);
     }
 
     #[test]

@@ -136,8 +136,77 @@ fn parse_x11_socket_name(name: &str) -> Option<(u32, String)> {
     Some((num, format!(":{num}")))
 }
 
-#[cfg(target_os = "linux")]
-fn current_effective_uid() -> Option<u32> {
+/// Desktop & session bus environment variables extracted from a running desktop process's
+/// `/proc/<pid>/environ` (critical on non-`systemd` distros such as Alpine OpenRC where
+/// `dbus-run-session` places the session bus socket at a random `/tmp/dbus-*` path).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopProcEnv {
+    pub dbus_session_bus_address: Option<String>,
+    pub wayland_display: Option<String>,
+    pub display: Option<String>,
+    pub xdg_runtime_dir: Option<String>,
+    pub xdg_current_desktop: Option<String>,
+}
+
+/// Parses NUL-delimited `/proc/<pid>/environ` bytes for desktop session variables
+/// (`DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`,
+/// `XDG_CURRENT_DESKTOP`).
+pub fn parse_proc_environ_desktop_vars(raw: &[u8]) -> DesktopProcEnv {
+    let mut env = DesktopProcEnv::default();
+    for entry in raw.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((key, raw_val)) = text.split_once('=') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "DBUS_SESSION_BUS_ADDRESS" => env.dbus_session_bus_address = Some(val.to_owned()),
+            "WAYLAND_DISPLAY" => env.wayland_display = Some(val.to_owned()),
+            "DISPLAY" => env.display = Some(val.to_owned()),
+            "XDG_RUNTIME_DIR" => env.xdg_runtime_dir = Some(val.to_owned()),
+            "XDG_CURRENT_DESKTOP" => env.xdg_current_desktop = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+    env
+}
+
+/// Priority-ordered `/proc/<pid>/comm` names (including Linux's 15-character kernel truncation
+/// forms `startplasma-way` and `dbus-run-sessio`) for graphical desktop session processes.
+#[cfg(any(unix, test))]
+const DESKTOP_PROCESS_PRIORITY: &[&str] = &[
+    "plasmashell",
+    "kwin_wayland",
+    "kwin_wayland_wr",
+    "kwin_x11",
+    "gnome-shell",
+    "Hyprland",
+    "sway",
+    "startplasma-wayland",
+    "startplasma-way",
+    "plasma_session",
+    "dbus-run-session",
+    "dbus-run-sessio",
+];
+
+#[cfg(any(unix, test))]
+fn desktop_process_rank(comm: &str) -> Option<usize> {
+    let trimmed = comm.trim();
+    DESKTOP_PROCESS_PRIORITY
+        .iter()
+        .position(|&name| name == trimmed)
+}
+
+#[cfg(unix)]
+pub(crate) fn current_effective_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
 
     if let Ok(status) = std::fs::read_to_string("/proc/self/status")
@@ -146,6 +215,132 @@ fn current_effective_uid() -> Option<u32> {
         return Some(uid);
     }
     std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Scans `/proc/<pid>/comm` and `/proc/<pid>/environ` for processes owned by the current UID
+/// matching known graphical desktop session processes, recovering `DBUS_SESSION_BUS_ADDRESS` and
+/// display variables on non-`systemd` hosts (`dbus-run-session` / OpenRC).
+#[cfg(unix)]
+pub fn discover_desktop_proc_environ() -> DesktopProcEnv {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(my_uid) = current_effective_uid() else {
+        return DesktopProcEnv::default();
+    };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return DesktopProcEnv::default();
+    };
+
+    let mut candidates: Vec<(u8, usize, DesktopProcEnv)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(meta) = fs::metadata(&pid_dir) else {
+            continue;
+        };
+        if meta.uid() != my_uid {
+            continue;
+        }
+        let Ok(comm) = fs::read_to_string(pid_dir.join("comm")) else {
+            continue;
+        };
+        let Some(rank) = desktop_process_rank(&comm) else {
+            continue;
+        };
+        let Ok(raw_env) = fs::read(pid_dir.join("environ")) else {
+            continue;
+        };
+        let env = parse_proc_environ_desktop_vars(&raw_env);
+        if env.dbus_session_bus_address.is_none()
+            && env.wayland_display.is_none()
+            && env.display.is_none()
+            && env.xdg_runtime_dir.is_none()
+            && env.xdg_current_desktop.is_none()
+        {
+            continue;
+        }
+        let dbus_tier = match env.dbus_session_bus_address.as_deref() {
+            Some(addr)
+                if dbus_portal::parse_dbus_unix_socket_path(addr).is_some_and(|p| p.exists()) =>
+            {
+                0
+            }
+            Some(_) => 1,
+            None => 2,
+        };
+        candidates.push((dbus_tier, rank, env));
+    }
+
+    candidates.sort_by_key(|(tier, rank, _)| (*tier, *rank));
+
+    let mut merged = DesktopProcEnv::default();
+    for (_, _, cand) in candidates {
+        if merged.dbus_session_bus_address.is_none() {
+            merged.dbus_session_bus_address = cand.dbus_session_bus_address;
+        }
+        if merged.wayland_display.is_none() {
+            merged.wayland_display = cand.wayland_display;
+        }
+        if merged.display.is_none() {
+            merged.display = cand.display;
+        }
+        if merged.xdg_runtime_dir.is_none() {
+            merged.xdg_runtime_dir = cand.xdg_runtime_dir;
+        }
+        if merged.xdg_current_desktop.is_none() {
+            merged.xdg_current_desktop = cand.xdg_current_desktop;
+        }
+    }
+    merged
+}
+
+/// Non-Unix stub so `s2-adapter-linux` compiles cleanly on Windows/non-Unix targets.
+#[cfg(not(unix))]
+pub fn discover_desktop_proc_environ() -> DesktopProcEnv {
+    DesktopProcEnv::default()
+}
+
+/// Scans `/tmp/dbus-*` for a live Unix domain socket owned by the current effective UID.
+#[cfg(unix)]
+pub(crate) fn find_tmp_dbus_socket() -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixStream;
+
+    let my_uid = current_effective_uid()?;
+    let read_dir = fs::read_dir("/tmp").ok()?;
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if !name.starts_with("dbus-") || name.len() <= "dbus-".len() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() || meta.uid() != my_uid {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        candidates.push((mtime, name.to_owned(), path));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, path) in candidates {
+        if UnixStream::connect(&path).is_ok() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -238,12 +433,33 @@ pub fn detect_display_env() -> (Option<String>, Option<String>, Option<String>) 
         }
     }
 
+    let mut checked_proc_env = false;
+    if xdg_runtime_dir.is_none() {
+        checked_proc_env = true;
+        let proc_env = discover_desktop_proc_environ();
+        xdg_runtime_dir = proc_env.xdg_runtime_dir;
+        if wayland_display.is_none() {
+            wayland_display = proc_env.wayland_display;
+        }
+        if x11_display.is_none() {
+            x11_display = proc_env.display;
+        }
+    }
+
     if wayland_display.is_none() && x11_display.is_none() {
         if let Some(ref runtime_dir) = xdg_runtime_dir {
             wayland_display = find_active_wayland_socket(std::path::Path::new(runtime_dir));
         }
         if wayland_display.is_none() {
             x11_display = find_active_x11_display(std::path::Path::new("/tmp/.X11-unix"));
+        }
+        if wayland_display.is_none() && x11_display.is_none() && !checked_proc_env {
+            let proc_env = discover_desktop_proc_environ();
+            if xdg_runtime_dir.is_none() {
+                xdg_runtime_dir = proc_env.xdg_runtime_dir;
+            }
+            wayland_display = proc_env.wayland_display;
+            x11_display = proc_env.display;
         }
     }
 
@@ -266,6 +482,7 @@ pub(crate) fn build_session_child_env(
     runtime_dir: Option<String>,
     existing_dbus: Option<String>,
     has_bus_socket: bool,
+    discovered_dbus: Option<String>,
 ) -> Vec<(&'static str, String)> {
     let mut envs = Vec::with_capacity(4);
     if let Some(w) = wayland {
@@ -274,13 +491,20 @@ pub(crate) fn build_session_child_env(
     if let Some(d) = x11 {
         envs.push(("DISPLAY", d));
     }
+    let resolved_dbus = if existing_dbus.is_some() {
+        None
+    } else if has_bus_socket {
+        runtime_dir
+            .as_deref()
+            .map(|rt| format!("unix:path={rt}/bus"))
+    } else {
+        discovered_dbus
+    };
     if let Some(rt) = runtime_dir {
-        let dbus =
-            (existing_dbus.is_none() && has_bus_socket).then(|| format!("unix:path={rt}/bus"));
         envs.push(("XDG_RUNTIME_DIR", rt));
-        if let Some(addr) = dbus {
-            envs.push(("DBUS_SESSION_BUS_ADDRESS", addr));
-        }
+    }
+    if let Some(addr) = resolved_dbus {
+        envs.push(("DBUS_SESSION_BUS_ADDRESS", addr));
     }
     envs
 }
@@ -288,13 +512,36 @@ pub(crate) fn build_session_child_env(
 pub(crate) fn display_child_env() -> Vec<(&'static str, String)> {
     let (wayland, x11, runtime_dir) = detect_display_env();
     let existing_dbus = non_empty_env("DBUS_SESSION_BUS_ADDRESS");
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let has_bus_socket = runtime_dir
         .as_deref()
         .is_some_and(|rt| std::path::Path::new(rt).join("bus").exists());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let has_bus_socket = false;
-    build_session_child_env(wayland, x11, runtime_dir, existing_dbus, has_bus_socket)
+
+    #[cfg(unix)]
+    let discovered_dbus = if existing_dbus.is_none() && !has_bus_socket {
+        let user_bus = current_effective_uid()
+            .map(|uid| format!("/run/user/{uid}/bus"))
+            .filter(|p| std::path::Path::new(p).exists())
+            .map(|p| format!("unix:path={p}"));
+        user_bus
+            .or_else(|| discover_desktop_proc_environ().dbus_session_bus_address)
+            .or_else(|| find_tmp_dbus_socket().map(|p| format!("unix:path={}", p.display())))
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let discovered_dbus = None;
+
+    build_session_child_env(
+        wayland,
+        x11,
+        runtime_dir,
+        existing_dbus,
+        has_bus_socket,
+        discovered_dbus,
+    )
 }
 
 pub(crate) fn run_display_cmd(
@@ -1668,6 +1915,7 @@ mod tests {
             Some("/run/user/1000".into()),
             None,
             true,
+            None,
         );
         assert_eq!(
             injected,
@@ -1687,6 +1935,7 @@ mod tests {
             Some("/run/user/1000".into()),
             Some("unix:path=/custom/bus".into()),
             true,
+            Some("unix:path=/tmp/dbus-ignored".into()),
         );
         assert_eq!(
             preserved,
@@ -1694,6 +1943,72 @@ mod tests {
                 ("DISPLAY", ":0".to_owned()),
                 ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
             ]
+        );
+        // Non-systemd OpenRC fallback: no `/run/user/<uid>/bus`, propagate discovered `/tmp/dbus-*`.
+        let alpine_openrc = build_session_child_env(
+            Some("wayland-0".into()),
+            Some(":0".into()),
+            Some("/run/user/1000".into()),
+            None,
+            false,
+            Some("unix:path=/tmp/dbus-test123,guid=abc".into()),
+        );
+        assert_eq!(
+            alpine_openrc,
+            vec![
+                ("WAYLAND_DISPLAY", "wayland-0".to_owned()),
+                ("DISPLAY", ":0".to_owned()),
+                ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/tmp/dbus-test123,guid=abc".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_proc_environ_desktop_vars_extracts_alpine_plasma6_dbus_run_session() {
+        let fixture = b"XDG_RUNTIME_DIR=/run/user/1000\0XDG_CURRENT_DESKTOP=KDE\0DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-test123,guid=abc\0DISPLAY=:0\0WAYLAND_DISPLAY=wayland-0\0";
+        let parsed = parse_proc_environ_desktop_vars(fixture);
+        assert_eq!(
+            parsed,
+            DesktopProcEnv {
+                dbus_session_bus_address: Some("unix:path=/tmp/dbus-test123,guid=abc".to_owned()),
+                wayland_display: Some("wayland-0".to_owned()),
+                display: Some(":0".to_owned()),
+                xdg_runtime_dir: Some("/run/user/1000".to_owned()),
+                xdg_current_desktop: Some("KDE".to_owned()),
+            }
+        );
+
+        // Handles invalid UTF-8 noise, empty values, missing `=`, and unrelated vars gracefully.
+        let noisy = b"HOME=/home/user\0BAD_BYTES=\xff\xfe\0MALFORMED_NO_EQ\0DISPLAY=\0DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/dbus-xyz,guid=123\0";
+        let parsed_noisy = parse_proc_environ_desktop_vars(noisy);
+        assert_eq!(
+            parsed_noisy,
+            DesktopProcEnv {
+                dbus_session_bus_address: Some("unix:path=/tmp/dbus-xyz,guid=123".to_owned()),
+                wayland_display: None,
+                display: None,
+                xdg_runtime_dir: None,
+                xdg_current_desktop: None,
+            }
+        );
+
+        assert_eq!(parse_proc_environ_desktop_vars(b""), DesktopProcEnv::default());
+
+        // Desktop process matching covers both full names and Linux 15-char comm truncations.
+        assert!(desktop_process_rank("plasmashell").is_some());
+        assert!(desktop_process_rank("kwin_wayland").is_some());
+        assert!(desktop_process_rank("startplasma-wayland").is_some());
+        assert!(desktop_process_rank("startplasma-way").is_some());
+        assert!(desktop_process_rank("dbus-run-session").is_some());
+        assert!(desktop_process_rank("dbus-run-sessio").is_some());
+        assert!(desktop_process_rank("sshd").is_none());
+        assert!(
+            desktop_process_rank("plasmashell").unwrap()
+                < desktop_process_rank("dbus-run-session").unwrap()
         );
     }
 }
