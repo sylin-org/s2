@@ -2762,6 +2762,8 @@ Encoders:
         assert!(nvenc.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
         assert!(nvenc.windows(2).any(|w| w == ["-g", "30"]));
         assert!(nvenc.windows(2).any(|w| w == ["-bf", "0"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-zerolatency", "1"]));
+        assert!(nvenc.windows(2).any(|w| w == ["-delay", "0"]));
         assert!(nvenc.windows(2).any(|w| w == ["-flush_packets", "1"]));
         assert!(!nvenc.iter().any(|a| a == "-b:v"));
 
@@ -2777,7 +2779,22 @@ Encoders:
             .expect("vaapi_device flag");
         let in_pos = vaapi.iter().position(|a| a == "-i").expect("input flag");
         assert!(dev_pos < in_pos, "-vaapi_device must precede -i");
-        assert_eq!(vaapi[dev_pos + 1], "/dev/dri/renderD128");
+        assert!(
+            vaapi[dev_pos + 1].starts_with("/dev/dri/renderD"),
+            "unexpected vaapi render device: {}",
+            vaapi[dev_pos + 1]
+        );
+        assert_eq!(
+            select_vaapi_render_device_from_entries(&[
+                ("renderD128", "0x10de"),
+                ("renderD129", "0x8086"),
+            ]),
+            "/dev/dri/renderD129"
+        );
+        assert_eq!(
+            select_vaapi_render_device_from_entries(&[]),
+            "/dev/dri/renderD128"
+        );
         assert!(
             vaapi
                 .windows(2)
