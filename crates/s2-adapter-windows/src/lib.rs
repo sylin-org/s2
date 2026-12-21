@@ -39,19 +39,22 @@ use s2_engine::{
     RawAudioChunk, RawDisplayImage, VideoEncoderSession,
 };
 use s2_spec::{
-    AdapterInfo, AudioDeviceRecord, ClipboardMimeEntry, DeviceExport, DeviceRecord, MemoryPool,
-    MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
-    NamespaceReceipt, ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding,
-    StorageVolume,
+    AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
+    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
 };
 #[cfg(windows)]
-use s2_spec::{AudioDirection, DisplayCaptureOptions, DisplayMonitorRecord, SystemEventRecord};
+use s2_spec::{
+    AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DisplayCaptureOptions,
+    DisplayMonitorRecord, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
+    NamespaceReceipt, SystemEventRecord,
+};
 #[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::atomic::AtomicBool;
 #[cfg(windows)]
 use std::thread::JoinHandle;
+#[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
 use tokio::sync::broadcast;
