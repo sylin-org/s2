@@ -2,9 +2,10 @@
 
 **Adapter ID:** `linux/procfs+sysfs+<systemd|openrc>`  
 **Verified Silicon Targets:**
-- `test-01` — CachyOS desktop, `systemd`, Btrfs 7-subvolume root (`/dev/sda2`), NVIDIA GeForce RTX 3050 (8 GiB), GLIBC 2.44
+- `test-01` — CachyOS desktop, `systemd`, KDE Plasma 6 (Wayland), PipeWire, Btrfs 7-subvolume root (`/dev/sda2`), NVIDIA GeForce RTX 3050 (8 GiB), GLIBC 2.44
+- `bluefin` — Bluefin 44 (Fedora Silverblue Atomic / immutable `composefs`), `systemd`, GNOME Wayland (`Gateway 2000 22" 1920x1080@60`), PipeWire, `wl-clipboard`, `chronyc`, `ffmpeg`
 - `stone-obsidian-summit` — Debian 13 server, Intel Core i5-13500, `systemd`, LVM `dm-0` over NVMe (`CT500P5PSSD8`), root-owned MongoDB on `tcp/27017`, GLIBC 2.41
-- `stone-topaz-butte` — Dell Wyse 5070 thin client, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash, headless low-power Stone
+- `stone-topaz-butte` — Dell Wyse 5070 thin client, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash, headless low-power Stone (Debian 13)
 
 **Execution Principle:** `#![forbid(unsafe_code)]` pure Rust parsing over `/proc` and `/sys` with zero-subprocess cold paths, gated external probes only when hardware vendor IDs require them, and static `x86_64-unknown-linux-musl` fleet distribution.
 
@@ -24,6 +25,10 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 | `procfs_storage_dedup` | Ledger handle (refined facet of `procfs`) | Canonical block-source mount deduplication for Btrfs subvolumes & bind mounts (`storage.rs`) |
 | `sysfs_dm_slaves` | Ledger handle (refined facet of `sysfs_pci_usb`) | Recursive `/sys/block/dm-*/slaves/` and `md*/slaves/` physical bus & model resolution (`storage.rs`, `devices.rs`) |
 | `nvidia_vram` | Ledger handle (companion to `drm_vram`) | PCI `0x10de`-gated `nvidia-smi` VRAM probe + companion `.1` GPU HDMI audio suppression (`memory.rs`, `devices.rs`) |
+| `linux_display_subadapters` | Tier-0 namespace (`system.display.*`) | Compositor-aware display ladder: Hyprland, KDE Plasma 6 (`kscreen-doctor` + `spectacle`), wlroots (`wlr-randr` + `grim`), GNOME Wayland (`Mutter.DisplayConfig` + pure-Rust D-Bus v1 `xdg-desktop-portal`), X11 (`xrandr` + `x11grab`), honest headless degradation (`display.rs`) |
+| `linux_dbus_portal` | Ledger handle (facet of `system.display.capture`) | Pure-Rust `#![forbid(unsafe_code)]`, zero-dep D-Bus wire protocol v1 client over `UnixStream` (`EXTERNAL` SASL auth, `Hello`, `AddMatch`, unicast `Request.Response`) (`display.rs`) |
+| `linux_media_pipeline` | Media encoders (`as mp4`/`aac`/`mp3`/`wav`) | Pure-Rust `Fmp4Muxer` + `WavEncoder` paired with low-latency `ffmpeg` H.264/AAC/MP3/decode ladder & pure-Rust PPM P6 decoder (`media.rs`) |
+| `linux_push_events` | Tier-0 stream (`system.events`) | `#![forbid(unsafe_code)]` `pactl subscribe` audio topology push bridge into unified `SystemEventRecord` bus (`events.rs`) |
 
 ---
 
@@ -101,3 +106,68 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/identity.rs`: `InitSystem::detect`, `InitSystem::detect_from_paths`, `build_adapter_info`
   - `crates/s2-adapter-linux/src/services.rs`: `parse_systemd_list_units`, `parse_systemd_show`, `systemd_props_to_records`, `parse_openrc_status`, `parse_openrc_init_script_deps`, `openrc_rows_to_records`, `build_service_verb_plan`, `execute_service_verb`
   - Unit tests: `builds_adapter_info_for_systemd_and_openrc`, `parses_systemd_list_units_including_failed_bullet`, `parses_systemd_show_builds_dependencies_and_dry_run_plan`, `parses_openrc_status_deps_and_dry_run_plan`
+
+---
+
+### 6. Linux Desktop Compositor Fragmentation (KDE Plasma 6, GNOME Wayland, wlroots/Hyprland, X11, Headless)
+
+- **OS Quirk / Trap:** Linux has no single universal display server or monitor/capture API. Every desktop stack exposes a distinct protocol: Hyprland (`hyprctl monitors -j` + `grim`), KDE Plasma 6 (`kscreen-doctor -j` + `spectacle -b -n -f -o`), wlroots/Sway (`wlr-randr` + `grim`), GNOME Wayland (`org.gnome.Mutter.DisplayConfig` + `xdg-desktop-portal`), X11 (`xrandr` + `ffmpeg -f x11grab`), and headless thin clients (zero graphical session).
+- **Observed Live Symptom:** Before adding compositor sub-adapters, `bluefin` (Bluefin 44 GNOME Wayland with a live `Gateway 2000 22" 1920x1080@60` on `HDMI-1`) and `test-01` (CachyOS KDE Plasma 6) reported zero monitors and failed `screen.capture`, whereas `stone-topaz-butte` (headless Debian 13) needed to honestly omit display capabilities rather than failing noisily.
+- **Adapter Decision:** Implement a composable Linux display sub-adapter ladder that probes the active graphical stack (`hyprctl` → `kscreen-doctor -j` → `wlr-randr` → `org.gnome.Mutter.DisplayConfig` GVariant parser → `xrandr`) and pairs each compositor with its native capture path (`grim`, `spectacle` with `.ppm` direct fast-path + `.png` fallback, pure-Rust D-Bus `xdg-desktop-portal`, `ffmpeg -f x11grab`). On headless machines (`stone-topaz-butte`), `s2 capabilities` honestly omits `system.display.*` and `system.audio.*` (11/11 headless capabilities) and returns sibling-hinted `capability_unavailable` errors.
+- **Capability Handle:** `linux_display_subadapters`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/display.rs`: `enumerate_monitors_with_probe`, `parse_hyprctl_monitors_json`, `parse_kscreen_doctor_json`, `parse_wlr_randr_output`, `parse_mutter_display_config`, `parse_xrandr_output`, `capture_wayland_spectacle`
+  - Unit tests: `parse_kscreen_doctor_json_handles_multi_monitor_empty_and_inactive_outputs`, `parse_mutter_display_config_parses_bluefin_single_and_multi_monitor`, `headless_degradation_omits_display_capabilities_and_returns_clean_errors`
+
+---
+
+### 7. GNOME 41+ `Shell.Screenshot` Lockdown & `xdg-desktop-portal` Unicast `Request.Response`
+
+- **OS Quirk / Trap:** GNOME 41+ restricts `org.gnome.Shell.Screenshot` with `AccessDenied`, pushing capture onto `org.freedesktop.portal.Screenshot.Screenshot`. Critically, `xdg-desktop-portal` delivers the completion signal (`org.freedesktop.portal.Request.Response`) **unicast** exclusively to the caller's unique D-Bus connection name (e.g. `:1.175`). Spawning two separate CLI processes (`gdbus monitor` + `gdbus call`) opens two independent D-Bus connections, so `gdbus monitor` never receives `gdbus call`'s unicast reply (and modern `dbus-broker` ignores non-matching eavesdropping). Additionally, portal screenshot writes a temporary PNG under `~/Pictures/`, and cancelling a multi-frame stream mid-flight can leave an in-flight 0-byte placeholder file.
+- **Observed Live Symptom:** On `bluefin` (Bluefin 44 / `dbus-broker`), `org.gnome.Shell.Screenshot` returned `AccessDenied`, and a two-process `gdbus monitor` + `gdbus call` harness timed out after 4 s even though GNOME had already captured a `2.8 MiB` PNG (`~/Pictures/Screenshot-3.png`). Switching to a single persistent Unix-socket connection delivered the `Response` signal in `~819 ms`.
+- **Adapter Decision:** Built a self-contained, `#![forbid(unsafe_code)]`, zero-dependency **D-Bus wire protocol v1 client** (`mod dbus_portal` over `std::os::unix::net::UnixStream`) using `EXTERNAL` SASL auth (`\0AUTH EXTERNAL <hex(ascii_uid)>\r\n`) on a single connection: `Hello` → `AddMatch` (covering both `dbus-broker` and classic `dbus-daemon`) → `org.freedesktop.portal.Screenshot.Screenshot` (`{'interactive': <false>}`) → wait for matching unicast `Request.Response`, followed by RAII `RemoveFileOnDrop` cleanup of the temporary PNG. Verified live on `bluefin`: `screen.preview` (`320×180` PNG), `screen.capture width=640` (`640×360` PNG), MJPEG stream, and live `screen.capture + audio/playback as mp4` (`ffprobe`-verified `640×360 H.264 + 48 kHz stereo AAC`). *(Next performance tier for 30–60 Hz GNOME continuous streaming with zero disk writes: `org.freedesktop.portal.ScreenCast` + PipeWire video stream.)*
+- **Capability Handle:** `linux_dbus_portal`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/display.rs`: `mod dbus_portal`, `parse_dbus_unix_socket_path`, `encode_dbus_external_auth`, `build_portal_screenshot_call`, `parse_dbus_message`, `parse_portal_response_body`, `capture_via_xdg_portal`, `RemoveFileOnDrop`
+  - Unit tests: `parse_dbus_unix_socket_path_handles_standard_guid_percent_encoded_lists_and_ignores_others`, `encode_dbus_external_auth_encodes_ascii_decimal_uid_as_hex`, `build_portal_screenshot_call_frames_and_aligns_wire_protocol_v1_cleanly`, `parse_dbus_message_header_and_body_handles_le_be_bluefin_response_and_errors`
+
+---
+
+### 8. SSH & Background Daemon Sessions Missing `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS`
+
+- **OS Quirk / Trap:** Non-interactive SSH shells and background `s2 serve` daemons do not inherit desktop environment variables (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`), causing `gsettings`, `kscreen-doctor`, `wl-paste`, and session D-Bus connections to fail or silently misclassify an active desktop host as headless TTY.
+- **Observed Live Symptom:** Over SSH on `bluefin` and `test-01`, `s2 appearance` initially fell back to `linux/tty-ansi` instead of `linux/gnome-gsettings`, and `s2 display.monitors` returned 0 rows until the Wayland/D-Bus env vars were exported manually.
+- **Adapter Decision:** Passively discover the active user's runtime sockets (`/run/user/<uid>/wayland-*`, `/tmp/.X11-unix/X*`, `/run/user/<uid>/bus`) in `discover_linux_display_env` / `display_child_env` and propagate them automatically to every graphical sub-command (`gsettings`, `gdbus`, `kscreen-doctor`, `spectacle`, `wl-paste`) and the pure-Rust D-Bus client. Verified live on `bluefin`: `s2 display.monitors` and `s2 appearance` (`linux/gnome-gsettings`) succeed over bare SSH with zero manual exports.
+- **Capability Handle:** `linux_display_subadapters`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/display.rs`: `discover_linux_display_env`, `display_child_env`, `run_display_cmd`
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `run_cmd_with_env` (`gsettings` & `wl-paste` session propagation)
+  - Unit test: `display_session_socket_and_crop_helpers_are_deterministic`
+
+---
+
+### 9. `ffmpeg` `rawvideo` Pipe Demuxer Buffering Empty SPS/PPS on Low-FPS VFR Streams
+
+- **OS Quirk / Trap:** When feeding low-FPS live frames (e.g. `every .5s` or static-image `watch 'cover.ppm' + audio as mp4` at `1–2 Hz`) into `ffmpeg -f rawvideo -r 1 -c:v libx264`, `ffmpeg`'s rawvideo demuxer and `libx264` lookahead buffer ~5 frames before emitting the initial Annex-B SPS/PPS NAL units needed to construct the ISO BMFF `avcC` init segment.
+- **Observed Live Symptom:** On `test-01` (CachyOS) and `bluefin`, low-rate MP4 pipelines produced zero `avcC` bytes or stalled waiting for SPS/PPS on short captures.
+- **Adapter Decision:** Pass `-fflags +nobuffer -flags low_delay -flush_packets 1`, clamp the internal pipe demuxer rate to `gop.max(15)` (while preserving true variable frame durations inside S²'s pure-Rust `Fmp4Muxer`), and bootstrap up to 3 warm-up frames in `FfmpegH264Encoder::open()` so SPS/PPS + `avcC` are populated deterministically before frame 0. Verified live via `ffprobe` on both `test-01` and `bluefin` (`h264` + `aac` 48 kHz stereo).
+- **Capability Handle:** `linux_media_pipeline`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/media.rs`: `FfmpegH264Encoder`, `build_ffmpeg_h264_args`, `extract_h264_chunk`, `strip_adts_frames`
+  - Unit tests: `command_builders_h264_aac_mp3_args`, `extract_h264_chunk_populates_sps_pps_and_builds_avcc`, `strip_adts_frames_multi_frame_back_to_back`
+
+---
+
+### 10. Immutable Atomic Distros (`composefs` / `ostree` on Bluefin) & Cross-Distro `musl` Fleet Parity
+
+- **OS Quirk / Trap:** Immutable Fedora Atomic / Bluefin workstations mount `/` as a read-only `composefs` overlay backed by `ostree` with `/var/home` bind mounts, alongside `chronyc`, `wl-clipboard`, and PipeWire, while rolling CachyOS (`GLIBC 2.44`), Debian 13 (`GLIBC 2.41`), and Alpine (`musl`) diverge sharply in shared libraries and userland tools.
+- **Observed Live Symptom:** Live fleet verification confirmed a single stripped `14 MiB` `x86_64-unknown-linux-musl` binary built once on `test-01` runs identically across all three Linux classes with zero dependency issues:
+  - `bluefin` (Bluefin 44 Immutable, GNOME Wayland): **29/29** capabilities, live `Gateway 2000 22"` monitor, GNOME `gsettings`, pure-Rust D-Bus Wayland capture, PipeWire spectrum/WAV/AAC/MP3/MJPEG/A+V fMP4, and remote LAN `HTTP 403 policy_denied` enforcement on `local`-only `display.capture`.
+  - `test-01` (CachyOS, KDE Plasma 6, RTX 3050): **26/26** capabilities, NVIDIA VRAM, PipeWire spectrum/WAV/AAC/MP3, `cover.ppm + audio as mp4`, Koi HTTPS (`https://s2.test-01.internal`).
+  - `stone-topaz-butte` (Debian 13 headless thin client): **11/11** honest headless capabilities (`linux/tty-ansi`, `linux/timedatectl`), clean sibling-hinted refusal on `audio`/`screen.capture`, protobuf/CBOR, `watch events`, `watch metrics`.
+- **Adapter Decision:** Standardize Linux fleet distribution on static `x86_64-unknown-linux-musl` builds + runtime capability probing (zero compile-time distro forks) and enforce strictest-ring `min(ring(source_i))` trust policy across composed multi-track pipelines so `local`-only capabilities (`display.capture`, `audio.devices.recording`, `system.file.read`) are never leaked over LAN `s2 serve`.
+- **Capability Handle:** `procfs_storage_dedup`, `linux_display_subadapters`, `linux_dbus_portal`, `linux_media_pipeline`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `LinuxNamespaceProbe`, `capabilities_for_probe`
+  - `crates/s2-engine/src/policy.rs` & `crates/s2-engine/src/pipeline.rs`: `CapabilityPolicy`, strictest-ring pipeline composition
+  - Unit tests: `honest_capability_lattice_headless_vs_desktop`, `headless_s2_engine_returns_sibling_hint_and_reads_clock_and_tty_appearance`

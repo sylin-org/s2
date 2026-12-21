@@ -145,3 +145,39 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-windows/src/identity
 - **Code & Test Anchor:**
   - `crates/s2-adapter-windows/src/devices.rs`: `decode_usb_link_info`, `collect_usb_link_speeds`
   - `crates/s2-adapter-windows/src/lib.rs`: `decode_usb_link_info_superspeed_v2_flags`, `live_devices_and_gpu_exports`
+
+---
+
+### 8. 60 Hz 4K Display Capture via DXGI Desktop Duplication & On-GPU `VideoProcessorBlt` Downscaling
+
+- **OS Quirk / Trap:** Naive GDI `BitBlt` or full-resolution 4K CPU readback (`3840×2160×4 = 33.1 MiB/frame`) saturates PCIe bandwidth and CPU cores well below 30 Hz, and recreating DXGI Desktop Duplication or `IWICImagingFactory` per frame adds millisecond-scale COM churn on every tick.
+- **Observed Live Symptom:** On `leo-desktop-01` (4K desktop, AMD Radeon RX 7900 XTX), switching to a persistent DXGI session with on-GPU `ID3D11VideoContext::VideoProcessorBlt` (`3840×2160 → 256×144` inside VRAM, `147 KiB` staging readback = `0.115 ms/iter`), zero-work static-frame reuse (`0.004 ms/iter` on `DXGI_ERROR_WAIT_TIMEOUT`), rebuild-only-on-`DXGI_ERROR_ACCESS_LOST`, and a hot thread-local `IWICImagingFactory` (`0.66 ms/frame` JPEG) achieved **60.2 fps CLI (`391.2 KB/s`)** and **60.7 fps live browser `<canvas>` `createImageBitmap` (`449.0 KB/s`)** with `0%` idle load when unsubscribed.
+- **Adapter Decision:** Use a demand-activated `DisplayCaptureHub` backed by a persistent DXGI + D3D11 Video Processor session (with scoped RAII `timeBeginPeriod(1)` and hot GDI fallback for session-0 / indirect displays) plus hot thread-local WIC encoders (`windows/wic-jpeg`, `windows/wic-png`) and pure-Rust Sub-filtered RFC-1951 deflate PNG baseline (`rust/deflate-png`).
+- **Capability Handle:** `dxgi_capture_60hz` *(Tier-0 `system.display.capture`)*
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-windows/src/display.rs`: `DxgiCaptureSession`, `encode_wic_jpeg`, `encode_wic_png`, `DisplayCaptureSession`
+  - `crates/s2-engine/src/display.rs`: `DisplayCaptureHub`, `encode_png_deflate_sub`
+
+---
+
+### 9. Zero-Install Live H.264/AAC fMP4 Streaming via Inbox Windows Media Foundation MFTs
+
+- **OS Quirk / Trap:** Stock Windows workstations ship without `ffmpeg` in `PATH`, yet users expect `watch screen.capture + audio/playback as mp4` and browser MSE `<video>` streaming to work out of the box with hardware-assisted encoding.
+- **Observed Live Symptom:** On `leo-desktop-01`, driving Windows Media Foundation's inbox H.264 and AAC MFTs (`MfH264Encoder`, `MfAacEncoder`) plus WIC image decoding (`windows/wic-decode`) directly into S²'s `#![forbid(unsafe_code)]` pure-Rust ISO BMFF `Fmp4Muxer` streamed live `640×360` video-only (`5.5 KB/s`) and muxed A+V (`windows/mf-h264+windows/mf-aac` @ `53.6 KB/s`) straight into Chrome MSE `<video>` with zero external binaries installed.
+- **Adapter Decision:** Prefer inbox Media Foundation H.264/AAC MFTs and WIC decoding on Windows, reserving optional `ffmpeg` fallback solely for MP3 (`audio/mpeg`), while keeping all muxing (`Fmp4Muxer`, `WavEncoder`) and `MediaPipelineHub` fan-out (cached `init_segment`, `force_keyframe` on late joiners) 100% pure Rust in `s2-engine`.
+- **Capability Handle:** `win32_media_foundation` *(Tier-0 media pipelines)*
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-windows/src/media.rs`: `MfH264Encoder`, `MfAacEncoder`, `decode_wic_image_file`
+  - `crates/s2-engine/src/fmp4.rs` & `crates/s2-engine/src/pipeline.rs`: `Fmp4Muxer`, `MediaPipelineHub`
+
+---
+
+### 10. Native COM Push Events (`IMMNotificationClient` + Registry) & WASAPI Bluetooth Self-Healing
+
+- **OS Quirk / Trap:** Polling audio endpoints misses hot-plug transitions and leaves active WASAPI loopback/capture sessions broken with `AUDCLNT_E_DEVICE_INVALIDATED` whenever a Bluetooth headset connects, disconnects, or Windows switches the default playback device.
+- **Observed Live Symptom:** Unplugging or switching default audio endpoints previously required restarting an active `audio.spectrum` or `audio as wav/mp4` stream.
+- **Adapter Decision:** Register a native COM `IMMNotificationClient` (audio device add/remove/state/default changes) and kernel `RegNotifyChangeKeyValue` (Dark/Light theme changes) pushing directly into the unified `system.events` (`events`) bus, and catch `AUDCLNT_E_DEVICE_INVALIDATED` inside `AudioTapHub` to transparently re-attach to the active default endpoint without dropping subscribers.
+- **Capability Handle:** `win32_push_events` *(Tier-0 `system.events`)*
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-windows/src/events.rs`: `WindowsEventMonitor`, `IMMNotificationClient` bridge, `RegNotifyChangeKeyValue` watcher
+  - `crates/s2-adapter-windows/src/audio.rs`: `AUDCLNT_E_DEVICE_INVALIDATED` re-attach handling
