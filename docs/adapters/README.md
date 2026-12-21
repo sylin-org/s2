@@ -2,6 +2,8 @@
 
 Real operating systems do not fail cleanly—they lie by omission, double-count virtualized views, hide physical buses behind software mappers, and enforce silent privilege boundaries. Every time S² encounters an OS-specific quirk on physical silicon, that finding is absorbed **once** at the compile-time Adapter Seam (`s2-adapter-*`) and permanently recorded in this ledger.
 
+> **Want to validate or extend S² on your own OS, distro, or compositor with a coding agent?** Point your agent at **[`ADAPTER_PLAYBOOK.md`](./ADAPTER_PLAYBOOK.md)** (and root [`AGENTS.md`](../../AGENTS.md)) for copy-paste prompts, a read-only audit checklist, sub-adapter wiring map, and PR template.
+
 ---
 
 ## The Adapter Lessons Contract

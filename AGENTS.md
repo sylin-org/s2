@@ -1,0 +1,62 @@
+# AGENTS.md — Working with Coding Agents in S²
+
+This repository (`s2`, **Semantic Substrate**) is designed to be both **operated** and **extended** by coding agents alongside humans.
+
+If a user asked you to **audit S² on their machine, report OS/hardware gaps, or implement a new OS/distro/compositor sub-adapter**, go straight to **[`docs/adapters/ADAPTER_PLAYBOOK.md`](docs/adapters/ADAPTER_PLAYBOOK.md)** and follow its phased workflow.
+
+---
+
+## Workspace Map
+
+| Crate | Purpose | Safety & Dependency Rules |
+| :--- | :--- | :--- |
+| `crates/s2-core` | Platform-agnostic Stage-1 atoms, `PlatformAdapter` trait, capability types, `S2Error` | `#![forbid(unsafe_code)]`, minimal deps |
+| `crates/s2-engine` | `S2Engine`, hot `linqr-codec` instance (`codec.rs`), `#[rules]` doctor audit, `CapabilityPolicy`, `DisplayCaptureHub`, `AudioTapHub`, pure-Rust `Fmp4Muxer` (`fmp4.rs`), `MediaPipelineHub` (`pipeline.rs`) | `#![forbid(unsafe_code)]`, zero external media/protocol deps |
+| `crates/s2-adapter-linux` | Linux adapter & composable sub-adapters (`/proc`, `/sys`, `systemd`/`OpenRC`, PipeWire/PulseAudio, KDE/GNOME/Hyprland/wlroots/X11/headless, pure-Rust D-Bus v1 `UnixStream`, `ffmpeg` media ladder) | `#![forbid(unsafe_code)]`, compiles on **both Linux & Windows** (gate Unix-only stdlib calls with `#[cfg(unix)]` so workspace tests run cross-platform) |
+| `crates/s2-adapter-windows` | Windows adapter (Win32 SCM, SetupAPI/CfgMgr32, DXGI Desktop Duplication + GPU `VideoProcessorBlt`, WIC, WASAPI, Media Foundation H.264/AAC, COM `IMMNotificationClient`) | Isolated `unsafe` only inside Win32 FFI seams; safe wrappers everywhere else |
+| `crates/s2-cli` | Single-binary CLI (`s2`), Shell-Native LINQ, NDJSON/MJPEG/MP4/WAV/CBOR/Protobuf streaming, `s2 serve`, `s2 launch`, `s2 mcp` | `#![forbid(unsafe_code)]` |
+| `crates/s2-web` | Local HTTP/SSE/Multipart/fMP4 server, embedded zero-CDN Web Console (`crates/s2-web/ui/`), Streamable HTTP MCP (`POST /mcp`) | `#![forbid(unsafe_code)]`, **zero external CDN links**, **zero `innerHTML`** |
+| `crates/s2-mcp` | 2-tool stdio MCP server (`s2_discover`, `s2_exec`) | `#![forbid(unsafe_code)]` |
+
+---
+
+## Non-Negotiable Engineering Invariants
+
+1. **Memory Safety (`#![forbid(unsafe_code)]`):** Keep `#![forbid(unsafe_code)]` intact in every crate outside the isolated Win32 FFI modules in `s2-adapter-windows`. On Linux, prefer pure Rust over `/proc`, `/sys`, Unix domain sockets (like `dbus_portal`), or well-bounded subprocesses — never link C desktop libraries into `s2-adapter-linux`.
+2. **Zero Dependency Bloat:** Do **not** add third-party crates when stdlib or a small focused Rust helper suffices (especially for wire protocols, parsers, or muxers).
+3. **Fail Honest, Never Fabricate:** Never invent fake metrics, fake PIDs (`0`), or pretend a headless host has audio/displays. Report explicit boundaries (`capability_unavailable` with sibling hints, or omit unsupported capabilities cleanly from `s2 capabilities`).
+4. **Best Performance & Compatibility Per OS:** Different OSes and compositors behave differently — build clean, composable **sub-adapters** (`Init`, `Compositor/Display`, `Audio`, `GPU`, `Clipboard`, `Media`) with an ordered native-first fallback ladder rather than forcing a lowest-common-denominator path.
+5. **0% Idle Load:** Capture, audio tap, event bridges, and encoders must be **demand-activated** and tear down completely when the last subscriber disconnects.
+6. **Strictest-Ring Privacy by Default:** `system.display.capture`, `system.display.preview`, `system.audio.devices.recording`, and `system.file.read` default to `TrustRing::Local`; `system.clipboard` defaults to `read=Local, stream=Off`. Composed multi-track pipelines must enforce `min(ring(source_i))`.
+7. **Greenfield Discipline:** Do not introduce legacy aliases or compatibility shims for removed names.
+8. **Zero Secrets / Zero Hardware PII in Git:** Sanitize hostnames, usernames, LAN IPs, serial numbers, tokens, and never commit real desktop screenshots or audio recordings.
+
+---
+
+## Mandatory Verification Gates
+
+Before finishing any change or opening a PR:
+
+```bash
+# 1. Cross-platform workspace tests (runs Linux parser/wire tests even on Windows)
+cargo test --workspace
+
+# 2. Strict Clippy across all targets
+cargo clippy --workspace --all-targets --no-deps -- -D warnings
+```
+
+When targeting Linux fleets (CachyOS, Fedora/Bluefin, Debian, Alpine), verify static single-binary portability with:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p s2-cli
+```
+
+---
+
+## Key References
+
+- **Collaborating a New Setup / OS / Sub-Adapter:** [`docs/adapters/ADAPTER_PLAYBOOK.md`](docs/adapters/ADAPTER_PLAYBOOK.md)
+- **Per-OS Adapter Lessons Ledger:** [`docs/adapters/README.md`](docs/adapters/README.md) · [`docs/adapters/linux.md`](docs/adapters/linux.md) · [`docs/adapters/windows.md`](docs/adapters/windows.md)
+- **Hot Query Codec & Binary Wire Outputs:** [`docs/CODEC.md`](docs/CODEC.md)
+- **Quickstart & Practical Recipes:** [`docs/QUICKSTART.md`](docs/QUICKSTART.md) · [`docs/HOWTO.md`](docs/HOWTO.md)
