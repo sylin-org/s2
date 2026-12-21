@@ -7308,54 +7308,6 @@
     const dotEl = el("span", { class: "status-dot muted", "aria-hidden": "true" });
     const statusEl = el("span", { text: "idle" });
 
-    const hwSelect = el("select", {
-      class: "ctrl-select live-select-sm",
-      "aria-label": "Hardware video encoder acceleration",
-      title: "H.264 encoder acceleration: auto (prefer GPU), on (require GPU), or off (CPU)",
-      hidden: s.wire !== "mp4" ? true : undefined,
-      on: {
-        change: (ev) => {
-          s.hw = ev.target.value || "auto";
-          if (s.active && s.wire === "mp4") {
-            startLiveScreen();
-          } else {
-            renderLiveScreenTelemetry(null);
-            updateLiveScreenFoot();
-          }
-        }
-      }
-    },
-      LIVE_SCREEN_HW_OPTIONS.map((opt) => el("option", {
-        value: opt.value,
-        selected: opt.value === s.hw ? true : undefined,
-        text: opt.label
-      }))
-    );
-
-    const bitrateSelect = el("select", {
-      class: "ctrl-select live-select-sm",
-      "aria-label": "Video target bitrate",
-      title: "Optional H.264 target bitrate override (Auto, 1M, 2M, 4M, 8M)",
-      hidden: s.wire !== "mp4" ? true : undefined,
-      on: {
-        change: (ev) => {
-          s.bitrate = ev.target.value || "";
-          if (s.active && s.wire === "mp4") {
-            startLiveScreen();
-          } else {
-            renderLiveScreenTelemetry(null);
-            updateLiveScreenFoot();
-          }
-        }
-      }
-    },
-      LIVE_SCREEN_BITRATES.map((opt) => el("option", {
-        value: opt.value,
-        selected: opt.value === s.bitrate ? true : undefined,
-        text: opt.label
-      }))
-    );
-
     const cadenceSelect = el("select", {
       class: "ctrl-select live-select-sm",
       "aria-label": "Metrics sampling cadence",
