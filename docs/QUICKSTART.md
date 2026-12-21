@@ -130,12 +130,12 @@ MUTATION RECEIPT: services/Spooler disable [DRY-RUN]
 
 ---
 
-## Minute 4: Live Reactive Streams (`watch`)
+## Minute 4: Live Streams, OS Push Events, 60 Hz Capture & Binary Wire Outputs (`watch`, `get`, `as`)
 
-Stream live structural deltas as 1-line **NDJSON** frames — ideal for status bars, terminal monitors, and automation scripts:
+Stream live structural deltas, unified OS push events, real-time audio FFT spectrums, or hardware-accelerated 60 Hz screen frames — and encode any query directly to CBOR or Protobuf v3 with zero `protoc`:
 
 ```bash
-# Emit only live changes (skip initial snapshot), sampling every 250ms, stop after 5 change events
+# Emit only live process changes (skip initial snapshot), sampling every 250ms, stop after 5 change events
 s2 watch processes --changes-only every 250ms take 5
 
 # Watch a single service for up to 10 seconds
@@ -143,9 +143,27 @@ s2 watch service Spooler within 10s
 
 # Project only the fields your widget needs
 s2 watch processes --changes-only every 500ms take 5 select id,name,working_set_mb
+
+# Unified 0%-polling OS push event bus (Bluetooth/USB audio hot-plug, theme switches, display changes)
+s2 watch events where category=audio.device and (event=connect or event=disconnect)
+
+# Still screen thumbnail (`width=320`) & per-monitor portrait capture (`compression=lossy`)
+s2 get screen.preview --out preview.png
+s2 get screen.capture/mon-2 width=256 compression=lossy --out portrait.jpg
+
+# 60 Hz hardware-accelerated zero-Base64 live screen stream (DXGI + GPU VideoProcessorBlt on Windows)
+s2 watch screen.capture width=256 compression=lossy every 60hz as multipart/x-mixed-replace
+
+# Demand-activated 512-pt pure-Rust audio FFT spectrum (0% idle CPU, self-healing on device disconnect)
+s2 watch audio.spectrum bins=16 layout=stereo every 60hz
+
+# Zero-`protoc` binary Protobuf v3 / CBOR outputs & live `.proto3` schema synthesis
+s2 processes orderby working_set_mb desc take 5 as protobuf --out procs.pb
+s2 describe processes as proto
+s2 describe events as proto
 ```
 
-Each line is a self-contained JSON event (`snapshot`, `added`, `changed`, `removed`, or `heartbeat`):
+Each NDJSON `watch` line is a self-contained JSON event (`snapshot`, `added`, `changed`, `removed`, or `heartbeat`):
 
 ```json
 {"seq":1,"timestamp_ms":1797789794864,"domain":"processes","event":"changed","key":"5924","changed_fields":["private_mb","working_set_mb"],"row":{"exe_path":"","id":5924,"memory_share":0.0004,"name":"svchost.exe","parent_pid":1856,"private_mb":11,"status":"running","threads":17,"working_set_mb":24}}
@@ -155,25 +173,34 @@ Each line is a self-contained JSON event (`snapshot`, `added`, `changed`, `remov
 
 ---
 
-## Minute 5: Web Console, REST/SSE API & MCP Server
+## Minute 5: Web Console (`s2 launch`), Policy Control Plane, REST/SSE & MCP
 
 ### Start the Web Ingest Plane
 
 ```bash
+# Launch (or reuse) S² and open the Web Console directly in your browser
+s2 launch
+
+# Or run in the foreground on a specific port / address
 s2 serve --port 7722
-# Or bind to an explicit address:
 # s2 serve --bind 127.0.0.1:7722
 # Disable opportunistic local Koi integration (or set S2_NO_KOI=1):
 # s2 serve --port 7722 --no-koi
 ```
 
-- **In a browser:** Open `http://127.0.0.1:7722/` (`Accept: text/html`) — or `https://s2.<machine>.<suffix>` when local Koi is running (`http://127.0.0.1:5641`, override via `S2_KOI_URL`) — to launch the built-in dark-mode **S² Web Console** with one-click triage, doctor audit, query runner, Koi mesh status, and live SSE watch viewer.
-- **From `curl` or an agent:** `curl http://127.0.0.1:7722/` returns the self-describing JSON discovery manifest listing every domain, grammar rule, and REST/SSE/MCP endpoint:
+- **In a browser:** Open `http://127.0.0.1:7722/` (`Accept: text/html`) — or `https://s2.<machine>.<suffix>` when local Koi is running (`http://127.0.0.1:5641`, override via `S2_KOI_URL`) — to explore the **Sylin Night-Garden Web Console** (`Cards · Live · Workbench · Connect · Ask · Settings · About`):
+  - **`#live` 5-Panel Multi-Stream Showcase:** Streams **Audio Output**, **Audio Input / Mic**, **Host Metrics**, **Live OS Events** (unified `/api/watch/system.events` with live audio/monitor dropdown auto-refresh), and GPU-composited `<canvas>` (`createImageBitmap`) **Screen Preview** up to **60 Hz** simultaneously.
+  - **`Settings → Policy`:** Tune the persistent 4-ring exposure matrix (`off < local < mesh < lan` × `read | stream | write | run`, saved to `~/.s2/policy.json`) — e.g. widen `system.display.capture` from `local` to `mesh` for remote Koi HTTPS peers.
+  - **`Settings → Daemon & safety`:** Inspect the live `linqr-codec` grammar manifest (`17 entities · 13 clauses`), prepared-plan cache hit rate, and detected hardware display encoders (`/api/describe/codec`).
+- **From `curl` or an agent:** `curl http://127.0.0.1:7722/` returns the self-describing JSON discovery manifest listing every domain, grammar rule, and REST/SSE/Multipart/MCP endpoint:
 
 ```bash
 curl -s http://127.0.0.1:7722/
 curl -s http://127.0.0.1:7722/api/this
 curl -s http://127.0.0.1:7722/api/explain/s2
+curl -s http://127.0.0.1:7722/api/describe/codec
+curl -s http://127.0.0.1:7722/api/describe/proto/events
+curl -s http://127.0.0.1:7722/api/policy
 curl -s "http://127.0.0.1:7722/api/this/devices?q=where%20bus.bottlenecked"
 curl -s -N "http://127.0.0.1:7722/api/watch/processes?changes_only=true&every=250ms&take=3"
 ```
@@ -214,4 +241,4 @@ Both `s2 mcp` and `POST /mcp` expose strictly two tools:
 
 ## Next Steps
 
-Ready for production recipes? Head to **[docs/HOWTO.md](HOWTO.md)** for hardware bottleneck triage, service safety audits, status bar wiring, HTTP/`WireQuery` JSON AST examples, MCP client config snippets, and embedding S² as a Rust `sysinfo` crate.
+Ready for production recipes? Head to **[docs/HOWTO.md](HOWTO.md)** for hardware bottleneck triage, service safety audits, Tier-0 OS controls & MIME-agnostic clipboard, 60 Hz screen capture & audio FFT streaming, unified OS push events, 4-ring exposure policies, HTTP/`WireQuery` JSON AST examples, MCP client config snippets, and embedding S² as a Rust `sysinfo` crate — or dive into **[docs/CODEC.md](CODEC.md)** for the `linqr-codec` bootloader and zero-`protoc` binary wire formats.

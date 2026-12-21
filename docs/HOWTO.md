@@ -468,3 +468,213 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+---
+
+## 8. Tier-0 OS Capabilities & MIME-Agnostic Clipboard (`get` / `set` / `run`)
+
+S² addresses native desktop and OS controls with hierarchical **dot + slash-key paths** (`audio.devices/playback`, `audio.devices/recording`, `screen.capture/mon-2`) and short authorized monikers (`audio`, `appearance`, `clock`/`time`, `clipboard`/`clip`, `display`/`screen`, `events`, `power`, `network`/`net`, `notify`).
+
+```bash
+# Discover every live Tier-0 capability supported on this OS / session
+s2 capabilities
+
+# Audio (Win32 WASAPI Core Audio / Linux PipeWire & PulseAudio)
+s2 get audio.volume
+s2 set audio.volume 0.55
+s2 set audio.mute true
+s2 get audio.devices/playback
+s2 get audio.devices/recording
+
+# Appearance (Dark/Light theme, wallpaper, colors; degrades gracefully on headless Linux TTY)
+s2 get appearance.theme
+s2 set appearance.theme dark
+s2 get appearance.wallpaper
+
+# Clock & NTP sync (always preview actions with --dry-run first)
+s2 get clock.time
+s2 get clock.timezone
+s2 run clock.sync --dry-run
+```
+
+### MIME-Agnostic Clipboard (CLI & HTTP Negotiation)
+
+```bash
+# List every MIME flavor currently on the OS clipboard
+s2 get clipboard.mime
+
+# Read plain text or save a binary PNG directly from the clipboard
+s2 get clipboard
+s2 get clipboard image/png --out shot.png
+
+# Push a binary image file (or text) straight into the OS clipboard
+s2 set clipboard a.jpg
+s2 set clipboard "hello from s2"
+
+# HTTP equivalents with standard Accept: / Content-Type: negotiation
+curl -s -H "Accept: image/png" http://127.0.0.1:7722/api/this/ns/system.clipboard --output shot.png
+curl -s -X PUT -H "Content-Type: image/jpeg" --data-binary @a.jpg http://127.0.0.1:7722/api/this/ns/system.clipboard
+```
+
+---
+
+## 9. Live Audio FFT Spectrum & 60 Hz Hardware Screen Capture (`screen.capture`)
+
+### Demand-Activated Audio Spectrum FFT (`watch audio.spectrum`)
+
+Backed by a shared `AudioTapHub` running a pure-Rust 512-pt precomputed Hann/twiddle FFT (`bins=3|8|16|24|32`, `layout=mono|stereo|quad|5.1|7.1|native`), measured at **0.23% CPU** for `32-bin stereo @ 60 fps` and **0.41% CPU** for `5× concurrent mixed @ 30 fps` (**0% idle CPU** when zero subscribers are connected):
+
+```bash
+# Real-time 32-bin stereo loopback spectrum at 60 Hz (auto-heals on Bluetooth/USB disconnect)
+s2 watch audio.spectrum bins=32 layout=stereo every 60hz
+
+# Compact 8-bin mono feed encoded as RFC 8742 CBOR-Seq for ESP8266 / LED controllers
+s2 watch audio.spectrum bins=8 layout=mono every 30hz as cbor-seq
+```
+
+### Still Captures, Per-Monitor Portraits & Compression Ladder (`screen.capture`)
+
+```bash
+# Enumerate connected displays and their monitor IDs (`mon-1`, `mon-2`, ...)
+s2 get display.monitors
+
+# Fast 320px thumbnail (`screen.preview` alias, defaults to lossless compression=auto)
+s2 get screen.preview --out preview.png
+
+# Full or scaled capture (`width=32..=3840`, `mode=rgb|gray`, `compression=auto|lossless|lossy|none`)
+s2 get screen.capture width=640 mode=gray compression=auto --out gray.png
+
+# Per-monitor portrait still using OS hardware JPEG (`windows/wic-jpeg` ~5-7 KB)
+s2 get screen.capture/mon-2 width=256 compression=lossy --out portrait.jpg
+```
+
+Compression ladder behavior:
+- `compression=auto` *(default)*: **Lossless PNG** (`windows/wic-png` ~21 KB on Windows; pure-Rust Sub-filtered RFC-1951 deflate `rust/deflate-png` on Linux).
+- `compression=lossy` *(or `as jpeg`)*: OS SIMD JPEG (`windows/wic-jpeg` ~5–7 KB on Windows; `cjpeg`/`ffmpeg`/`convert` → `rust/deflate-png` fallback on Linux).
+- `compression=none`: Uncompressed stored-block PNG (`rust/raw-png` ~111 KB, `<0.1 ms` encode).
+
+### 60 Hz Zero-Base64 `multipart/x-mixed-replace` Streaming & Motion Gating
+
+On Windows, S² captures via **DXGI Desktop Duplication** and downscales in VRAM with **`ID3D11VideoContext::VideoProcessorBlt`** (`3840×2160 → 256×144` = 147 KB readback instead of 33 MB = **`0.115 ms/iter`**, and **`0.004 ms/iter`** zero-work static frames on `DXGI_ERROR_WAIT_TIMEOUT`). Every subscriber shares one demand-activated **`DisplayCaptureHub`** (**0% idle CPU**):
+
+```bash
+# CLI steady-state streams (verified on 4K leo-desktop-01: 15.3 / 30.1 / 60.2 fps)
+s2 watch screen.capture width=256 compression=lossy every 15hz as multipart/x-mixed-replace
+s2 watch screen.capture width=256 compression=lossy every 30hz as multipart/x-mixed-replace
+s2 watch screen.capture width=256 compression=lossy every 60hz as multipart/x-mixed-replace
+
+# Motion-gated Ambilight / low-bandwidth feed (emits only when motion exceeds threshold)
+s2 watch screen.capture width=256 compression=lossy where motion gt 0.01 every 60hz as multipart/x-mixed-replace
+```
+
+Each multipart boundary frame carries raw PNG/JPEG bytes plus physics headers: `X-S2-Encoder`, `X-S2-Motion`, `X-S2-Changed-Pct`, `X-S2-Luma`, and `X-S2-Dominant-Color`.
+
+#### Zero-JS Browser `<img>`, OBS, VLC & Home Assistant Integration
+
+Because `multipart/x-mixed-replace` is native MJPEG/MPNG framing, drop the stream URL directly into HTML, OBS Media/Browser Source, VLC, or Home Assistant:
+
+```html
+<!-- Zero JavaScript required — native browser multipart rendering -->
+<img src="http://127.0.0.1:7722/api/watch/screen.capture?width=256&compression=lossy&every=60hz&as=multipart/x-mixed-replace" alt="Live screen preview" />
+```
+
+```yaml
+# Home Assistant Generic / MJPEG Camera configuration.yaml
+camera:
+  - platform: mjpeg
+    name: Workstation Screen Preview
+    mjpeg_url: http://127.0.0.1:7722/api/watch/screen.capture?width=320&compression=lossy&every=15hz&as=multipart/x-mixed-replace
+```
+
+*(For high-FPS dashboards like S²'s own 5-panel `#live` console, fetch frames into a GPU-composited `<canvas>` via `createImageBitmap` — verified at **`60.7 fps · 449.0 KB/s`** alongside four concurrent telemetry/audio streams for **`122.6 fps · 480.0 KB/s`** aggregate.)*
+
+---
+
+## 10. Unified OS Event Bus (`system.events`) & Self-Healing Streams
+
+Subscribe to native **0%-polling OS push hooks** — Windows `IMMNotificationClient` (Bluetooth/USB audio connect, disconnect, and default-endpoint switches) + kernel `RegNotifyChangeKeyValue` (Dark/Light theme transitions), and Linux `pactl subscribe` (PipeWire/PulseAudio) — through one uniform `#[derive(Queryable)]` `SystemEventRecord` (`id`, `ts_ms`, `category`, `event`, `target`, `detail`, `source`):
+
+```bash
+# Watch all live OS push events
+s2 watch events
+
+# Filter Bluetooth/USB audio connect & disconnect events with LinqR
+s2 watch events where category=audio.device and (event=connect or event=disconnect)
+
+# Watch display topology or OS appearance transitions
+s2 watch events where category=display.monitor
+s2 watch events where category=appearance
+
+# Pipe live OS events directly as binary CBOR-Seq or Protobuf v3
+s2 watch events as cbor-seq
+s2 watch events where category=audio.device as protobuf
+```
+
+You can also watch Tier-0 collections directly for structural diffs (`snapshot` / `added` / `changed` / `removed`):
+
+```bash
+s2 watch audio.devices --changes-only
+s2 watch display.monitors --changes-only
+s2 watch appearance --changes-only
+s2 watch clipboard --changes-only
+```
+
+> **Self-Healing Hardware Streams:** When Bluetooth headphones power off or a USB DAC is unplugged, Windows raises `AUDCLNT_E_DEVICE_INVALIDATED` on `AudioTapHub` and fires an `audio.device` event on `system.events`. S² automatically re-attaches `watch audio.spectrum` to the active endpoint without dropping subscribers, and the Web Console `#live` view automatically refreshes its audio & monitor dropdowns from `/api/watch/system.events`.
+
+---
+
+## 11. Binary Wire Outputs (`as protobuf`, `as cbor`, `as proto`) & Hot Codec Introspection
+
+S²'s load-once [`linqr-codec`](CODEC.md) engine (`17 entities · 13 clauses`) encodes any query or stream to binary wire formats and synthesizes valid `.proto3` contracts directly from `#[derive(Queryable)]` schemas — zero `protoc` required:
+
+```bash
+# Binary Protobuf v3 & CBOR directly from Shell-Native LINQ
+s2 processes orderby working_set_mb desc take 10 as protobuf --out procs.pb
+s2 services where status=up select id,status,working_set_mb as cbor --out svcs.cbor
+
+# Synthesize live .proto3 schemas for codegen or wire inspection
+s2 describe processes as proto
+s2 describe events as proto
+
+# HTTP wire negotiation via ?as= or Accept:
+curl -s -H "Accept: application/x-protobuf" "http://127.0.0.1:7722/api/this/processes?take=5" --output procs.pb
+curl -s "http://127.0.0.1:7722/api/this/services?q=where%20status=up&as=cbor" --output svcs.cbor
+curl -s http://127.0.0.1:7722/api/describe/proto/events
+curl -s http://127.0.0.1:7722/api/describe/proto/processes
+
+# Inspect the hot codec grammar manifest, live plan cache hit rate, and detected display encoders
+# (also surfaced in the Web Console under Settings -> Daemon & safety)
+curl -s http://127.0.0.1:7722/api/describe/codec
+```
+
+---
+
+## 12. 4-Ring Privacy & Exposure Control Plane (`Settings → Policy` & `/api/policy`)
+
+Every capability namespace is guarded by a 4-ring × 4-verb policy (`off < local < mesh < lan` × `read | stream | write | run`) persisted in `~/.s2/policy.json`, with anti-spoofing caller classification and automatic write/run clamping under `s2 serve --read-only`:
+
+| Sensitive Namespace | Built-in Default | Rationale |
+| :--- | :--- | :--- |
+| `system.display.capture` / `system.display.preview` | `read=local`, `stream=local` | Screen content stays loopback-only unless explicitly widened. |
+| `system.audio.devices.recording` | `read=local`, `stream=local` | Microphone enumeration & capture remain local by default. |
+| `system.clipboard` | `read=local`, `stream=off` | Clipboard secrets stay local and are never streamed by default. |
+| `system.audio.spectrum` | `stream=mesh` | Frequency-domain FFT bars (non-reversible audio) allowed across trusted Koi mesh peers. |
+
+### Widening `system.display.capture` to `mesh` for Remote Koi HTTPS Peek
+
+Policy mutations are strictly **localhost-only** (`127.0.0.1` / Web Console **Settings → Policy**). Widen `system.display.capture` to `mesh` so another signed Koi Certmesh workstation can view your screen over `https://s2.<machine>.internal`:
+
+```bash
+# Inspect current effective policy, caller ring, and ~/.s2/policy.json path
+curl -s http://127.0.0.1:7722/api/policy
+
+# Widen screen capture read & stream to signed Koi mesh peers (persists to ~/.s2/policy.json and bumps policy_epoch)
+curl -s -X PUT http://127.0.0.1:7722/api/policy \
+  -H "Content-Type: application/json" \
+  -d '{"namespace":"system.display.capture","read":"mesh","stream":"mesh"}'
+
+# Revert back to built-in privacy defaults at any time
+curl -s -X PUT http://127.0.0.1:7722/api/policy \
+  -H "Content-Type: application/json" \
+  -d '{"namespace":"system.display.capture","read":"default","stream":"default"}'
+```
