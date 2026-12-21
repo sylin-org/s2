@@ -5,6 +5,7 @@
 - `test-01` — CachyOS desktop, `systemd`, KDE Plasma 6 (Wayland), PipeWire, Btrfs 7-subvolume root (`/dev/sda2`), NVIDIA GeForce RTX 3050 (8 GiB), GLIBC 2.44
 - `bluefin` — Bluefin 44 (Fedora Silverblue Atomic / immutable `composefs`), `systemd`, GNOME Wayland (`Gateway 2000 22" 1920x1080@60`), PipeWire, `wl-clipboard`, `chronyc`, `ffmpeg`
 - `test-03` — Alpine Linux v3.24, `OpenRC` (`supervise-daemon`), KDE Plasma 6 (Wayland, `HDMI-A-1 1920x1080@60`), `dbus-run-session`, BusyBox `ntpd`, `musl` (zero `ffmpeg`/ImageMagick)
+- `test-nixos` — NixOS 26.11 (Zokor), non-FHS `/nix/store` bind mount + `/etc/zoneinfo`, `systemd 262.2` + `dbus-broker` + `systemd-timesyncd`, declarative default-deny `firewall.service`, Wyse 5070 Pentium J5005, headless (`No Desktop`)
 - `stone-obsidian-summit` — Debian 13 server, Intel Core i5-13500, `systemd`, LVM `dm-0` over NVMe (`CT500P5PSSD8`), root-owned MongoDB on `tcp/27017`, GLIBC 2.41
 - `stone-topaz-butte` — Dell Wyse 5070 thin client, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash, headless low-power Stone (Debian 13)
 
@@ -239,3 +240,19 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 - **Capability Handle:** `linux_media_pipeline` *(hardware GPU H.264 ladder)*
 - **Code & Test Anchor:**
   - `crates/s2-adapter-linux/src/media.rs`: `build_ffmpeg_h264_args_for_backend`, `select_vaapi_render_device_from_entries`, `FfmpegH264Encoder::open_backend`
+
+---
+
+### 16. NixOS Non-FHS Layout (`/nix/store` Bind Mount, `/etc/zoneinfo`, Zero `/lib64/ld-linux`, Default-Deny Firewall)
+
+- **OS Quirk / Trap:** NixOS breaks four common FHS Linux assumptions simultaneously:
+  1. There is no `/lib64/ld-linux-x86-64.so.2`, `/usr/bin`, or `/usr/share/zoneinfo` — dynamically linked glibc binaries fail with `No such file or directory` unless wrapped via `nix-ld`/`patchelf`, binaries live under `/run/current-system/sw/bin` and `/nix/store/<hash>-*`, and `/etc/localtime` symlinks to `/etc/zoneinfo/<IANA>`.
+  2. `/nix/store` is mounted as a read-only bind mount over the root block device (`/dev/sda2`), appearing as a second full-capacity row in `/proc/mounts`.
+  3. `firewall.service` is enabled by default with a strict drop policy blocking LAN TCP `7722` and UDP `5353` (mDNS) until explicitly opened in `/etc/nixos/configuration.nix` (`networking.firewall.allowedTCPPorts = [ 7722 ]; networking.firewall.allowedUDPPorts = [ 5353 ];`).
+- **Observed Live Symptom:** On `test-nixos` (NixOS 26.11 Zokor, Wyse 5070 Pentium J5005, headless), S²'s static `x86_64-unknown-linux-musl` single binary executed immediately with **zero** `nix-ld`/`patchelf`/`nixpkgs` wrapper, passed `s2 doctor` with `OK (0 anomalies)` across 114 entities, deduplicated `/` + `/nix/store` into a single `root` volume (`64GB SATA Flash (ext4: 2 mounts)`), and resolved `system.clock` (`2.nixos.pool.ntp.org`, `America/New_York`) and `/nix/store/*` `binary_path`s cleanly—while LAN probes to `:7722` and mDNS were silently dropped by NixOS's default-deny `firewall.service`.
+- **Adapter Decision:** Preserve zero hardcoded `/usr/bin/*` paths across `s2-adapter-linux`, keep static `x86_64-unknown-linux-musl` as the canonical Linux fleet artifact, keep `split_once("zoneinfo/")` generic for both `/usr/share/zoneinfo/` and `/etc/zoneinfo/`, and rely on canonical block-source mount deduplication (`deduplicate_mounts`) to absorb `/nix/store` cleanly. Document the required two-line `networking.firewall` declaration for NixOS fleet nodes.
+- **Capability Handle:** `procfs`, `procfs_storage_dedup`, `systemd`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/storage.rs`: `deduplicate_mounts`
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `parse_localtime_symlink`
+  - Unit test: `parse_localtime_symlink` NixOS `/etc/zoneinfo/America/New_York` assertion in `namespaces.rs`

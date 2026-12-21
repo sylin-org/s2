@@ -4177,6 +4177,11 @@ Video
             parse_localtime_symlink("/usr/share/zoneinfo/UTC").as_deref(),
             Some("UTC")
         );
+        // NixOS symlinks `/etc/localtime -> /etc/zoneinfo/<IANA>` without `/usr/share`.
+        assert_eq!(
+            parse_localtime_symlink("/etc/zoneinfo/America/New_York").as_deref(),
+            Some("America/New_York")
+        );
 
         let show_out = "Timezone=America/New_York\nNTP=yes\nNTPSynchronized=yes\n";
         let ts_out = "ServerName=0.debian.pool.ntp.org\nServerAddress=203.0.113.10\n";
