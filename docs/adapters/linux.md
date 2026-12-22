@@ -1,12 +1,13 @@
 # Linux Adapter Lessons Learned & Capability Decisions (`s2-adapter-linux`)
 
-**Adapter ID:** `linux/procfs+sysfs+<systemd|openrc>`  
+**Adapter ID:** `linux/procfs+sysfs+<systemd|openrc|runit>`  
 **Verified Silicon Targets:**
 - `test-01` — CachyOS desktop, `systemd`, KDE Plasma 6 (Wayland), PipeWire, Btrfs 7-subvolume root (`/dev/sda2`), NVIDIA GeForce RTX 3050 (8 GiB), GLIBC 2.44
 - `bluefin` — Bluefin 44 (Fedora Silverblue Atomic / immutable `composefs`), `systemd`, GNOME Wayland (`Gateway 2000 22" 1920x1080@60`), PipeWire, `wl-clipboard`, `chronyc`, `ffmpeg`
 - `test-03` — Alpine Linux v3.24, `OpenRC` (`supervise-daemon`), KDE Plasma 6 (Wayland, `HDMI-A-1 1920x1080@60`), `dbus-run-session`, BusyBox `ntpd`, `musl` (zero `ffmpeg`/ImageMagick)
 - `test-nixos` — NixOS 26.11 (Zokor), non-FHS `/nix/store` bind mount + `/etc/zoneinfo`, `systemd 262.2` + `dbus-broker` + `systemd-timesyncd`, declarative default-deny `firewall.service`, Wyse 5070 Pentium J5005, headless (`No Desktop`)
 - `test-popos` — Pop!_OS 24.04 LTS, System76 COSMIC Wayland (`cosmic-comp`, `cosmic-randr`, `cosmic-screenshot`, layered RON `cosmic-config`), PipeWire/WirePlumber, Wyse 5070 Pentium J5005, zero `ffmpeg`, Koi mesh (`https://s2.test-popos.internal`)
+- `void` (`test-void`) — Void Linux, `runit` (`runsvdir`/`runsv`, `0700 root:root` supervise dirs), Xfce/X11 (`DP-2 1366x768@60`), PipeWire/Pulse, `chronyd`, `ffmpeg`, Wyse 5070 Pentium J5005
 - `stone-obsidian-summit` — Debian 13 server, Intel Core i5-13500, `systemd`, LVM `dm-0` over NVMe (`CT500P5PSSD8`), root-owned MongoDB on `tcp/27017`, GLIBC 2.41
 - `stone-topaz-butte` — Dell Wyse 5070 thin client, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash, headless low-power Stone (Debian 13)
 
@@ -23,7 +24,7 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 | `procfs` | Advertised (`identity.rs`) | `/proc/meminfo`, `/proc/mounts`, `/proc/stat`, `/proc/<pid>/*` zero-`unsafe` collectors (`host.rs`, `memory.rs`, `storage.rs`, `processes.rs`) |
 | `sysfs_pci_usb` | Advertised (`identity.rs`) | `/sys/bus/pci`, `/sys/bus/usb`, `/sys/block`, PCIe/USB link bottleneck synthesis (`devices.rs`) |
 | `drm_vram` | Advertised (`identity.rs`) | `/sys/class/drm/card*/device/mem_info_vram_*` (AMD `amdgpu`) and `lmem_*` (Intel `i915`/`xe`) VRAM/GTT telemetry (`memory.rs`) |
-| `systemd` / `openrc` | Advertised (`identity.rs`, passive path-detected) | Dual init-system symmetry for services, dependency graphs, dry-run plans, and post-condition convergence (`services.rs`) |
+| `systemd` / `openrc` / `runit` | Advertised (`identity.rs`, passive path-detected) | Tri-init symmetry (`systemd`, `OpenRC`, `runit`) for services, dependency graphs, dry-run plans, and post-condition convergence (`services.rs`) |
 | `proc_net_sockets` | Advertised (`identity.rs`) | `/proc/net/{tcp,tcp6,udp,udp6}` little-endian hex decoding, IPv4-mapped IPv6 normalization, inode-to-PID correlation (`sockets.rs`) |
 | `procfs_storage_dedup` | Ledger handle (refined facet of `procfs`) | Canonical block-source mount deduplication for Btrfs subvolumes & bind mounts (`storage.rs`) |
 | `sysfs_dm_slaves` | Ledger handle (refined facet of `sysfs_pci_usb`) | Recursive `/sys/block/dm-*/slaves/` and `md*/slaves/` physical bus & model resolution (`storage.rs`, `devices.rs`) |
@@ -279,3 +280,22 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/desktop/mod.rs`: `is_wayland_socket_name`, `COSMIC_DESKTOP`, `DESKTOP_PROCESS_PRIORITY`
   - `crates/s2-adapter-linux/src/namespaces.rs`: `AppearanceBackend::CosmicConfig`, `infer_desktop_from_process_names`
   - Unit tests: `parse_cosmic_randr_list_parses_real_pop_os_single_multi_and_disabled_outputs`, `wayland_socket_discovery_skips_cosmic_renderd_auxiliary_socket`, `passive_cosmic_detection_takes_priority_over_gsettings`, `cosmic_ron_theme_and_background_parsers_cover_dark_light_accent_and_wallpapers`
+
+---
+
+### 18. Void Linux `runit`: `0700 root:root` Supervise Directories, `runsv` Child Tracing, & `sv check` Dependencies
+
+- **OS Quirk / Trap:** On Void Linux (`PID 1 = runit`), every enabled service is symlinked from `/var/service/<name> -> /etc/sv/<name>`, supervised by a `runsv <name>` process spawning both the service daemon and a companion logger (`vlogger`/`svlogd`). However, `/run/runit/supervise.<name>` is owned `0700 root:root`, causing `sv status /var/service/*` to fail with `unable to open supervise/ok: access denied` for every unprivileged caller.
+- **Observed Live Symptom:** Before `InitSystem::Runit`, Void Linux (`test-void`) fell into `init: unknown` with `0/0` services, while unprivileged `sv status /var/service/*` emitted 13 `access denied` warnings.
+- **Adapter Decision:** Added native `InitSystem::Runit` (`linux/procfs+sysfs+runit`, capability `runit`):
+  1. Passively detect `runit` via `/run/runit`, `/var/service`, or `/etc/runit` when `systemd`/`OpenRC` markers are absent.
+  2. Enumerate installed services from `/etc/sv/*` (dirs containing `run`) and enabled autostart services from `/var/service/*`.
+  3. Parse `/etc/sv/<name>/run` for the final `exec` binary (skipping `exec 2>&1`) and `sv check <dep>` / `sv start <dep>` dependency edges (e.g. `NetworkManager` and `lightdm` depending on `dbus`).
+  4. Resolve live PID, `working_set_mb`, and `up`/`down` state purely via `/proc` (`resolve_runit_from_proc`: match `runsv <svc>` supervisors to their direct non-logger child, skipping `vlogger`/`svlogd`/`multilog`), using `sv status` when running elevated and planning `sv start|stop|restart <id>`, `ln -s /etc/sv/<id> /var/service/<id>`, and `rm -f /var/service/<id>` with transitive blast radius.
+  5. Verified live on `test-void` (`void`): `13/33` services up with exact PIDs/RAM, `s2 service dbus stop --dry-run` reporting `blast_radius: 2 [NetworkManager, lightdm]`, `s2 doctor` = `OK (5/5 domains complete)`, and `s2 setup --check` emitting `/etc/sv/s2/run` + `xbps-install`.
+- **Capability Handle:** `runit`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/identity.rs`: `InitSystem::Runit`, `detect_from_paths`
+  - `crates/s2-adapter-linux/src/services.rs`: `parse_runit_run_script`, `parse_runit_sv_status_output`, `resolve_runit_from_proc`, `runit_records_from_data`
+  - `crates/s2-adapter-linux/src/setup.rs`: `build_daemon_item` (`"runit"`)
+  - Unit tests: `parses_void_runit_run_scripts_binaries_and_dependencies`, `resolves_void_runit_services_from_proc_skipping_loggers_when_sv_status_denied`, `parses_root_runit_sv_status_output_and_plans_all_verbs_with_blast_radius`, `void_linux_runit_daemon_snippet_and_xbps_commands`

@@ -781,6 +781,33 @@ depend() {{
                 auto_applicable: false,
             }
         }
+        "runit" => {
+            let snippet = format!(
+                "\
+# /etc/sv/s2/run
+#!/bin/sh
+exec 2>&1
+exec {exe_path} serve --bind 0.0.0.0:7722"
+            );
+            SetupCheckItem {
+                id: "daemon.service".to_owned(),
+                category: SetupCategory::daemon,
+                title: "Install runit service for persistent S² daemon".to_owned(),
+                status: SetupItemStatus::optional,
+                requires_elevation: true,
+                elevation_tool: elev.to_owned(),
+                impact_without,
+                unlocks,
+                detected_detail: "No `/var/service/s2` or `/etc/sv/s2/run` runit service installed."
+                    .to_owned(),
+                native_commands: vec![
+                    elevated_cmd(elev, "chmod +x /etc/sv/s2/run"),
+                    elevated_cmd(elev, "ln -s /etc/sv/s2 /var/service/s2"),
+                ],
+                config_snippet: Some(snippet),
+                auto_applicable: false,
+            }
+        }
         "systemd" => {
             let snippet = format!(
                 "\
@@ -824,7 +851,8 @@ WantedBy=default.target"
             elevation_tool: String::new(),
             impact_without,
             unlocks,
-            detected_detail: "No systemd or OpenRC service unit installed for S².".to_owned(),
+            detected_detail: "No systemd, OpenRC, or runit service unit installed for S²."
+                .to_owned(),
             native_commands: Vec::new(),
             config_snippet: Some(format!("{exe_path} serve --bind 0.0.0.0:7722")),
             auto_applicable: false,
@@ -1266,6 +1294,12 @@ fn detect_daemon_service_path() -> Option<String> {
     if Path::new("/etc/init.d/s2").exists() {
         return Some("/etc/init.d/s2".to_owned());
     }
+    if Path::new("/var/service/s2").exists() {
+        return Some("/var/service/s2".to_owned());
+    }
+    if Path::new("/etc/sv/s2/run").exists() {
+        return Some("/etc/sv/s2/run".to_owned());
+    }
     None
 }
 
@@ -1702,5 +1736,72 @@ To                         Action      From
             fedora_ffmpeg.native_commands,
             vec!["sudo dnf install -y ffmpeg"]
         );
+    }
+
+    #[test]
+    fn void_linux_runit_daemon_snippet_and_xbps_commands() {
+        let probe = LinuxSetupProbe {
+            host: "void-box".to_owned(),
+            distro: "Void Linux".to_owned(),
+            os_release_id: "void".to_owned(),
+            os_release_id_like: String::new(),
+            init_system: "runit".to_owned(),
+            adapter_id: "linux/procfs+sysfs+runit".to_owned(),
+            caller: "leo".to_owned(),
+            caller_elevated: false,
+            elevation_tool: "sudo".to_owned(),
+            has_ffmpeg: false,
+            exe_path: "/usr/local/bin/s2".to_owned(),
+            daemon_service_path: None,
+            ..base_probe()
+        };
+
+        let report = synthesize_linux_setup(&probe);
+        assert!(report.ready_for_core);
+        assert!(report.ready_for_fleet);
+        assert_eq!(report.init_system, "runit");
+
+        let ffmpeg = report
+            .items
+            .iter()
+            .find(|i| i.id == "media.ffmpeg")
+            .expect("media.ffmpeg");
+        assert_eq!(
+            ffmpeg.native_commands,
+            vec!["sudo xbps-install -Sy ffmpeg"]
+        );
+
+        let daemon = report
+            .items
+            .iter()
+            .find(|i| i.id == "daemon.service")
+            .expect("daemon.service");
+        assert_eq!(daemon.status, SetupItemStatus::optional);
+        assert!(daemon.requires_elevation);
+        assert_eq!(daemon.elevation_tool, "sudo");
+        assert!(!daemon.auto_applicable);
+        assert_eq!(
+            daemon.native_commands,
+            vec![
+                "sudo chmod +x /etc/sv/s2/run",
+                "sudo ln -s /etc/sv/s2 /var/service/s2",
+            ]
+        );
+        let snippet = daemon.config_snippet.as_deref().expect("runit snippet");
+        assert!(snippet.contains("#!/bin/sh\nexec 2>&1\nexec /usr/local/bin/s2 serve --bind 0.0.0.0:7722"));
+
+        // When /var/service/s2 exists, daemon.service is satisfied
+        let installed_probe = LinuxSetupProbe {
+            daemon_service_path: Some("/var/service/s2".to_owned()),
+            ..probe
+        };
+        let installed_report = synthesize_linux_setup(&installed_probe);
+        let installed_daemon = installed_report
+            .items
+            .iter()
+            .find(|i| i.id == "daemon.service")
+            .expect("daemon.service satisfied");
+        assert_eq!(installed_daemon.status, SetupItemStatus::satisfied);
+        assert!(installed_daemon.detected_detail.contains("/var/service/s2"));
     }
 }

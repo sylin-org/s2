@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Native `#![forbid(unsafe_code)]` Linux adapter backed by `/proc`, `/sys` (PCI/USB/DRM/net/block),
-/// and dual `systemd` / `OpenRC` service management.
+/// and `systemd` / `OpenRC` / `runit` service management.
 pub struct LinuxAdapter {
     init_system: InitSystem,
     cpu_sample: Mutex<Option<CpuStatSample>>,
@@ -51,7 +51,7 @@ pub struct LinuxAdapter {
 }
 
 impl LinuxAdapter {
-    /// Creates a live Linux adapter, passively detecting `systemd` vs `OpenRC`.
+    /// Creates a live Linux adapter, passively detecting `systemd`, `OpenRC`, or `runit`.
     pub fn new() -> Self {
         Self::with_init_system(InitSystem::detect())
     }

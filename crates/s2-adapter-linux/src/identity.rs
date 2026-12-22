@@ -7,6 +7,7 @@ use std::path::Path;
 pub enum InitSystem {
     Systemd,
     OpenRc,
+    Runit,
     Unknown,
 }
 
@@ -17,6 +18,9 @@ impl InitSystem {
             Path::new("/run/systemd/system"),
             Path::new("/run/openrc"),
             Path::new("/sbin/rc-service"),
+            Path::new("/run/runit"),
+            Path::new("/var/service"),
+            Path::new("/etc/runit"),
         )
     }
 
@@ -24,11 +28,16 @@ impl InitSystem {
         systemd_run: &Path,
         openrc_run: &Path,
         openrc_bin: &Path,
+        runit_run: &Path,
+        runit_service_dir: &Path,
+        runit_etc: &Path,
     ) -> Self {
         if systemd_run.exists() {
             Self::Systemd
         } else if openrc_run.exists() || openrc_bin.exists() {
             Self::OpenRc
+        } else if runit_run.exists() || runit_service_dir.exists() || runit_etc.exists() {
+            Self::Runit
         } else {
             Self::Unknown
         }
@@ -38,6 +47,7 @@ impl InitSystem {
         match self {
             Self::Systemd => "systemd",
             Self::OpenRc => "openrc",
+            Self::Runit => "runit",
             Self::Unknown => "unknown",
         }
     }
@@ -97,6 +107,7 @@ pub fn build_adapter_info_with_flags(
     match init {
         InitSystem::Systemd => capabilities.push("systemd".to_owned()),
         InitSystem::OpenRc => capabilities.push("openrc".to_owned()),
+        InitSystem::Runit => capabilities.push("runit".to_owned()),
         InitSystem::Unknown => {}
     }
     capabilities.push("proc_net_sockets".to_owned());
@@ -163,7 +174,70 @@ mod tests {
     }
 
     #[test]
-    fn builds_adapter_info_for_systemd_and_openrc() {
+    fn detects_init_system_from_paths_for_systemd_openrc_runit_and_unknown() {
+        let base = std::env::temp_dir().join(format!("s2-init-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("temp dir");
+
+        let missing = base.join("missing");
+        let existing = base.join("present");
+        fs::create_dir_all(&existing).expect("present dir");
+
+        // Systemd wins if present
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &existing, &existing, &existing, &existing, &existing, &existing
+            ),
+            InitSystem::Systemd
+        );
+
+        // OpenRC wins when systemd is absent
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &missing, &existing, &missing, &existing, &existing, &existing
+            ),
+            InitSystem::OpenRc
+        );
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &missing, &missing, &existing, &existing, &existing, &existing
+            ),
+            InitSystem::OpenRc
+        );
+
+        // Runit detected via /run/runit, /var/service, or /etc/runit when systemd & openrc absent
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &missing, &missing, &missing, &existing, &missing, &missing
+            ),
+            InitSystem::Runit
+        );
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &missing, &missing, &missing, &missing, &existing, &missing
+            ),
+            InitSystem::Runit
+        );
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &missing, &missing, &missing, &missing, &missing, &existing
+            ),
+            InitSystem::Runit
+        );
+
+        // Unknown when none exist
+        assert_eq!(
+            InitSystem::detect_from_paths(
+                &missing, &missing, &missing, &missing, &missing, &missing
+            ),
+            InitSystem::Unknown
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn builds_adapter_info_for_systemd_openrc_runit_and_unknown() {
         let sd = build_adapter_info(
             InitSystem::Systemd,
             "leo".to_owned(),
@@ -193,5 +267,26 @@ mod tests {
         assert_eq!(rc.adapter_id, "linux/procfs+sysfs+openrc");
         assert!(rc.capabilities.iter().any(|c| c == "openrc"));
         assert!(rc.elevation.is_privileged());
+
+        let runit = build_adapter_info(
+            InitSystem::Runit,
+            "voiduser".to_owned(),
+            ElevationLevel::standard,
+        );
+        assert_eq!(runit.adapter_id, "linux/procfs+sysfs+runit");
+        assert_eq!(InitSystem::Runit.as_str(), "runit");
+        assert!(runit.capabilities.iter().any(|c| c == "runit"));
+        assert!(!runit.capabilities.iter().any(|c| c == "systemd"));
+        assert!(!runit.capabilities.iter().any(|c| c == "openrc"));
+
+        let unk = build_adapter_info(
+            InitSystem::Unknown,
+            "guest".to_owned(),
+            ElevationLevel::standard,
+        );
+        assert_eq!(unk.adapter_id, "linux/procfs+sysfs+unknown");
+        assert!(!unk.capabilities.iter().any(|c| c == "systemd"));
+        assert!(!unk.capabilities.iter().any(|c| c == "openrc"));
+        assert!(!unk.capabilities.iter().any(|c| c == "runit"));
     }
 }

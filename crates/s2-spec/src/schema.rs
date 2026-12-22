@@ -230,7 +230,7 @@ fn machine_card_fields() -> Vec<FieldDescriptor> {
         "os" => (false, "Normalized OS family ('windows' | 'linux')"),
         "distro" => (false, "Compact OS / distribution label (e.g. 'Windows 11 Pro', 'CachyOS')"),
         "arch" => (false, "CPU architecture ('x86_64', 'i686', 'aarch64')"),
-        "init" => (false, "Service manager ('scm', 'systemd', 'openrc', 'rc.d', 'unknown')"),
+        "init" => (false, "Service manager ('scm', 'systemd', 'openrc', 'runit', 'rc.d', 'unknown')"),
         "mode" => (false, "Access posture ('local' | 'ro' | 'rw')"),
         "cpu_brand" => (false, "CPU model string"),
         "cpu_cores" => (false, "Physical CPU core count"),

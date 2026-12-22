@@ -1,4 +1,5 @@
 use crate::identity::InitSystem;
+use crate::processes::parse_proc_pid_status;
 use crate::sockets::read_sockets;
 use s2_engine::S2Error;
 use s2_spec::{
@@ -6,7 +7,7 @@ use s2_spec::{
     ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
     ServiceStatus, ServiceVerb, SocketState,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -537,7 +538,613 @@ pub fn openrc_rows_to_records(
 }
 
 // ============================================================================
-// SERVICE VERB PLANS & RECEIPTS (SYSTEMD + OPENRC)
+// RUNIT PURE PARSERS (VOID LINUX / ARTIX / DEVUAN)
+// ============================================================================
+
+const RUNIT_LOGGER_COMMS: &[&str] = &["vlogger", "svlogd", "multilog", "logger"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunitSvStatusRow {
+    pub name: String,
+    pub status: ServiceStatus,
+    pub pid: Option<u64>,
+    pub uptime_secs: Option<u64>,
+    pub normally_up: bool,
+    pub want_up: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunitProcEntry {
+    pub pid: u64,
+    pub ppid: u64,
+    pub comm: String,
+    pub cmdline: String,
+    pub rss_kb: u64,
+}
+
+fn strip_shell_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_shell_commands(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b';' if !in_single && !in_double => {
+                segments.push(line[start..i].trim());
+                start = i + 1;
+            }
+            b'&' if !in_single && !in_double && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                segments.push(line[start..i].trim());
+                i += 1;
+                start = i + 1;
+            }
+            b'|' if !in_single && !in_double && i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                segments.push(line[start..i].trim());
+                i += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    segments.push(line[start..].trim());
+    segments.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+fn is_shell_redirection(tok: &str) -> bool {
+    if tok.starts_with('>') || tok.starts_with('<') {
+        return true;
+    }
+    let rest = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < tok.len() && (rest.starts_with('>') || rest.starts_with('<'))
+}
+
+fn is_bare_redirection_op(tok: &str) -> bool {
+    let rest = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    matches!(rest, ">" | ">>" | "<" | "<<" | "<>" | ">|" | "&>" | "&>>")
+}
+
+fn strip_shell_quotes(tok: &str) -> &str {
+    let trimmed = tok.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_runit_service_token(raw: &str) -> Option<String> {
+    let cleaned = strip_shell_quotes(raw).trim_end_matches('/');
+    if cleaned.is_empty()
+        || cleaned.starts_with('-')
+        || cleaned.starts_with('$')
+        || is_shell_redirection(cleaned)
+    {
+        return None;
+    }
+    let name = cleaned.rsplit('/').next().unwrap_or("").trim();
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('$') {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn chpst_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-u" | "-U"
+            | "-b"
+            | "-e"
+            | "-/"
+            | "-C"
+            | "-n"
+            | "-l"
+            | "-L"
+            | "-m"
+            | "-d"
+            | "-o"
+            | "-p"
+            | "-f"
+            | "-c"
+            | "-t"
+    )
+}
+
+fn extract_runit_exec_binary(tokens: &[&str]) -> Option<String> {
+    if tokens.first().copied() != Some("exec") {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if is_bare_redirection_op(tok) {
+            i += 2;
+            continue;
+        }
+        if is_shell_redirection(tok) {
+            i += 1;
+            continue;
+        }
+        let cleaned = strip_shell_quotes(tok);
+        let base = cleaned.rsplit('/').next().unwrap_or(cleaned);
+        match base {
+            "chpst" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    if tokens[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if chpst_flag_takes_value(tokens[i]) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    if tokens[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if tokens[i] == "-u" {
+                        i += 2;
+                        continue;
+                    }
+                    if tokens[i].starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    if tokens[i].contains('=') && !tokens[i].starts_with('/') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "setsid" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    if tokens[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let candidate = strip_shell_quotes(tokens.get(i)?);
+    if candidate.is_empty()
+        || is_shell_redirection(candidate)
+        || candidate.starts_with('-')
+        || candidate == "|"
+    {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+fn extract_runit_sv_deps(tokens: &[&str], deps: &mut Vec<String>) {
+    let Some(first) = tokens.first() else {
+        return;
+    };
+    let first_base = strip_shell_quotes(first)
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if first_base != "sv" {
+        return;
+    }
+
+    let mut i = 1usize;
+    while i < tokens.len() && tokens[i].starts_with('-') {
+        if tokens[i] == "-w" {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let Some(&subcmd) = tokens.get(i) else {
+        return;
+    };
+    if !matches!(subcmd, "check" | "start") {
+        return;
+    }
+    i += 1;
+
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "|" || is_shell_redirection(tok) {
+            break;
+        }
+        if tok == "-w" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if let Some(dep) = normalize_runit_service_token(tok)
+            && !deps.iter().any(|existing| existing == &dep)
+        {
+            deps.push(dep);
+        }
+        i += 1;
+    }
+}
+
+/// Parses a `runit` `/etc/sv/<name>/run` script into `(binary_path, dependency_service_names)`.
+///
+/// Extracts `binary_path` from the final `exec ...` command (ignoring redirections like
+/// `exec 2>&1` and stripping simple `chpst`/`env`/`setsid` prefixes) and extracts dependencies
+/// from `sv check <dep>` / `sv start <dep>` lines.
+pub fn parse_runit_run_script(script_content: &str) -> (Option<String>, Vec<String>) {
+    let mut binary_path: Option<String> = None;
+    let mut deps: Vec<String> = Vec::new();
+
+    for raw_line in script_content.lines() {
+        let code = strip_shell_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        for segment in split_shell_commands(code) {
+            let tokens: Vec<&str> = segment.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            extract_runit_sv_deps(&tokens, &mut deps);
+            if let Some(bin) = extract_runit_exec_binary(&tokens) {
+                binary_path = Some(bin);
+            }
+        }
+    }
+
+    (binary_path, deps)
+}
+
+/// Parses `sv status /var/service/*` stdout lines (typically available when running as root).
+pub fn parse_runit_sv_status_output(output: &str) -> Vec<RunitSvStatusRow> {
+    let mut rows = Vec::new();
+
+    for raw_line in output.lines() {
+        let primary = raw_line.split(';').next().unwrap_or("").trim();
+        if primary.is_empty() {
+            continue;
+        }
+        let mut parts = primary.splitn(3, ':');
+        let (Some(state_raw), Some(svc_path_raw), Some(details_raw)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+
+        let status = match state_raw.trim().to_ascii_lowercase().as_str() {
+            "run" => ServiceStatus::up,
+            "down" => ServiceStatus::down,
+            "finish" => ServiceStatus::stopping,
+            _ => continue,
+        };
+
+        let name = svc_path_raw
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            continue;
+        }
+
+        let details = details_raw.trim();
+        let pid = details.find("(pid ").and_then(|idx| {
+            let rest = &details[idx + 5..];
+            let end = rest.find(')')?;
+            rest[..end].trim().parse::<u64>().ok()
+        });
+        let uptime_secs = details
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .find_map(|tok| tok.strip_suffix('s')?.parse::<u64>().ok());
+        let normally_up = details.contains("normally up");
+        let want_up = details.contains("want up");
+
+        rows.push(RunitSvStatusRow {
+            name,
+            status,
+            pid,
+            uptime_secs,
+            normally_up,
+            want_up,
+        });
+    }
+
+    rows
+}
+
+fn extract_runsv_service_name(entry: &RunitProcEntry) -> Option<String> {
+    if entry.comm != "runsv" {
+        return None;
+    }
+    let mut parts = entry.cmdline.split_whitespace();
+    let argv0 = parts.next()?;
+    if argv0 != "runsv" && !argv0.ends_with("/runsv") {
+        return None;
+    }
+    let svc_arg = parts.next()?.trim_end_matches('/');
+    let name = svc_arg.rsplit('/').next().unwrap_or("").trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+/// Resolves live `runit` service PIDs and RSS MiB purely from `/proc` process entries.
+///
+/// On Void Linux, `/run/runit/supervise.<name>` is `0700 root:root`, causing unprivileged
+/// `sv status` to fail with `access denied`. Scanning `runsv <svc_name>` supervisors and
+/// pairing each with its direct non-logger child gives exact PID and RSS without elevation.
+pub fn resolve_runit_from_proc(procs: &[RunitProcEntry]) -> HashMap<String, (u64, u64)> {
+    let mut supervisors: Vec<(u64, String)> = Vec::new();
+    for proc_entry in procs {
+        if let Some(svc_name) = extract_runsv_service_name(proc_entry) {
+            supervisors.push((proc_entry.pid, svc_name));
+        }
+    }
+
+    let mut resolved = HashMap::new();
+    for (runsv_pid, svc_name) in supervisors {
+        let mut children: Vec<&RunitProcEntry> = procs
+            .iter()
+            .filter(|p| {
+                p.ppid == runsv_pid
+                    && !RUNIT_LOGGER_COMMS
+                        .iter()
+                        .any(|logger| p.comm.eq_ignore_ascii_case(logger))
+            })
+            .collect();
+        children.sort_by_key(|c| c.pid);
+        if let Some(child) = children.first() {
+            resolved.insert(svc_name, (child.pid, child.rss_kb / 1024));
+        }
+    }
+
+    resolved
+}
+
+/// Synthesizes S² `ServiceRecord`s and `ServiceDependency` edges for a `runit` host from
+/// `/etc/sv`, `/var/service`, optional root `sv status` output, and `/proc` supervisor fallback.
+pub fn runit_records_from_data(
+    installed: &[String],
+    enabled: &HashSet<String>,
+    sv_status_rows: &[RunitSvStatusRow],
+    proc_resolved: &HashMap<String, (u64, u64)>,
+    script_meta: &HashMap<String, (Option<String>, Vec<String>)>,
+    pid_sockets: &HashMap<u64, (u32, ServiceExposure)>,
+    caller_elevated: bool,
+) -> (Vec<ServiceRecord>, Vec<ServiceDependency>) {
+    let mut all_names: BTreeSet<String> = BTreeSet::new();
+    for name in installed {
+        all_names.insert(name.clone());
+    }
+    for name in enabled {
+        all_names.insert(name.clone());
+    }
+    for row in sv_status_rows {
+        all_names.insert(row.name.clone());
+    }
+    for name in proc_resolved.keys() {
+        all_names.insert(name.clone());
+    }
+
+    let sv_map: HashMap<&str, &RunitSvStatusRow> = sv_status_rows
+        .iter()
+        .map(|row| (row.name.as_str(), row))
+        .collect();
+    let has_observability = !sv_status_rows.is_empty() || !proc_resolved.is_empty();
+
+    let mut resolved_state: HashMap<String, (ServiceStatus, Option<u64>, u64)> =
+        HashMap::with_capacity(all_names.len());
+    let mut running_set: HashSet<String> = HashSet::new();
+
+    for svc_id in &all_names {
+        let (status, pid, working_set_mb) = if let Some(row) = sv_map.get(svc_id.as_str()) {
+            let proc_info = proc_resolved.get(svc_id).copied();
+            let pid = row.pid.or_else(|| {
+                if row.status == ServiceStatus::up {
+                    proc_info.map(|(p, _)| p)
+                } else {
+                    None
+                }
+            });
+            let rss_mb = if row.status == ServiceStatus::up {
+                proc_info.map_or(0, |(_, rss)| rss)
+            } else {
+                0
+            };
+            (row.status, pid, rss_mb)
+        } else if let Some(&(pid, rss_mb)) = proc_resolved.get(svc_id) {
+            (ServiceStatus::up, Some(pid), rss_mb)
+        } else {
+            (ServiceStatus::down, None, 0)
+        };
+
+        if status == ServiceStatus::up {
+            running_set.insert(svc_id.clone());
+        }
+        resolved_state.insert(svc_id.clone(), (status, pid, working_set_mb));
+    }
+
+    let mut deps = Vec::new();
+    let mut dep_seq = 0usize;
+    let mut depends_on_counts: HashMap<String, u32> = HashMap::new();
+    let mut dependents_running: HashMap<String, u32> = HashMap::new();
+
+    for svc_id in &all_names {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some((_, raw_deps)) = script_meta.get(svc_id) {
+            for dep in raw_deps {
+                if dep != svc_id && !targets.contains(dep) {
+                    targets.push(dep.clone());
+                }
+            }
+        }
+        depends_on_counts.insert(svc_id.clone(), targets.len() as u32);
+        let svc_running = running_set.contains(svc_id);
+        for target in targets {
+            if svc_running {
+                *dependents_running.entry(target.clone()).or_insert(0) += 1;
+            }
+            deps.push(ServiceDependency {
+                id: format!("dep-{dep_seq}"),
+                service_id: svc_id.clone(),
+                target_id: target,
+            });
+            dep_seq += 1;
+        }
+    }
+
+    let mut records = Vec::with_capacity(all_names.len());
+    for svc_id in all_names {
+        let (status, pid, working_set_mb) = resolved_state
+            .get(&svc_id)
+            .copied()
+            .unwrap_or((ServiceStatus::down, None, 0));
+        let is_enabled = enabled.contains(&svc_id);
+        let start_mode = if is_enabled {
+            ServiceStartMode::auto
+        } else {
+            ServiceStartMode::disabled
+        };
+
+        let (exit_code, exit_code_meaning) =
+            if is_enabled && status == ServiceStatus::down && has_observability {
+                (1, "runit enabled service is not running".to_owned())
+            } else {
+                (0, String::new())
+            };
+
+        let (listening_ports, exposure) = pid
+            .and_then(|pid_val| pid_sockets.get(&pid_val).copied())
+            .unwrap_or((0, ServiceExposure::none));
+
+        let binary_path = script_meta
+            .get(&svc_id)
+            .and_then(|(bin, _)| bin.clone())
+            .unwrap_or_else(|| format!("/etc/sv/{svc_id}/run"));
+
+        let description = if is_enabled {
+            format!("runit service `{svc_id}` (enabled)")
+        } else {
+            format!("runit service `{svc_id}` (disabled)")
+        };
+
+        records.push(ServiceRecord::from_atom(RawServiceAtom {
+            id: svc_id.clone(),
+            display_name: svc_id.clone(),
+            description,
+            status,
+            start_mode,
+            service_kind: ServiceKind::own_process,
+            pid,
+            can_stop: status == ServiceStatus::up,
+            exit_code,
+            exit_code_meaning,
+            trigger_started: false,
+            recovery_action: ServiceRecoveryAction::restart,
+            depends_on_count: depends_on_counts.get(&svc_id).copied().unwrap_or(0),
+            dependents_running: dependents_running.get(&svc_id).copied().unwrap_or(0),
+            working_set_mb,
+            listening_ports,
+            exposure,
+            binary_path,
+            account: "root".to_owned(),
+            caller_elevated,
+        }));
+    }
+
+    (records, deps)
+}
+
+/// Scans `/proc/<pid>/{status,cmdline}` purely in Rust to build [`RunitProcEntry`] rows.
+pub fn scan_runit_proc_entries(proc_root: &Path) -> Vec<RunitProcEntry> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut procs = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u64>() else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let Ok(status_raw) = fs::read_to_string(proc_dir.join("status")) else {
+            continue;
+        };
+        let Some(parsed) = parse_proc_pid_status(&status_raw) else {
+            continue;
+        };
+        let cmdline = fs::read(proc_dir.join("cmdline"))
+            .ok()
+            .map(|bytes| {
+                let normalized: Vec<u8> = bytes
+                    .into_iter()
+                    .map(|b| if b == 0 { b' ' } else { b })
+                    .collect();
+                String::from_utf8_lossy(&normalized).trim().to_owned()
+            })
+            .unwrap_or_default();
+
+        procs.push(RunitProcEntry {
+            pid,
+            ppid: parsed.ppid,
+            comm: parsed.name,
+            cmdline,
+            rss_kb: parsed.vm_rss_kb,
+        });
+    }
+    procs
+}
+
+// ============================================================================
+// SERVICE VERB PLANS & RECEIPTS (SYSTEMD + OPENRC + RUNIT)
 // ============================================================================
 
 pub fn native_service_commands(init: InitSystem, id: &str, verb: ServiceVerb) -> (String, String, &'static str) {
@@ -558,12 +1165,68 @@ pub fn native_service_commands(init: InitSystem, id: &str, verb: ServiceVerb) ->
             let inspect = format!("rc-service {id} status");
             (action, inspect, "linux/openrc")
         }
+        InitSystem::Runit => {
+            let action = match verb {
+                ServiceVerb::start => format!("sv start {id}"),
+                ServiceVerb::stop => format!("sv stop {id}"),
+                ServiceVerb::restart => format!("sv restart {id}"),
+                ServiceVerb::enable => format!("ln -s /etc/sv/{id} /var/service/{id}"),
+                ServiceVerb::disable => format!("rm -f /var/service/{id}"),
+            };
+            let inspect = format!("sv status {id}");
+            (action, inspect, "linux/runit")
+        }
         InitSystem::Unknown => (
             format!("service {id} {}", verb.as_str()),
             format!("service {id} status"),
             "linux/unknown",
         ),
     }
+}
+
+/// Computes transitive running dependent services impacted by a stop/restart/disable verb.
+pub fn compute_blast_radius_from_graph(
+    target_id: &str,
+    verb: ServiceVerb,
+    all_services: &[ServiceRecord],
+    deps: &[ServiceDependency],
+) -> Vec<String> {
+    if !matches!(
+        verb,
+        ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
+    ) {
+        return Vec::new();
+    }
+
+    let running_ids: HashSet<String> = all_services
+        .iter()
+        .filter(|s| s.status == ServiceStatus::up)
+        .map(|s| s.id.to_ascii_lowercase())
+        .collect();
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let root_low = target_id.to_ascii_lowercase();
+    visited.insert(root_low.clone());
+    queue.push_back(root_low);
+
+    let mut impacted: Vec<String> = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        for dep in deps {
+            if !dep.target_id.eq_ignore_ascii_case(&current) {
+                continue;
+            }
+            let dep_low = dep.service_id.to_ascii_lowercase();
+            if running_ids.contains(&dep_low) && visited.insert(dep_low.clone()) {
+                impacted.push(dep.service_id.clone());
+                queue.push_back(dep_low);
+            }
+        }
+    }
+
+    impacted.sort();
+    impacted.dedup();
+    impacted
 }
 
 /// Constructs a transactional `--dry-run` `MutationReceipt` plan for either `systemd` or `OpenRC`.
@@ -831,6 +1494,81 @@ fn query_openrc_services_and_deps(
     Ok((records, deps))
 }
 
+fn query_runit_services_and_deps(
+    point_key: Option<&str>,
+    caller_elevated: bool,
+) -> Result<(Vec<ServiceRecord>, Vec<ServiceDependency>), S2Error> {
+    let pid_sockets = build_pid_socket_summary();
+
+    let mut installed = Vec::new();
+    let mut script_meta: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
+    if let Ok(entries) = fs::read_dir("/etc/sv") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let run_path = entry.path().join("run");
+            if !run_path.is_file() {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&run_path) {
+                script_meta.insert(name.clone(), parse_runit_run_script(&content));
+            }
+            installed.push(name);
+        }
+    }
+
+    let mut enabled = HashSet::new();
+    if let Ok(entries) = fs::read_dir("/var/service") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !script_meta.contains_key(&name) {
+                let run_path = entry.path().join("run");
+                if let Ok(content) = fs::read_to_string(&run_path) {
+                    script_meta.insert(name.clone(), parse_runit_run_script(&content));
+                }
+            }
+            enabled.insert(name);
+        }
+    }
+
+    let proc_entries = scan_runit_proc_entries(Path::new("/proc"));
+    let proc_resolved = resolve_runit_from_proc(&proc_entries);
+
+    let sv_status_rows = if caller_elevated && !enabled.is_empty() {
+        let mut svc_paths: Vec<String> = enabled
+            .iter()
+            .map(|name| format!("/var/service/{name}"))
+            .collect();
+        svc_paths.sort();
+        match Command::new("sv").arg("status").args(&svc_paths).output() {
+            Ok(out) => parse_runit_sv_status_output(&String::from_utf8_lossy(&out.stdout)),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let (mut records, deps) = runit_records_from_data(
+        &installed,
+        &enabled,
+        &sv_status_rows,
+        &proc_resolved,
+        &script_meta,
+        &pid_sockets,
+        caller_elevated,
+    );
+
+    if let Some(key) = point_key {
+        records.retain(|r| r.id.eq_ignore_ascii_case(key));
+    }
+    Ok((records, deps))
+}
+
 pub fn read_services(
     init: InitSystem,
     point_key: Option<&str>,
@@ -843,6 +1581,10 @@ pub fn read_services(
         }
         InitSystem::OpenRc => {
             let (svcs, _) = query_openrc_services_and_deps(point_key, caller_elevated)?;
+            Ok(svcs)
+        }
+        InitSystem::Runit => {
+            let (svcs, _) = query_runit_services_and_deps(point_key, caller_elevated)?;
             Ok(svcs)
         }
         InitSystem::Unknown => Ok(Vec::new()),
@@ -860,6 +1602,10 @@ pub fn read_service_dependencies(
         }
         InitSystem::OpenRc => {
             let (_, deps) = query_openrc_services_and_deps(None, caller_elevated)?;
+            Ok(deps)
+        }
+        InitSystem::Runit => {
+            let (_, deps) = query_runit_services_and_deps(None, caller_elevated)?;
             Ok(deps)
         }
         InitSystem::Unknown => Ok(Vec::new()),
@@ -884,19 +1630,7 @@ fn compute_blast_radius(
     let Ok(deps) = read_service_dependencies(init, caller_elevated) else {
         return Vec::new();
     };
-    let mut impacted: Vec<String> = deps
-        .into_iter()
-        .filter(|d| d.target_id.eq_ignore_ascii_case(target_id))
-        .filter(|d| {
-            all_services.iter().any(|s| {
-                s.id.eq_ignore_ascii_case(&d.service_id) && s.status == ServiceStatus::up
-            })
-        })
-        .map(|d| d.service_id)
-        .collect();
-    impacted.sort();
-    impacted.dedup();
-    impacted
+    compute_blast_radius_from_graph(target_id, verb, &all_services, &deps)
 }
 
 fn status_matches_verb(svc: &ServiceRecord, verb: ServiceVerb) -> bool {
@@ -975,6 +1709,21 @@ pub fn execute_service_verb(
                 .output(),
             ServiceVerb::disable => Command::new("rc-update")
                 .args(["del", &svc.id, "default"])
+                .output(),
+        },
+        InitSystem::Runit => match verb {
+            ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
+                Command::new("sv").args([verb.as_str(), &svc.id]).output()
+            }
+            ServiceVerb::enable => Command::new("ln")
+                .args([
+                    "-s",
+                    &format!("/etc/sv/{}", svc.id),
+                    &format!("/var/service/{}", svc.id),
+                ])
+                .output(),
+            ServiceVerb::disable => Command::new("rm")
+                .args(["-f", &format!("/var/service/{}", svc.id)])
                 .output(),
         },
         InitSystem::Unknown => unreachable!(),
@@ -1292,5 +2041,394 @@ Runlevel: default
         assert_eq!(rows[7].name, "docker");
         assert_eq!(rows[7].status, ServiceStatus::down);
         assert!(!rows[7].crashed);
+    }
+
+    #[test]
+    fn parses_void_runit_run_scripts_binaries_and_dependencies() {
+        let sshd_run = "\
+#!/bin/sh
+exec 2>&1
+ssh-keygen -A >/dev/null 2>&1 # generate host keys
+[ -r conf ] && . ./conf
+exec /usr/bin/sshd -D $OPTS
+";
+        let (sshd_bin, sshd_deps) = parse_runit_run_script(sshd_run);
+        assert_eq!(sshd_bin.as_deref(), Some("/usr/bin/sshd"));
+        assert!(sshd_deps.is_empty());
+
+        let nm_run = "\
+#!/bin/sh
+exec 2>&1
+sv check dbus >/dev/null || exit 1
+exec NetworkManager -n > /dev/null 2>&1
+";
+        let (nm_bin, nm_deps) = parse_runit_run_script(nm_run);
+        assert_eq!(nm_bin.as_deref(), Some("NetworkManager"));
+        assert_eq!(nm_deps, vec!["dbus"]);
+
+        let chrony_run = "\
+#!/bin/sh
+exec 2>&1
+sv -w 5 check udevd >/dev/null || exit 1
+sv start dbus >/dev/null 2>&1
+exec chpst -u _chrony:_chrony chronyd -n -u _chrony ${OPTS}
+";
+        let (chrony_bin, chrony_deps) = parse_runit_run_script(chrony_run);
+        assert_eq!(chrony_bin.as_deref(), Some("chronyd"));
+        assert_eq!(chrony_deps, vec!["udevd", "dbus"]);
+
+        let env_setsid_run = "\
+#!/bin/sh
+exec 2>&1
+exec setsid env -i PATH=/usr/bin /usr/sbin/lightdm
+";
+        let (ldm_bin, ldm_deps) = parse_runit_run_script(env_setsid_run);
+        assert_eq!(ldm_bin.as_deref(), Some("/usr/sbin/lightdm"));
+        assert!(ldm_deps.is_empty());
+    }
+
+    #[test]
+    fn resolves_void_runit_services_from_proc_skipping_loggers_when_sv_status_denied() {
+        // Simulates Void Linux where `/run/runit/supervise.*` is 0700 root:root so unprivileged
+        // `sv status /var/service/*` returns only `warning: ... access denied`.
+        let denied_sv = "\
+warning: /var/service/NetworkManager: unable to open supervise/ok: access denied
+warning: /var/service/dbus: unable to open supervise/ok: access denied
+warning: /var/service/sshd: unable to open supervise/ok: access denied
+";
+        assert!(parse_runit_sv_status_output(denied_sv).is_empty());
+
+        let procs = vec![
+            // runsvdir
+            RunitProcEntry {
+                pid: 200,
+                ppid: 1,
+                comm: "runsvdir".to_owned(),
+                cmdline: "runsvdir -P /run/runit/runsvdir/current".to_owned(),
+                rss_kb: 1024,
+            },
+            // NetworkManager + vlogger
+            RunitProcEntry {
+                pid: 301,
+                ppid: 200,
+                comm: "runsv".to_owned(),
+                cmdline: "runsv NetworkManager".to_owned(),
+                rss_kb: 512,
+            },
+            RunitProcEntry {
+                pid: 401,
+                ppid: 301,
+                comm: "vlogger".to_owned(),
+                cmdline: "vlogger -t NetworkManager".to_owned(),
+                rss_kb: 256,
+            },
+            RunitProcEntry {
+                pid: 402,
+                ppid: 301,
+                comm: "NetworkManager".to_owned(),
+                cmdline: "NetworkManager -n".to_owned(),
+                rss_kb: 24_576,
+            },
+            // dbus + svlogd
+            RunitProcEntry {
+                pid: 302,
+                ppid: 200,
+                comm: "runsv".to_owned(),
+                cmdline: "runsv dbus".to_owned(),
+                rss_kb: 512,
+            },
+            RunitProcEntry {
+                pid: 403,
+                ppid: 302,
+                comm: "svlogd".to_owned(),
+                cmdline: "svlogd -tt /var/log/dbus".to_owned(),
+                rss_kb: 384,
+            },
+            RunitProcEntry {
+                pid: 404,
+                ppid: 302,
+                comm: "dbus-daemon".to_owned(),
+                cmdline: "dbus-daemon --system --nofork".to_owned(),
+                rss_kb: 8_192,
+            },
+            // chronyd
+            RunitProcEntry {
+                pid: 303,
+                ppid: 200,
+                comm: "runsv".to_owned(),
+                cmdline: "runsv chronyd".to_owned(),
+                rss_kb: 512,
+            },
+            RunitProcEntry {
+                pid: 405,
+                ppid: 303,
+                comm: "chronyd".to_owned(),
+                cmdline: "chronyd -n -u _chrony".to_owned(),
+                rss_kb: 4_096,
+            },
+            // sshd + logger
+            RunitProcEntry {
+                pid: 304,
+                ppid: 200,
+                comm: "runsv".to_owned(),
+                cmdline: "runsv sshd".to_owned(),
+                rss_kb: 512,
+            },
+            RunitProcEntry {
+                pid: 406,
+                ppid: 304,
+                comm: "logger".to_owned(),
+                cmdline: "logger -t sshd".to_owned(),
+                rss_kb: 256,
+            },
+            RunitProcEntry {
+                pid: 407,
+                ppid: 304,
+                comm: "sshd".to_owned(),
+                cmdline: "/usr/bin/sshd -D".to_owned(),
+                rss_kb: 6_144,
+            },
+            // lightdm
+            RunitProcEntry {
+                pid: 305,
+                ppid: 200,
+                comm: "runsv".to_owned(),
+                cmdline: "runsv lightdm".to_owned(),
+                rss_kb: 512,
+            },
+            RunitProcEntry {
+                pid: 408,
+                ppid: 305,
+                comm: "lightdm".to_owned(),
+                cmdline: "/usr/bin/lightdm".to_owned(),
+                rss_kb: 16_384,
+            },
+            // crashed-svc has a runsv supervisor + vlogger only (no daemon child)
+            RunitProcEntry {
+                pid: 306,
+                ppid: 200,
+                comm: "runsv".to_owned(),
+                cmdline: "runsv crashed-svc".to_owned(),
+                rss_kb: 512,
+            },
+            RunitProcEntry {
+                pid: 409,
+                ppid: 306,
+                comm: "vlogger".to_owned(),
+                cmdline: "vlogger -t crashed-svc".to_owned(),
+                rss_kb: 256,
+            },
+        ];
+
+        let resolved = resolve_runit_from_proc(&procs);
+        assert_eq!(resolved.get("NetworkManager"), Some(&(402, 24)));
+        assert_eq!(resolved.get("dbus"), Some(&(404, 8)));
+        assert_eq!(resolved.get("chronyd"), Some(&(405, 4)));
+        assert_eq!(resolved.get("sshd"), Some(&(407, 6)));
+        assert_eq!(resolved.get("lightdm"), Some(&(408, 16)));
+        // Must NOT attribute vlogger PID 409 to crashed-svc
+        assert!(!resolved.contains_key("crashed-svc"));
+
+        let installed: Vec<String> = vec![
+            "NetworkManager",
+            "dbus",
+            "chronyd",
+            "sshd",
+            "lightdm",
+            "crashed-svc",
+            "bluetoothd",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let enabled: HashSet<String> = vec![
+            "NetworkManager",
+            "dbus",
+            "chronyd",
+            "sshd",
+            "lightdm",
+            "crashed-svc",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let mut script_meta = HashMap::new();
+        script_meta.insert(
+            "NetworkManager".to_owned(),
+            (Some("NetworkManager".to_owned()), vec!["dbus".to_owned()]),
+        );
+        script_meta.insert(
+            "sshd".to_owned(),
+            (Some("/usr/bin/sshd".to_owned()), Vec::new()),
+        );
+        script_meta.insert(
+            "lightdm".to_owned(),
+            (
+                Some("/usr/bin/lightdm".to_owned()),
+                vec!["dbus".to_owned(), "NetworkManager".to_owned()],
+            ),
+        );
+
+        let mut pid_sockets = HashMap::new();
+        pid_sockets.insert(407, (2, ServiceExposure::wildcard));
+
+        let (records, deps) = runit_records_from_data(
+            &installed,
+            &enabled,
+            &[],
+            &resolved,
+            &script_meta,
+            &pid_sockets,
+            false,
+        );
+        assert_eq!(records.len(), 7);
+        assert_eq!(deps.len(), 3);
+
+        let sshd = records.iter().find(|r| r.id == "sshd").expect("sshd");
+        assert_eq!(sshd.status, ServiceStatus::up);
+        assert_eq!(sshd.pid, Some(407));
+        assert_eq!(sshd.working_set_mb, 6);
+        assert_eq!(sshd.listening_ports, 2);
+        assert_eq!(sshd.exposure, ServiceExposure::wildcard);
+        assert_eq!(sshd.binary_path, "/usr/bin/sshd");
+        assert!(sshd.autostart);
+        assert!(!sshd.crashed);
+
+        let dbus = records.iter().find(|r| r.id == "dbus").expect("dbus");
+        assert_eq!(dbus.status, ServiceStatus::up);
+        assert_eq!(dbus.pid, Some(404));
+        assert_eq!(dbus.dependents_running, 2);
+
+        let nm = records
+            .iter()
+            .find(|r| r.id == "NetworkManager")
+            .expect("NetworkManager");
+        assert_eq!(nm.depends_on_count, 1);
+        assert_eq!(nm.dependents_running, 1);
+
+        let crashed = records
+            .iter()
+            .find(|r| r.id == "crashed-svc")
+            .expect("crashed-svc");
+        assert_eq!(crashed.status, ServiceStatus::down);
+        assert!(crashed.autostart);
+        assert!(crashed.crashed);
+        assert_eq!(crashed.exit_code, 1);
+        assert_eq!(
+            crashed.exit_code_meaning,
+            "runit enabled service is not running"
+        );
+
+        let disabled = records
+            .iter()
+            .find(|r| r.id == "bluetoothd")
+            .expect("bluetoothd");
+        assert_eq!(disabled.status, ServiceStatus::down);
+        assert_eq!(disabled.start_mode, ServiceStartMode::disabled);
+        assert!(!disabled.autostart);
+        assert!(!disabled.crashed);
+        assert_eq!(disabled.exit_code, 0);
+    }
+
+    #[test]
+    fn parses_root_runit_sv_status_output_and_plans_all_verbs_with_blast_radius() {
+        let sv_out = "\
+run: /var/service/sshd: (pid 567) 1420s; run: log: (pid 566) 1420s
+run: /var/service/dbus: (pid 310) 1450s
+run: /var/service/NetworkManager: (pid 412) 1445s; run: log: (pid 411) 1445s
+run: /var/service/vpn-agent: (pid 620) 1400s
+down: /var/service/foo: 12s, normally up
+finish: /var/service/closing: (pid 890) 1s
+warning: /var/service/unreadable: unable to open supervise/ok: access denied
+";
+        let rows = parse_runit_sv_status_output(sv_out);
+        assert_eq!(rows.len(), 6);
+
+        assert_eq!(rows[0].name, "sshd");
+        assert_eq!(rows[0].status, ServiceStatus::up);
+        assert_eq!(rows[0].pid, Some(567));
+        assert_eq!(rows[0].uptime_secs, Some(1420));
+
+        assert_eq!(rows[4].name, "foo");
+        assert_eq!(rows[4].status, ServiceStatus::down);
+        assert_eq!(rows[4].pid, None);
+        assert_eq!(rows[4].uptime_secs, Some(12));
+        assert!(rows[4].normally_up);
+
+        assert_eq!(rows[5].name, "closing");
+        assert_eq!(rows[5].status, ServiceStatus::stopping);
+        assert_eq!(rows[5].pid, Some(890));
+
+        let installed: Vec<String> = vec!["sshd", "dbus", "NetworkManager", "vpn-agent", "foo", "docker"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let enabled: HashSet<String> = vec!["sshd", "dbus", "NetworkManager", "vpn-agent", "foo"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut script_meta = HashMap::new();
+        script_meta.insert(
+            "NetworkManager".to_owned(),
+            (Some("NetworkManager".to_owned()), vec!["dbus".to_owned()]),
+        );
+        script_meta.insert(
+            "vpn-agent".to_owned(),
+            (
+                Some("/usr/local/bin/vpn-agent".to_owned()),
+                vec!["NetworkManager".to_owned()],
+            ),
+        );
+
+        let (records, deps) = runit_records_from_data(
+            &installed,
+            &enabled,
+            &rows,
+            &HashMap::new(),
+            &script_meta,
+            &HashMap::new(),
+            true,
+        );
+
+        let foo = records.iter().find(|r| r.id == "foo").expect("foo");
+        assert_eq!(foo.status, ServiceStatus::down);
+        assert!(foo.crashed);
+        assert_eq!(foo.exit_code, 1);
+
+        let dbus = records.iter().find(|r| r.id == "dbus").expect("dbus");
+        let docker = records.iter().find(|r| r.id == "docker").expect("docker");
+
+        // Transitive blast radius: stopping dbus impacts NetworkManager AND vpn-agent
+        let blast = compute_blast_radius_from_graph("dbus", ServiceVerb::stop, &records, &deps);
+        assert_eq!(blast, vec!["NetworkManager", "vpn-agent"]);
+
+        let start_plan = build_service_verb_plan(InitSystem::Runit, foo, ServiceVerb::start, Vec::new());
+        assert_eq!(start_plan.backend, "linux/runit");
+        assert_eq!(start_plan.native_action, "sv start foo");
+        assert_eq!(start_plan.inspect_native, "sv status foo");
+        assert_eq!(start_plan.outcome, ReceiptOutcome::planned_dry_run);
+
+        let stop_plan = build_service_verb_plan(InitSystem::Runit, dbus, ServiceVerb::stop, blast);
+        assert_eq!(stop_plan.backend, "linux/runit");
+        assert_eq!(stop_plan.native_action, "sv stop dbus");
+        assert_eq!(stop_plan.inspect_native, "sv status dbus");
+        assert_eq!(stop_plan.blast_radius_count, 2);
+        assert_eq!(stop_plan.blast_radius, vec!["NetworkManager", "vpn-agent"]);
+
+        let restart_plan =
+            build_service_verb_plan(InitSystem::Runit, dbus, ServiceVerb::restart, Vec::new());
+        assert_eq!(restart_plan.native_action, "sv restart dbus");
+
+        let enable_plan =
+            build_service_verb_plan(InitSystem::Runit, docker, ServiceVerb::enable, Vec::new());
+        assert_eq!(
+            enable_plan.native_action,
+            "ln -s /etc/sv/docker /var/service/docker"
+        );
+
+        let disable_plan =
+            build_service_verb_plan(InitSystem::Runit, dbus, ServiceVerb::disable, Vec::new());
+        assert_eq!(disable_plan.native_action, "rm -f /var/service/dbus");
     }
 }

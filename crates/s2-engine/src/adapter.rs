@@ -1231,6 +1231,8 @@ fn infer_init_system(info: &AdapterInfo, os_family: &str) -> String {
         "systemd".to_owned()
     } else if info.capabilities.iter().any(|c| c == "openrc") {
         "openrc".to_owned()
+    } else if info.capabilities.iter().any(|c| c == "runit") {
+        "runit".to_owned()
     } else if info.capabilities.iter().any(|c| c == "rc_d") {
         "rc.d".to_owned()
     } else if os_family.eq_ignore_ascii_case("windows") {
@@ -3787,5 +3789,18 @@ mod s2_01_observation_coverage_tests {
         assert_eq!(doc_att.anomaly_count, 1);
         assert_eq!(this_att.anomaly_count, 1);
         assert_eq!(card_att.anomalies, 1);
+    }
+
+    #[test]
+    fn infer_init_system_maps_runit_capability() {
+        let info = AdapterInfo {
+            adapter_id: "linux/procfs+sysfs+runit".to_owned(),
+            os_family: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            caller_user: "leo".to_owned(),
+            elevation: ElevationLevel::standard,
+            capabilities: vec!["procfs".to_owned(), "runit".to_owned()],
+        };
+        assert_eq!(infer_init_system(&info, "linux"), "runit");
     }
 }
