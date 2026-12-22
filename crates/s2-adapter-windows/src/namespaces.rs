@@ -13,6 +13,7 @@ use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
     NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
+    power_namespace_descriptors, session_namespace_descriptors, substrate_namespace_descriptors,
     system_events_descriptor, system_name_descriptor, validate_hostname,
     wave1_namespace_descriptors,
 };
@@ -103,6 +104,19 @@ pub fn namespace_capabilities() -> Vec<NamespaceDescriptor> {
         vd.reason.as_deref(),
     ));
     caps.push(system_name_descriptor(HOSTNAME_BACKEND));
+    caps.extend(power_namespace_descriptors(
+        crate::operator::POWER_BACKEND,
+        crate::operator::supports_suspend(),
+    ));
+    caps.extend(session_namespace_descriptors(
+        crate::operator::SESSION_BACKEND,
+        crate::operator::read_session_overview().lock_supported,
+    ));
+    let (_, restart_supported) = crate::operator::detect_substrate_supervisor();
+    caps.extend(substrate_namespace_descriptors(
+        crate::operator::SUBSTRATE_BACKEND,
+        restart_supported,
+    ));
     caps.push(system_events_descriptor(EVENTS_BACKEND));
     caps
 }

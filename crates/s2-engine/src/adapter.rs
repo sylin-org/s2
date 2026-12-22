@@ -13,15 +13,17 @@ use s2_spec::{
     ElevationLevel, FleetFailureKind, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium,
     MemoryPool, MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
     NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
-    ObservationCoverage, PolicyDenial, PolicyVerb, PortForm, ProcessRecord, RawDeviceAtom,
-    RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom,
-    ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind, ServiceRecord,
-    ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SetupCategory,
-    SetupCheckItem, SetupItemStatus, SetupReport, SocketBinding, SocketProto, SocketState,
-    SourceObservation, StorageVolume, ThisRollup, TrustRing, VersionedWireQuery,
-    WIRE_QUERY_PROTOCOL_VERSION, console_descriptors, display_namespace_descriptors,
-    normalize_color_token, plan_service_impact, round_ratio, system_events_descriptor,
-    system_name_descriptor, validate_hostname, wave1_namespace_descriptors,
+    ObservationCoverage, PolicyDenial, PolicyVerb, PortForm, PowerStatus,
+    ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom, RawSocketAtom,
+    RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind,
+    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
+    SessionEntry, SessionOverview, SetupCategory, SetupCheckItem, SetupItemStatus, SetupReport,
+    SocketBinding, SocketProto, SocketState, SourceObservation, StorageVolume,
+    ThisRollup, TrustRing, VersionedWireQuery, WIRE_QUERY_PROTOCOL_VERSION, WolNicInfo,
+    console_descriptors, display_namespace_descriptors, normalize_color_token, plan_service_impact,
+    power_namespace_descriptors, round_ratio, session_namespace_descriptors,
+    substrate_namespace_descriptors, system_events_descriptor, system_name_descriptor,
+    validate_hostname, wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,6 +340,66 @@ pub trait PlatformAdapter: Send + Sync + 'static {
             namespace: "system.console.vts".into(),
             host: self.info().adapter_id,
             reason: "kernel virtual consoles are not supported on this host OS".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Reads host power status, reboot-required indicators, WoL NIC inventory, and pending actions (`system.power`).
+    fn power_status(&self) -> Result<PowerStatus, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.power".into(),
+            host: self.info().adapter_id,
+            reason: "power status inspection is not implemented by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Executes or dry-run plans a host power action (`reboot`, `shutdown`, `suspend`, `cancel`).
+    fn power_action(
+        &self,
+        action: &str,
+        _delay_secs: u64,
+        _dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: format!("system.power.{action}"),
+            host: self.info().adapter_id,
+            reason: format!("power action `{action}` is not supported by this host adapter"),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Reads active interactive sessions and `session.uptime` (`system.session`).
+    fn session_overview(&self) -> Result<SessionOverview, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.session".into(),
+            host: self.info().adapter_id,
+            reason: "interactive session inspection is not implemented by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Locks the active interactive workstation session (`system.session.lock`).
+    fn session_lock(&self, _dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.session.lock".into(),
+            host: self.info().adapter_id,
+            reason: "interactive session locking is not supported on this host".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Reports the detected init supervisor managing the S² daemon and whether `substrate.restart` is supported.
+    fn substrate_supervisor(&self) -> (String, bool) {
+        ("foreground".into(), false)
+    }
+
+    /// Restarts the S² substrate daemon cleanly via its OS supervisor (`system.substrate.restart`).
+    fn substrate_restart(&self, _dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.substrate.restart".into(),
+            host: self.info().adapter_id,
+            reason: "S² is running in foreground mode without a managed OS supervisor".into(),
             siblings: Vec::new(),
         })
     }
@@ -2250,8 +2312,149 @@ impl PlatformAdapter for FixtureAdapter {
         caps.extend(display_namespace_descriptors("fixture/display"));
         caps.extend(console_descriptors("fixture/vcsa+vcsu", true, None, None));
         caps.push(system_name_descriptor("fixture/hostname"));
+        caps.extend(power_namespace_descriptors("fixture/power", true));
+        caps.extend(session_namespace_descriptors("fixture/session", true));
+        caps.extend(substrate_namespace_descriptors("fixture/substrate", true));
         caps.push(system_events_descriptor("fixture/events"));
         caps
+    }
+
+    fn power_status(&self) -> Result<PowerStatus, S2Error> {
+        Ok(PowerStatus {
+            reboot_required: true,
+            reboot_reasons: vec!["Pending fixture kernel update (6.12 -> 6.13)".into()],
+            supports_suspend: true,
+            wol_nics: vec![WolNicInfo {
+                interface: "eth0".into(),
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                ipv4_broadcast: Some("192.168.1.255".into()),
+                wol_capable: Some(true),
+                wol_enabled: Some(true),
+                detail: Some("Wake-on: g (MagicPacket)".into()),
+            }],
+            pending_action: None,
+        })
+    }
+
+    fn power_action(
+        &self,
+        action: &str,
+        delay_secs: u64,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let native = match action {
+            "reboot" => format!("fixture-reboot --delay={delay_secs}s"),
+            "shutdown" => format!("fixture-shutdown --delay={delay_secs}s"),
+            "suspend" => "fixture-suspend".into(),
+            "cancel" => "fixture-cancel".into(),
+            other => {
+                return Err(S2Error::CapabilityUnavailable {
+                    namespace: format!("system.power.{other}"),
+                    host: "node-zero".into(),
+                    reason: format!("unknown power action `{other}`"),
+                    siblings: Vec::new(),
+                });
+            }
+        };
+        Ok(NamespaceReceipt {
+            namespace: format!("system.power.{action}"),
+            verb: "run".into(),
+            dry_run,
+            outcome: if dry_run {
+                "planned_dry_run".into()
+            } else {
+                "applied".into()
+            },
+            backend: "fixture/power".into(),
+            elevation_required: matches!(action, "reboot" | "shutdown" | "cancel"),
+            elapsed_ms: 0,
+            previous: None,
+            current: Some(serde_json::json!({ "action": action, "delay_secs": delay_secs })),
+            message: if dry_run {
+                format!("[dry-run] Would execute `{action}` (delay={delay_secs}s) on `node-zero`.")
+            } else {
+                format!("Scheduled `{action}` (delay={delay_secs}s) on `node-zero`.")
+            },
+            native_action: Some(native),
+            inspect_cmd: Some("s2 get power".into()),
+        })
+    }
+
+    fn session_overview(&self) -> Result<SessionOverview, S2Error> {
+        Ok(SessionOverview {
+            active_count: 1,
+            primary_user: Some("alice".into()),
+            uptime_secs: Some(3_720),
+            started_at_ms: Some(1_700_000_000_000),
+            locked: Some(false),
+            lock_supported: true,
+            sessions: vec![SessionEntry {
+                id: "1".into(),
+                user: "alice".into(),
+                session_type: "desktop".into(),
+                seat: Some("seat0".into()),
+                tty: Some("tty2".into()),
+                state: "active".into(),
+                uptime_secs: 3_720,
+                started_at_ms: Some(1_700_000_000_000),
+                locked: Some(false),
+                remote: false,
+            }],
+        })
+    }
+
+    fn session_lock(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Ok(NamespaceReceipt {
+            namespace: "system.session.lock".into(),
+            verb: "run".into(),
+            dry_run,
+            outcome: if dry_run {
+                "planned_dry_run".into()
+            } else {
+                "applied".into()
+            },
+            backend: "fixture/session".into(),
+            elevation_required: false,
+            elapsed_ms: 0,
+            previous: Some(serde_json::json!(false)),
+            current: Some(serde_json::json!(true)),
+            message: if dry_run {
+                "[dry-run] Would lock active desktop session for `alice`.".into()
+            } else {
+                "Locked active desktop session for `alice`.".into()
+            },
+            native_action: Some("fixture-lock-session".into()),
+            inspect_cmd: Some("s2 get session".into()),
+        })
+    }
+
+    fn substrate_supervisor(&self) -> (String, bool) {
+        ("fixture-supervisor (s2)".into(), true)
+    }
+
+    fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Ok(NamespaceReceipt {
+            namespace: "system.substrate.restart".into(),
+            verb: "run".into(),
+            dry_run,
+            outcome: if dry_run {
+                "planned_dry_run".into()
+            } else {
+                "applied".into()
+            },
+            backend: "fixture/substrate".into(),
+            elevation_required: true,
+            elapsed_ms: 0,
+            previous: None,
+            current: Some(serde_json::json!({ "supervisor": "fixture-supervisor (s2)" })),
+            message: if dry_run {
+                "[dry-run] Would restart S² substrate via `fixture-supervisor (s2)`.".into()
+            } else {
+                "Scheduled S² substrate restart via `fixture-supervisor (s2)`.".into()
+            },
+            native_action: Some("fixture-supervisor restart s2".into()),
+            inspect_cmd: Some("s2 get substrate".into()),
+        })
     }
 
     fn namespace_console_vts(&self) -> Result<Vec<ConsoleVtRecord>, S2Error> {

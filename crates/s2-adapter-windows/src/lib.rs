@@ -22,6 +22,8 @@ mod metrics;
 #[cfg(windows)]
 mod namespaces;
 #[cfg(windows)]
+mod operator;
+#[cfg(windows)]
 mod processes;
 #[cfg(windows)]
 mod services;
@@ -38,8 +40,8 @@ use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 #[cfg(windows)]
 use s2_engine::{
     AudioCaptureInfo, AudioEncoderSession, DisplayCaptureSession, EncodedDisplayImage,
-    HardwareAccel, MediaFileOpenOptions, MediaFileProbe, MediaFileReaderSession, RawAudioChunk,
-    RawDisplayImage, VideoEncodeOptions, VideoEncoderSession,
+    HardwareAccel, MediaFileOpenOptions, MediaFileProbe, MediaFileReaderSession,
+    PowerActionScheduler, RawAudioChunk, RawDisplayImage, VideoEncodeOptions, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
@@ -49,7 +51,7 @@ use s2_spec::{
 use s2_spec::{
     AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DisplayCaptureOptions,
     DisplayMonitorRecord, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
-    NamespaceReceipt, SetupReport, SystemEventRecord,
+    NamespaceReceipt, PowerStatus, SessionOverview, SetupReport, SystemEventRecord,
 };
 #[cfg(windows)]
 use std::sync::Arc;
@@ -67,6 +69,8 @@ use tokio::sync::broadcast;
 pub struct WindowsAdapter {
     #[cfg(windows)]
     cpu_sampler: host::CpuSampler,
+    #[cfg(windows)]
+    power_scheduler: PowerActionScheduler,
 }
 
 impl WindowsAdapter {
@@ -191,6 +195,37 @@ impl PlatformAdapter for WindowsAdapter {
 
     fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
         display::collect_display_monitors()
+    }
+
+    fn power_status(&self) -> Result<PowerStatus, S2Error> {
+        Ok(operator::read_power_status(&self.power_scheduler))
+    }
+
+    fn power_action(
+        &self,
+        action: &str,
+        delay_secs: u64,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = identity::is_process_token_elevated();
+        operator::execute_power_action(elevated, &self.power_scheduler, action, delay_secs, dry_run)
+    }
+
+    fn session_overview(&self) -> Result<SessionOverview, S2Error> {
+        Ok(operator::read_session_overview())
+    }
+
+    fn session_lock(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        operator::execute_session_lock(dry_run)
+    }
+
+    fn substrate_supervisor(&self) -> (String, bool) {
+        operator::detect_substrate_supervisor()
+    }
+
+    fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = identity::is_process_token_elevated();
+        operator::execute_substrate_restart(elevated, dry_run)
     }
 
     fn open_display_session(

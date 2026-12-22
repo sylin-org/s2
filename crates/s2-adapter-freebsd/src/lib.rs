@@ -7,6 +7,7 @@ pub mod identity;
 pub mod memory;
 pub mod metrics;
 pub mod namespaces;
+pub mod operator;
 pub mod processes;
 pub mod services;
 pub mod setup;
@@ -15,12 +16,13 @@ pub mod storage;
 
 use host::CpuTimeSample;
 use namespaces::{CachedProbe, FreeBsdNamespaceProbe, TtyAppearanceState};
-use s2_engine::{HostFacts, PlatformAdapter, S2Error};
+use s2_engine::{HostFacts, PlatformAdapter, PowerActionScheduler, S2Error};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, DeviceExport, DeviceRecord, MemoryPool, MetricSample,
     MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SetupReport, SocketBinding,
-    StorageVolume,
+    PowerStatus, ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SessionOverview,
+    SetupReport, SocketBinding, StorageVolume, power_namespace_descriptors,
+    session_namespace_descriptors, substrate_namespace_descriptors,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -31,6 +33,7 @@ pub struct FreeBsdAdapter {
     cpu_sample: Mutex<Option<CpuTimeSample>>,
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
+    power_scheduler: PowerActionScheduler,
 }
 
 impl FreeBsdAdapter {
@@ -40,6 +43,7 @@ impl FreeBsdAdapter {
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
+            power_scheduler: PowerActionScheduler::new(),
         }
     }
 
@@ -54,6 +58,7 @@ impl FreeBsdAdapter {
                 captured_at: Instant::now(),
             })),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
+            power_scheduler: PowerActionScheduler::new(),
         }
     }
 
@@ -126,7 +131,59 @@ impl PlatformAdapter for FreeBsdAdapter {
     }
 
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
-        namespaces::namespace_capabilities(&self.ns_cache)
+        let mut caps = namespaces::namespace_capabilities(&self.ns_cache);
+        let supports_suspend = operator::cached_supports_suspend();
+        let (_, restart_supported) = self.substrate_supervisor();
+        caps.extend(power_namespace_descriptors(
+            operator::POWER_BACKEND,
+            supports_suspend,
+        ));
+        caps.extend(session_namespace_descriptors(
+            operator::SESSION_BACKEND,
+            false,
+        ));
+        caps.extend(substrate_namespace_descriptors(
+            operator::SUBSTRATE_BACKEND,
+            restart_supported,
+        ));
+        caps
+    }
+
+    fn power_status(&self) -> Result<PowerStatus, S2Error> {
+        Ok(operator::read_power_status(&self.power_scheduler))
+    }
+
+    fn power_action(
+        &self,
+        action: &str,
+        delay_secs: u64,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        operator::execute_power_action(elevated, &self.power_scheduler, action, delay_secs, dry_run)
+    }
+
+    fn session_overview(&self) -> Result<SessionOverview, S2Error> {
+        Ok(operator::read_session_overview())
+    }
+
+    fn session_lock(&self, _dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.session.lock".into(),
+            host: self.host_label(),
+            reason: "interactive session locking is not supported on FreeBSD console/SSH hosts"
+                .into(),
+            siblings: vec!["system.session".into(), "system.session.uptime".into()],
+        })
+    }
+
+    fn substrate_supervisor(&self) -> (String, bool) {
+        operator::detect_substrate_supervisor()
+    }
+
+    fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        operator::execute_substrate_restart(elevated, dry_run)
     }
 
     fn namespace_get(
@@ -191,6 +248,24 @@ mod tests {
         assert!(caps.iter().any(|c| c.namespace == "system.audio.volume"));
         assert!(caps.iter().any(|c| c.namespace == "system.clock"));
         assert!(caps.iter().any(|c| c.namespace == "system.events"));
+        assert!(caps.iter().any(|c| c.namespace == "system.power"));
+        assert!(caps.iter().any(|c| c.namespace == "system.power.reboot"));
+        assert!(caps.iter().any(|c| c.namespace == "system.session"));
+        assert!(caps.iter().any(|c| c.namespace == "system.session.uptime"));
+        assert!(!caps.iter().any(|c| c.namespace == "system.session.lock"));
+        assert!(caps.iter().any(|c| c.namespace == "system.substrate"));
+        assert!(caps.iter().any(|c| c.namespace == "system.substrate.uptime"));
+
+        let dry_reboot = dyn_ref.power_action("reboot", 5, true).unwrap();
+        assert_eq!(dry_reboot.outcome, "planned_dry_run");
+        assert_eq!(
+            dry_reboot.native_action.as_deref(),
+            Some("shutdown -r now")
+        );
+        assert!(matches!(
+            dyn_ref.session_lock(true),
+            Err(S2Error::CapabilityUnavailable { .. })
+        ));
     }
 
     #[test]

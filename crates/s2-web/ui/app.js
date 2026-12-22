@@ -12,6 +12,7 @@
 
   const SUBLENSES = [
     { id: "overview", label: "Overview" },
+    { id: "operations", label: "Operations", domain: "power" },
     { id: "controls", label: "Controls", domain: "capabilities" },
     { id: "console", label: "Console", domain: "console" },
     { id: "devices", label: "Devices", domain: "devices" },
@@ -526,10 +527,15 @@
     selectedMachine: "this", // "this" | "all" | "peer:<id>" | "uninstrumented:<name>"
     machineFilter: "",
     uninstrumentedOpen: false,
-    activeSublens: "overview", // overview | controls | devices | services | processes | sockets | diff
-    peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, controls, lastDiff, lastSnapshot }
+    activeSublens: "overview", // overview | operations | controls | console | devices | services | processes | sockets | diff
+    peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, controls, operations, console, lastDiff, lastSnapshot }
     thisLenses: new Map(), // domain -> response
     thisControls: null, // { loading, error, capabilities, audio, playbackDevices, recordingDevices, appearance, clock, clipboardMimes, lastReceipt }
+    thisOperations: null, // { loading, loaded, error, power, session, substrate, wolCache, activeAction, lastReceipt }
+    wolCache: [],
+    wolCacheLoaded: false,
+    wolCacheLoading: false,
+    wolUninstrumentedStatus: new Map(), // machineName -> { busy, receipt }
     thisSnapshot: null,
     thisDiff: null,
     fleetQueryOutput: null,
@@ -1885,6 +1891,7 @@
         rollup: null,
         lenses: new Map(),
         controls: null,
+        operations: null,
         console: null,
         snapshot: null,
         diff: null
@@ -1918,6 +1925,10 @@
 
   async function loadSublensData(machineKey, lens) {
     if (lens === "overview" || lens === "diff") return;
+    if (lens === "operations") {
+      await loadOperationsData(machineKey, false);
+      return;
+    }
     if (lens === "controls") {
       await loadControlsData(machineKey, false);
       return;
@@ -2729,6 +2740,8 @@
 
     if (state.activeSublens === "overview") {
       renderOverviewSublens(lensBody, rollup, peerCard, targetPrefix);
+    } else if (state.activeSublens === "operations") {
+      renderOperationsSublens(lensBody, state.selectedMachine, peerCard, rollup, targetPrefix);
     } else if (state.activeSublens === "controls") {
       renderControlsSublens(lensBody, state.selectedMachine, peerCard, targetPrefix);
     } else if (state.activeSublens === "console") {
@@ -3391,6 +3404,914 @@
     shell.appendChild(toolbar);
     shell.appendChild(frame);
     container.appendChild(shell);
+  }
+
+  // ---------------------------- Operations Sub-Tab (Power/Session/WoL) -----
+
+  const OPS_DELAY_OPTIONS = ["2s", "15s", "60s", "5m"];
+
+  const OPS_ACTIONS = [
+    {
+      id: "reboot",
+      label: "Restart (Reboot)",
+      confirmLabel: "Confirm Restart",
+      cmdBase: "power.reboot",
+      ns: "system.power.reboot",
+      supportsDelay: true,
+      danger: true,
+      desc: "Gracefully restart the operating system after a receipt-safe handoff delay."
+    },
+    {
+      id: "shutdown",
+      label: "Shutdown",
+      confirmLabel: "Confirm Shutdown",
+      cmdBase: "power.shutdown",
+      ns: "system.power.shutdown",
+      supportsDelay: true,
+      danger: true,
+      desc: "Gracefully power off the host after a receipt-safe handoff delay."
+    },
+    {
+      id: "suspend",
+      label: "Suspend",
+      confirmLabel: "Confirm Suspend",
+      cmdBase: "power.suspend",
+      ns: "system.power.suspend",
+      supportsDelay: false,
+      danger: false,
+      desc: "Place the host into low-power sleep / suspend state.",
+      visible: (power) => power?.supports_suspend !== false
+    },
+    {
+      id: "cancel",
+      label: "Cancel Pending",
+      confirmLabel: "Confirm Cancel Pending",
+      cmdBase: "power.cancel",
+      ns: "system.power.cancel",
+      supportsDelay: false,
+      danger: false,
+      desc: "Abort any currently scheduled reboot, shutdown, or suspend countdown."
+    },
+    {
+      id: "lock",
+      label: "Lock Session",
+      confirmLabel: "Confirm Lock Session",
+      cmdBase: "session.lock",
+      ns: "system.session.lock",
+      supportsDelay: false,
+      danger: false,
+      desc: "Lock the active interactive workstation session.",
+      visible: (_power, session) => session?.lock_supported === true
+    },
+    {
+      id: "substrate_restart",
+      label: "Restart Substrate",
+      confirmLabel: "Confirm Restart Substrate",
+      cmdBase: "substrate.restart",
+      ns: "system.substrate.restart",
+      supportsDelay: false,
+      danger: false,
+      desc: "Cleanly restart the S² substrate daemon via its init supervisor.",
+      visible: (_power, _session, substrate) => substrate?.restart_supported === true
+    }
+  ];
+
+  function normalizeWolHostKey(raw) {
+    return String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\.(local|internal)\.?$/, "");
+  }
+
+  function extractWolEntries(resp) {
+    if (Array.isArray(resp)) return resp;
+    if (Array.isArray(resp?.entries)) return resp.entries;
+    if (Array.isArray(resp?.rows)) return resp.rows;
+    if (Array.isArray(resp?.hosts)) return resp.hosts;
+    if (Array.isArray(resp?.value?.entries)) return resp.value.entries;
+    return [];
+  }
+
+  function findWolEntry(entries, hostname) {
+    const key = normalizeWolHostKey(hostname);
+    if (!key || !Array.isArray(entries)) return null;
+    return entries.find((e) => normalizeWolHostKey(e?.hostname) === key) || null;
+  }
+
+  function extractNamespaceEntries(resp) {
+    if (!resp || typeof resp !== "object") return null;
+    if (resp.value && typeof resp.value === "object" && resp.value.entries && typeof resp.value.entries === "object") {
+      return resp.value.entries;
+    }
+    if (resp.entries && typeof resp.entries === "object" && !Array.isArray(resp.entries)) {
+      return resp.entries;
+    }
+    if (!resp.kind) return resp;
+    return null;
+  }
+
+  function unwrapOpsFleetResponse(resp, peerId) {
+    if (resp && resp.kind === "fleet_result") {
+      const fail = (resp.failures || [])[0];
+      if (fail) {
+        throw {
+          kind: fail.kind || "fleet",
+          error: fail.error || `Remote command failed on ${peerId}`,
+          hint: fail.hint || ""
+        };
+      }
+      const first = (resp.results || [])[0];
+      return first?.response || null;
+    }
+    return resp;
+  }
+
+  function formatOpsError(err) {
+    const kind = err?.kind ? String(err.kind) : "";
+    const message = err?.error || err?.message || err?.detail
+      || (typeof err === "string" ? err : "Operation failed");
+    const hint = err?.hint ? String(err.hint) : "";
+    return { kind, message: String(message), hint };
+  }
+
+  function formatEpochMsRelative(ms) {
+    const num = Number(ms || 0);
+    if (!Number.isFinite(num) || num <= 0) return "unknown";
+    const diffSec = Math.max(0, Math.floor((Date.now() - num) / 1000));
+    let rel;
+    if (diffSec < 15) rel = "just now";
+    else if (diffSec < 60) rel = `${diffSec}s ago`;
+    else if (diffSec < 3600) rel = `${Math.floor(diffSec / 60)}m ago`;
+    else if (diffSec < 86400) rel = `${Math.floor(diffSec / 3600)}h ago`;
+    else rel = `${Math.floor(diffSec / 86400)}d ago`;
+    try {
+      const d = new Date(num);
+      const stamp = d.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+      return `${rel} (${stamp})`;
+    } catch {
+      return rel;
+    }
+  }
+
+  function formatPendingCountdown(pending) {
+    if (!pending) return "";
+    const execMs = Number(pending.executes_at_ms || 0);
+    const parts = [];
+    if (Number.isFinite(execMs) && execMs > 0) {
+      const remSec = Math.ceil((execMs - Date.now()) / 1000);
+      if (remSec > 0) {
+        parts.push(remSec >= 60 ? `in ${Math.floor(remSec / 60)}m ${remSec % 60}s` : `in ${remSec}s`);
+      } else {
+        parts.push("imminent");
+      }
+      try {
+        parts.push(`target ${new Date(execMs).toLocaleTimeString()}`);
+      } catch {
+        // ignore locale formatting errors
+      }
+    } else if (pending.delay_secs != null) {
+      parts.push(`delay ${pending.delay_secs}s`);
+    }
+    return parts.join(" · ");
+  }
+
+  function buildOpsReceiptBox(receipt, onDismiss) {
+    if (!receipt) return null;
+    const tone = receipt.tone || "muted";
+    const box = el("div", { class: `ops-receipt is-${tone}`, role: "status" });
+    const head = el("div", { class: "ops-receipt-head" },
+      el("div", { class: "ops-receipt-title", text: receipt.title || "Result" }),
+      receipt.outcome
+        ? el("span", {
+            class: tone === "ok" ? "ops-badge-ok" : tone === "error" ? "badge crit" : "ops-badge-warn",
+            text: receipt.outcome
+          })
+        : null,
+      onDismiss
+        ? el("button", {
+            class: "ghost-button sm ops-receipt-close",
+            type: "button",
+            text: "Dismiss",
+            on: { click: onDismiss }
+          })
+        : null
+    );
+    box.appendChild(head);
+    if (receipt.message) {
+      box.appendChild(el("div", { class: "ops-receipt-detail", text: receipt.message }));
+    }
+    if (receipt.nativeAction) {
+      box.appendChild(el("code", { class: "ops-receipt-native", text: receipt.nativeAction }));
+    }
+    if (receipt.hint) {
+      box.appendChild(el("div", { class: "ops-receipt-hint", text: `Hint: ${receipt.hint}` }));
+    }
+    return box;
+  }
+
+  function createEmptyOperationsSlot() {
+    return {
+      loading: false,
+      loaded: false,
+      error: null,
+      power: null,
+      session: null,
+      substrate: null,
+      powerError: null,
+      sessionError: null,
+      substrateError: null,
+      wolCache: [],
+      activeAction: null,
+      delay: "2s",
+      busy: false,
+      lastReceipt: null,
+      wolBusy: false,
+      wolReceipt: null
+    };
+  }
+
+  function getOperationsSlot(machineKey) {
+    if (machineKey === "this") {
+      if (!state.thisOperations) {
+        state.thisOperations = createEmptyOperationsSlot();
+      }
+      return state.thisOperations;
+    }
+    const peerId = machineKey.slice(5);
+    const entry = getPeerEntry(peerId);
+    if (!entry.operations) {
+      entry.operations = createEmptyOperationsSlot();
+    }
+    return entry.operations;
+  }
+
+  async function ensureWolCacheLoaded(force = false) {
+    if (state.wolCacheLoading) return;
+    if (state.wolCacheLoaded && !force) return;
+    state.wolCacheLoading = true;
+    try {
+      const resp = await apiJson("/api/lan/wol");
+      state.wolCache = extractWolEntries(resp);
+    } catch {
+      // Keep existing cache cleanly if /api/lan/wol is unavailable
+    } finally {
+      state.wolCacheLoading = false;
+      state.wolCacheLoaded = true;
+      if (state.selectedMachine.startsWith("uninstrumented:")) {
+        renderCardsPane();
+      }
+    }
+  }
+
+  async function loadOperationsData(machineKey, force = false) {
+    const slot = getOperationsSlot(machineKey);
+    if (slot.loading) return;
+    if (slot.loaded && !force) return;
+
+    slot.loading = true;
+    slot.error = null;
+    if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+      renderCardsPane();
+    }
+
+    const fetchLocalOrRemote = async () => {
+      if (machineKey === "this") {
+        return Promise.allSettled([
+          apiJson("/api/this/ns/system.power"),
+          apiJson("/api/this/ns/system.session"),
+          apiJson("/api/this/ns/system.substrate"),
+          apiJson("/api/lan/wol")
+        ]);
+      }
+      const peerId = machineKey.slice(5);
+      const execRemote = async (cmd) => {
+        const raw = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd })
+        });
+        return unwrapOpsFleetResponse(raw, peerId);
+      };
+      return Promise.allSettled([
+        execRemote("get power"),
+        execRemote("get session"),
+        execRemote("get substrate"),
+        apiJson("/api/lan/wol")
+      ]);
+    };
+
+    try {
+      const [powerRes, sessionRes, substrateRes, wolRes] = await fetchLocalOrRemote();
+
+      if (powerRes.status === "fulfilled") {
+        slot.power = extractNamespaceEntries(powerRes.value);
+        slot.powerError = null;
+      } else {
+        slot.power = null;
+        slot.powerError = formatOpsError(powerRes.reason).message;
+      }
+
+      if (sessionRes.status === "fulfilled") {
+        slot.session = extractNamespaceEntries(sessionRes.value);
+        slot.sessionError = null;
+      } else {
+        slot.session = null;
+        slot.sessionError = formatOpsError(sessionRes.reason).message;
+      }
+
+      if (substrateRes.status === "fulfilled") {
+        slot.substrate = extractNamespaceEntries(substrateRes.value);
+        slot.substrateError = null;
+      } else {
+        slot.substrate = null;
+        slot.substrateError = formatOpsError(substrateRes.reason).message;
+      }
+
+      if (wolRes.status === "fulfilled") {
+        const list = extractWolEntries(wolRes.value);
+        slot.wolCache = list;
+        state.wolCache = list;
+        state.wolCacheLoaded = true;
+      } else {
+        slot.wolCache = Array.isArray(state.wolCache) ? state.wolCache : [];
+      }
+
+      if (!slot.power && !slot.session && !slot.substrate) {
+        slot.error = slot.powerError || slot.sessionError || slot.substrateError || "Failed to load operations telemetry";
+      }
+      slot.loaded = true;
+    } catch (err) {
+      slot.error = formatOpsError(err).message;
+      slot.loaded = true;
+    } finally {
+      slot.loading = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  async function executeOperationsAction(machineKey, actionDef, { dryRun = true, delay = "2s" } = {}) {
+    const slot = getOperationsSlot(machineKey);
+    if (slot.busy) return;
+    slot.busy = true;
+    const isThis = machineKey === "this";
+    const peerId = isThis ? null : machineKey.slice(5);
+    const delayPart = actionDef.supportsDelay && delay ? ` delay=${delay}` : "";
+    const cmd = `run ${actionDef.cmdBase}${delayPart}${dryRun ? " --dry-run" : ""}`;
+
+    slot.lastReceipt = {
+      tone: "muted",
+      title: dryRun ? `Planning ${actionDef.label}…` : `Executing ${actionDef.label}…`,
+      outcome: "",
+      message: cmd,
+      nativeAction: "",
+      hint: ""
+    };
+    if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+      renderCardsPane();
+    }
+
+    try {
+      let receipt;
+      if (isThis) {
+        receipt = await apiJson("/api/exec", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd })
+        });
+      } else {
+        const raw = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd })
+        });
+        receipt = unwrapOpsFleetResponse(raw, peerId);
+      }
+
+      const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
+      const message = receipt?.message || `${actionDef.label} completed`;
+      const nativeAction = receipt?.native_action || "";
+      slot.lastReceipt = {
+        tone: dryRun ? "plan" : "ok",
+        title: dryRun ? `Dry-run plan — ${actionDef.label}` : `${actionDef.label} accepted`,
+        outcome,
+        message,
+        nativeAction,
+        hint: ""
+      };
+      if (!dryRun) {
+        showToast(`${actionDef.label}: ${outcome}`);
+        setTimeout(() => {
+          loadOperationsData(machineKey, true);
+        }, 450);
+      }
+    } catch (err) {
+      const parsed = formatOpsError(err);
+      const kindSuffix = parsed.kind ? ` (${parsed.kind})` : "";
+      slot.lastReceipt = {
+        tone: "error",
+        title: `${actionDef.label} declined or failed${kindSuffix}`,
+        outcome: parsed.kind || "error",
+        message: parsed.message,
+        nativeAction: "",
+        hint: parsed.hint
+      };
+      showToast(parsed.message, true);
+    } finally {
+      slot.busy = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  async function sendWakePacket(targetHost, dryRun) {
+    try {
+      const resp = await apiJson(`/api/lan/${encodeURIComponent(targetHost)}/wake`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: Boolean(dryRun) })
+      });
+      const outcome = resp?.outcome || (dryRun ? "planned_dry_run" : "applied");
+      const message = resp?.message || (dryRun
+        ? `Would send Wake-on-LAN magic packet to ${targetHost}`
+        : `Sent Wake-on-LAN magic packet to ${targetHost}`);
+      const nativeAction = resp?.native_action || "";
+      if (!dryRun) {
+        showToast(`Wake packet sent to ${targetHost}`);
+      }
+      return {
+        tone: dryRun ? "plan" : "ok",
+        title: dryRun ? `Dry-run plan — Wake ${targetHost}` : `Wake packet sent — ${targetHost}`,
+        outcome,
+        message,
+        nativeAction,
+        hint: ""
+      };
+    } catch (err) {
+      const parsed = formatOpsError(err);
+      const kindSuffix = parsed.kind ? ` (${parsed.kind})` : "";
+      showToast(parsed.message, true);
+      return {
+        tone: "error",
+        title: `Wake-on-LAN failed${kindSuffix}`,
+        outcome: parsed.kind || "error",
+        message: parsed.message,
+        nativeAction: "",
+        hint: parsed.hint
+      };
+    }
+  }
+
+  function renderOperationsSublens(container, machineKey, peerCard, rollup, _targetPrefix) {
+    const isThis = machineKey === "this";
+    const peerId = isThis ? null : machineKey.slice(5);
+    const hostname = peerCard?.id || rollup?.hostname || peerId || "this";
+    const hostReadOnly = isThis
+      ? Boolean(state.readOnly)
+      : String(peerCard?.mode || "").toLowerCase() === "ro";
+    const hostReadOnlyReason = isThis
+      ? (state.readOnlyClamp
+          ? "Daemon was started with --read-only — live execution is disabled (Preview --dry-run remains available)."
+          : "Safety lock is engaged — unlock from localhost to execute live operations (Preview --dry-run remains available).")
+      : "Remote peer is serving in read-only mode — Preview (--dry-run) works safely; live execution requires read-write mode.";
+
+    const slot = getOperationsSlot(machineKey);
+    if (!slot.loaded && !slot.loading) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: `Loading power, session, and substrate status for ${hostname}…`
+      }));
+      loadOperationsData(machineKey, false);
+      return;
+    }
+
+    if (slot.loading && !slot.loaded) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: `Querying operations telemetry for ${hostname}…`
+      }));
+      return;
+    }
+
+    const wrap = el("div", { class: "ops-wrap" });
+
+    // Top bar with refresh
+    wrap.appendChild(el("div", { class: "ops-head" },
+      el("span", { class: "kicker", text: `HOST OPERATIONS · ${hostname.toUpperCase()}` }),
+      el("button", {
+        class: "ghost-button sm",
+        type: "button",
+        disabled: slot.loading,
+        text: slot.loading ? "Refreshing…" : "Refresh",
+        on: { click: () => loadOperationsData(machineKey, true) }
+      })
+    ));
+
+    if (slot.error) {
+      wrap.appendChild(el("div", { class: "error-strip", text: slot.error }));
+      container.appendChild(wrap);
+      return;
+    }
+
+    const power = slot.power;
+    const session = slot.session;
+    const substrate = slot.substrate;
+
+    // Prominent amber banner when a delayed power action is pending
+    if (power?.pending_action) {
+      const pending = power.pending_action;
+      const cancelDef = OPS_ACTIONS.find((a) => a.id === "cancel");
+      const countdown = formatPendingCountdown(pending);
+      wrap.appendChild(el("div", { class: "ops-pending-banner", role: "alert" },
+        el("div", { class: "ops-pending-info" },
+          el("div", { class: "ops-pending-title-row" },
+            el("span", { class: "ops-badge-warn", text: "Pending action" }),
+            el("strong", { text: `Scheduled ${pending.action || "power action"}` }),
+            countdown ? el("span", { class: "ops-pending-countdown", text: countdown }) : null
+          ),
+          pending.native_action
+            ? el("code", { class: "ops-receipt-native", text: pending.native_action })
+            : null
+        ),
+        el("button", {
+          class: "danger-button sm",
+          type: "button",
+          disabled: slot.busy || hostReadOnly,
+          title: hostReadOnly ? hostReadOnlyReason : "Immediately cancel the scheduled power action",
+          text: slot.busy ? "Cancelling…" : "Cancel Pending",
+          on: {
+            click: () => executeOperationsAction(machineKey, cancelDef, { dryRun: false })
+          }
+        })
+      ));
+    }
+
+    // ---- Top Status Strip (3 cards) ----
+    const grid = el("div", { class: "ops-grid" });
+
+    // Card 1: Uptime (System vs Session)
+    const sysUptimeVal = rollup?.uptime_secs != null
+      ? fmtUptime(rollup.uptime_secs)
+      : (peerCard?.uptime_secs != null ? fmtUptime(peerCard.uptime_secs) : "—");
+    const activeSessionCount = Number(session?.active_count || 0);
+    const sessionUser = session?.primary_user || session?.user || "";
+    const sessionUptimeVal = !session
+      ? (slot.sessionError ? "Unavailable" : "—")
+      : (activeSessionCount === 0
+          ? "No active session"
+          : (session.uptime_human || (session.uptime_secs != null ? fmtUptime(session.uptime_secs) : "Active")));
+    const sessionSubParts = [];
+    if (session && activeSessionCount > 0) {
+      if (sessionUser) sessionSubParts.push(sessionUser);
+      if (activeSessionCount > 1) sessionSubParts.push(`${activeSessionCount} sessions`);
+    } else if (slot.sessionError) {
+      sessionSubParts.push(slot.sessionError);
+    }
+
+    const uptimeCard = el("section", { class: "ops-stat-card" },
+      el("div", { class: "ops-stat-head" },
+        el("span", { class: "kicker", text: "Uptime" }),
+        session?.locked === true
+          ? el("span", { class: "ops-badge-warn", text: "Locked" })
+          : (session && activeSessionCount > 0
+              ? el("span", { class: "ops-badge-ok", text: "Active" })
+              : null)
+      ),
+      el("div", { class: "ops-uptime-split" },
+        el("div", { class: "ops-uptime-col" },
+          el("span", { class: "ops-stat-label", text: "System uptime" }),
+          el("span", { class: "ops-stat-value", text: sysUptimeVal }),
+          el("span", { class: "ops-stat-sub", text: isThis ? "Kernel boot clock" : "Host uptime" })
+        ),
+        el("div", { class: "ops-uptime-col" },
+          el("span", { class: "ops-stat-label", text: "Session uptime" }),
+          el("span", { class: "ops-stat-value", text: sessionUptimeVal }),
+          el("span", {
+            class: "ops-stat-sub",
+            text: sessionSubParts.length ? sessionSubParts.join(" · ") : (activeSessionCount === 0 && session ? "No interactive login" : "—")
+          })
+        )
+      )
+    );
+    grid.appendChild(uptimeCard);
+
+    // Card 2: Reboot Status
+    const rebootRequired = Boolean(power?.reboot_required);
+    const rebootReasons = Array.isArray(power?.reboot_reasons) ? power.reboot_reasons : [];
+    const rebootBody = el("div", { class: "ops-stat-body" });
+    if (!power) {
+      rebootBody.appendChild(el("span", {
+        class: "ops-stat-sub",
+        text: slot.powerError || "Power telemetry unavailable on this host."
+      }));
+    } else if (rebootRequired) {
+      if (rebootReasons.length > 0) {
+        const list = el("ul", { class: "ops-reason-list" },
+          rebootReasons.map((r) => el("li", { text: String(r) }))
+        );
+        rebootBody.appendChild(list);
+      } else {
+        rebootBody.appendChild(el("span", {
+          class: "ops-stat-sub",
+          text: "Host reports a pending reboot is required."
+        }));
+      }
+    } else {
+      rebootBody.appendChild(el("span", {
+        class: "ops-stat-sub",
+        text: "No pending kernel updates or host rename reboots detected."
+      }));
+    }
+    if (power?.pending_action) {
+      rebootBody.appendChild(el("div", {
+        class: "ops-stat-pending-note",
+        text: `Scheduled: ${power.pending_action.action} (${formatPendingCountdown(power.pending_action)})`
+      }));
+    }
+
+    const rebootCard = el("section", { class: "ops-stat-card" },
+      el("div", { class: "ops-stat-head" },
+        el("span", { class: "kicker", text: "Reboot status" }),
+        power
+          ? (rebootRequired
+              ? el("span", { class: "ops-badge-warn", text: "Reboot required" })
+              : el("span", { class: "ops-badge-ok", text: "Up to date" }))
+          : el("span", { class: "badge", text: "Unavailable" })
+      ),
+      rebootBody
+    );
+    grid.appendChild(rebootCard);
+
+    // Card 3: Substrate Daemon
+    const hostModeText = isThis
+      ? (state.readOnlyClamp ? "Read-only (--read-only)" : (state.locked ? "Locked (ro)" : "Read-write (rw)"))
+      : (String(peerCard?.mode || "").toLowerCase() === "ro" ? "Read-only (ro)" : (peerCard?.mode || "rw"));
+
+    const substrateFacts = el("dl", { class: "ops-kv-list" });
+    if (substrate) {
+      const subUptime = substrate.uptime_human
+        || (substrate.uptime_secs != null ? fmtUptime(substrate.uptime_secs) : "—");
+      const kvRows = [
+        ["Version", `v${substrate.version || "?"}${substrate.pid ? ` · pid ${substrate.pid}` : ""}`],
+        ["Daemon uptime", subUptime],
+        ["Supervisor", substrate.init_supervisor || "—"],
+        ["Elevation", substrate.elevation ? `${substrate.elevation}${substrate.caller_user ? ` (${substrate.caller_user})` : ""}` : "—"],
+        ["Host mode", hostModeText]
+      ];
+      for (const [k, v] of kvRows) {
+        substrateFacts.appendChild(el("div", { class: "ops-kv-row" },
+          el("dt", { text: k }),
+          el("dd", { text: v })
+        ));
+      }
+    } else {
+      substrateFacts.appendChild(el("div", { class: "ops-stat-sub", text: slot.substrateError || "Substrate telemetry unavailable." }));
+    }
+
+    const substrateCard = el("section", { class: "ops-stat-card" },
+      el("div", { class: "ops-stat-head" },
+        el("span", { class: "kicker", text: "Substrate daemon" }),
+        el("span", {
+          class: hostReadOnly ? "ops-badge-warn" : "ops-badge-ok",
+          text: hostReadOnly ? "Locked / RO" : "Ready"
+        })
+      ),
+      substrateFacts
+    );
+    grid.appendChild(substrateCard);
+
+    wrap.appendChild(grid);
+
+    // ---- Admin Actions Grid + 2-step Inline Confirmation Drawer ----
+    const actionsSection = el("section", { class: "ops-section" });
+    actionsSection.appendChild(el("div", { class: "ops-section-head" },
+      el("span", { class: "kicker", text: "Admin actions" }),
+      el("span", {
+        class: "ops-section-note",
+        text: hostReadOnly
+          ? "Read-only / locked: Preview (--dry-run) enabled; live confirm disabled."
+          : "All actions require 2-step confirmation below."
+      })
+    ));
+
+    const visibleActions = OPS_ACTIONS.filter((a) => !a.visible || a.visible(power, session, substrate));
+    const actionsGrid = el("div", { class: "ops-actions-grid" });
+    for (const act of visibleActions) {
+      const isSelected = slot.activeAction === act.id;
+      const btnClass = act.danger
+        ? `danger-button ops-action-btn${isSelected ? " active" : ""}`
+        : `ghost-button ops-action-btn${isSelected ? " active" : ""}`;
+      actionsGrid.appendChild(el("button", {
+        class: btnClass,
+        type: "button",
+        "aria-expanded": String(isSelected),
+        text: act.label,
+        on: {
+          click: () => {
+            slot.activeAction = isSelected ? null : act.id;
+            renderCardsPane();
+          }
+        }
+      }));
+    }
+    actionsSection.appendChild(actionsGrid);
+
+    const activeDef = visibleActions.find((a) => a.id === slot.activeAction) || null;
+    if (activeDef) {
+      const drawer = el("div", { class: `ops-confirm-drawer${activeDef.danger ? " is-danger" : ""}` });
+      const previewCmd = `run ${activeDef.cmdBase}${activeDef.supportsDelay ? ` delay=${slot.delay}` : ""}`;
+      drawer.appendChild(el("div", { class: "ops-confirm-head" },
+        el("div", { class: "ops-confirm-title-wrap" },
+          el("strong", { class: "ops-confirm-title", text: `${activeDef.label} — ${hostname}` }),
+          el("code", { class: "ops-confirm-cmd", text: previewCmd })
+        ),
+        el("span", { class: "ops-confirm-desc", text: activeDef.desc })
+      ));
+
+      if (activeDef.supportsDelay) {
+        const delayRow = el("div", { class: "ops-delay-row" },
+          el("span", { class: "ops-delay-label", text: "Handoff delay" }),
+          el("div", { class: "ops-delay-pills", role: "group", "aria-label": "Handoff delay" },
+            OPS_DELAY_OPTIONS.map((opt) => {
+              const chosen = slot.delay === opt;
+              return el("button", {
+                class: `ops-delay-pill${chosen ? " active" : ""}`,
+                type: "button",
+                "aria-pressed": String(chosen),
+                disabled: slot.busy,
+                text: opt,
+                on: {
+                  click: () => {
+                    slot.delay = opt;
+                    renderCardsPane();
+                  }
+                }
+              });
+            })
+          )
+        );
+        drawer.appendChild(delayRow);
+      }
+
+      const btnRow = el("div", { class: "ops-confirm-actions" },
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: slot.busy,
+          text: "Preview (--dry-run)",
+          on: {
+            click: () => executeOperationsAction(machineKey, activeDef, { dryRun: true, delay: slot.delay })
+          }
+        }),
+        el("button", {
+          class: activeDef.danger ? "danger-button sm" : "primary-button sm",
+          type: "button",
+          disabled: slot.busy || hostReadOnly,
+          title: hostReadOnly ? hostReadOnlyReason : `Execute ${previewCmd} on ${hostname}`,
+          text: activeDef.confirmLabel || `Confirm ${activeDef.label}`,
+          on: {
+            click: () => executeOperationsAction(machineKey, activeDef, { dryRun: false, delay: slot.delay })
+          }
+        }),
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: slot.busy,
+          text: "Cancel",
+          on: {
+            click: () => {
+              slot.activeAction = null;
+              renderCardsPane();
+            }
+          }
+        })
+      );
+      drawer.appendChild(btnRow);
+
+      if (hostReadOnly) {
+        drawer.appendChild(el("div", { class: "ops-confirm-ro-note", text: hostReadOnlyReason }));
+      }
+
+      if (slot.lastReceipt) {
+        drawer.appendChild(buildOpsReceiptBox(slot.lastReceipt, () => {
+          slot.lastReceipt = null;
+          renderCardsPane();
+        }));
+      }
+
+      actionsSection.appendChild(drawer);
+    } else if (slot.lastReceipt) {
+      actionsSection.appendChild(buildOpsReceiptBox(slot.lastReceipt, () => {
+        slot.lastReceipt = null;
+        renderCardsPane();
+      }));
+    }
+
+    wrap.appendChild(actionsSection);
+
+    // ---- Wake-on-LAN (WoL) Card ----
+    const wolNics = Array.isArray(power?.wol_nics) ? power.wol_nics : [];
+    const cachedWol = findWolEntry(slot.wolCache, hostname);
+    const canWakeTarget = wolNics.length > 0 || Boolean(cachedWol);
+    const localReadOnly = Boolean(state.readOnly);
+
+    const wolSection = el("section", { class: "ops-section" });
+    wolSection.appendChild(el("div", { class: "ops-section-head" },
+      el("span", { class: "kicker", text: "Wake-on-LAN (WoL)" }),
+      el("div", { class: "ops-wol-actions" },
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: slot.wolBusy,
+          text: "Preview (--dry-run)",
+          on: {
+            click: async () => {
+              slot.wolBusy = true;
+              renderCardsPane();
+              slot.wolReceipt = await sendWakePacket(hostname, true);
+              slot.wolBusy = false;
+              renderCardsPane();
+            }
+          }
+        }),
+        el("button", {
+          class: "primary-button sm",
+          type: "button",
+          disabled: slot.wolBusy || localReadOnly,
+          title: localReadOnly
+            ? "Local daemon is in read-only/locked mode — Preview (--dry-run) works safely"
+            : `Send 102-byte UDP Wake-on-LAN magic packet for ${hostname}`,
+          text: slot.wolBusy ? "Sending…" : "Send Wake Packet (WoL)",
+          on: {
+            click: async () => {
+              slot.wolBusy = true;
+              renderCardsPane();
+              slot.wolReceipt = await sendWakePacket(hostname, false);
+              slot.wolBusy = false;
+              renderCardsPane();
+            }
+          }
+        })
+      )
+    ));
+
+    if (wolNics.length > 0) {
+      const table = el("table", { class: "ops-wol-table" },
+        el("thead", null,
+          el("tr", null,
+            el("th", { text: "Interface" }),
+            el("th", { text: "MAC address" }),
+            el("th", { text: "IPv4 broadcast" }),
+            el("th", { text: "WoL status" })
+          )
+        ),
+        el("tbody", null,
+          wolNics.map((nic) => {
+            let statusBadge;
+            if (nic.wol_enabled === true) {
+              statusBadge = el("span", { class: "ops-badge-ok", text: "Enabled" });
+            } else if (nic.wol_enabled === false) {
+              statusBadge = el("span", { class: "ops-badge-warn", text: "Disabled" });
+            } else {
+              statusBadge = el("span", { class: "badge", text: "Unknown" });
+            }
+            return el("tr", { title: nic.detail || "" },
+              el("td", { class: "ops-mono", text: nic.interface || "—" }),
+              el("td", { class: "ops-mono", text: nic.mac || "—" }),
+              el("td", { class: "ops-mono", text: nic.ipv4_broadcast || "255.255.255.255" }),
+              el("td", null, statusBadge, nic.detail ? el("span", { class: "ops-wol-detail", text: nic.detail }) : null)
+            );
+          })
+        )
+      );
+      wolSection.appendChild(el("div", { class: "table-wrap ops-wol-wrap" }, table));
+    } else if (cachedWol) {
+      wolSection.appendChild(el("div", { class: "ops-stat-sub", text: `Cached WoL target: ${cachedWol.mac} (${cachedWol.broadcast_ip || "255.255.255.255"}) · last seen ${formatEpochMsRelative(cachedWol.last_seen_ms)}` }));
+    } else {
+      wolSection.appendChild(el("p", {
+        class: "muted-note",
+        text: canWakeTarget
+          ? "Wake-on-LAN ready."
+          : "No Wake-on-LAN NICs reported for this host."
+      }));
+    }
+
+    if (slot.wolReceipt) {
+      wolSection.appendChild(buildOpsReceiptBox(slot.wolReceipt, () => {
+        slot.wolReceipt = null;
+        renderCardsPane();
+      }));
+    }
+
+    wrap.appendChild(wolSection);
+    container.appendChild(wrap);
   }
 
   // ---------------------------- Controls Sub-Tab (Auto-Rendered) -----------
@@ -4974,6 +5895,92 @@
       )
     );
     container.appendChild(facts);
+
+    // Offline / Uninstrumented Wake-on-LAN support (check local /api/lan/wol cache)
+    if (!state.wolCacheLoaded && !state.wolCacheLoading) {
+      ensureWolCacheLoaded(false);
+    }
+    const wolEntry = findWolEntry(state.wolCache, stub.name);
+    if (wolEntry) {
+      const wolKey = stub.name;
+      const wolState = state.wolUninstrumentedStatus.get(wolKey) || { busy: false, receipt: null };
+      const localReadOnly = Boolean(state.readOnly);
+
+      const runOfflineWake = async (dryRun) => {
+        const cur = { busy: true, receipt: wolState.receipt };
+        state.wolUninstrumentedStatus.set(wolKey, cur);
+        renderCardsPane();
+        const receipt = await sendWakePacket(stub.name, dryRun);
+        state.wolUninstrumentedStatus.set(wolKey, { busy: false, receipt });
+        renderCardsPane();
+      };
+
+      const wolBadge = wolEntry.wol_enabled === true
+        ? el("span", { class: "ops-badge-ok", text: "WoL enabled" })
+        : wolEntry.wol_enabled === false
+          ? el("span", { class: "ops-badge-warn", text: "WoL disabled" })
+          : el("span", { class: "badge", text: "MAC cached" });
+
+      const wolCard = el("section", { class: "ops-section ops-offline-wol" },
+        el("div", { class: "ops-section-head" },
+          el("div", { class: "ops-offline-wol-title" },
+            el("span", { class: "kicker", text: "Wake Machine (WoL)" }),
+            wolBadge
+          ),
+          el("div", { class: "ops-wol-actions" },
+            el("button", {
+              class: "ghost-button sm",
+              type: "button",
+              disabled: wolState.busy,
+              text: "Preview (--dry-run)",
+              on: { click: () => runOfflineWake(true) }
+            }),
+            el("button", {
+              class: "primary-button sm",
+              type: "button",
+              disabled: wolState.busy || localReadOnly,
+              title: localReadOnly
+                ? "Local daemon is in read-only/locked mode — Preview (--dry-run) works safely"
+                : `Send Wake-on-LAN magic packet to ${stub.name} (${wolEntry.mac})`,
+              text: wolState.busy ? "Sending…" : "Send Wake Packet",
+              on: { click: () => runOfflineWake(false) }
+            })
+          )
+        ),
+        el("dl", { class: "ops-kv-list ops-offline-wol-kv" },
+          el("div", { class: "ops-kv-row" },
+            el("dt", { text: "Cached MAC" }),
+            el("dd", { class: "ops-mono", text: wolEntry.mac })
+          ),
+          el("div", { class: "ops-kv-row" },
+            el("dt", { text: "Broadcast" }),
+            el("dd", { class: "ops-mono", text: wolEntry.broadcast_ip || "255.255.255.255" })
+          ),
+          wolEntry.interface
+            ? el("div", { class: "ops-kv-row" },
+                el("dt", { text: "Interface" }),
+                el("dd", { class: "ops-mono", text: wolEntry.interface })
+              )
+            : null,
+          el("div", { class: "ops-kv-row" },
+            el("dt", { text: "Last seen" }),
+            el("dd", { text: formatEpochMsRelative(wolEntry.last_seen_ms) })
+          )
+        ),
+        wolState.receipt
+          ? buildOpsReceiptBox(wolState.receipt, () => {
+              state.wolUninstrumentedStatus.delete(wolKey);
+              renderCardsPane();
+            })
+          : null
+      );
+      container.appendChild(wolCard);
+    } else if (state.wolCacheLoading) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: "Checking local Wake-on-LAN cache…"
+      }));
+    }
 
     container.appendChild(el("div", { class: "snippet-card" },
       el("div", { class: "snippet-head" },
@@ -7366,9 +8373,26 @@
   // ---------------------------- Settings → Policy (Ghostlight-style) -------
 
   const POLICY_POSTURES = [
-    { id: "local_only", label: "Local only" },
-    { id: "trusted_mesh", label: "Trusted mesh" },
-    { id: "open_lan_read", label: "Open LAN (read)" }
+    {
+      id: "local_only",
+      label: "Local only",
+      desc: "Loopback only; mesh and LAN callers blocked."
+    },
+    {
+      id: "trusted_mesh",
+      label: "Trusted mesh",
+      desc: "Mesh read & stream; writes and admin ops stay local."
+    },
+    {
+      id: "trusted_mesh_ops",
+      label: "Trusted Mesh Ops",
+      desc: "Mesh read, stream, write & admin ops; strict Local privacy rings kept."
+    },
+    {
+      id: "open_lan_read",
+      label: "Open LAN (read)",
+      desc: "Any subnet peer may read non-private domains."
+    }
   ];
 
   const POLICY_RINGS = ["off", "local", "mesh", "lan"];
@@ -7617,10 +8641,13 @@
         updateLiveScreenFoot();
       }
 
-      // Invalidate local Controls & refresh Capabilities so exposure badges stay in sync
+      // Invalidate local Controls & Operations so exposure badges and lock state stay in sync
       state.thisControls = null;
+      state.thisOperations = null;
       if (state.selectedMachine === "this" && state.activeSublens === "controls") {
         loadControlsData("this", true);
+      } else if (state.selectedMachine === "this" && state.activeSublens === "operations") {
+        loadOperationsData("this", true);
       }
       apiJson("/api/this").then((rollup) => {
         state.thisRollup = rollup;
@@ -7710,6 +8737,7 @@
 
     // 2. Posture segmented row
     const currentPosture = String(policy.posture || "trusted_mesh").toLowerCase();
+    const activePostureDef = POLICY_POSTURES.find((p) => p.id === currentPosture);
     const postureRow = el("div", { class: "settings-row" },
       el("span", { class: "settings-label", text: "Posture" }),
       el("span", { class: "settings-choices", role: "group", "aria-label": "Capability policy posture" },
@@ -7719,6 +8747,7 @@
             class: `choice${chosen ? " chosen" : ""}`,
             type: "button",
             disabled: state.policyBusy,
+            title: p.desc || p.label,
             "aria-pressed": String(chosen),
             text: p.label,
             on: {
@@ -7733,6 +8762,9 @@
       el("span", { class: "settings-acts" })
     );
     stack.appendChild(postureRow);
+    if (activePostureDef?.desc) {
+      stack.appendChild(el("div", { class: "policy-posture-desc", text: activePostureDef.desc }));
+    }
 
     // 3. Trust ring legend
     stack.appendChild(el("div", { class: "policy-legend", "aria-label": "Trust ring legend" },
@@ -13049,6 +14081,9 @@
       cardsConsoleState.errorInfo = null;
       state.thisLenses.clear();
       state.thisControls = null;
+      state.thisOperations = null;
+      state.wolCacheLoaded = false;
+      state.wolUninstrumentedStatus.clear();
       state.peerCache.clear();
       bootstrap();
     });

@@ -13,6 +13,7 @@ use s2_fleet::http_client;
 use s2_fleet::{KoiRegistrar, MdnsAdvertiser, MdnsFleetProvider};
 use s2_spec::{
     CanonicalDomain, CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue,
+    PolicyPosture,
 };
 use s2_web::ServeOptions;
 use serde_json::json;
@@ -42,18 +43,28 @@ fn native_adapter() -> Arc<dyn PlatformAdapter> {
     }
 }
 
-fn native_engine_with_koi(enable_koi: bool) -> S2Engine {
+fn build_policy_with_posture_override(posture: Option<PolicyPosture>) -> CapabilityPolicy {
+    let mut policy = CapabilityPolicy::load_or_default();
+    if let Some(p) = posture {
+        let preset = CapabilityPolicy::for_posture(p);
+        policy.posture = preset.posture;
+        policy.defaults = preset.defaults;
+    }
+    policy
+}
+
+fn native_engine_with_koi(enable_koi: bool, posture: Option<PolicyPosture>) -> S2Engine {
     let fleet = if enable_koi {
         MdnsFleetProvider::new()
     } else {
         MdnsFleetProvider::new().with_koi_url(None)
     };
-    let policy = CapabilityPolicy::load_or_default();
+    let policy = build_policy_with_posture_override(posture);
     S2Engine::with_fleet_and_policy(native_adapter(), Arc::new(fleet), policy)
 }
 
 fn native_engine() -> S2Engine {
-    native_engine_with_koi(true)
+    native_engine_with_koi(true, None)
 }
 
 const DEFAULT_SERVE_PORT: u16 = 7722;
@@ -74,6 +85,7 @@ enum CliAction {
         addr: SocketAddr,
         read_only: bool,
         locked: bool,
+        posture: Option<PolicyPosture>,
         no_mdns: bool,
         no_koi: bool,
     },
@@ -82,6 +94,7 @@ enum CliAction {
         addr: SocketAddr,
         read_only: bool,
         locked: bool,
+        posture: Option<PolicyPosture>,
         no_mdns: bool,
         no_koi: bool,
         foreground: bool,
@@ -115,12 +128,13 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi]\n\n\
+                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi]\n\n\
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
                    --read-only, --ro  Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
                    --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
+                   --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration"
             );
@@ -130,6 +144,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             addr,
             read_only,
             locked,
+            posture,
             no_mdns,
             no_koi,
         } => {
@@ -137,12 +152,12 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                 read_only,
                 initial_locked: locked,
             };
-            run_serve(addr, serve_opts, no_mdns, no_koi, opts).await
+            run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts).await
         }
         CliAction::LaunchHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi] [--foreground] [--no-open]\n\n\
+                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi] [--foreground] [--no-open]\n\n\
                  Starts the S² web console (or reuses an already-running instance on the target port)\n\
                  and opens it in your default browser.\n\n\
                  Options:\n  \
@@ -150,6 +165,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --port, -p <port>   TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
                    --read-only, --ro   Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
                    --locked            Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
+                   --posture <name>    Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
                    --no-koi            Disable opportunistic Koi route/offer/readiness integration\n  \
                    --foreground, -f    Keep server attached in the foreground instead of detaching\n  \
@@ -161,6 +177,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             addr,
             read_only,
             locked,
+            posture,
             no_mdns,
             no_koi,
             foreground,
@@ -170,7 +187,17 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                 read_only,
                 initial_locked: locked,
             };
-            run_launch(addr, serve_opts, no_mdns, no_koi, foreground, no_open, opts).await
+            run_launch(
+                addr,
+                serve_opts,
+                posture,
+                no_mdns,
+                no_koi,
+                foreground,
+                no_open,
+                opts,
+            )
+            .await
         }
         CliAction::McpHelp => {
             let _ = writeln!(
@@ -326,11 +353,24 @@ fn parse_mcp_args(args: &[String]) -> Result<CliAction, (String, Option<String>)
     ))
 }
 
+fn parse_posture_arg(raw: &str) -> Result<PolicyPosture, (String, Option<String>)> {
+    PolicyPosture::parse_str(raw).ok_or_else(|| {
+        (
+            format!("invalid value `{raw}` for `--posture`"),
+            Some(
+                "Supported postures: `local_only`, `trusted_mesh`, `mesh_ops` (`trusted_mesh_ops`), `open_lan_read`."
+                    .into(),
+            ),
+        )
+    })
+}
+
 fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
     let mut bind_addr: Option<SocketAddr> = None;
     let mut port_override: Option<u16> = None;
     let mut read_only = false;
     let mut locked = false;
+    let mut posture: Option<PolicyPosture> = None;
     let mut no_mdns = false;
     let mut no_koi = false;
 
@@ -369,6 +409,21 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         } else if arg == "--locked" {
             locked = true;
             i += 1;
+        } else if arg == "--posture" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    "missing value for `--posture`".into(),
+                    Some(
+                        "Supported postures: `local_only`, `trusted_mesh`, `mesh_ops` (`trusted_mesh_ops`), `open_lan_read`."
+                            .into(),
+                    ),
+                ));
+            };
+            posture = Some(parse_posture_arg(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--posture=") {
+            posture = Some(parse_posture_arg(val)?);
+            i += 1;
         } else if arg == "--no-mdns" {
             no_mdns = true;
             i += 1;
@@ -379,7 +434,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
             return Err((
                 format!("unexpected argument `{arg}` for `s2 serve`"),
                 Some(format!(
-                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi]`"
+                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi]`"
                 )),
             ));
         }
@@ -399,6 +454,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         addr,
         read_only,
         locked,
+        posture,
         no_mdns,
         no_koi,
     })
@@ -409,6 +465,7 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
     let mut port_override: Option<u16> = None;
     let mut read_only = false;
     let mut locked = false;
+    let mut posture: Option<PolicyPosture> = None;
     let mut no_mdns = false;
     let mut no_koi = false;
     let mut foreground = false;
@@ -449,6 +506,21 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
         } else if arg == "--locked" {
             locked = true;
             i += 1;
+        } else if arg == "--posture" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    "missing value for `--posture`".into(),
+                    Some(
+                        "Supported postures: `local_only`, `trusted_mesh`, `mesh_ops` (`trusted_mesh_ops`), `open_lan_read`."
+                            .into(),
+                    ),
+                ));
+            };
+            posture = Some(parse_posture_arg(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--posture=") {
+            posture = Some(parse_posture_arg(val)?);
+            i += 1;
         } else if arg == "--no-mdns" {
             no_mdns = true;
             i += 1;
@@ -465,7 +537,7 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
             return Err((
                 format!("unexpected argument `{arg}` for `s2 launch`"),
                 Some(format!(
-                    "Usage: `s2 launch [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi] [--foreground] [--no-open]`"
+                    "Usage: `s2 launch [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi] [--foreground] [--no-open]`"
                 )),
             ));
         }
@@ -485,6 +557,7 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
         addr,
         read_only,
         locked,
+        posture,
         no_mdns,
         no_koi,
         foreground,
@@ -495,11 +568,12 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
 async fn run_serve(
     addr: SocketAddr,
     serve_opts: ServeOptions,
+    posture: Option<PolicyPosture>,
     no_mdns: bool,
     no_koi: bool,
     opts: CliOptions,
 ) -> ExitCode {
-    let engine = Arc::new(native_engine_with_koi(!no_koi));
+    let engine = Arc::new(native_engine_with_koi(!no_koi, posture));
     let card_mode = if serve_opts.read_only {
         CardMode::Ro
     } else {
@@ -626,6 +700,7 @@ fn open_browser_url(url: &str) -> io::Result<()> {
 fn spawn_detached_serve(
     addr: SocketAddr,
     serve_opts: ServeOptions,
+    posture: Option<PolicyPosture>,
     no_mdns: bool,
     no_koi: bool,
 ) -> io::Result<u32> {
@@ -637,6 +712,9 @@ fn spawn_detached_serve(
     }
     if serve_opts.initial_locked {
         cmd.arg("--locked");
+    }
+    if let Some(p) = posture {
+        cmd.arg("--posture").arg(p.as_str());
     }
     if no_mdns {
         cmd.arg("--no-mdns");
@@ -678,9 +756,11 @@ async fn wait_for_console_ready(addr: SocketAddr, allow_koi_https: bool, timeout
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_launch(
     addr: SocketAddr,
     serve_opts: ServeOptions,
+    posture: Option<PolicyPosture>,
     no_mdns: bool,
     no_koi: bool,
     foreground: bool,
@@ -711,10 +791,10 @@ async fn run_launch(
                 }
             });
         }
-        return run_serve(addr, serve_opts, no_mdns, no_koi, opts).await;
+        return run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts).await;
     }
 
-    let pid = match spawn_detached_serve(addr, serve_opts, no_mdns, no_koi) {
+    let pid = match spawn_detached_serve(addr, serve_opts, posture, no_mdns, no_koi) {
         Ok(pid) => pid,
         Err(err) => {
             let formatted = render::render_cli_error(
@@ -2374,6 +2454,7 @@ mod tests {
                 addr: "127.0.0.1:7722".parse().unwrap(),
                 read_only: false,
                 locked: false,
+                posture: None,
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2386,6 +2467,7 @@ mod tests {
                 addr: "127.0.0.1:8088".parse().unwrap(),
                 read_only: false,
                 locked: false,
+                posture: None,
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2407,6 +2489,7 @@ mod tests {
                 addr: "0.0.0.0:9001".parse().unwrap(),
                 read_only: true,
                 locked: false,
+                posture: None,
                 no_mdns: true,
                 no_koi: true,
             }
@@ -2420,6 +2503,7 @@ mod tests {
                 addr: "127.0.0.1:7733".parse().unwrap(),
                 read_only: true,
                 locked: false,
+                posture: None,
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2432,6 +2516,35 @@ mod tests {
                 addr: "127.0.0.1:7722".parse().unwrap(),
                 read_only: false,
                 locked: true,
+                posture: None,
+                no_mdns: false,
+                no_koi: false,
+            }
+        );
+
+        let (_, act_posture) =
+            parse_cli_args(&args(&["serve", "--posture", "mesh_ops"])).unwrap();
+        assert_eq!(
+            act_posture,
+            CliAction::Serve {
+                addr: "127.0.0.1:7722".parse().unwrap(),
+                read_only: false,
+                locked: false,
+                posture: Some(PolicyPosture::TrustedMeshOps),
+                no_mdns: false,
+                no_koi: false,
+            }
+        );
+
+        let (_, act_posture_eq) =
+            parse_cli_args(&args(&["serve", "--posture=local_only"])).unwrap();
+        assert_eq!(
+            act_posture_eq,
+            CliAction::Serve {
+                addr: "127.0.0.1:7722".parse().unwrap(),
+                read_only: false,
+                locked: false,
+                posture: Some(PolicyPosture::LocalOnly),
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2441,6 +2554,8 @@ mod tests {
         assert_eq!(act_help, CliAction::ServeHelp);
 
         assert!(parse_cli_args(&args(&["serve", "--port", "notanumber"])).is_err());
+        assert!(parse_cli_args(&args(&["serve", "--posture"])).is_err());
+        assert!(parse_cli_args(&args(&["serve", "--posture", "bogus_mode"])).is_err());
         assert!(parse_cli_args(&args(&["serve", "--bogus"])).is_err());
     }
 
@@ -2453,6 +2568,7 @@ mod tests {
                 addr: "127.0.0.1:7722".parse().unwrap(),
                 read_only: false,
                 locked: false,
+                posture: None,
                 no_mdns: false,
                 no_koi: false,
                 foreground: false,
@@ -2468,6 +2584,7 @@ mod tests {
             "7799",
             "--ro",
             "--locked",
+            "--posture=trusted_mesh_ops",
             "--no-mdns",
             "--no-koi",
             "-f",
@@ -2480,6 +2597,7 @@ mod tests {
                 addr: "0.0.0.0:7799".parse().unwrap(),
                 read_only: true,
                 locked: true,
+                posture: Some(PolicyPosture::TrustedMeshOps),
                 no_mdns: true,
                 no_koi: true,
                 foreground: true,
@@ -2489,7 +2607,13 @@ mod tests {
 
         let (_, act_help) = parse_cli_args(&args(&["launch", "--help"])).unwrap();
         assert_eq!(act_help, CliAction::LaunchHelp);
+        assert!(parse_cli_args(&args(&["launch", "--posture", "unknown"])).is_err());
         assert!(parse_cli_args(&args(&["launch", "--bogus"])).is_err());
+
+        let override_pol = build_policy_with_posture_override(Some(PolicyPosture::TrustedMeshOps));
+        assert_eq!(override_pol.posture, PolicyPosture::TrustedMeshOps);
+        assert_eq!(override_pol.defaults.run, Some(s2_spec::TrustRing::Mesh));
+        assert_eq!(override_pol.defaults.write, Some(s2_spec::TrustRing::Mesh));
     }
 
     #[test]

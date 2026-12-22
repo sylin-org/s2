@@ -6,6 +6,7 @@ pub mod fleet_query;
 pub mod impact;
 pub mod namespace;
 pub mod observation;
+pub mod operator;
 pub mod policy;
 pub mod receipt;
 pub mod schema;
@@ -18,6 +19,7 @@ pub use fleet_query::*;
 pub use impact::*;
 pub use namespace::*;
 pub use observation::*;
+pub use operator::*;
 pub use policy::*;
 pub use receipt::*;
 pub use schema::*;
@@ -771,7 +773,7 @@ mod tests {
         );
         assert_eq!(
             policy.effective_ceiling("system.power.reboot", PolicyVerb::Run, false),
-            TrustRing::Off
+            TrustRing::Local
         );
 
         // Check denials & allowances
@@ -789,9 +791,29 @@ mod tests {
                 false
             )
             .is_err());
+        // Under default TrustedMesh, power.reboot allows Local, denies Mesh & Lan
         assert!(policy
             .check("system.power.reboot", PolicyVerb::Run, TrustRing::Local, false)
+            .is_ok());
+        assert!(policy
+            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Mesh, false)
             .is_err());
+        // Under TrustedMeshOps, verified Mesh callers can execute power actions while privacy rings remain Local/Off
+        let ops_policy = CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
+        assert!(ops_policy
+            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Mesh, false)
+            .is_ok());
+        assert!(ops_policy
+            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Lan, false)
+            .is_err());
+        assert_eq!(
+            ops_policy.effective_ceiling("system.display.capture", PolicyVerb::Read, false),
+            TrustRing::Local
+        );
+        assert_eq!(
+            ops_policy.effective_ceiling("system.clipboard", PolicyVerb::Stream, false),
+            TrustRing::Off
+        );
 
         // Read-only clamp forces Write and Run to Off while preserving Read & Stream
         assert_eq!(
@@ -859,7 +881,7 @@ mod tests {
         );
         assert_eq!(
             policy.effective_exposure_summary("system.power.reboot", NamespaceAccess::Exec, false, false),
-            "run:off"
+            "run:local"
         );
     }
 

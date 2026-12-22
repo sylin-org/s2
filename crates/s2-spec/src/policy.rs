@@ -95,6 +95,10 @@ pub enum PolicyPosture {
     /// Recommended default posture: `read=mesh, stream=mesh, write=local, run=local`.
     #[default]
     TrustedMesh,
+    /// Operator mesh posture: `read=mesh, stream=mesh, write=mesh, run=mesh` while retaining
+    /// all strict Local/Off privacy rings (`display.capture`, `clipboard`, `console`, `file.read`,
+    /// `audio.devices.recording`) and rejecting unverified LAN mutations.
+    TrustedMeshOps,
     /// Open LAN read/stream telemetry with local-only writes/actions:
     /// `read=lan, stream=lan, write=local, run=local`.
     OpenLanRead,
@@ -105,6 +109,7 @@ impl PolicyPosture {
         match self {
             Self::LocalOnly => "local_only",
             Self::TrustedMesh => "trusted_mesh",
+            Self::TrustedMeshOps => "trusted_mesh_ops",
             Self::OpenLanRead => "open_lan_read",
         }
     }
@@ -113,6 +118,9 @@ impl PolicyPosture {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "local_only" | "local" => Some(Self::LocalOnly),
             "trusted_mesh" | "mesh" => Some(Self::TrustedMesh),
+            "trusted_mesh_ops" | "mesh_ops" | "mesh_admin" | "operator" => {
+                Some(Self::TrustedMeshOps)
+            }
             "open_lan_read" | "lan" | "open_lan" => Some(Self::OpenLanRead),
             _ => None,
         }
@@ -132,6 +140,12 @@ impl PolicyPosture {
                 stream: Some(TrustRing::Mesh),
                 write: Some(TrustRing::Local),
                 run: Some(TrustRing::Local),
+            },
+            Self::TrustedMeshOps => NamespaceRule {
+                read: Some(TrustRing::Mesh),
+                stream: Some(TrustRing::Mesh),
+                write: Some(TrustRing::Mesh),
+                run: Some(TrustRing::Mesh),
             },
             Self::OpenLanRead => NamespaceRule {
                 read: Some(TrustRing::Lan),
@@ -238,15 +252,6 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
             stream: Some(TrustRing::Mesh),
             write: None,
             run: None,
-        },
-    );
-    overrides.insert(
-        "system.power.reboot".into(),
-        NamespaceRule {
-            read: None,
-            stream: None,
-            write: None,
-            run: Some(TrustRing::Off),
         },
     );
     overrides.insert(

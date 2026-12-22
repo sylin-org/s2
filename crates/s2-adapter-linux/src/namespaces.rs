@@ -814,6 +814,19 @@ pub fn namespace_capabilities(
         Some(crate::desktop::VIRTUAL_DISPLAY_SETUP_ITEM_ID),
         vd_probe.reason.as_deref(),
     ));
+    caps.extend(s2_spec::power_namespace_descriptors(
+        crate::operator::power_backend_for(init),
+        crate::operator::host_supports_suspend(),
+    ));
+    caps.extend(s2_spec::session_namespace_descriptors(
+        crate::operator::session_backend_for(init),
+        probe.graphical && init == InitSystem::Systemd,
+    ));
+    let (_, restart_supported) = crate::operator::detect_substrate_supervisor(init);
+    caps.extend(s2_spec::substrate_namespace_descriptors(
+        crate::operator::substrate_backend_for(init),
+        restart_supported,
+    ));
     caps
 }
 

@@ -117,8 +117,10 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api/lan", get(lan_query_handler))
         .route("/api/lan/cards", get(lan_query_handler))
         .route("/api/lan/suitable", get(lan_suitable_handler))
+        .route("/api/lan/wol", get(lan_wol_handler))
         .route("/api/lan/{target}/tile", get(lan_tile_handler))
         .route("/api/lan/{target}/exec", post(lan_exec_handler))
+        .route("/api/lan/{target}/wake", post(lan_wake_handler))
         .route("/api/koi", get(koi_handler))
         .route("/api/policy", get(policy_get_handler).put(policy_put_handler))
         .route("/api/explain/{target}", get(explain_handler))
@@ -151,8 +153,10 @@ pub async fn serve_with_options(
         "rw"
     };
 
+    let posture = engine.policy().posture;
+
     eprintln!(
-        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/this/card | /api/lan/cards | /api/watch/services",
+        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode}, posture={posture})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/this/card | /api/lan/cards | /api/watch/services",
         env!("CARGO_PKG_VERSION"),
         info.adapter_id,
         info.elevation,
@@ -511,12 +515,20 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Read-only workload suitability evaluator (?profile=inference|encoding|build&target=all|this|<host>&vram=&ram=&cores=&disk=&max_age=&split=&allow_unverified=)",
         ),
         (
+            "GET /api/lan/wol",
+            "List locally cached Wake-on-LAN host MAC entries (opportunistically seeds this host's own NICs)",
+        ),
+        (
             "GET /api/lan/{target}/tile",
             "Read-only Fleet Control Plane Wall tile for `this` or a discovered LAN peer (resolves pixel preview, text-mode console, or honest telemetry fallback; Cache-Control: no-store; enforces caller trust ring and zero-downgrade verified transport)",
         ),
         (
             "POST /api/lan/{target}/exec",
             "Gear-2 fleet fan-out executor accepting {\"cmd\": \"...\"} against a LAN peer or `all` (with capability pruning)",
+        ),
+        (
+            "POST /api/lan/{target}/wake",
+            "Send (or dry-run plan) a 102-byte UDP Wake-on-LAN magic packet for a cached hostname or MAC address via optional JSON {\"dry_run\": bool, \"broadcast\": \"...\"} (enforces system.power.wake run policy and read-only/locked clamp)",
         ),
         (
             "GET /api/koi",
@@ -2343,6 +2355,157 @@ async fn lan_suitable_handler(
     Ok(Json(S2Response::WorkloadRecommendation(report)))
 }
 
+#[derive(Debug, Serialize)]
+struct WolCacheResponse {
+    kind: &'static str,
+    entries: Vec<s2_spec::WolCacheEntry>,
+}
+
+fn seed_local_wol_cache_if_missing(eng: &S2Engine) {
+    if let Ok(facts) = eng.adapter().host_facts()
+        && eng.wol_cache().lookup_hostname(&facts.hostname).is_none()
+        && let Ok(status) = eng.adapter().power_status()
+    {
+        eng.wol_cache().record_host_nics(
+            &facts.hostname,
+            Some(&facts.os_family),
+            &status.wol_nics,
+        );
+    }
+}
+
+fn extract_wol_nics_from_namespace_read(
+    report: &s2_spec::NamespaceReadReport,
+) -> Option<Vec<s2_spec::WolNicInfo>> {
+    let ns = report.namespace.as_str();
+    if ns != "system.power" && ns != "system.power.wol" {
+        return None;
+    }
+    let NamespaceValue::Subtree { entries } = &report.value else {
+        return None;
+    };
+    let raw = entries.get("wol_nics").or_else(|| entries.get("nics"))?;
+    let nics: Vec<s2_spec::WolNicInfo> = serde_json::from_value(raw.clone()).ok()?;
+    if nics.is_empty() { None } else { Some(nics) }
+}
+
+fn harvest_wol_nics_from_response(engine: &S2Engine, host_hint: &str, resp: &S2Response) {
+    match resp {
+        S2Response::FleetResult { results, .. } => {
+            for item in results {
+                harvest_wol_nics_from_response(engine, &item.host, &item.response);
+            }
+        }
+        S2Response::NamespaceRead(report) => {
+            let host = host_hint.trim();
+            if !host.is_empty()
+                && !host.eq_ignore_ascii_case("all")
+                && !host.eq_ignore_ascii_case("this")
+                && let Some(nics) = extract_wol_nics_from_namespace_read(report)
+            {
+                engine.wol_cache().record_host_nics(host, None, &nics);
+            }
+        }
+        S2Response::Batch { results, .. } => {
+            for inner in results {
+                harvest_wol_nics_from_response(engine, host_hint, inner);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn lan_wol_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let entries = run_engine_blocking(state.engine, |eng| {
+        seed_local_wol_cache_if_missing(eng);
+        Ok(eng.wol_cache().list())
+    })
+    .await?;
+    Ok(Json(WolCacheResponse {
+        kind: "wol_cache",
+        entries,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanWakePayload {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    broadcast: Option<String>,
+}
+
+async fn lan_wake_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    Path(target): Path<String>,
+    Query(query): Query<NamespaceMutateParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let target_trimmed = target.trim().to_owned();
+    if target_trimmed.is_empty() {
+        return Err(ApiError::bad_request(
+            "parse",
+            "empty Wake-on-LAN target",
+            "Specify a cached hostname or MAC address in POST /api/lan/{target}/wake.",
+        ));
+    }
+
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let payload: LanWakePayload = if body.is_empty() || body.iter().all(u8::is_ascii_whitespace) {
+        LanWakePayload::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            ApiError::bad_request(
+                "parse",
+                format!("invalid JSON body for POST /api/lan/{target_trimmed}/wake: {e}"),
+                "Send optional JSON {\"dry_run\": true, \"broadcast\": \"192.168.1.255\"} or an empty body.",
+            )
+        })?
+    };
+
+    let dry_run = query.dry_run.unwrap_or(false) || payload.dry_run;
+    if dry_run {
+        state.engine.check_policy(
+            "system.power.wake",
+            PolicyVerb::Read,
+            caller_ring,
+            state.is_effective_read_only(),
+        )?;
+    } else {
+        check_mutation_policy(
+            state.engine.as_ref(),
+            "system.power.wake",
+            PolicyVerb::Run,
+            caller_ring,
+        )?;
+        if state.is_effective_read_only() {
+            return Err(state.mutation_blocked_error());
+        }
+    }
+
+    let mut args = vec![target_trimmed.clone()];
+    if let Some(bcast) = payload
+        .broadcast
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push(format!("broadcast={bcast}"));
+    }
+
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        if eng.wol_cache().lookup_hostname(&target_trimmed).is_none() {
+            seed_local_wol_cache_if_missing(eng);
+        }
+        eng.execute_power_wake(&args, dry_run)
+            .map(S2Response::NamespaceReceipt)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
 #[derive(Debug, Deserialize)]
 struct LanExecPayload {
     cmd: String,
@@ -2380,7 +2543,13 @@ async fn lan_exec_handler(
         return Err(state.mutation_blocked_error());
     }
 
-    let resp = run_engine_blocking(state.engine, move |eng| eng.execute_str(&full_cmd)).await?;
+    let target_for_wol = target.clone();
+    let resp = run_engine_blocking(state.engine, move |eng| {
+        let resp = eng.execute_str(&full_cmd)?;
+        harvest_wol_nics_from_response(eng, &target_for_wol, &resp);
+        Ok(resp)
+    })
+    .await?;
     if let S2Response::WatchRequired(spec) = resp {
         return Err(ApiError::watch_required(&spec));
     }
@@ -2891,14 +3060,14 @@ async fn policy_put_handler(
             return Err(ApiError::bad_request(
                 "parse",
                 "`posture` must be a string",
-                "Supported postures: `local_only`, `trusted_mesh`, `open_lan_read`.",
+                "Supported postures: `local_only`, `trusted_mesh`, `trusted_mesh_ops`, `open_lan_read`.",
             ));
         };
         let posture = PolicyPosture::parse_str(posture_str).ok_or_else(|| {
             ApiError::bad_request(
                 "parse",
                 format!("unknown policy posture `{posture_str}`"),
-                "Supported postures: `local_only`, `trusted_mesh`, `open_lan_read`.",
+                "Supported postures: `local_only`, `trusted_mesh`, `trusted_mesh_ops`, `open_lan_read`.",
             )
         })?;
         let preset = CapabilityPolicy::for_posture(posture);
@@ -9923,5 +10092,421 @@ mod tests {
         assert_eq!(ro_unlock.status, 403, "body: {}", ro_unlock.body);
         let ro_unlock_v: Value = serde_json::from_str(&ro_unlock.body).unwrap();
         assert_eq!(ro_unlock_v["kind"], "read_only");
+    }
+
+    #[tokio::test]
+    async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
+        // 1. Read-only operator namespaces return structured Subtree payloads
+        let srv = spawn_server(
+            Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+            ServeOptions {
+                read_only: false,
+                initial_locked: true,
+            },
+        )
+        .await;
+
+        let power_res = http_request(srv.addr, "GET", "/api/this/ns/system.power", &[], None).await;
+        assert_eq!(power_res.status, 200, "body: {}", power_res.body);
+        let power_v: Value = serde_json::from_str(&power_res.body).unwrap();
+        assert_eq!(power_v["kind"], "subtree");
+        assert_eq!(power_v["namespace"], "system.power");
+        assert_eq!(power_v["value"]["entries"]["reboot_required"], true);
+        assert_eq!(power_v["value"]["entries"]["supports_suspend"], true);
+        assert!(power_v["value"]["entries"]["wol_nics"].is_array());
+
+        let sess_res =
+            http_request(srv.addr, "GET", "/api/this/ns/system.session.uptime", &[], None).await;
+        assert_eq!(sess_res.status, 200, "body: {}", sess_res.body);
+        let sess_v: Value = serde_json::from_str(&sess_res.body).unwrap();
+        assert_eq!(sess_v["kind"], "property");
+        assert_eq!(sess_v["namespace"], "system.session.uptime");
+        assert_eq!(sess_v["value"]["entries"]["active"], true);
+        assert_eq!(sess_v["value"]["entries"]["uptime_secs"], 3720);
+
+        let sub_res =
+            http_request(srv.addr, "GET", "/api/this/ns/system.substrate", &[], None).await;
+        assert_eq!(sub_res.status, 200, "body: {}", sub_res.body);
+        let sub_v: Value = serde_json::from_str(&sub_res.body).unwrap();
+        assert_eq!(sub_v["kind"], "subtree");
+        assert_eq!(sub_v["namespace"], "system.substrate");
+        assert!(sub_v["value"]["entries"]["pid"].as_u64().unwrap_or(0) > 0);
+        assert!(sub_v["value"]["entries"]["version"].is_string());
+
+        // 2. POST /api/this/ns/system.power.reboot: dry_run works while locked
+        let dry_reboot = http_request(
+            srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(dry_reboot.status, 200, "body: {}", dry_reboot.body);
+        let dry_v: Value = serde_json::from_str(&dry_reboot.body).unwrap();
+        assert_eq!(dry_v["kind"], "namespace_receipt");
+        assert_eq!(dry_v["namespace"], "system.power.reboot");
+        assert_eq!(dry_v["dry_run"], true);
+        assert_eq!(dry_v["outcome"], "planned_dry_run");
+
+        // 3. Live reboot is blocked while locked
+        let locked_reboot = http_request(
+            srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &[("Content-Type", "application/json")],
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(locked_reboot.status, 403, "body: {}", locked_reboot.body);
+        let locked_v: Value = serde_json::from_str(&locked_reboot.body).unwrap();
+        assert_eq!(locked_v["kind"], "locked");
+
+        // 4. Unlock locally -> live reboot succeeds
+        let unlock = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"locked":false}"#),
+        )
+        .await;
+        assert_eq!(unlock.status, 200, "body: {}", unlock.body);
+
+        let live_reboot = http_request(
+            srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &[("Content-Type", "application/json")],
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(live_reboot.status, 200, "body: {}", live_reboot.body);
+        let live_v: Value = serde_json::from_str(&live_reboot.body).unwrap();
+        assert_eq!(live_v["kind"], "namespace_receipt");
+        assert_eq!(live_v["namespace"], "system.power.reboot");
+        assert_eq!(live_v["dry_run"], false);
+        assert_eq!(live_v["outcome"], "applied");
+
+        // 5. Forced --read-only allows dry_run but blocks live reboot
+        let ro_srv = spawn_server(
+            Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+            ServeOptions {
+                read_only: true,
+                initial_locked: false,
+            },
+        )
+        .await;
+
+        let ro_dry = http_request(
+            ro_srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(ro_dry.status, 200, "body: {}", ro_dry.body);
+
+        let ro_live = http_request(
+            ro_srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &[("Content-Type", "application/json")],
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(ro_live.status, 403, "body: {}", ro_live.body);
+        let ro_live_v: Value = serde_json::from_str(&ro_live.body).unwrap();
+        assert_eq!(ro_live_v["kind"], "read_only");
+    }
+
+    struct MockWolAndMeshFleetProvider {
+        koi: KoiSpaceSummary,
+    }
+
+    impl s2_engine::FleetProvider for MockWolAndMeshFleetProvider {
+        fn discover_cards(&self) -> Result<Vec<s2_spec::MachineCard>, S2Error> {
+            let mut cards = FixtureFleetProvider::sample_cards();
+            if let Some(mut peer) = cards.first().cloned() {
+                peer.id = "peer-wol".into();
+                peer.address = "10.42.0.77".into();
+                peer.port = 7722;
+                cards.push(peer);
+            }
+            Ok(cards)
+        }
+
+        fn remote_exec(
+            &self,
+            peer: &s2_spec::MachineCard,
+            cmd: &str,
+        ) -> Result<S2Response, S2Error> {
+            if peer.id == "peer-wol" && cmd.trim().eq_ignore_ascii_case("get power") {
+                let mut entries = BTreeMap::new();
+                entries.insert("reboot_required".into(), json!(false));
+                entries.insert(
+                    "wol_nics".into(),
+                    json!([
+                        {
+                            "interface": "enp3s0",
+                            "mac": "11:22:33:44:55:66",
+                            "ipv4_broadcast": "10.42.0.255",
+                            "wol_capable": true,
+                            "wol_enabled": true
+                        }
+                    ]),
+                );
+                return Ok(S2Response::NamespaceRead(s2_spec::NamespaceReadReport {
+                    namespace: "system.power".into(),
+                    kind: s2_spec::NamespaceKind::Subtree,
+                    access: s2_spec::NamespaceAccess::Ro,
+                    sensitivity: s2_spec::NamespaceSensitivity::Public,
+                    backend: "mock/linux-power".into(),
+                    value: NamespaceValue::Subtree { entries },
+                }));
+            }
+            FixtureFleetProvider.remote_exec(peer, cmd)
+        }
+
+        fn koi_space_summary(&self) -> Option<KoiSpaceSummary> {
+            Some(self.koi.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
+        let provider = MockWolAndMeshFleetProvider {
+            koi: KoiSpaceSummary::default(),
+        };
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(provider),
+        ));
+        let srv = spawn_server(
+            engine,
+            ServeOptions {
+                read_only: false,
+                initial_locked: true,
+            },
+        )
+        .await;
+
+        // 1. GET /api/lan/wol opportunistically seeds this host's own NIC (`node-zero`)
+        let wol_res = http_request(srv.addr, "GET", "/api/lan/wol", &[], None).await;
+        assert_eq!(wol_res.status, 200, "body: {}", wol_res.body);
+        let wol_v: Value = serde_json::from_str(&wol_res.body).unwrap();
+        assert_eq!(wol_v["kind"], "wol_cache");
+        let entries = wol_v["entries"].as_array().expect("entries array");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["hostname"] == "node-zero" && e["mac"] == "aa:bb:cc:dd:ee:01"),
+            "expected node-zero seeded in wol_cache: {entries:?}"
+        );
+
+        // 2. POST /api/lan/node-zero/wake dry-run works even while locked
+        let dry_wake = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/node-zero/wake",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(dry_wake.status, 200, "body: {}", dry_wake.body);
+        let dry_v: Value = serde_json::from_str(&dry_wake.body).unwrap();
+        assert_eq!(dry_v["kind"], "namespace_receipt");
+        assert_eq!(dry_v["namespace"], "system.power.wake");
+        assert_eq!(dry_v["dry_run"], true);
+        assert_eq!(dry_v["outcome"], "planned_dry_run");
+        assert_eq!(dry_v["current"]["mac"], "aa:bb:cc:dd:ee:01");
+
+        // 3. Live wake is blocked when locked
+        let locked_wake = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/node-zero/wake",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"dry_run":false}"#),
+        )
+        .await;
+        assert_eq!(locked_wake.status, 403, "body: {}", locked_wake.body);
+        let locked_v: Value = serde_json::from_str(&locked_wake.body).unwrap();
+        assert_eq!(locked_v["kind"], "locked");
+
+        // 4. Unverified LAN caller is rejected on live wake (403 policy_denied)
+        let lan_wake = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/node-zero/wake",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(lan_wake.status, 403, "body: {}", lan_wake.body);
+        let lan_v: Value = serde_json::from_str(&lan_wake.body).unwrap();
+        assert_eq!(lan_v["kind"], "policy_denied");
+
+        // 5. Opportunistic learning via POST /api/lan/peer-wol/exec {"cmd": "get power"}
+        let peer_power = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/peer-wol/exec",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"cmd":"get power"}"#),
+        )
+        .await;
+        assert_eq!(peer_power.status, 200, "body: {}", peer_power.body);
+
+        let wol_after = http_request(srv.addr, "GET", "/api/lan/wol", &[], None).await;
+        assert_eq!(wol_after.status, 200);
+        let wol_after_v: Value = serde_json::from_str(&wol_after.body).unwrap();
+        let after_entries = wol_after_v["entries"].as_array().expect("entries array");
+        assert!(
+            after_entries
+                .iter()
+                .any(|e| e["hostname"] == "peer-wol" && e["mac"] == "11:22:33:44:55:66"),
+            "expected peer-wol learned from lan exec: {after_entries:?}"
+        );
+
+        let peer_dry_wake = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/peer-wol/wake",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(peer_dry_wake.status, 200, "body: {}", peer_dry_wake.body);
+        let peer_wake_v: Value = serde_json::from_str(&peer_dry_wake.body).unwrap();
+        assert_eq!(peer_wake_v["current"]["mac"], "11:22:33:44:55:66");
+    }
+
+    #[tokio::test]
+    async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
+        let koi = KoiSpaceSummary {
+            connected: true,
+            space_name: "lab-mesh".into(),
+            suffix: "mesh.internal".into(),
+            verified_machines: vec!["10.42.0.50".into()],
+            ..KoiSpaceSummary::default()
+        };
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(MockWolAndMeshFleetProvider { koi }),
+        ));
+        let srv = spawn_server(engine, ServeOptions::default()).await;
+
+        let mesh_headers = [
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "10.42.0.50"),
+        ];
+        let lan_headers = [
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "192.168.1.250"),
+        ];
+
+        // 1. Under default `trusted_mesh`, remote Mesh caller is denied live reboot (run=local)
+        let denied_before = http_request(
+            srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &mesh_headers,
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(denied_before.status, 403, "body: {}", denied_before.body);
+        let denied_v: Value = serde_json::from_str(&denied_before.body).unwrap();
+        assert_eq!(denied_v["kind"], "policy_denied");
+        assert_eq!(denied_v["caller_ring"], "mesh");
+        assert_eq!(denied_v["required_ring"], "local");
+
+        // 2. Switch posture to `trusted_mesh_ops` via PUT /api/policy (from localhost)
+        let put_ops = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"posture":"trusted_mesh_ops"}"#),
+        )
+        .await;
+        assert_eq!(put_ops.status, 200, "body: {}", put_ops.body);
+        let put_v: Value = serde_json::from_str(&put_ops.body).unwrap();
+        assert_eq!(put_v["policy"]["posture"], "trusted_mesh_ops");
+        assert_eq!(put_v["policy"]["defaults"]["run"], "mesh");
+        assert_eq!(put_v["policy"]["defaults"]["write"], "mesh");
+
+        // Also verify `mesh_ops` alias is accepted cleanly
+        let put_alias = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"posture":"mesh_ops"}"#),
+        )
+        .await;
+        assert_eq!(put_alias.status, 200, "body: {}", put_alias.body);
+        let alias_v: Value = serde_json::from_str(&put_alias.body).unwrap();
+        assert_eq!(alias_v["policy"]["posture"], "trusted_mesh_ops");
+
+        // 3. Verified remote Mesh caller can now execute live `system.power.reboot`
+        let mesh_reboot = http_request(
+            srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &mesh_headers,
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(mesh_reboot.status, 200, "body: {}", mesh_reboot.body);
+        let mesh_v: Value = serde_json::from_str(&mesh_reboot.body).unwrap();
+        assert_eq!(mesh_v["kind"], "namespace_receipt");
+        assert_eq!(mesh_v["namespace"], "system.power.reboot");
+        assert_eq!(mesh_v["dry_run"], false);
+        assert_eq!(mesh_v["outcome"], "applied");
+
+        // 4. Privacy rings remain strict (Mesh caller still cannot read local-only clipboard)
+        let mesh_clip = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/clipboard",
+            &[("X-Forwarded-For", "10.42.0.50")],
+            None,
+        )
+        .await;
+        assert_eq!(mesh_clip.status, 403, "body: {}", mesh_clip.body);
+        let clip_v: Value = serde_json::from_str(&mesh_clip.body).unwrap();
+        assert_eq!(clip_v["kind"], "policy_denied");
+
+        // 5. Unverified LAN caller is STILL hard-rejected (403) on live reboot and live wake
+        let lan_reboot = http_request(
+            srv.addr,
+            "POST",
+            "/api/this/ns/system.power.reboot",
+            &lan_headers,
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(lan_reboot.status, 403, "body: {}", lan_reboot.body);
+        let lan_reboot_v: Value = serde_json::from_str(&lan_reboot.body).unwrap();
+        assert_eq!(lan_reboot_v["kind"], "policy_denied");
+        assert_eq!(lan_reboot_v["caller_ring"], "lan");
+
+        let lan_wake = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/node-zero/wake",
+            &lan_headers,
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(lan_wake.status, 403, "body: {}", lan_wake.body);
+        let lan_wake_v: Value = serde_json::from_str(&lan_wake.body).unwrap();
+        assert_eq!(lan_wake_v["kind"], "policy_denied");
+        assert_eq!(lan_wake_v["caller_ring"], "lan");
     }
 }

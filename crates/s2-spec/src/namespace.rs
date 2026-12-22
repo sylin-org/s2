@@ -28,6 +28,9 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("console", "system.console"),
     ("tty", "system.console"),
     ("hostname", "system.name"),
+    ("session", "system.session"),
+    ("sessions", "system.session"),
+    ("substrate", "system.substrate"),
 ];
 
 /// Expands a Tier-0 moniker head token (e.g. `"audio"`, `"clip"`, `"time"`) into its
@@ -2112,4 +2115,290 @@ pub fn system_events_descriptor(backend: &str) -> NamespaceDescriptor {
         params: Vec::new(),
         item_properties: Vec::new(),
     }
+}
+
+/// Builds the canonical `system.power.*` capability descriptors (power status, reboot-required,
+/// WoL NIC inventory, reboot/shutdown/suspend/cancel, and Wake-on-LAN).
+pub fn power_namespace_descriptors(
+    backend: &str,
+    supports_suspend: bool,
+) -> Vec<NamespaceDescriptor> {
+    let delay_param = ParamSpec {
+        position: 0,
+        name: "delay".into(),
+        value_type: ValueType::String,
+        required: false,
+        default: Some("2s".into()),
+        description: "Optional handoff delay before execution (default 2s; e.g. `delay=15s`, `delay=5m`).".into(),
+    };
+    let wake_param = ParamSpec {
+        position: 0,
+        name: "target".into(),
+        value_type: ValueType::String,
+        required: true,
+        default: None,
+        description: "Target MAC address (`aa:bb:cc:dd:ee:ff`) or cached fleet hostname.".into(),
+    };
+
+    let mut out = vec![
+        NamespaceDescriptor {
+            namespace: "system.power".into(),
+            monikers: "power".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "Host power readiness, reboot-required diagnostics, Wake-on-LAN NIC inventory, and pending power actions.".into(),
+            elevation_required: false,
+            example: "s2 get power".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.reboot_required".into(),
+            monikers: "power.reboot_required".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "Indicates whether the OS has a pending reboot (kernel update, Windows Update, or staged host rename) with concrete reasons.".into(),
+            elevation_required: false,
+            example: "s2 get power.reboot_required".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.wol".into(),
+            monikers: "power.wol".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "array".into(),
+            backend: backend.into(),
+            summary: "Physical network interfaces with MAC address, subnet broadcast, and Wake-on-LAN readiness.".into(),
+            elevation_required: false,
+            example: "s2 get power.wol".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.reboot".into(),
+            monikers: "power.reboot".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Reboot the host cleanly with a receipt-safe default 2s delay (cancelable via `power.cancel`).".into(),
+            elevation_required: true,
+            example: "s2 run power.reboot delay=5s --dry-run".into(),
+            params: vec![delay_param.clone()],
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.shutdown".into(),
+            monikers: "power.shutdown".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Power off the host cleanly with a receipt-safe default 2s delay (cancelable via `power.cancel`).".into(),
+            elevation_required: true,
+            example: "s2 run power.shutdown delay=5s --dry-run".into(),
+            params: vec![delay_param],
+            item_properties: Vec::new(),
+        },
+    ];
+
+    if supports_suspend {
+        out.push(NamespaceDescriptor {
+            namespace: "system.power.suspend".into(),
+            monikers: "power.suspend".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Suspend the host to RAM (S3/s2idle sleep).".into(),
+            elevation_required: false,
+            example: "s2 run power.suspend --dry-run".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        });
+    }
+
+    out.push(NamespaceDescriptor {
+        namespace: "system.power.cancel".into(),
+        monikers: "power.cancel".into(),
+        kind: NamespaceKind::Action,
+        access: NamespaceAccess::Exec,
+        sensitivity: NamespaceSensitivity::Public,
+        exposure: String::new(),
+        availability: CapabilityAvailability::available(),
+        value_type: "receipt".into(),
+        backend: backend.into(),
+        summary: "Cancel a pending delayed reboot or shutdown.".into(),
+        elevation_required: true,
+        example: "s2 run power.cancel --dry-run".into(),
+        params: Vec::new(),
+        item_properties: Vec::new(),
+    });
+
+    out.push(NamespaceDescriptor {
+        namespace: "system.power.wake".into(),
+        monikers: "power.wake".into(),
+        kind: NamespaceKind::Action,
+        access: NamespaceAccess::Exec,
+        sensitivity: NamespaceSensitivity::Public,
+        exposure: String::new(),
+        availability: CapabilityAvailability::available(),
+        value_type: "receipt".into(),
+        backend: "s2/wol-udp".into(),
+        summary: "Send an L2 Wake-on-LAN magic packet to a MAC address or cached fleet hostname.".into(),
+        elevation_required: false,
+        example: "s2 run power.wake test-popos --dry-run".into(),
+        params: vec![wake_param],
+        item_properties: Vec::new(),
+    });
+
+    out
+}
+
+/// Builds the canonical `system.session.*` capability descriptors (`session.uptime` and optional `session.lock`).
+pub fn session_namespace_descriptors(
+    backend: &str,
+    lock_supported: bool,
+) -> Vec<NamespaceDescriptor> {
+    let mut out = vec![
+        NamespaceDescriptor {
+            namespace: "system.session".into(),
+            monikers: "session,sessions".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "Active interactive login sessions and session uptime (distinct from kernel `system.uptime`).".into(),
+            elevation_required: false,
+            example: "s2 get session".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.session.uptime".into(),
+            monikers: "session.uptime".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "Primary active user session uptime, login user, and lock status (null when no session is logged in).".into(),
+            elevation_required: false,
+            example: "s2 get session.uptime".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+    ];
+
+    if lock_supported {
+        out.push(NamespaceDescriptor {
+            namespace: "system.session.lock".into(),
+            monikers: "session.lock".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Lock the active graphical workstation session.".into(),
+            elevation_required: false,
+            example: "s2 run session.lock --dry-run".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        });
+    }
+
+    out
+}
+
+/// Builds the canonical `system.substrate.*` capability descriptors (S² daemon metadata, uptime, and supervisor restart).
+pub fn substrate_namespace_descriptors(
+    backend: &str,
+    restart_supported: bool,
+) -> Vec<NamespaceDescriptor> {
+    let mut out = vec![
+        NamespaceDescriptor {
+            namespace: "system.substrate".into(),
+            monikers: "substrate".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "S² daemon runtime metadata (version, uptime, PID, init supervisor, binary path, elevation).".into(),
+            elevation_required: false,
+            example: "s2 get substrate".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.substrate.uptime".into(),
+            monikers: "substrate.uptime".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "Elapsed uptime of the running S² substrate daemon process.".into(),
+            elevation_required: false,
+            example: "s2 get substrate.uptime".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+    ];
+
+    if restart_supported {
+        out.push(NamespaceDescriptor {
+            namespace: "system.substrate.restart".into(),
+            monikers: "substrate.restart".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Restart the S² substrate daemon cleanly via its native OS supervisor after flushing the receipt.".into(),
+            elevation_required: true,
+            example: "s2 run substrate.restart --dry-run".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        });
+    }
+
+    out
 }

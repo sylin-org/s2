@@ -10,6 +10,7 @@ pub mod media;
 pub mod memory;
 pub mod metrics;
 pub mod namespaces;
+pub mod operator;
 pub mod processes;
 pub mod services;
 pub mod setup;
@@ -24,15 +25,16 @@ use media::LinuxMediaProbe;
 use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
 use s2_engine::{
     AudioCaptureInfo, AudioEncoderSession, EncodedDisplayImage, HostFacts, MediaFileOpenOptions,
-    MediaFileProbe, MediaFileReaderSession, PlatformAdapter, RawAudioChunk, RawDisplayImage,
-    S2Error, VideoEncodeOptions, VideoEncoderSession,
+    MediaFileProbe, MediaFileReaderSession, PlatformAdapter, PowerActionScheduler, RawAudioChunk,
+    RawDisplayImage, S2Error, VideoEncodeOptions, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, ConsoleScreen,
     ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayMonitorRecord,
     MemoryPool, MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath,
-    NamespaceReadReport, NamespaceReceipt, ProcessRecord, ServiceDependency, ServiceRecord,
-    ServiceVerb, SetupReport, SocketBinding, StorageVolume, SystemEventRecord,
+    NamespaceReadReport, NamespaceReceipt, PowerStatus, ProcessRecord, ServiceDependency,
+    ServiceRecord, ServiceVerb, SessionOverview, SetupReport, SocketBinding, StorageVolume,
+    SystemEventRecord,
 };
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -50,6 +52,7 @@ pub struct LinuxAdapter {
     tty_appearance: Mutex<TtyAppearanceState>,
     display_encoder_probe: OnceLock<DisplayEncoderProbe>,
     media_probe: OnceLock<LinuxMediaProbe>,
+    power_scheduler: PowerActionScheduler,
 }
 
 impl LinuxAdapter {
@@ -67,6 +70,7 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             display_encoder_probe: OnceLock::new(),
             media_probe: OnceLock::new(),
+            power_scheduler: PowerActionScheduler::new(),
         }
     }
 
@@ -84,6 +88,7 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             display_encoder_probe: OnceLock::new(),
             media_probe: OnceLock::new(),
+            power_scheduler: PowerActionScheduler::new(),
         }
     }
 
@@ -260,6 +265,44 @@ impl PlatformAdapter for LinuxAdapter {
             .map_err(|e| console::attach_host(e, &host))
     }
 
+    fn power_status(&self) -> Result<PowerStatus, S2Error> {
+        Ok(operator::read_power_status(&self.power_scheduler))
+    }
+
+    fn power_action(
+        &self,
+        action: &str,
+        delay_secs: u64,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        operator::execute_power_action(
+            self.init_system,
+            elevated,
+            &self.power_scheduler,
+            action,
+            delay_secs,
+            dry_run,
+        )
+    }
+
+    fn session_overview(&self) -> Result<SessionOverview, S2Error> {
+        Ok(operator::read_session_overview(self.init_system))
+    }
+
+    fn session_lock(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        operator::execute_session_lock(self.init_system, dry_run)
+    }
+
+    fn substrate_supervisor(&self) -> (String, bool) {
+        operator::detect_substrate_supervisor(self.init_system)
+    }
+
+    fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        operator::execute_substrate_restart(self.init_system, elevated, dry_run)
+    }
+
     fn capture_display_screenshot(
         &self,
         monitor_key: Option<&str>,
@@ -385,5 +428,42 @@ mod tests {
         assert!(codecs.iter().any(|c| c == "rust/png-decode"));
         assert!(codecs.iter().any(|c| c == "rust/fmp4-muxer"));
         assert!(codecs.iter().any(|c| c == "rust/wav"));
+    }
+
+    #[test]
+    fn linux_adapter_wires_operator_capabilities_and_dry_run_actions() {
+        let headless = LinuxAdapter::with_namespace_probe(
+            InitSystem::Systemd,
+            LinuxNamespaceProbe::headless_stone(),
+        );
+        let dyn_ref: &dyn PlatformAdapter = &headless;
+        let caps = dyn_ref.namespace_capabilities();
+        assert!(caps.iter().any(|d| d.namespace == "system.power"));
+        assert!(caps.iter().any(|d| d.namespace == "system.power.reboot"));
+        assert!(caps.iter().any(|d| d.namespace == "system.power.wol"));
+        assert!(caps.iter().any(|d| d.namespace == "system.session"));
+        assert!(caps.iter().any(|d| d.namespace == "system.session.uptime"));
+        assert!(!caps.iter().any(|d| d.namespace == "system.session.lock"));
+        assert!(caps.iter().any(|d| d.namespace == "system.substrate"));
+        assert!(caps.iter().any(|d| d.namespace == "system.substrate.uptime"));
+
+        let dry = dyn_ref.power_action("reboot", 5, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.outcome, "planned_dry_run");
+        assert_eq!(dry.native_action.as_deref(), Some("systemctl reboot"));
+
+        // Graphical systemd probe advertises system.session.lock
+        let desktop_probe = LinuxNamespaceProbe::from_signals(&namespaces::ProbeSignals {
+            wayland_display: Some("wayland-0".into()),
+            has_timedatectl: true,
+            ..namespaces::ProbeSignals::default()
+        });
+        let desktop = LinuxAdapter::with_namespace_probe(InitSystem::Systemd, desktop_probe);
+        assert!(
+            desktop
+                .namespace_capabilities()
+                .iter()
+                .any(|d| d.namespace == "system.session.lock")
+        );
     }
 }

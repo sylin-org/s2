@@ -494,6 +494,51 @@ const CATALOG: &[CatalogEntry] = &[
             "sse", "changes", "tail",
         ],
     },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Check host power status, pending reboot-required reasons, and Wake-on-LAN NIC readiness (`system.power`)",
+        cli: "s2 get power",
+        web: "GET /api/this/ns/system.power",
+        keywords: &[
+            "power", "reboot", "reboot_required", "shutdown", "wol", "wake", "suspend", "sleep",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: true,
+        intent: "Reboot or shut down the host cleanly with a receipt-safe delay (`system.power.reboot`, `system.power.shutdown`, `system.power.cancel`)",
+        cli: "s2 run power.reboot delay=5s --dry-run",
+        web: "POST /api/this/ns/system.power.reboot",
+        keywords: &[
+            "reboot", "restart", "shutdown", "poweroff", "halt", "suspend", "sleep", "cancel",
+            "power", "admin", "operations",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Wake an offline machine on the LAN using a Wake-on-LAN magic packet (`system.power.wake`)",
+        cli: "s2 run power.wake <host-or-mac> --dry-run",
+        web: "POST /api/lan/<host>/wake",
+        keywords: &["wake", "wol", "magic", "packet", "power", "turn", "boot", "offline"],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Inspect active user login sessions and session uptime distinct from kernel uptime (`system.session.uptime`, `system.session.lock`)",
+        cli: "s2 get session.uptime",
+        web: "GET /api/this/ns/system.session",
+        keywords: &["session", "sessions", "uptime", "login", "lock", "workstation", "user"],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: true,
+        intent: "Inspect or restart the S² substrate daemon via its native OS supervisor (`system.substrate`, `system.substrate.restart`)",
+        cli: "s2 run substrate.restart --dry-run",
+        web: "POST /api/this/ns/system.substrate.restart",
+        keywords: &["substrate", "s2", "daemon", "restart", "supervisor", "uptime", "version"],
+    },
 ];
 
 fn expand_synonyms(token: &str) -> &'static [&'static str] {
@@ -519,6 +564,11 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         "follow" | "tail" | "subscribe" | "sse" => &["watch", "stream", "live"],
         "tty" | "vt" | "console" | "vcsa" | "vcsu" => &["console", "tty", "vts", "screen", "watch"],
         "hostname" | "rename" | "hostnamectl" => &["hostname", "rename", "name", "host", "machine"],
+        "reboot" | "poweroff" | "shutdown" | "halt" | "suspend" => {
+            &["power", "reboot", "shutdown", "suspend", "operations"]
+        }
+        "wol" | "wake" => &["wake", "wol", "power", "magic"],
+        "substrate" => &["substrate", "daemon", "restart", "supervisor"],
         "machines" | "hosts" | "fleet" | "peers" | "nodes" | "cluster" => {
             &["lan", "cards", "fleet", "peers", "machines"]
         }

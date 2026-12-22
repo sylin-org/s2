@@ -7,6 +7,7 @@ pub mod display;
 pub mod dsp;
 pub mod fmp4;
 pub mod linq_parser;
+pub mod operator;
 pub mod pipeline;
 pub mod watch;
 
@@ -50,6 +51,7 @@ pub use linq_parser::{
     parse_workload_max_age_secs, resolve_schema_column, schema_for_domain, tokenize_command_str,
     valid_fields_hint,
 };
+pub use operator::{PowerActionScheduler, WolCache, default_wol_cache_path, send_wol_magic_packet};
 pub use s2_spec::{
     PeerWorkloadEvidence, WorkloadCandidateEvaluation, WorkloadDecision, WorkloadProfile,
     WorkloadReasonCode, WorkloadRecommendationReport, WorkloadSpec, parse_capacity_mb,
@@ -207,6 +209,9 @@ pub struct S2Engine {
     audio_tap_hub: Arc<AudioTapHub>,
     display_capture_hub: Arc<DisplayCaptureHub>,
     media_pipeline_hub: Arc<MediaPipelineHub>,
+    wol_cache: Arc<WolCache>,
+    started_at: std::time::Instant,
+    started_at_ms: u64,
 }
 
 impl S2Engine {
@@ -226,6 +231,10 @@ impl S2Engine {
         fleet: Arc<dyn FleetProvider>,
         policy: CapabilityPolicy,
     ) -> Self {
+        let started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         Self {
             adapter,
             fleet,
@@ -233,6 +242,34 @@ impl S2Engine {
             audio_tap_hub: Arc::new(AudioTapHub::new()),
             display_capture_hub: Arc::new(DisplayCaptureHub::new()),
             media_pipeline_hub: Arc::new(MediaPipelineHub::new()),
+            wol_cache: Arc::new(WolCache::load_default()),
+            started_at: std::time::Instant::now(),
+            started_at_ms,
+        }
+    }
+
+    /// Returns the shared persistent Wake-on-LAN host cache (`~/.s2/wol-cache.json`).
+    pub fn wol_cache(&self) -> &Arc<WolCache> {
+        &self.wol_cache
+    }
+
+    /// Returns runtime metadata for `system.substrate` (uptime, version, PID, supervisor, elevation).
+    pub fn substrate_info(&self) -> s2_spec::SubstrateInfo {
+        let info = self.adapter.info();
+        let (init_supervisor, restart_supported) = self.adapter.substrate_supervisor();
+        let binary_path = std::env::current_exe()
+            .ok()
+            .map(|p| p.display().to_string());
+        s2_spec::SubstrateInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            started_at_ms: self.started_at_ms,
+            init_supervisor,
+            binary_path,
+            restart_supported,
+            elevation: format!("{:?}", info.elevation),
+            caller_user: info.caller_user,
         }
     }
 
@@ -2380,10 +2417,237 @@ impl S2Engine {
             };
         }
 
+        if path.canonical == "system.power"
+            || path.canonical == "system.power.reboot_required"
+            || path.canonical == "system.power.wol"
+        {
+            return self.execute_power_get(path);
+        }
+        if path.canonical == "system.session" || path.canonical == "system.session.uptime" {
+            return self.execute_session_get(path);
+        }
+        if path.canonical == "system.substrate" || path.canonical == "system.substrate.uptime" {
+            return self.execute_substrate_get(path);
+        }
+
         self.adapter
             .namespace_get(path, mime_hint)
             .map(S2Response::NamespaceRead)
             .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn execute_power_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
+        let status = self
+            .adapter
+            .power_status()
+            .map_err(|e| self.enrich_capability_unavailable(e))?;
+
+        // Opportunistically refresh this host's own NIC MACs in the local WoL cache.
+        if let Ok(facts) = self.adapter.host_facts() {
+            self.wol_cache
+                .record_host_nics(&facts.hostname, Some(&facts.os_family), &status.wol_nics);
+        }
+
+        let backend = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace == "system.power")
+            .map(|d| d.backend)
+            .unwrap_or_else(|| self.adapter.info().adapter_id);
+
+        match path.canonical.as_str() {
+            "system.power" => {
+                let mut entries = std::collections::BTreeMap::new();
+                entries.insert(
+                    "reboot_required".into(),
+                    serde_json::json!(status.reboot_required),
+                );
+                entries.insert(
+                    "reboot_reasons".into(),
+                    serde_json::json!(status.reboot_reasons),
+                );
+                entries.insert(
+                    "supports_suspend".into(),
+                    serde_json::json!(status.supports_suspend),
+                );
+                entries.insert("wol_nics".into(), serde_json::json!(status.wol_nics));
+                entries.insert(
+                    "pending_action".into(),
+                    serde_json::json!(status.pending_action),
+                );
+                Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                    namespace: path.canonical.clone(),
+                    kind: NamespaceKind::Subtree,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Public,
+                    backend,
+                    value: NamespaceValue::Subtree { entries },
+                }))
+            }
+            "system.power.reboot_required" => {
+                let mut entries = std::collections::BTreeMap::new();
+                entries.insert(
+                    "reboot_required".into(),
+                    serde_json::json!(status.reboot_required),
+                );
+                entries.insert("reasons".into(), serde_json::json!(status.reboot_reasons));
+                Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                    namespace: path.canonical.clone(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Public,
+                    backend,
+                    value: NamespaceValue::Subtree { entries },
+                }))
+            }
+            "system.power.wol" => {
+                let mut entries = std::collections::BTreeMap::new();
+                entries.insert("nics".into(), serde_json::json!(status.wol_nics));
+                entries.insert("count".into(), serde_json::json!(status.wol_nics.len()));
+                Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                    namespace: path.canonical.clone(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Public,
+                    backend,
+                    value: NamespaceValue::Subtree { entries },
+                }))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn execute_session_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
+        let overview = self
+            .adapter
+            .session_overview()
+            .map_err(|e| self.enrich_capability_unavailable(e))?;
+
+        let backend = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace == "system.session")
+            .map(|d| d.backend)
+            .unwrap_or_else(|| self.adapter.info().adapter_id);
+
+        if path.canonical == "system.session" {
+            let mut entries = std::collections::BTreeMap::new();
+            entries.insert(
+                "active_count".into(),
+                serde_json::json!(overview.active_count),
+            );
+            entries.insert(
+                "primary_user".into(),
+                serde_json::json!(overview.primary_user),
+            );
+            entries.insert(
+                "uptime_secs".into(),
+                serde_json::json!(overview.uptime_secs),
+            );
+            entries.insert(
+                "uptime_human".into(),
+                serde_json::json!(overview.uptime_secs.map(s2_spec::format_uptime_compact)),
+            );
+            entries.insert(
+                "started_at_ms".into(),
+                serde_json::json!(overview.started_at_ms),
+            );
+            entries.insert("locked".into(), serde_json::json!(overview.locked));
+            entries.insert(
+                "lock_supported".into(),
+                serde_json::json!(overview.lock_supported),
+            );
+            entries.insert("sessions".into(), serde_json::json!(overview.sessions));
+            Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                namespace: path.canonical.clone(),
+                kind: NamespaceKind::Subtree,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend,
+                value: NamespaceValue::Subtree { entries },
+            }))
+        } else {
+            let mut entries = std::collections::BTreeMap::new();
+            entries.insert("active".into(), serde_json::json!(overview.active_count > 0));
+            entries.insert(
+                "active_count".into(),
+                serde_json::json!(overview.active_count),
+            );
+            entries.insert("user".into(), serde_json::json!(overview.primary_user));
+            entries.insert("uptime_secs".into(), serde_json::json!(overview.uptime_secs));
+            entries.insert(
+                "uptime_human".into(),
+                serde_json::json!(overview.uptime_secs.map(s2_spec::format_uptime_compact)),
+            );
+            entries.insert(
+                "started_at_ms".into(),
+                serde_json::json!(overview.started_at_ms),
+            );
+            entries.insert("locked".into(), serde_json::json!(overview.locked));
+            Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                namespace: path.canonical.clone(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend,
+                value: NamespaceValue::Subtree { entries },
+            }))
+        }
+    }
+
+    fn execute_substrate_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
+        let info = self.substrate_info();
+        let backend = self.adapter.info().adapter_id;
+        if path.canonical == "system.substrate" {
+            let mut entries = std::collections::BTreeMap::new();
+            entries.insert("version".into(), serde_json::json!(info.version));
+            entries.insert("pid".into(), serde_json::json!(info.pid));
+            entries.insert("uptime_secs".into(), serde_json::json!(info.uptime_secs));
+            entries.insert(
+                "uptime_human".into(),
+                serde_json::json!(s2_spec::format_uptime_compact(info.uptime_secs)),
+            );
+            entries.insert("started_at_ms".into(), serde_json::json!(info.started_at_ms));
+            entries.insert(
+                "init_supervisor".into(),
+                serde_json::json!(info.init_supervisor),
+            );
+            entries.insert("binary_path".into(), serde_json::json!(info.binary_path));
+            entries.insert(
+                "restart_supported".into(),
+                serde_json::json!(info.restart_supported),
+            );
+            entries.insert("elevation".into(), serde_json::json!(info.elevation));
+            entries.insert("caller_user".into(), serde_json::json!(info.caller_user));
+            Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                namespace: path.canonical.clone(),
+                kind: NamespaceKind::Subtree,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend,
+                value: NamespaceValue::Subtree { entries },
+            }))
+        } else {
+            let mut entries = std::collections::BTreeMap::new();
+            entries.insert("uptime_secs".into(), serde_json::json!(info.uptime_secs));
+            entries.insert(
+                "uptime_human".into(),
+                serde_json::json!(s2_spec::format_uptime_compact(info.uptime_secs)),
+            );
+            entries.insert("started_at_ms".into(), serde_json::json!(info.started_at_ms));
+            entries.insert("pid".into(), serde_json::json!(info.pid));
+            entries.insert("version".into(), serde_json::json!(info.version));
+            Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                namespace: path.canonical.clone(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Public,
+                backend,
+                value: NamespaceValue::Subtree { entries },
+            }))
+        }
     }
 
     fn execute_console_read(
@@ -2565,10 +2829,184 @@ impl S2Engine {
         args: &[String],
         dry_run: bool,
     ) -> Result<S2Response, S2Error> {
+        match path.canonical.as_str() {
+            "system.power.reboot" | "system.power.restart" => {
+                let delay = s2_spec::parse_power_delay_secs(args).map_err(|message| {
+                    S2Error::Parse {
+                        message,
+                        hint: "Example: `s2 run power.reboot delay=5s --dry-run`.".into(),
+                    }
+                })?;
+                return self
+                    .adapter
+                    .power_action("reboot", delay, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.power.shutdown" | "system.power.poweroff" => {
+                let delay = s2_spec::parse_power_delay_secs(args).map_err(|message| {
+                    S2Error::Parse {
+                        message,
+                        hint: "Example: `s2 run power.shutdown delay=5s --dry-run`.".into(),
+                    }
+                })?;
+                return self
+                    .adapter
+                    .power_action("shutdown", delay, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.power.suspend" | "system.power.sleep" => {
+                let delay = if args.is_empty() {
+                    1
+                } else {
+                    s2_spec::parse_power_delay_secs(args).map_err(|message| S2Error::Parse {
+                        message,
+                        hint: "Example: `s2 run power.suspend --dry-run`.".into(),
+                    })?
+                };
+                return self
+                    .adapter
+                    .power_action("suspend", delay, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.power.cancel" => {
+                return self
+                    .adapter
+                    .power_action("cancel", 0, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.power.wake" => {
+                return self
+                    .execute_power_wake(args, dry_run)
+                    .map(S2Response::NamespaceReceipt);
+            }
+            "system.session.lock" => {
+                return self
+                    .adapter
+                    .session_lock(dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.substrate.restart" => {
+                return self
+                    .adapter
+                    .substrate_restart(dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            _ => {}
+        }
+
         self.adapter
             .namespace_run(path, args, dry_run)
             .map(S2Response::NamespaceReceipt)
             .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    /// Executes or dry-run plans `system.power.wake <mac-or-cached-hostname>`.
+    pub fn execute_power_wake(
+        &self,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let raw_target = args
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| S2Error::Parse {
+                message: "missing target for `system.power.wake`".into(),
+                hint: "Pass a MAC address (`aa:bb:cc:dd:ee:ff`) or cached fleet hostname (e.g. `s2 run power.wake test-popos --dry-run`).".into(),
+            })?;
+
+        let raw_target = raw_target
+            .strip_prefix("target=")
+            .or_else(|| raw_target.strip_prefix("mac="))
+            .unwrap_or(raw_target)
+            .trim();
+
+        let (mac_bytes, resolved_host, broadcast_ip) =
+            if let Ok(mac) = s2_spec::parse_mac_address(raw_target) {
+                let explicit_bcast = args.iter().skip(1).find_map(|a| {
+                    a.trim()
+                        .strip_prefix("broadcast=")
+                        .map(|v| v.trim().to_owned())
+                });
+                (mac, None, explicit_bcast)
+            } else if let Some(entry) = self.wol_cache.lookup_hostname(raw_target) {
+                let mac = s2_spec::parse_mac_address(&entry.mac).map_err(|e| {
+                    S2Error::Adapter(format!("cached MAC for `{}` is invalid: {e}", entry.hostname))
+                })?;
+                (mac, Some(entry.hostname), entry.broadcast_ip)
+            } else {
+                return Err(S2Error::NotFound {
+                    domain: "wol_cache".into(),
+                    id: raw_target.to_owned(),
+                });
+            };
+
+        let mac_fmt = s2_spec::format_mac_address(mac_bytes);
+        let label = match &resolved_host {
+            Some(h) => format!("{h} ({mac_fmt})"),
+            None => mac_fmt.clone(),
+        };
+        let bcast_desc = broadcast_ip
+            .as_deref()
+            .map(|ip| format!("{ip}:9 + 255.255.255.255:9"))
+            .unwrap_or_else(|| "255.255.255.255:9".to_owned());
+
+        if dry_run {
+            return Ok(NamespaceReceipt {
+                namespace: "system.power.wake".into(),
+                verb: "run".into(),
+                dry_run: true,
+                outcome: "planned_dry_run".into(),
+                backend: "s2/wol-udp".into(),
+                elevation_required: false,
+                elapsed_ms: 0,
+                previous: None,
+                current: Some(serde_json::json!({
+                    "target": label,
+                    "mac": mac_fmt,
+                    "destinations": bcast_desc,
+                })),
+                message: format!(
+                    "[dry-run] Would broadcast 102-byte Wake-on-LAN magic packet for {label} via UDP {bcast_desc}."
+                ),
+                native_action: Some(format!("udp-wol-magic {mac_fmt} -> {bcast_desc}")),
+                inspect_cmd: Some("s2 get power.wol".into()),
+            });
+        }
+
+        let destinations = send_wol_magic_packet(mac_bytes, broadcast_ip.as_deref())
+            .map_err(S2Error::Adapter)?;
+
+        Ok(NamespaceReceipt {
+            namespace: "system.power.wake".into(),
+            verb: "run".into(),
+            dry_run: false,
+            outcome: "applied".into(),
+            backend: "s2/wol-udp".into(),
+            elevation_required: false,
+            elapsed_ms: 0,
+            previous: None,
+            current: Some(serde_json::json!({
+                "target": label,
+                "mac": mac_fmt,
+                "destinations": destinations,
+            })),
+            message: format!(
+                "Sent 102-byte Wake-on-LAN magic packet for {label} to {}.",
+                destinations.join(", ")
+            ),
+            native_action: Some(format!(
+                "udp-wol-magic {mac_fmt} -> {}",
+                destinations.join(", ")
+            )),
+            inspect_cmd: Some("s2 lan".into()),
+        })
     }
 
     fn validate_namespace_ref_arg(
@@ -5138,7 +5576,7 @@ mod tests {
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }
 
-        // Unimplemented Wave-2 subsystem (`power.battery`) falls back to active top-level roots
+        // Unknown member under implemented `system.power` suggests sibling power capabilities
         let err = engine.execute_str("get power.battery").unwrap_err();
         match err {
             S2Error::CapabilityUnavailable {
@@ -5147,6 +5585,21 @@ mod tests {
                 ..
             } => {
                 assert_eq!(namespace, "system.power.battery");
+                assert!(siblings.contains(&"system.power.wol".to_owned()));
+                assert!(siblings.contains(&"system.power.reboot".to_owned()));
+            }
+            other => panic!("expected CapabilityUnavailable, got {other:?}"),
+        }
+
+        // Unimplemented Wave-2 subsystem (`notify.toast`) falls back to active top-level roots
+        let err = engine.execute_str("get notify.toast").unwrap_err();
+        match err {
+            S2Error::CapabilityUnavailable {
+                namespace,
+                siblings,
+                ..
+            } => {
+                assert_eq!(namespace, "system.notify.toast");
                 assert!(siblings.contains(&"system.audio".to_owned()));
                 assert!(siblings.contains(&"system.clock".to_owned()));
             }
@@ -7094,7 +7547,29 @@ mod tests {
         assert!(!app_desc.availability.implemented);
         assert_eq!(app_row["status"], "unsupported");
 
-        // Power reboot (`run=off` in default policy + elevation_required) -> PermissionDenied + linked `priv.sudo`
+        // Explicitly lock `system.power.reboot` to `run=off` to test PermissionDenied + setup link reconciliation
+        let mut restricted_policy = engine.policy();
+        restricted_policy.overrides.insert(
+            "system.power.reboot".into(),
+            s2_spec::NamespaceRule {
+                run: Some(TrustRing::Off),
+                ..Default::default()
+            },
+        );
+        engine.set_policy(restricted_policy);
+        let cap_rows: Vec<serde_json::Value> = match engine.execute_str("capabilities").unwrap() {
+            S2Response::QueryResult { rows, .. } => rows,
+            other => panic!("expected capabilities QueryResult, got {other:?}"),
+        };
+        let row_by_ns = |ns: &str| -> serde_json::Value {
+            cap_rows
+                .iter()
+                .find(|r| r["namespace"].as_str() == Some(ns))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing capability row `{ns}`"))
+        };
+
+        // Power reboot (`run=off` policy + elevation_required) -> PermissionDenied + linked `priv.sudo`
         let reboot_desc = engine
             .describe_namespace(&NamespacePath::parse("power.reboot").unwrap())
             .unwrap();
@@ -8121,5 +8596,94 @@ mod tests {
                 res.matches
             );
         }
+    }
+
+    #[test]
+    fn slice1_power_session_substrate_and_wol_end_to_end() {
+        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+
+        // 1. Power status, reboot_required, and WoL NICs
+        match engine.execute_str("get power").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.power");
+                match rep.value {
+                    NamespaceValue::Subtree { entries } => {
+                        assert_eq!(entries["reboot_required"], serde_json::json!(true));
+                        assert_eq!(entries["supports_suspend"], serde_json::json!(true));
+                        assert!(entries["wol_nics"].as_array().is_some_and(|a| !a.is_empty()));
+                    }
+                    other => panic!("expected Subtree, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+        assert!(matches!(
+            engine.execute_str("get power.reboot_required").unwrap(),
+            S2Response::NamespaceRead(_)
+        ));
+        assert!(matches!(
+            engine.execute_str("get power.wol").unwrap(),
+            S2Response::NamespaceRead(_)
+        ));
+
+        // 2. Power dry-run actions (reboot, shutdown, suspend, cancel, wake by cached hostname)
+        for cmd in [
+            "run power.reboot delay=15s --dry-run",
+            "run power.shutdown delay=5s --dry-run",
+            "run power.suspend --dry-run",
+            "run power.cancel --dry-run",
+            "run power.wake node-zero --dry-run",
+            "run power.wake aa:bb:cc:dd:ee:01 --dry-run",
+        ] {
+            match engine.execute_str(cmd).expect(cmd) {
+                S2Response::NamespaceReceipt(rec) => {
+                    assert!(rec.dry_run, "{cmd}");
+                    assert_eq!(rec.outcome, "planned_dry_run", "{cmd}");
+                }
+                other => panic!("expected NamespaceReceipt for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // 3. Session uptime & session.lock
+        match engine.execute_str("get session.uptime").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.session.uptime");
+                match rep.value {
+                    NamespaceValue::Subtree { entries } => {
+                        assert_eq!(entries["active"], serde_json::json!(true));
+                        assert_eq!(entries["user"], serde_json::json!("alice"));
+                        assert_eq!(entries["uptime_secs"], serde_json::json!(3720));
+                    }
+                    other => panic!("expected Subtree, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+        assert!(matches!(
+            engine.execute_str("run session.lock --dry-run").unwrap(),
+            S2Response::NamespaceReceipt(_)
+        ));
+
+        // 4. Substrate metadata, uptime, and restart
+        match engine.execute_str("get substrate").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.substrate");
+                match rep.value {
+                    NamespaceValue::Subtree { entries } => {
+                        assert_eq!(
+                            entries["init_supervisor"],
+                            serde_json::json!("fixture-supervisor (s2)")
+                        );
+                        assert_eq!(entries["restart_supported"], serde_json::json!(true));
+                    }
+                    other => panic!("expected Subtree, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+        assert!(matches!(
+            engine.execute_str("run substrate.restart --dry-run").unwrap(),
+            S2Response::NamespaceReceipt(_)
+        ));
     }
 }
