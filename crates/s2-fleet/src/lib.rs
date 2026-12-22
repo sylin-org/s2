@@ -274,15 +274,23 @@ impl KoiVerifiedTransport {
         );
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
 
-        let mut child = Command::new(curl_bin)
-            .arg("--cacert")
+        let mut cmd = Command::new(curl_bin);
+        cmd.arg("--cacert")
             .arg(&pem_path)
             .arg("--silent")
             .arg("--show-error")
             .arg("--proto")
             .arg("=https")
             .arg("--proto-redir")
-            .arg("=https")
+            .arg("=https");
+        // Windows `curl.exe` uses Schannel, which fails with error 60 ("revocation status is
+        // unknown") against private mesh CAs that do not publish public OCSP/CRL endpoints.
+        // `--ssl-no-revoke` skips only external revocation lookups while preserving strict
+        // CA chain, hostname, and certificate expiry validation against `--cacert`.
+        #[cfg(windows)]
+        cmd.arg("--ssl-no-revoke");
+
+        let mut child = cmd
             .arg("--connect-timeout")
             .arg(&connect_secs)
             .arg("--max-time")

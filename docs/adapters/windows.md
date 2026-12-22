@@ -197,3 +197,14 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-windows/src/identity
 - **Code & Test Anchor:**
   - `crates/s2-adapter-windows/src/media.rs`: `MfH264Encoder::populate_sps_pps`, `live_open_h264_encoder_with_options_auto_and_off`
   - `crates/s2-engine/src/fmp4.rs`: `annex_b_to_avcc`
+
+---
+
+### 12. Windows `curl.exe` Schannel Revocation Failure Against Private Mesh CAs (`--ssl-no-revoke`)
+
+- **OS Quirk / Trap:** Windows' inbox `curl.exe` uses Schannel rather than OpenSSL, and Schannel enforces external CRL/OCSP revocation checks by default even when passed an explicit `--cacert <pem>`. Private LAN certmesh CAs (such as Koi's `*.internal` Web Root CA fetched from `/v1/certmesh/web-root`) do not publish public OCSP/CRL endpoints, so Schannel fails every HTTPS request with `curl: (60) schannel: the revocation status is unknown`.
+- **Observed Live Symptom:** Rolling out `s2` across the 8-machine LAN and running `s2 lan/all suitable inference` from `leo-desktop-01` failed all 5 Koi-verified HTTPS peers (`https://s2.*.internal`) with error 60 while S2-03's zero-downgrade guard properly refused to fall back to ambient HTTP.
+- **Adapter Decision:** Pass `--ssl-no-revoke` strictly on `#[cfg(windows)]` in `KoiVerifiedTransport` alongside `--cacert <koi-web-root.pem> --proto =https --proto-redir =https`. This skips only external CRL/OCSP revocation lookups while preserving 100% strict CA signature chain, hostname, and certificate expiry verification (never `-k` / `--insecure`).
+- **Capability Handle:** `koi_verified_https` *(fleet verified transport)*
+- **Code & Test Anchor:**
+  - `crates/s2-fleet/src/lib.rs`: `KoiVerifiedTransport::post_json_verified`
