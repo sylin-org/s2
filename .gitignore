@@ -1,5 +1,7 @@
 /target
 /isos/
+/.build/
+/dist/
 Cargo.lock
 __pycache__/
 *.pyc
