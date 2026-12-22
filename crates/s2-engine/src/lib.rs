@@ -8978,5 +8978,14 @@ mod tests {
         assert_eq!(final_snap.state, "completed");
         assert_eq!(final_snap.progress_pct, Some(100));
         assert_eq!(final_snap.log_tail.len(), 1);
+
+        // 7. JSON round-trip of S2Response::NamespaceRead & DescribeNamespace must NEVER emit duplicate `kind`!
+        for cmd in ["get power", "get update", "get session.uptime", "describe power"] {
+            let resp = engine.execute_str(cmd).expect(cmd);
+            let json = serde_json::to_string(&resp).expect("serialize S2Response");
+            let parsed: S2Response = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("S2Response JSON round-trip failed for `{cmd}`: {e}\njson={json}"));
+            assert_eq!(parsed, resp, "round-trip mismatch for `{cmd}`");
+        }
     }
 }

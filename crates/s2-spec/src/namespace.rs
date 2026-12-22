@@ -638,6 +638,7 @@ pub struct NamespaceCapabilityRow {
 pub struct NamespaceDescriptor {
     pub namespace: String,
     pub monikers: String,
+    #[serde(rename = "node_kind")]
     pub kind: NamespaceKind,
     pub access: NamespaceAccess,
     pub sensitivity: NamespaceSensitivity,
@@ -1211,6 +1212,7 @@ pub enum NamespaceValue {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceReadReport {
     pub namespace: String,
+    #[serde(rename = "node_kind")]
     pub kind: NamespaceKind,
     pub access: NamespaceAccess,
     pub sensitivity: NamespaceSensitivity,

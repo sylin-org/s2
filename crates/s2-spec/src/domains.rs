@@ -1376,6 +1376,31 @@ fn truncate_clean(input: &str, max_chars: usize) -> String {
         .to_owned()
 }
 
+/// Truncates a comma-separated list cleanly on item boundaries so mDNS TXT entries
+/// never slice a capability token in half (e.g. `system.clock,syste`).
+fn truncate_csv_clean(input: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for raw in input.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let needed = if out.is_empty() {
+            item.len()
+        } else {
+            out.len() + 1 + item.len()
+        };
+        if needed > max_bytes {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(item);
+    }
+    out
+}
+
 impl MachineCard {
     /// Encodes the card into compact DNS-SD TXT `(key, value)` pairs (~220–360 bytes total)
     /// suitable for single-UDP mDNS multicast announcements.
@@ -1396,8 +1421,8 @@ impl MachineCard {
             ("gpu".to_owned(), truncate_clean(&self.gpu, 48)),
             ("vram".to_owned(), self.vram_mb.to_string()),
             ("stor".to_owned(), self.storage_gb.to_string()),
-            ("buses".to_owned(), truncate_clean(&self.storage_buses, 48)),
-            ("caps".to_owned(), truncate_clean(&self.caps, 128)),
+            ("buses".to_owned(), truncate_csv_clean(&self.storage_buses, 48)),
+            ("caps".to_owned(), truncate_csv_clean(&self.caps, 128)),
             ("health".to_owned(), self.health.as_str().to_owned()),
             ("anom".to_owned(), self.anomalies.to_string()),
             ("cov".to_owned(), self.coverage.as_str().to_owned()),

@@ -7440,7 +7440,8 @@ mod tests {
         let json_res = http_request(srv.addr, "GET", &s2_get_url("console"), &[], None).await;
         assert_eq!(json_res.status, 200, "body: {}", json_res.body);
         let json_val: Value = serde_json::from_str(&json_res.body).unwrap();
-        assert_eq!(json_val["kind"], "property");
+        assert_eq!(json_val["kind"], "namespace_read");
+        assert_eq!(json_val["node_kind"], "property");
         assert_eq!(json_val["sensitivity"], "secret");
         assert_eq!(json_val["namespace"], "system.console");
         assert_eq!(json_val["value"]["type"], "console_screen");
@@ -8100,7 +8101,8 @@ mod tests {
             http_request(srv.addr, "GET", &s2_get_url("get system.power"), &[], None).await;
         assert_eq!(power_res.status, 200, "body: {}", power_res.body);
         let power_v: Value = serde_json::from_str(&power_res.body).unwrap();
-        assert_eq!(power_v["kind"], "subtree");
+        assert_eq!(power_v["kind"], "namespace_read");
+        assert_eq!(power_v["node_kind"], "subtree");
         assert_eq!(power_v["namespace"], "system.power");
         assert_eq!(power_v["value"]["entries"]["reboot_required"], true);
         assert_eq!(power_v["value"]["entries"]["supports_suspend"], true);
@@ -8116,7 +8118,8 @@ mod tests {
         .await;
         assert_eq!(sess_res.status, 200, "body: {}", sess_res.body);
         let sess_v: Value = serde_json::from_str(&sess_res.body).unwrap();
-        assert_eq!(sess_v["kind"], "property");
+        assert_eq!(sess_v["kind"], "namespace_read");
+        assert_eq!(sess_v["node_kind"], "property");
         assert_eq!(sess_v["namespace"], "system.session.uptime");
         assert_eq!(sess_v["value"]["entries"]["active"], true);
         assert_eq!(sess_v["value"]["entries"]["uptime_secs"], 3720);
@@ -8131,7 +8134,8 @@ mod tests {
         .await;
         assert_eq!(sub_res.status, 200, "body: {}", sub_res.body);
         let sub_v: Value = serde_json::from_str(&sub_res.body).unwrap();
-        assert_eq!(sub_v["kind"], "subtree");
+        assert_eq!(sub_v["kind"], "namespace_read");
+        assert_eq!(sub_v["node_kind"], "subtree");
         assert_eq!(sub_v["namespace"], "system.substrate");
         assert!(sub_v["value"]["entries"]["pid"].as_u64().unwrap_or(0) > 0);
         assert!(sub_v["value"]["entries"]["version"].is_string());
@@ -8605,7 +8609,8 @@ mod tests {
         assert_eq!(upd.status, 200, "body: {}", upd.body);
         let upd_v: Value = serde_json::from_str(&upd.body).unwrap();
         assert_eq!(upd_v["namespace"], "system.update");
-        assert_eq!(upd_v["kind"], "subtree");
+        assert_eq!(upd_v["kind"], "namespace_read");
+        assert_eq!(upd_v["node_kind"], "subtree");
 
         // 5. GET /api/v1/s2?c=run%20update.run%20--dry-run -> 200 planned_dry_run
         let dry_upd = http_request(
@@ -8667,7 +8672,8 @@ mod tests {
         assert_eq!(preview_json.status, 200, "body: {}", preview_json.body);
         let preview_v: Value = serde_json::from_str(&preview_json.body).unwrap();
         assert_eq!(preview_v["namespace"], "system.display.preview");
-        assert_eq!(preview_v["kind"], "property");
+        assert_eq!(preview_v["kind"], "namespace_read");
+        assert_eq!(preview_v["node_kind"], "property");
 
         let preview_png = http_request(
             srv.addr,
