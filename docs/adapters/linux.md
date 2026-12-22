@@ -337,3 +337,15 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 - **Code & Test Anchor:**
   - `crates/s2-adapter-linux/src/desktop/mod.rs`: `probe_drm_display_power`, `diagnose_display_capture_failure`, `probe_virtual_display_runtimes`
   - Unit tests: `probe_drm_display_power_classifies_sleeping_awake_and_disconnected_outputs`, `probe_virtual_display_runtimes_follows_native_first_priority`
+
+---
+
+### 22. Ubuntu 24.04 `snapd.service` `SuccessExitStatus=42` & `Result=success` Clean Idle Exit
+
+- **OS Quirk / Trap:** On Ubuntu 24.04 Server (and any systemd unit declaring `SuccessExitStatus=`), `snapd.service` sets `SuccessExitStatus=42` and intentionally exits with status `42` when idle with zero snaps installed, waiting on `snapd.socket`. `systemctl show` reports `ExecMainStatus=42` alongside `Result=success`, `ActiveState=inactive`, and `SubState=dead`.
+- **Observed Live Symptom:** On a clean Ubuntu 24.04.5 LTS install (`test-ubuntu`), `s2 doctor` flagged `snapd` as `[WARNING] [SERVICE_NOT_CRASHED] Autostart service snapd is down with non-zero exit_code=42`, turning a completely healthy host into `ATTENTION (1 anomaly)`.
+- **Adapter Decision:** Include `Result` in `SYSTEMD_SHOW_PROPS` (zero extra subprocesses) and treat non-zero `ExecMainStatus` as a clean exit (`exit_code = 0`) whenever `Result=success` and `ActiveState != "failed"`, while continuing to flag genuinely failed units (`Result=exit-code` / `signal` / `ActiveState=failed`). Clean Ubuntu 24.04.5 LTS now audits at `OK (0 anomalies)` across 211 entities.
+- **Capability Handle:** `systemd`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/services.rs`: `SYSTEMD_SHOW_PROPS`, `SystemdShowProps::result`, `systemd_props_to_records`
+  - Unit test: `ubuntu_snapd_success_exit_status_42_with_result_success_is_not_crashed`

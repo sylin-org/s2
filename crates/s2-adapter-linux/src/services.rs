@@ -37,6 +37,7 @@ pub struct SystemdShowProps {
     pub main_pid: u64,
     pub unit_file_state: String,
     pub exec_main_status: u32,
+    pub result: String,
     pub wants: Vec<String>,
     pub requires: Vec<String>,
     pub binds_to: Vec<String>,
@@ -164,6 +165,7 @@ pub fn parse_systemd_show(output: &str) -> Vec<SystemdShowProps> {
                     current.exec_main_status = code;
                 }
             }
+            "Result" => current.result = val.trim().to_owned(),
             "Wants" => current.wants = parse_unit_list_prop(val),
             "Requires" => current.requires = parse_unit_list_prop(val),
             "BindsTo" => current.binds_to = parse_unit_list_prop(val),
@@ -308,7 +310,13 @@ pub fn systemd_props_to_records(
             None
         };
 
-        let (exit_code, exit_code_meaning) = if p.exec_main_status != 0 {
+        // systemd units declaring `SuccessExitStatus=` (e.g. Ubuntu's `snapd.service` exiting
+        // cleanly with status 42 when idle with zero snaps) record `Result=success` and
+        // `ActiveState=inactive` alongside a non-zero `ExecMainStatus`. Never report clean
+        // `Result=success` exits as crashes.
+        let clean_systemd_success = p.result.eq_ignore_ascii_case("success")
+            && !p.active_state.eq_ignore_ascii_case("failed");
+        let (exit_code, exit_code_meaning) = if p.exec_main_status != 0 && !clean_systemd_success {
             (
                 p.exec_main_status,
                 linux_exit_code_meaning(p.exec_main_status),
@@ -1327,7 +1335,7 @@ fn build_pid_socket_summary() -> HashMap<u64, (u32, ServiceExposure)> {
 
 type ServicesAndDeps = (Vec<ServiceRecord>, Result<Vec<ServiceDependency>, String>);
 
-const SYSTEMD_SHOW_PROPS: &str = "Id,Description,ActiveState,SubState,MainPID,UnitFileState,ExecMainStatus,Wants,Requires,BindsTo,PartOf,TriggeredBy,Restart,ExecStart,User,MemoryCurrent,Type";
+const SYSTEMD_SHOW_PROPS: &str = "Id,Description,ActiveState,SubState,MainPID,UnitFileState,ExecMainStatus,Result,Wants,Requires,BindsTo,PartOf,TriggeredBy,Restart,ExecStart,User,MemoryCurrent,Type";
 
 fn query_systemd_services_and_deps(
     point_key: Option<&str>,
@@ -2607,9 +2615,10 @@ Requires=cyc-a.service
         let parsed = parse_systemd_show(show_output);
         let (records, deps) = systemd_props_to_records(&parsed, true, &HashMap::new());
 
-        // Verify SYSTEMD_SHOW_PROPS includes BindsTo and PartOf
+        // Verify SYSTEMD_SHOW_PROPS includes BindsTo, PartOf, and Result
         assert!(SYSTEMD_SHOW_PROPS.contains("BindsTo"));
         assert!(SYSTEMD_SHOW_PROPS.contains("PartOf"));
+        assert!(SYSTEMD_SHOW_PROPS.contains("Result"));
 
         // Verify Requires/BindsTo/PartOf -> Required, Wants -> Advisory (and Requires dominates Wants on api->db)
         assert!(deps.iter().any(|d| {
@@ -2765,5 +2774,42 @@ Runlevel: default
         assert!(disable_plan.immediate_confirmed.is_empty());
         assert_eq!(disable_plan.next_boot_confirmed, vec!["backup", "sshd"]);
         assert_eq!(disable_plan.next_boot_potential, vec!["logger"]);
+    }
+
+    #[test]
+    fn ubuntu_snapd_success_exit_status_42_with_result_success_is_not_crashed() {
+        let show = "\
+Id=snapd.service
+Description=Snap Daemon
+ActiveState=inactive
+SubState=dead
+MainPID=0
+UnitFileState=enabled
+ExecMainStatus=42
+Result=success
+TriggeredBy=snapd.socket
+Type=notify
+
+Id=broken.service
+Description=Broken Daemon
+ActiveState=failed
+SubState=failed
+MainPID=0
+UnitFileState=enabled
+ExecMainStatus=42
+Result=exit-code
+Type=simple
+";
+        let props = parse_systemd_show(show);
+        let (records, _deps) = systemd_props_to_records(&props, false, &HashMap::new());
+        let snapd = records.iter().find(|r| r.id == "snapd").expect("snapd");
+        assert_eq!(snapd.status, ServiceStatus::down);
+        assert_eq!(snapd.exit_code, 0, "Result=success must clear SuccessExitStatus=42");
+        assert!(!snapd.crashed);
+
+        let broken = records.iter().find(|r| r.id == "broken").expect("broken");
+        assert_eq!(broken.status, ServiceStatus::down);
+        assert_eq!(broken.exit_code, 42);
+        assert!(broken.crashed);
     }
 }
