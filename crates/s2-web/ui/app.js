@@ -2197,6 +2197,205 @@
     );
   }
 
+  function isValidRfc1123Hostname(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed || trimmed.length > 63) return false;
+    if (trimmed.startsWith("-") || trimmed.endsWith("-")) return false;
+    return /^[A-Za-z0-9-]+$/.test(trimmed);
+  }
+
+  function buildPencilIconSvg() {
+    const svg = svgEl("svg", {
+      viewBox: "0 0 16 16",
+      width: "13",
+      height: "13",
+      fill: "none",
+      "aria-hidden": "true"
+    });
+    svg.appendChild(svgEl("path", {
+      d: "M11.35 2.15a1.5 1.5 0 0 1 2.12 2.12L6.1 11.64 2.75 12.5l.86-3.35 7.74-7.0Z",
+      stroke: "currentColor",
+      "stroke-width": "1.35",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round"
+    }));
+    svg.appendChild(svgEl("path", {
+      d: "M9.9 3.6l2.5 2.5",
+      stroke: "currentColor",
+      "stroke-width": "1.35",
+      "stroke-linecap": "round"
+    }));
+    return svg;
+  }
+
+  function buildHostRenameControls({ hostname, isThis, peerId, readOnly }) {
+    const drawer = el("div", { class: "host-rename-drawer", hidden: true });
+    const input = el("input", {
+      class: "host-rename-input",
+      type: "text",
+      value: hostname,
+      maxlength: "63",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "new-hostname (RFC-1123)",
+      "aria-label": `New hostname for ${hostname}`
+    });
+    const statusBox = el("div", { class: "host-rename-status", hidden: true });
+
+    const setStatus = (tone, titleText, detailText, nativeCmd) => {
+      clearNode(statusBox);
+      statusBox.hidden = false;
+      statusBox.className = `host-rename-status is-${tone}`;
+      statusBox.appendChild(el("div", { class: "host-rename-status-title", text: titleText }));
+      if (detailText) {
+        statusBox.appendChild(el("div", { class: "host-rename-status-detail", text: detailText }));
+      }
+      if (nativeCmd) {
+        statusBox.appendChild(el("code", { class: "host-rename-native", text: nativeCmd }));
+      }
+    };
+
+    const previewBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Preview (--dry-run)"
+    });
+    const applyBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      text: "Apply rename",
+      disabled: readOnly,
+      title: readOnly
+        ? "Daemon is in read-only mode (preview --dry-run is still available)"
+        : "Apply hostname change via set system.name"
+    });
+    const cancelBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Cancel"
+    });
+
+    const runRename = async (dryRun) => {
+      const nextName = input.value.trim();
+      if (!isValidRfc1123Hostname(nextName)) {
+        setStatus(
+          "error",
+          "Invalid RFC-1123 hostname",
+          "Use 1..63 ASCII letters, digits, or hyphens (`-`), and do not start or end with `-`."
+        );
+        return;
+      }
+      previewBtn.disabled = true;
+      applyBtn.disabled = true;
+      setStatus("muted", dryRun ? "Planning rename…" : "Applying hostname change…", `${hostname} → ${nextName}`);
+      try {
+        let receipt = null;
+        if (isThis) {
+          const resp = await apiJson("/api/this/ns/system.name", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ value: nextName, dry_run: dryRun })
+          });
+          receipt = resp?.kind === "namespace_receipt" ? resp : resp;
+        } else {
+          const cmd = dryRun
+            ? `set system.name ${nextName} --dry-run`
+            : `set system.name ${nextName}`;
+          const resp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cmd })
+          });
+          if (resp?.kind === "fleet_result") {
+            const fail = (resp.failures || [])[0];
+            if (fail) {
+              throw new Error(fail.error || `Remote rename failed on ${peerId}`);
+            }
+            const first = (resp.results || [])[0];
+            receipt = first?.response || resp;
+          } else {
+            receipt = resp;
+          }
+        }
+        const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
+        const msg = receipt?.message || `${hostname} → ${nextName}`;
+        const nativeAction = receipt?.native_action || "";
+        setStatus(
+          dryRun ? "plan" : "ok",
+          dryRun ? `Dry-run plan (${outcome})` : `Rename result (${outcome})`,
+          msg,
+          nativeAction
+        );
+        if (!dryRun) {
+          toast(`Rename requested for ${hostname} → ${nextName}`);
+          setTimeout(() => {
+            if (typeof refreshOverview === "function") refreshOverview();
+          }, 500);
+        }
+      } catch (err) {
+        const msg = err?.message || String(err);
+        setStatus("error", "Rename request declined or failed", msg);
+      } finally {
+        previewBtn.disabled = false;
+        applyBtn.disabled = readOnly;
+      }
+    };
+
+    previewBtn.addEventListener("click", () => runRename(true));
+    applyBtn.addEventListener("click", () => runRename(false));
+    cancelBtn.addEventListener("click", () => {
+      drawer.hidden = true;
+      button.setAttribute("aria-expanded", "false");
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        runRename(true);
+      } else if (ev.key === "Escape") {
+        drawer.hidden = true;
+        button.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    const row = el("div", { class: "host-rename-row" },
+      el("span", { class: "host-rename-label", text: "system.name" }),
+      input,
+      previewBtn,
+      applyBtn,
+      cancelBtn
+    );
+    drawer.appendChild(row);
+    if (readOnly) {
+      drawer.appendChild(el("div", {
+        class: "host-rename-note",
+        text: "Host is serving in read-only mode — Preview (--dry-run) works safely; live Apply requires read-write mode."
+      }));
+    }
+    drawer.appendChild(statusBox);
+
+    const button = el("button", {
+      class: "rename-pencil-btn",
+      type: "button",
+      title: `Rename ${hostname} (set system.name)`,
+      "aria-label": `Rename ${hostname}`,
+      "aria-expanded": "false",
+      on: {
+        click: () => {
+          const opening = drawer.hidden;
+          drawer.hidden = !opening;
+          button.setAttribute("aria-expanded", opening ? "true" : "false");
+          if (opening) {
+            input.value = hostname;
+            input.focus();
+            input.select();
+          }
+        }
+      }
+    }, buildPencilIconSvg());
+
+    return { button, drawer };
+  }
+
   function renderCardsPane() {
     if (state.selectedMachine !== "this" || state.activeSublens !== "controls") {
       stopSpectrum();
@@ -2382,14 +2581,23 @@
       : null;
     const modeSuffix = !isLocalMode && peerCard?.mode ? ` · ${peerCard.mode}` : "";
 
+    const renameControls = buildHostRenameControls({
+      hostname,
+      isThis,
+      peerId,
+      readOnly: Boolean(isThis ? state.readOnly : String(peerCard?.mode || "").toLowerCase() === "ro")
+    });
+
     const hero = el("article", { class: "machine-hero" },
       el("div", { class: "machine-hero-top" },
         el("div", { class: "machine-title-block" },
           el("div", { class: "machine-host" },
             el("h2", { text: hostname }),
+            renameControls.button,
             el("span", { class: "meta-icon-group" }, localIcon, trustIcon, healthSignal)
           ),
-          el("div", { class: "machine-meta", text: `${osLabel}${initLabel}${addrLabel}${modeSuffix}` })
+          el("div", { class: "machine-meta", text: `${osLabel}${initLabel}${addrLabel}${modeSuffix}` }),
+          renameControls.drawer
         ),
         el("div", { class: "machine-actions" },
           cardHttpsUrl
