@@ -8003,4 +8003,123 @@ mod tests {
         assert_eq!(changed_diffs[1].changed_lines[0].row, 1);
         assert_eq!(changed_diffs[1].changed_lines[0].text, "ready!");
     }
+
+    #[test]
+    fn system_name_get_set_moniker_noop_validation_and_ask() {
+        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+
+        // 1. Capabilities include `system.name` with moniker `hostname` and elevation_required = true
+        let caps = engine.adapter.namespace_capabilities();
+        let desc = caps
+            .iter()
+            .find(|d| d.namespace == "system.name")
+            .expect("system.name capability descriptor");
+        assert_eq!(desc.monikers, "hostname");
+        assert_eq!(desc.access, NamespaceAccess::Rw);
+        assert_eq!(desc.sensitivity, NamespaceSensitivity::Privileged);
+        assert!(desc.elevation_required);
+        assert_eq!(desc.backend, "fixture/hostname");
+
+        // 2. `get system.name`, `get hostname`, bare `system.name`, bare `hostname`
+        for cmd in ["get system.name", "get hostname", "system.name", "hostname"] {
+            let resp = engine.execute_str(cmd).expect(cmd);
+            match resp {
+                S2Response::NamespaceRead(rep) => {
+                    assert_eq!(rep.namespace, "system.name");
+                    assert_eq!(rep.kind, NamespaceKind::Property);
+                    assert_eq!(rep.access, NamespaceAccess::Rw);
+                    assert_eq!(rep.sensitivity, NamespaceSensitivity::Privileged);
+                    assert_eq!(
+                        rep.value,
+                        NamespaceValue::String {
+                            value: "node-zero".into()
+                        }
+                    );
+                }
+                other => panic!("expected NamespaceRead for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // 3. `set system.name new-node --dry-run` and moniker `set hostname new-node --dry-run`
+        for cmd in [
+            "set system.name new-node --dry-run",
+            "set hostname new-node --dry-run",
+        ] {
+            let resp = engine.execute_str(cmd).expect(cmd);
+            match resp {
+                S2Response::NamespaceReceipt(rec) => {
+                    assert_eq!(rec.namespace, "system.name");
+                    assert_eq!(rec.verb, "set");
+                    assert!(rec.dry_run);
+                    assert_eq!(rec.outcome, "planned_dry_run");
+                    assert!(rec.elevation_required);
+                    assert_eq!(rec.previous, Some(serde_json::json!("node-zero")));
+                    assert_eq!(rec.current, Some(serde_json::json!("new-node")));
+                    assert_eq!(rec.inspect_cmd.as_deref(), Some("s2 get system.name"));
+                    assert!(rec.native_action.is_some());
+                    assert!(rec.message.contains("mDNS"));
+                }
+                other => panic!("expected NamespaceReceipt for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // 4. No-op detection when hostname already matches
+        let noop_live = engine
+            .execute_str("set system.name node-zero")
+            .expect("no-op live set");
+        match noop_live {
+            S2Response::NamespaceReceipt(rec) => {
+                assert!(!rec.dry_run);
+                assert_eq!(rec.outcome, "no_op");
+                assert_eq!(rec.previous, Some(serde_json::json!("node-zero")));
+                assert_eq!(rec.current, Some(serde_json::json!("node-zero")));
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+        let noop_dry = engine
+            .execute_str("set system.name node-zero --dry-run")
+            .expect("no-op dry-run");
+        match noop_dry {
+            S2Response::NamespaceReceipt(rec) => {
+                assert!(rec.dry_run);
+                assert_eq!(rec.outcome, "planned_dry_run");
+            }
+            other => panic!("expected NamespaceReceipt, got {other:?}"),
+        }
+
+        // 5. Invalid hostnames rejected cleanly (RFC-1123 + shell metacharacters + extra args)
+        for bad_cmd in [
+            "set system.name \"bad;rm -rf /\" --dry-run",
+            "set system.name \"-bad\" --dry-run",
+            "set system.name -bad",
+            "set system.name a.b",
+            "set system.name bad- --dry-run",
+            "set system.name foo bar --dry-run",
+        ] {
+            let err = engine
+                .execute_str(bad_cmd)
+                .expect_err(&format!("expected invalid hostname `{bad_cmd}` to fail"));
+            assert!(
+                matches!(err, S2Error::Query { .. } | S2Error::Parse { .. }),
+                "unexpected error variant for `{bad_cmd}`: {err:?}"
+            );
+        }
+
+        // 6. `ask` resolves hostname / rename intents
+        for query in [
+            "rename host",
+            "hostname",
+            "system.name",
+            "change machine name",
+        ] {
+            let res = engine.ask(query);
+            assert!(
+                res.matches
+                    .iter()
+                    .any(|m| m.cli.contains("system.name") || m.intent.contains("system.name")),
+                "expected system.name in ask matches for `{query}`: {:?}",
+                res.matches
+            );
+        }
+    }
 }

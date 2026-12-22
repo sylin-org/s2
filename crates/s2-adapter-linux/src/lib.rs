@@ -174,7 +174,7 @@ impl PlatformAdapter for LinuxAdapter {
     }
 
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
-        namespaces::namespace_capabilities(&self.ns_cache)
+        namespaces::namespace_capabilities(&self.ns_cache, self.init_system)
     }
 
     fn namespace_get(
@@ -183,7 +183,14 @@ impl PlatformAdapter for LinuxAdapter {
         mime_hint: Option<&str>,
     ) -> Result<NamespaceReadReport, S2Error> {
         let host = self.host_label();
-        namespaces::namespace_get(&self.ns_cache, &self.tty_appearance, &host, path, mime_hint)
+        namespaces::namespace_get(
+            &self.ns_cache,
+            &self.tty_appearance,
+            self.init_system,
+            &host,
+            path,
+            mime_hint,
+        )
     }
 
     fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
@@ -207,6 +214,7 @@ impl PlatformAdapter for LinuxAdapter {
         namespaces::namespace_set(
             &self.ns_cache,
             &self.tty_appearance,
+            self.init_system,
             &host,
             path,
             args,

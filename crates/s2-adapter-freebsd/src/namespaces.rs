@@ -3,7 +3,8 @@ use s2_engine::S2Error;
 use s2_spec::{
     AudioDeviceRecord, AudioDirection, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
     NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
-    normalize_color_token, system_events_descriptor, wave1_namespace_descriptors,
+    normalize_color_token, system_events_descriptor, system_name_descriptor, validate_hostname,
+    wave1_namespace_descriptors,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -192,6 +193,7 @@ pub fn build_capabilities(probe: &FreeBsdNamespaceProbe) -> Vec<NamespaceDescrip
         }
     }
 
+    out.push(system_name_descriptor("freebsd/hostname+sysrc"));
     out.push(system_events_descriptor("freebsd/diff"));
     out
 }
@@ -1640,6 +1642,165 @@ fn set_appearance_namespace(
 }
 
 // ============================================================================
+// SUBSYSTEM 4: SYSTEM.NAME (FREEBSD HOSTNAME + SYSRC)
+// ============================================================================
+
+const HOSTNAME_BACKEND: &str = "freebsd/hostname+sysrc";
+
+fn read_freebsd_hostname() -> Result<String, S2Error> {
+    if let Ok(out) = run_cmd_capture("sysctl", &["-n", "kern.hostname"], CMD_TIMEOUT)
+        && out.success
+    {
+        let trimmed = out.stdout_string().trim().to_owned();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    let out = run_cmd_capture("hostname", &[], CMD_TIMEOUT)
+        .map_err(|e| S2Error::Adapter(format!("failed to read FreeBSD hostname: {e}")))?;
+    if !out.success {
+        return Err(S2Error::Adapter(format!(
+            "`hostname` failed: {}",
+            out.stderr_string().trim()
+        )));
+    }
+    let trimmed = out.stdout_string().trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(S2Error::Adapter("FreeBSD hostname returned empty string".into()));
+    }
+    Ok(trimmed)
+}
+
+/// Pure dry-run planner for FreeBSD `set system.name <hostname>` (zero subprocesses).
+pub fn plan_freebsd_set_hostname(current: &str, target: &str) -> NamespaceReceipt {
+    let native_action = format!("hostname {target} && sysrc hostname=\"{target}\"");
+    let message = if current == target {
+        format!(
+            "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
+        )
+    } else {
+        format!(
+            "Dry-run plan: would rename FreeBSD host `{current}` -> `{target}` via `{native_action}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+        )
+    };
+    NamespaceReceipt {
+        namespace: "system.name".into(),
+        verb: "set".into(),
+        dry_run: true,
+        outcome: "planned_dry_run".into(),
+        backend: HOSTNAME_BACKEND.into(),
+        elevation_required: true,
+        elapsed_ms: 0,
+        previous: Some(json!(current)),
+        current: Some(json!(target)),
+        message,
+        native_action: Some(native_action),
+        inspect_cmd: Some("s2 get system.name".into()),
+    }
+}
+
+fn get_system_name() -> Result<NamespaceReadReport, S2Error> {
+    let value = read_freebsd_hostname()?;
+    Ok(NamespaceReadReport {
+        namespace: "system.name".into(),
+        kind: NamespaceKind::Property,
+        access: NamespaceAccess::Rw,
+        sensitivity: NamespaceSensitivity::Privileged,
+        backend: HOSTNAME_BACKEND.into(),
+        value: NamespaceValue::String { value },
+    })
+}
+
+fn set_system_name(
+    host: &str,
+    args: &[String],
+    dry_run: bool,
+) -> Result<NamespaceReceipt, S2Error> {
+    if args.is_empty() {
+        return Err(S2Error::Parse {
+            message: "missing hostname value for `system.name`".into(),
+            hint: "Example: `s2 set system.name bsd-node-01 --dry-run`".into(),
+        });
+    }
+    if args.len() > 1 {
+        return Err(S2Error::Query {
+            domain: "system.name".into(),
+            message: format!(
+                "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
+                args.join(" ")
+            ),
+            hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `bsd-node-01`).".into(),
+        });
+    }
+    let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
+        domain: "system.name".into(),
+        message: msg,
+        hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `bsd-node-01`).".into(),
+    })?;
+
+    if dry_run {
+        return Ok(plan_freebsd_set_hostname(host, &target));
+    }
+
+    let current = read_freebsd_hostname().unwrap_or_else(|_| host.to_owned());
+    let native_action = format!("hostname {target} && sysrc hostname=\"{target}\"");
+    if current == target {
+        return Ok(NamespaceReceipt {
+            namespace: "system.name".into(),
+            verb: "set".into(),
+            dry_run: false,
+            outcome: "no_op".into(),
+            backend: HOSTNAME_BACKEND.into(),
+            elevation_required: true,
+            elapsed_ms: 0,
+            previous: Some(json!(current)),
+            current: Some(json!(target)),
+            message: format!("Host is already named `{target}`; no change required."),
+            native_action: Some(native_action),
+            inspect_cmd: Some("s2 get system.name".into()),
+        });
+    }
+
+    let started = Instant::now();
+    let out_live = run_cmd_capture("hostname", &[&target], CMD_TIMEOUT)
+        .map_err(|e| S2Error::Adapter(format!("failed to execute `hostname {target}`: {e}")))?;
+    if !out_live.success {
+        return Err(S2Error::Adapter(format!(
+            "`hostname {target}` failed (root privileges required): {}",
+            out_live.stderr_string().trim()
+        )));
+    }
+
+    let sysrc_arg = format!("hostname={target}");
+    let out_sysrc = run_cmd_capture("sysrc", &[&sysrc_arg], CMD_TIMEOUT)
+        .map_err(|e| S2Error::Adapter(format!("failed to execute `sysrc {sysrc_arg}`: {e}")))?;
+    if !out_sysrc.success {
+        return Err(S2Error::Adapter(format!(
+            "`sysrc {sysrc_arg}` failed (root privileges required): {}",
+            out_sysrc.stderr_string().trim()
+        )));
+    }
+
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    Ok(NamespaceReceipt {
+        namespace: "system.name".into(),
+        verb: "set".into(),
+        dry_run: false,
+        outcome: "applied".into(),
+        backend: HOSTNAME_BACKEND.into(),
+        elevation_required: true,
+        elapsed_ms,
+        previous: Some(json!(current)),
+        current: Some(json!(target)),
+        message: format!(
+            "Renamed FreeBSD host `{current}` -> `{target}` via `{native_action}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+        ),
+        native_action: Some(native_action),
+        inspect_cmd: Some("s2 get system.name".into()),
+    })
+}
+
+// ============================================================================
 // PUBLIC ADAPTER ENTRYPOINTS
 // ============================================================================
 
@@ -1670,6 +1831,10 @@ pub fn namespace_get(
     host: &str,
     path: &NamespacePath,
 ) -> Result<NamespaceReadReport, S2Error> {
+    if path.canonical == "system.name" {
+        return get_system_name();
+    }
+
     let probe = resolve_probe(cache);
 
     if let Some(ref col) = path.collection
@@ -1712,6 +1877,10 @@ pub fn namespace_set(
     args: &[String],
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
+    if path.canonical == "system.name" {
+        return set_system_name(host, args, dry_run);
+    }
+
     let probe = resolve_probe(cache);
 
     if let Some(ref col) = path.collection
@@ -1960,5 +2129,80 @@ pcm2:mixer: <USB Audio Codec> on ua0 (play/rec)
             }
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn system_name_capability_dry_run_planning_and_validation() {
+        // 1. Advertised in capability catalog
+        let caps = build_capabilities(&FreeBsdNamespaceProbe::headless_no_audio());
+        let desc = caps
+            .iter()
+            .find(|d| d.namespace == "system.name")
+            .expect("system.name capability descriptor");
+        assert_eq!(desc.backend, "freebsd/hostname+sysrc");
+        assert_eq!(desc.monikers, "hostname");
+        assert_eq!(desc.access, NamespaceAccess::Rw);
+        assert_eq!(desc.sensitivity, NamespaceSensitivity::Privileged);
+        assert!(desc.elevation_required);
+
+        // 2. Pure planner
+        let planned = plan_freebsd_set_hostname("bsd-node-01", "bsd-node-02");
+        assert_eq!(planned.namespace, "system.name");
+        assert_eq!(planned.verb, "set");
+        assert!(planned.dry_run);
+        assert_eq!(planned.outcome, "planned_dry_run");
+        assert_eq!(planned.backend, "freebsd/hostname+sysrc");
+        assert!(planned.elevation_required);
+        assert_eq!(planned.previous, Some(json!("bsd-node-01")));
+        assert_eq!(planned.current, Some(json!("bsd-node-02")));
+        assert_eq!(
+            planned.native_action.as_deref(),
+            Some("hostname bsd-node-02 && sysrc hostname=\"bsd-node-02\"")
+        );
+        assert_eq!(planned.inspect_cmd.as_deref(), Some("s2 get system.name"));
+        assert!(planned.message.contains("mDNS"));
+
+        // 3. Dry-run through `namespace_set` (zero subprocesses, both canonical and `hostname` moniker)
+        let cache = Mutex::new(Some(CachedProbe {
+            probe: FreeBsdNamespaceProbe::headless_no_audio(),
+            pinned: true,
+            captured_at: Instant::now(),
+        }));
+        let tty = Mutex::new(TtyAppearanceState::default());
+        for raw_path in ["system.name", "hostname"] {
+            let path = NamespacePath::parse(raw_path).unwrap();
+            let rec = namespace_set(
+                &cache,
+                &tty,
+                "bsd-node-01",
+                &path,
+                &["bsd-edge-09".into()],
+                true,
+            )
+            .expect("dry-run set");
+            assert_eq!(rec.outcome, "planned_dry_run");
+            assert_eq!(
+                rec.native_action.as_deref(),
+                Some("hostname bsd-edge-09 && sysrc hostname=\"bsd-edge-09\"")
+            );
+        }
+
+        // 4. RFC-1123 validation rejects invalid hostnames & multi-arg inputs
+        let path = NamespacePath::parse("system.name").unwrap();
+        for bad in ["bad;rm -rf /", "-bad", "bad-", "a.b", ""] {
+            let err = namespace_set(&cache, &tty, "bsd-node-01", &path, &[bad.into()], true)
+                .expect_err(&format!("expected `{bad}` to be rejected"));
+            assert!(matches!(err, S2Error::Query { .. }));
+        }
+        let multi_err = namespace_set(
+            &cache,
+            &tty,
+            "bsd-node-01",
+            &path,
+            &["bsd".into(), "node".into()],
+            true,
+        )
+        .expect_err("multiple args must fail");
+        assert!(matches!(multi_err, S2Error::Query { .. }));
     }
 }

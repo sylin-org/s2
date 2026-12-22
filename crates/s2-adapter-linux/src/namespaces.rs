@@ -1,9 +1,11 @@
+use crate::identity::InitSystem;
 use s2_engine::{AudioCaptureInfo, FFT_SIZE, RawAudioChunk, S2Error};
 use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
     NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
-    system_events_descriptor, wave1_namespace_descriptors,
+    system_events_descriptor, system_name_descriptor, validate_hostname,
+    wave1_namespace_descriptors,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -515,12 +517,283 @@ pub(crate) fn capability_unavailable(
 }
 
 // ============================================================================
+// SYSTEM.NAME (HOSTNAME) — INIT-AWARE + NIXOS DECLARATIVE GUARD
+// ============================================================================
+
+/// Detects whether this Linux host is NixOS (`/etc/NIXOS` or `os-release` mentions NixOS).
+pub fn detect_is_nixos() -> bool {
+    if std::path::Path::new("/etc/NIXOS").exists() {
+        return true;
+    }
+    let os_release = fs::read_to_string("/etc/os-release")
+        .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    let info = crate::host::parse_os_release(&os_release);
+    info.pretty_name.to_ascii_lowercase().contains("nixos")
+        || os_release.to_ascii_lowercase().contains("id=nixos")
+}
+
+/// Returns the canonical backend label for `system.name` based on init system and NixOS flag.
+pub fn hostname_backend_for(init: InitSystem, is_nixos: bool) -> &'static str {
+    if is_nixos {
+        "linux/nixos-declarative"
+    } else {
+        match init {
+            InitSystem::Systemd => "linux/hostnamectl",
+            InitSystem::OpenRc => "linux/openrc-hostname",
+            InitSystem::Runit => "linux/runit-hostname",
+            InitSystem::Unknown => "linux/hostname",
+        }
+    }
+}
+
+/// Pure planner for Linux `set system.name <hostname>` across NixOS, systemd, OpenRC, runit, and fallback.
+///
+/// Returns `(backend, native_action, is_declarative)`.
+pub fn plan_linux_set_hostname(
+    init: InitSystem,
+    is_nixos: bool,
+    _current: &str,
+    target: &str,
+) -> (String, String, bool) {
+    let backend = hostname_backend_for(init, is_nixos).to_owned();
+    if is_nixos {
+        let native_action = format!(
+            "Set `networking.hostName = \"{target}\";` in /etc/nixos/configuration.nix and run `sudo nixos-rebuild switch`"
+        );
+        return (backend, native_action, true);
+    }
+    let native_action = match init {
+        InitSystem::Systemd => format!("hostnamectl set-hostname {target}"),
+        InitSystem::OpenRc => {
+            format!("printf '%s\\n' {target} > /etc/hostname && hostname -F /etc/hostname")
+        }
+        InitSystem::Runit | InitSystem::Unknown => {
+            format!("printf '%s\\n' {target} > /etc/hostname && hostname {target}")
+        }
+    };
+    (backend, native_action, false)
+}
+
+fn get_system_name(init: InitSystem) -> NamespaceReadReport {
+    let value = crate::host::read_hostname();
+    let backend = hostname_backend_for(init, detect_is_nixos()).to_owned();
+    NamespaceReadReport {
+        namespace: "system.name".into(),
+        kind: NamespaceKind::Property,
+        access: NamespaceAccess::Rw,
+        sensitivity: NamespaceSensitivity::Privileged,
+        backend,
+        value: NamespaceValue::String { value },
+    }
+}
+
+fn set_system_name_with_context(
+    init: InitSystem,
+    is_nixos: bool,
+    host: &str,
+    current: &str,
+    args: &[String],
+    dry_run: bool,
+) -> Result<NamespaceReceipt, S2Error> {
+    if args.is_empty() {
+        return Err(S2Error::Parse {
+            message: "missing hostname value for `system.name`".into(),
+            hint: "Example: `s2 set system.name node-01 --dry-run`".into(),
+        });
+    }
+    if args.len() > 1 {
+        return Err(S2Error::Query {
+            domain: "system.name".into(),
+            message: format!(
+                "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
+                args.join(" ")
+            ),
+            hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
+        });
+    }
+    let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
+        domain: "system.name".into(),
+        message: msg,
+        hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
+    })?;
+
+    let (backend, native_action, is_declarative) =
+        plan_linux_set_hostname(init, is_nixos, current, &target);
+
+    if dry_run {
+        let message = if is_declarative {
+            format!(
+                "Dry-run plan (NixOS declarative): set `networking.hostName = \"{target}\";` in /etc/nixos/configuration.nix and run `sudo nixos-rebuild switch` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            )
+        } else if current == target {
+            format!(
+                "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
+            )
+        } else {
+            format!(
+                "Dry-run plan: would rename host `{current}` -> `{target}` via `{native_action}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            )
+        };
+        return Ok(NamespaceReceipt {
+            namespace: "system.name".into(),
+            verb: "set".into(),
+            dry_run: true,
+            outcome: "planned_dry_run".into(),
+            backend,
+            elevation_required: true,
+            elapsed_ms: 0,
+            previous: Some(json!(current)),
+            current: Some(json!(target)),
+            message,
+            native_action: Some(native_action),
+            inspect_cmd: Some("s2 get system.name".into()),
+        });
+    }
+
+    if is_declarative {
+        return Err(S2Error::CapabilityUnavailable {
+            namespace: "system.name".into(),
+            host: host.to_owned(),
+            reason: format!(
+                "NixOS manages hostnames declaratively and will not be mutated imperatively; set `networking.hostName = \"{target}\";` in /etc/nixos/configuration.nix and run `sudo nixos-rebuild switch`"
+            ),
+            siblings: Vec::new(),
+        });
+    }
+
+    if current == target {
+        return Ok(NamespaceReceipt {
+            namespace: "system.name".into(),
+            verb: "set".into(),
+            dry_run: false,
+            outcome: "no_op".into(),
+            backend,
+            elevation_required: true,
+            elapsed_ms: 0,
+            previous: Some(json!(current)),
+            current: Some(json!(target)),
+            message: format!("Host is already named `{target}`; no change required."),
+            native_action: Some(native_action),
+            inspect_cmd: Some("s2 get system.name".into()),
+        });
+    }
+
+    let started = Instant::now();
+    match init {
+        InitSystem::Systemd => {
+            let out = run_cmd_capture("hostnamectl", &["set-hostname", &target], CMD_TIMEOUT)
+                .map_err(S2Error::Adapter)?;
+            if !out.success {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let low = stderr.to_ascii_lowercase();
+                if low.contains("permission")
+                    || low.contains("access denied")
+                    || low.contains("not authorized")
+                    || low.contains("authentication")
+                    || low.contains("polkit")
+                    || low.contains("operation not permitted")
+                {
+                    return Err(S2Error::Adapter(format!(
+                        "permission denied executing `hostnamectl set-hostname {target}` (root/sudo elevation required): {stderr}"
+                    )));
+                }
+                return Err(S2Error::Adapter(format!(
+                    "`hostnamectl set-hostname {target}` failed (ensure root/sudo elevation): {stderr}"
+                )));
+            }
+        }
+        InitSystem::OpenRc => {
+            fs::write("/etc/hostname", format!("{target}\n")).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    S2Error::Adapter(
+                        "permission denied writing `/etc/hostname` (root/sudo/doas elevation required to rename host)"
+                            .into(),
+                    )
+                } else {
+                    S2Error::Adapter(format!("failed to write `/etc/hostname`: {e}"))
+                }
+            })?;
+            let out = run_cmd_capture("hostname", &["-F", "/etc/hostname"], CMD_TIMEOUT)
+                .or_else(|_| run_cmd_capture("hostname", &[&target], CMD_TIMEOUT))
+                .map_err(S2Error::Adapter)?;
+            if !out.success {
+                let fallback = run_cmd_capture("hostname", &[&target], CMD_TIMEOUT)
+                    .map_err(S2Error::Adapter)?;
+                if !fallback.success {
+                    let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_owned();
+                    return Err(S2Error::Adapter(format!(
+                        "failed to apply live hostname `{target}` (root/sudo/doas elevation required): {stderr}"
+                    )));
+                }
+            }
+        }
+        InitSystem::Runit | InitSystem::Unknown => {
+            fs::write("/etc/hostname", format!("{target}\n")).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    S2Error::Adapter(
+                        "permission denied writing `/etc/hostname` (root/sudo/doas elevation required to rename host)"
+                            .into(),
+                    )
+                } else {
+                    S2Error::Adapter(format!("failed to write `/etc/hostname`: {e}"))
+                }
+            })?;
+            let out = run_cmd_capture("hostname", &[&target], CMD_TIMEOUT)
+                .map_err(S2Error::Adapter)?;
+            if !out.success {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(S2Error::Adapter(format!(
+                    "failed to apply live hostname `{target}` (root/sudo/doas elevation required): {stderr}"
+                )));
+            }
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    Ok(NamespaceReceipt {
+        namespace: "system.name".into(),
+        verb: "set".into(),
+        dry_run: false,
+        outcome: "applied".into(),
+        backend,
+        elevation_required: true,
+        elapsed_ms,
+        previous: Some(json!(current)),
+        current: Some(json!(target)),
+        message: format!(
+            "Renamed host `{current}` -> `{target}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+        ),
+        native_action: Some(native_action),
+        inspect_cmd: Some("s2 get system.name".into()),
+    })
+}
+
+fn set_system_name(
+    init: InitSystem,
+    host: &str,
+    args: &[String],
+    dry_run: bool,
+) -> Result<NamespaceReceipt, S2Error> {
+    let current = crate::host::read_hostname();
+    let is_nixos = detect_is_nixos();
+    set_system_name_with_context(init, is_nixos, host, &current, args, dry_run)
+}
+
+// ============================================================================
 // PUBLIC ADAPTER ENTRYPOINTS
 // ============================================================================
 
-pub fn namespace_capabilities(cache: &Mutex<Option<CachedProbe>>) -> Vec<NamespaceDescriptor> {
+pub fn namespace_capabilities(
+    cache: &Mutex<Option<CachedProbe>>,
+    init: InitSystem,
+) -> Vec<NamespaceDescriptor> {
     let probe = resolve_probe(cache);
     let mut caps = build_capabilities(&probe);
+    caps.push(system_name_descriptor(hostname_backend_for(
+        init,
+        detect_is_nixos(),
+    )));
     let console_probe = crate::console::probe_console_availability(
         std::path::Path::new("/dev"),
         std::path::Path::new("/sys"),
@@ -572,10 +845,15 @@ pub fn namespace_clipboard_mimes(
 pub fn namespace_get(
     cache: &Mutex<Option<CachedProbe>>,
     tty_state: &Mutex<TtyAppearanceState>,
+    init: InitSystem,
     host: &str,
     path: &NamespacePath,
     mime_hint: Option<&str>,
 ) -> Result<NamespaceReadReport, S2Error> {
+    if path.canonical == "system.name" {
+        return Ok(get_system_name(init));
+    }
+
     let probe = resolve_probe(cache);
 
     // Keyed audio device items: `system.audio.devices[.playback|.recording]/<id>[.<member>]`
@@ -634,15 +912,21 @@ pub fn namespace_get(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn namespace_set(
     cache: &Mutex<Option<CachedProbe>>,
     tty_state: &Mutex<TtyAppearanceState>,
+    init: InitSystem,
     host: &str,
     path: &NamespacePath,
     args: &[String],
     blob: Option<(&str, &[u8])>,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
+    if path.canonical == "system.name" {
+        return set_system_name(init, host, args, dry_run);
+    }
+
     let probe = resolve_probe(cache);
 
     if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
@@ -5302,5 +5586,153 @@ server -4 time.nist.gov iburst
         assert!(matches!(set_err, S2Error::Query { .. }));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_linux_set_hostname_covers_systemd_openrc_runit_nixos_and_validation() {
+        // 1. systemd
+        let (backend, action, declarative) =
+            plan_linux_set_hostname(InitSystem::Systemd, false, "old-box", "node-01");
+        assert_eq!(backend, "linux/hostnamectl");
+        assert_eq!(action, "hostnamectl set-hostname node-01");
+        assert!(!declarative);
+
+        // 2. OpenRC
+        let (backend, action, declarative) =
+            plan_linux_set_hostname(InitSystem::OpenRc, false, "old-box", "alpine-01");
+        assert_eq!(backend, "linux/openrc-hostname");
+        assert_eq!(
+            action,
+            "printf '%s\\n' alpine-01 > /etc/hostname && hostname -F /etc/hostname"
+        );
+        assert!(!declarative);
+
+        // 3. runit
+        let (backend, action, declarative) =
+            plan_linux_set_hostname(InitSystem::Runit, false, "old-box", "void-01");
+        assert_eq!(backend, "linux/runit-hostname");
+        assert_eq!(
+            action,
+            "printf '%s\\n' void-01 > /etc/hostname && hostname void-01"
+        );
+        assert!(!declarative);
+
+        // 4. fallback (Unknown init)
+        let (backend, action, declarative) =
+            plan_linux_set_hostname(InitSystem::Unknown, false, "old-box", "box-01");
+        assert_eq!(backend, "linux/hostname");
+        assert_eq!(
+            action,
+            "printf '%s\\n' box-01 > /etc/hostname && hostname box-01"
+        );
+        assert!(!declarative);
+
+        // 5. NixOS declarative (takes precedence even under systemd!)
+        let (backend, action, declarative) =
+            plan_linux_set_hostname(InitSystem::Systemd, true, "nixos-old", "nixos-01");
+        assert_eq!(backend, "linux/nixos-declarative");
+        assert!(declarative);
+        assert!(action.contains("networking.hostName = \"nixos-01\";"));
+        assert!(action.contains("sudo nixos-rebuild switch"));
+
+        // 6. Dry-run receipt (zero mutation)
+        let dry = set_system_name_with_context(
+            InitSystem::Systemd,
+            false,
+            "old-box",
+            "old-box",
+            &["new-box".into()],
+            true,
+        )
+        .expect("dry-run receipt");
+        assert_eq!(dry.namespace, "system.name");
+        assert_eq!(dry.verb, "set");
+        assert!(dry.dry_run);
+        assert_eq!(dry.outcome, "planned_dry_run");
+        assert_eq!(dry.backend, "linux/hostnamectl");
+        assert!(dry.elevation_required);
+        assert_eq!(dry.previous, Some(json!("old-box")));
+        assert_eq!(dry.current, Some(json!("new-box")));
+        assert_eq!(
+            dry.native_action.as_deref(),
+            Some("hostnamectl set-hostname new-box")
+        );
+        assert_eq!(dry.inspect_cmd.as_deref(), Some("s2 get system.name"));
+        assert!(dry.message.contains("mDNS"));
+
+        // 7. NixOS live mutation refuses honestly with declarative instructions
+        let nix_err = set_system_name_with_context(
+            InitSystem::Systemd,
+            true,
+            "nixos-old",
+            "nixos-old",
+            &["nixos-01".into()],
+            false,
+        )
+        .expect_err("NixOS live mutation must fail honestly");
+        match nix_err {
+            S2Error::CapabilityUnavailable {
+                namespace, reason, ..
+            } => {
+                assert_eq!(namespace, "system.name");
+                assert!(reason.contains("networking.hostName = \"nixos-01\";"));
+                assert!(reason.contains("sudo nixos-rebuild switch"));
+            }
+            other => panic!("expected CapabilityUnavailable for NixOS, got {other:?}"),
+        }
+
+        // 8. No-op detection when already equal
+        let noop = set_system_name_with_context(
+            InitSystem::Systemd,
+            false,
+            "same-box",
+            "same-box",
+            &["same-box".into()],
+            false,
+        )
+        .expect("no-op receipt");
+        assert!(!noop.dry_run);
+        assert_eq!(noop.outcome, "no_op");
+
+        // 9. Invalid hostnames rejected cleanly
+        for bad in ["bad;rm -rf /", "-bad", "bad-", "a.b", ""] {
+            let err = set_system_name_with_context(
+                InitSystem::Systemd,
+                false,
+                "old-box",
+                "old-box",
+                &[bad.into()],
+                true,
+            )
+            .expect_err(&format!("expected `{bad}` to be rejected"));
+            assert!(matches!(err, S2Error::Query { .. }));
+        }
+        let multi_err = set_system_name_with_context(
+            InitSystem::Systemd,
+            false,
+            "old-box",
+            "old-box",
+            &["foo".into(), "bar".into()],
+            true,
+        )
+        .expect_err("multiple args must be rejected");
+        assert!(matches!(multi_err, S2Error::Query { .. }));
+
+        // 10. Adapter capability advertisement matches init system
+        let sd_adapter = LinuxAdapter::with_namespace_probe(
+            InitSystem::Systemd,
+            LinuxNamespaceProbe::headless_stone(),
+        );
+        let sd_caps = sd_adapter.namespace_capabilities();
+        let name_cap = sd_caps
+            .iter()
+            .find(|d| d.namespace == "system.name")
+            .expect("system.name capability");
+        assert_eq!(name_cap.monikers, "hostname");
+        assert_eq!(name_cap.access, NamespaceAccess::Rw);
+        assert!(name_cap.elevation_required);
+        if !detect_is_nixos() {
+            assert_eq!(name_cap.backend, "linux/hostnamectl");
+        }
     }
 }

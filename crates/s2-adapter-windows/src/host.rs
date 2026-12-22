@@ -137,7 +137,7 @@ pub fn collect_host_facts(cpu_sampler: &CpuSampler) -> Result<HostFacts, S2Error
     })
 }
 
-fn read_hostname() -> String {
+pub(crate) fn read_hostname() -> String {
     let mut len: u32 = 0;
     let _ = unsafe { GetComputerNameExW(ComputerNameDnsHostname, None, &mut len) };
     if len > 0 {

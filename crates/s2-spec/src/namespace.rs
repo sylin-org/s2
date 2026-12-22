@@ -27,6 +27,7 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("event", "system.events"),
     ("console", "system.console"),
     ("tty", "system.console"),
+    ("hostname", "system.name"),
 ];
 
 /// Expands a Tier-0 moniker head token (e.g. `"audio"`, `"clip"`, `"time"`) into its
@@ -1940,6 +1941,62 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             item_properties: Vec::new(),
         },
     ]
+}
+
+/// Validates a host name against strict RFC-1123 DNS label rules (`1..=63` ASCII `[A-Za-z0-9-]`,
+/// no leading or trailing `-`, no dots, whitespace, or shell metacharacters).
+pub fn validate_hostname(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("hostname cannot be empty (expected an RFC-1123 label like `node-01`)".into());
+    }
+    if trimmed.len() > 63 {
+        return Err(format!(
+            "hostname `{trimmed}` exceeds 63-character RFC-1123 label limit ({} chars)",
+            trimmed.len()
+        ));
+    }
+    if trimmed.starts_with('-') || trimmed.ends_with('-') {
+        return Err(format!(
+            "invalid hostname `{trimmed}`: must not start or end with `-`"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!(
+            "invalid hostname `{trimmed}`: only ASCII letters, digits, and `-` are permitted (no dots, spaces, or shell metacharacters)"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds the canonical `system.name` (host name) Tier-0 capability descriptor.
+pub fn system_name_descriptor(backend: &str) -> NamespaceDescriptor {
+    NamespaceDescriptor {
+        namespace: "system.name".into(),
+        monikers: "hostname".into(),
+        kind: NamespaceKind::Property,
+        access: NamespaceAccess::Rw,
+        sensitivity: NamespaceSensitivity::Privileged,
+        exposure: String::new(),
+        availability: CapabilityAvailability::available(),
+        value_type: ValueType::Host.label(),
+        backend: backend.into(),
+        summary: "Host machine name (RFC-1123 label); `get system.name` reads current hostname, `set system.name <name>` updates OS hostname with `--dry-run` planning.".into(),
+        elevation_required: true,
+        example: "s2 set system.name node-01 --dry-run".into(),
+        params: vec![ParamSpec {
+            position: 0,
+            name: "hostname".into(),
+            value_type: ValueType::Host,
+            required: true,
+            default: None,
+            description: "RFC-1123 hostname label (1..=63 ASCII letters, digits, and hyphens)".into(),
+        }],
+        item_properties: Vec::new(),
+    }
 }
 
 /// Builds the `system.display.virtual` descriptor representing demand-activated headless

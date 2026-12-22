@@ -257,6 +257,33 @@ fn sample_cpu_usage(cache: &Mutex<Option<CpuStatSample>>) -> f64 {
     }
 }
 
+/// Reads the current Linux hostname from `/proc/sys/kernel/hostname`, falling back
+/// to `/etc/hostname`, then the `hostname` binary, then `"localhost"`.
+pub fn read_hostname() -> String {
+    if let Ok(s) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(s) = fs::read_to_string("/etc/hostname") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "localhost".to_owned()
+}
+
 /// Reads live Linux host facts from `/etc/os-release` and `/proc`.
 pub fn read_host_facts(cpu_cache: &Mutex<Option<CpuStatSample>>) -> Result<HostFacts, S2Error> {
     let os_release_raw = fs::read_to_string("/etc/os-release")
@@ -268,12 +295,7 @@ pub fn read_host_facts(cpu_cache: &Mutex<Option<CpuStatSample>>) -> Result<HostF
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|_| "unknown".to_owned());
 
-    let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
-        .or_else(|_| fs::read_to_string("/etc/hostname"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "localhost".to_owned());
+    let hostname = read_hostname();
 
     let cpuinfo_raw = fs::read_to_string("/proc/cpuinfo")
         .map_err(|e| S2Error::Adapter(format!("failed to read /proc/cpuinfo: {e}")))?;

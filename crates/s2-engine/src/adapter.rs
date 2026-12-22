@@ -21,7 +21,7 @@ use s2_spec::{
     SourceObservation, StorageVolume, ThisRollup, TrustRing, VersionedWireQuery,
     WIRE_QUERY_PROTOCOL_VERSION, console_descriptors, display_namespace_descriptors,
     normalize_color_token, plan_service_impact, round_ratio, system_events_descriptor,
-    wave1_namespace_descriptors,
+    system_name_descriptor, validate_hostname, wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2249,6 +2249,7 @@ impl PlatformAdapter for FixtureAdapter {
         );
         caps.extend(display_namespace_descriptors("fixture/display"));
         caps.extend(console_descriptors("fixture/vcsa+vcsu", true, None, None));
+        caps.push(system_name_descriptor("fixture/hostname"));
         caps.push(system_events_descriptor("fixture/events"));
         caps
     }
@@ -2618,6 +2619,22 @@ impl PlatformAdapter for FixtureAdapter {
         }
 
         match path.canonical.as_str() {
+            "system.name" => {
+                let current_name = self
+                    .host_facts()
+                    .map(|f| f.hostname)
+                    .unwrap_or_else(|_| "node-zero".into());
+                Ok(NamespaceReadReport {
+                    namespace: "system.name".into(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Rw,
+                    sensitivity: NamespaceSensitivity::Privileged,
+                    backend: "fixture/hostname".into(),
+                    value: NamespaceValue::String {
+                        value: current_name,
+                    },
+                })
+            }
             "system.console" => {
                 let screen = self.namespace_console_screen(None)?;
                 Ok(NamespaceReadReport {
@@ -2997,6 +3014,72 @@ impl PlatformAdapter for FixtureAdapter {
         }
 
         match path.canonical.as_str() {
+            "system.name" => {
+                if args.is_empty() {
+                    return Err(S2Error::Parse {
+                        message: "missing hostname value for `system.name`".into(),
+                        hint: "Example: `s2 set system.name node-01 --dry-run`".into(),
+                    });
+                }
+                if args.len() > 1 {
+                    return Err(S2Error::Query {
+                        domain: "system.name".into(),
+                        message: format!(
+                            "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
+                            args.join(" ")
+                        ),
+                        hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
+                    });
+                }
+                let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
+                    domain: "system.name".into(),
+                    message: msg,
+                    hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
+                })?;
+                let current_name = self
+                    .host_facts()
+                    .map(|f| f.hostname)
+                    .unwrap_or_else(|_| "node-zero".into());
+                let is_noop = current_name == target;
+                let final_outcome = if dry_run {
+                    "planned_dry_run"
+                } else if is_noop {
+                    "no_op"
+                } else {
+                    "applied"
+                };
+                let message = if dry_run && is_noop {
+                    format!(
+                        "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
+                    )
+                } else if dry_run {
+                    format!(
+                        "Dry-run plan: would rename host `{current_name}` -> `{target}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+                    )
+                } else if is_noop {
+                    format!("Host is already named `{target}`; no change required.")
+                } else {
+                    format!(
+                        "Renamed host `{current_name}` -> `{target}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+                    )
+                };
+                Ok(NamespaceReceipt {
+                    namespace: "system.name".into(),
+                    verb: "set".into(),
+                    dry_run,
+                    outcome: final_outcome.into(),
+                    backend: "fixture/hostname".into(),
+                    elevation_required: true,
+                    elapsed_ms: if dry_run { 0 } else { 1 },
+                    previous: Some(serde_json::json!(current_name)),
+                    current: Some(serde_json::json!(target)),
+                    message,
+                    native_action: Some(format!(
+                        "SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"{target}\")"
+                    )),
+                    inspect_cmd: Some("s2 get system.name".into()),
+                })
+            }
             "system.audio.volume" => {
                 let raw_val = args.first().ok_or_else(|| S2Error::Parse {
                     message: "missing float level for `system.audio.volume`".into(),
@@ -3844,12 +3927,17 @@ impl PlatformAdapter for PeerFixtureAdapter {
     }
 
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
-        wave1_namespace_descriptors(
+        let mut caps = wave1_namespace_descriptors(
             &format!("fixture-peer/{}/audio", self.card.os),
             &format!("fixture-peer/{}/appearance", self.card.os),
             &format!("fixture-peer/{}/clock", self.card.os),
             &format!("fixture-peer/{}/clipboard", self.card.os),
-        )
+        );
+        caps.push(system_name_descriptor(&format!(
+            "fixture-peer/{}/hostname",
+            self.card.os
+        )));
+        caps
     }
 
     fn namespace_get(
@@ -3857,6 +3945,18 @@ impl PlatformAdapter for PeerFixtureAdapter {
         path: &NamespacePath,
         mime_hint: Option<&str>,
     ) -> Result<NamespaceReadReport, S2Error> {
+        if path.canonical == "system.name" {
+            return Ok(NamespaceReadReport {
+                namespace: "system.name".into(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Rw,
+                sensitivity: NamespaceSensitivity::Privileged,
+                backend: format!("fixture-peer/{}/hostname", self.card.os),
+                value: NamespaceValue::String {
+                    value: self.card.id.clone(),
+                },
+            });
+        }
         let mut report = FixtureAdapter.namespace_get(path, mime_hint)?;
         report.backend = format!("fixture-peer/{}", self.card.os);
         Ok(report)

@@ -13,7 +13,8 @@ use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, NamespaceAccess,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
     NamespaceSensitivity, NamespaceValue, display_namespace_descriptors, normalize_color_token,
-    system_events_descriptor, wave1_namespace_descriptors,
+    system_events_descriptor, system_name_descriptor, validate_hostname,
+    wave1_namespace_descriptors,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -27,7 +28,8 @@ use tokio::sync::broadcast;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    COLORREF, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RPC_E_CHANGED_MODE, WPARAM,
+    COLORREF, ERROR_ACCESS_DENIED, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
+    RPC_E_CHANGED_MODE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, COLOR_HIGHLIGHT, GetSysColor, SetSysColors};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -55,7 +57,9 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCreateKeyExW, RegSetValueExW,
 };
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::System::SystemInformation::{
+    ComputerNamePhysicalDnsHostname, GetLocalTime, GetSystemTime, SetComputerNameExW,
+};
 use windows::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation, GetTimeZoneInformation,
     TIME_ZONE_INFORMATION,
@@ -73,6 +77,7 @@ pub const APPEARANCE_BACKEND: &str = "windows/dwm+desktop";
 pub const CLOCK_BACKEND: &str = "windows/win32-clock+w32tm";
 pub const CLIPBOARD_BACKEND: &str = "windows/win32-clipboard";
 pub const DISPLAY_BACKEND: &str = "windows/gdi";
+pub const HOSTNAME_BACKEND: &str = "windows/win32-computer-name";
 pub const EVENTS_BACKEND: &str = "windows/mmdevice+registry";
 
 const HOST_LABEL: &str = "windows";
@@ -97,6 +102,7 @@ pub fn namespace_capabilities() -> Vec<NamespaceDescriptor> {
         Some(crate::display::VIRTUAL_DISPLAY_SETUP_ITEM_ID),
         vd.reason.as_deref(),
     ));
+    caps.push(system_name_descriptor(HOSTNAME_BACKEND));
     caps.push(system_events_descriptor(EVENTS_BACKEND));
     caps
 }
@@ -135,6 +141,9 @@ pub fn namespace_get(
     }
 
     match path.canonical.as_str() {
+        // ---- system.name ----
+        "system.name" => Ok(system_name::get_system_name_report()),
+
         // ---- system.audio ----
         "system.audio" => audio::get_audio_subtree(),
         "system.audio.volume" => audio::get_default_volume(),
@@ -194,6 +203,9 @@ pub fn namespace_set(
     }
 
     match path.canonical.as_str() {
+        // ---- system.name ----
+        "system.name" => system_name::set_system_name(args, dry_run),
+
         // ---- system.audio ----
         "system.audio.volume" => audio::set_default_volume(args, dry_run),
         "system.audio.muted" => audio::set_default_muted(args, dry_run),
@@ -530,6 +542,147 @@ pub(crate) fn build_virtual_display_read_report(
         sensitivity: NamespaceSensitivity::Secret,
         backend: status.backend.to_owned(),
         value: NamespaceValue::Subtree { entries },
+    }
+}
+
+// ============================================================================
+// 0. system.name — Win32 Computer Name (GetComputerNameExW / SetComputerNameExW)
+// ============================================================================
+
+mod system_name {
+    use super::*;
+
+    pub(super) fn get_system_name_report() -> NamespaceReadReport {
+        let value = crate::host::read_hostname();
+        NamespaceReadReport {
+            namespace: "system.name".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Privileged,
+            backend: HOSTNAME_BACKEND.into(),
+            value: NamespaceValue::String { value },
+        }
+    }
+
+    fn set_physical_dns_hostname(target: &str) -> Result<(), S2Error> {
+        let wide = to_wide(target);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string buffer for the call duration.
+        let res =
+            unsafe { SetComputerNameExW(ComputerNamePhysicalDnsHostname, PCWSTR(wide.as_ptr())) };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    Err(S2Error::Adapter(format!(
+                        "elevation required (ERROR_ACCESS_DENIED): failed to rename Windows host to `{target}` via SetComputerNameExW; re-run from an Administrator terminal"
+                    )))
+                } else {
+                    Err(S2Error::Adapter(format!(
+                        "SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"{target}\") failed: {err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_system_name(
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        if args.is_empty() {
+            return Err(S2Error::Parse {
+                message: "missing hostname value for `system.name`".into(),
+                hint: "Example: `s2 set system.name node-01 --dry-run`".into(),
+            });
+        }
+        if args.len() > 1 {
+            return Err(S2Error::Query {
+                domain: "system.name".into(),
+                message: format!(
+                    "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
+                    args.join(" ")
+                ),
+                hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
+            });
+        }
+        let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
+            domain: "system.name".into(),
+            message: msg,
+            hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
+        })?;
+
+        let native_action =
+            format!("SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"{target}\")");
+
+        if dry_run {
+            // Dry-run performs ZERO Win32 calls.
+            let prev = std::env::var("COMPUTERNAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let prev_display = prev.as_deref().unwrap_or("localhost");
+            let message = if prev.as_deref() == Some(target.as_str()) {
+                format!(
+                    "Dry-run plan: host is already named `{target}`; no change required (reboot required for full Windows DNS hostname convergence when renaming)"
+                )
+            } else {
+                format!(
+                    "Dry-run plan: would rename Windows host `{prev_display}` -> `{target}` via `{native_action}` (requires Administrator elevation; reboot required for full Windows DNS hostname convergence and mDNS/Koi re-registration)"
+                )
+            };
+            return Ok(NamespaceReceipt {
+                namespace: "system.name".into(),
+                verb: "set".into(),
+                dry_run: true,
+                outcome: "planned_dry_run".into(),
+                backend: HOSTNAME_BACKEND.into(),
+                elevation_required: true,
+                elapsed_ms: 0,
+                previous: prev.map(|p| serde_json::json!(p)),
+                current: Some(serde_json::json!(target)),
+                message,
+                native_action: Some(native_action),
+                inspect_cmd: Some("s2 get system.name".into()),
+            });
+        }
+
+        let current = crate::host::read_hostname();
+        if current == target {
+            return Ok(NamespaceReceipt {
+                namespace: "system.name".into(),
+                verb: "set".into(),
+                dry_run: false,
+                outcome: "no_op".into(),
+                backend: HOSTNAME_BACKEND.into(),
+                elevation_required: true,
+                elapsed_ms: 0,
+                previous: Some(serde_json::json!(current)),
+                current: Some(serde_json::json!(target)),
+                message: format!("Host is already named `{target}`; no change required."),
+                native_action: Some(native_action),
+                inspect_cmd: Some("s2 get system.name".into()),
+            });
+        }
+
+        let t0 = Instant::now();
+        set_physical_dns_hostname(&target)?;
+
+        Ok(NamespaceReceipt {
+            namespace: "system.name".into(),
+            verb: "set".into(),
+            dry_run: false,
+            outcome: "applied_pending_reboot".into(),
+            backend: HOSTNAME_BACKEND.into(),
+            elevation_required: true,
+            elapsed_ms: elapsed_ms(t0),
+            previous: Some(serde_json::json!(current)),
+            current: Some(serde_json::json!(target)),
+            message: format!(
+                "Updated Windows physical DNS hostname `{current}` -> `{target}`; reboot required for full Windows DNS hostname convergence and mDNS/Koi re-registration"
+            ),
+            native_action: Some(native_action),
+            inspect_cmd: Some("s2 get system.name".into()),
+        })
     }
 }
 
@@ -3848,5 +4001,73 @@ Source: Local CMOS Clock
         assert_eq!(live.namespace, "system.display.virtual");
         let set_err = namespace_set(&path, &["on".into()], None, true).unwrap_err();
         assert!(matches!(set_err, S2Error::Query { .. }));
+    }
+
+    #[test]
+    fn system_name_get_dry_run_set_and_rfc1123_validation() {
+        // 1. Advertised in capabilities
+        let caps = namespace_capabilities();
+        let desc = caps
+            .iter()
+            .find(|d| d.namespace == "system.name")
+            .expect("system.name capability descriptor");
+        assert_eq!(desc.backend, HOSTNAME_BACKEND);
+        assert_eq!(desc.monikers, "hostname");
+        assert_eq!(desc.access, NamespaceAccess::Rw);
+        assert_eq!(desc.sensitivity, NamespaceSensitivity::Privileged);
+        assert!(desc.elevation_required);
+
+        // 2. Live read via `system.name` and `hostname` moniker
+        let before = crate::host::read_hostname();
+        assert!(!before.is_empty());
+        for raw_path in ["system.name", "hostname"] {
+            let path = NamespacePath::parse(raw_path).unwrap();
+            let rep = namespace_get(&path, None).expect(raw_path);
+            assert_eq!(rep.namespace, "system.name");
+            assert_eq!(rep.kind, NamespaceKind::Property);
+            assert_eq!(rep.access, NamespaceAccess::Rw);
+            assert_eq!(rep.sensitivity, NamespaceSensitivity::Privileged);
+            assert_eq!(rep.backend, HOSTNAME_BACKEND);
+            assert_eq!(
+                rep.value,
+                NamespaceValue::String {
+                    value: before.clone()
+                }
+            );
+        }
+
+        // 3. Dry-run set plans cleanly with zero mutation and reboot notice
+        let path = NamespacePath::parse("system.name").unwrap();
+        let receipt = namespace_set(&path, &["win-node-99".into()], None, true)
+            .expect("dry-run set system.name");
+        assert_eq!(receipt.namespace, "system.name");
+        assert_eq!(receipt.verb, "set");
+        assert!(receipt.dry_run);
+        assert_eq!(receipt.outcome, "planned_dry_run");
+        assert_eq!(receipt.backend, HOSTNAME_BACKEND);
+        assert!(receipt.elevation_required);
+        assert_eq!(receipt.current, Some(serde_json::json!("win-node-99")));
+        assert_eq!(
+            receipt.native_action.as_deref(),
+            Some("SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"win-node-99\")")
+        );
+        assert_eq!(receipt.inspect_cmd.as_deref(), Some("s2 get system.name"));
+        assert!(
+            receipt.message.to_ascii_lowercase().contains("reboot"),
+            "expected reboot notice in message: {}",
+            receipt.message
+        );
+        // Hostname MUST remain unchanged after dry-run
+        assert_eq!(crate::host::read_hostname(), before);
+
+        // 4. RFC-1123 validation rejects invalid hostnames & extra args
+        for bad in ["bad;rm -rf /", "-bad", "bad-", "a.b", ""] {
+            let err = namespace_set(&path, &[bad.into()], None, true)
+                .expect_err(&format!("expected `{bad}` to be rejected"));
+            assert!(matches!(err, S2Error::Query { .. }));
+        }
+        let multi_err = namespace_set(&path, &["win".into(), "node".into()], None, true)
+            .expect_err("multiple args must be rejected");
+        assert!(matches!(multi_err, S2Error::Query { .. }));
     }
 }

@@ -473,6 +473,17 @@ const CATALOG: &[CatalogEntry] = &[
         ],
     },
     CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: true,
+        intent: "Read or rename the host machine name (`s2 get system.name` / `s2 set system.name <name> --dry-run`)",
+        cli: "s2 set system.name <name> --dry-run",
+        web: "GET /api/this/ns/system.name",
+        keywords: &[
+            "hostname", "rename", "host", "name", "system", "machine", "change", "computer",
+            "node", "hostnamectl", "fqdn",
+        ],
+    },
+    CatalogEntry {
         domain: "services",
         requires_elevation: false,
         intent: "Stream live reactive events as services, processes, or sockets change state",
@@ -507,6 +518,7 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         }
         "follow" | "tail" | "subscribe" | "sse" => &["watch", "stream", "live"],
         "tty" | "vt" | "console" | "vcsa" | "vcsu" => &["console", "tty", "vts", "screen", "watch"],
+        "hostname" | "rename" | "hostnamectl" => &["hostname", "rename", "name", "host", "machine"],
         "machines" | "hosts" | "fleet" | "peers" | "nodes" | "cluster" => {
             &["lan", "cards", "fleet", "peers", "machines"]
         }
