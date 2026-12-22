@@ -112,3 +112,26 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-freebsd/src/identity
   - `crates/s2-fleet/src/advertise.rs`: `detect_primary_lan_ipv4`, `build_service_info`
   - `crates/s2-fleet/src/lib.rs`: `service_info_to_card`, `browse_mdns_cards`
   - Unit test: `ipv6_only_service_info_uses_txt_ip4_hint`
+
+---
+
+### 8. FreeBSD 15.2 `vt(4)` Removed `syscons` `vidcontrol -p` (`CONS_SCRSHOT`)
+
+- **OS Quirk / Trap:** Legacy FreeBSD `syscons(4)` allowed dumping virtual terminal screen contents via `vidcontrol -p </dev/ttyv0` (`CONS_SCRSHOT`). Modern FreeBSD (`kern.vty: vt`, default on FreeBSD 15.2) removed `-p` from `vidcontrol` and does not expose a general read-only text screen-buffer dump device equivalent to Linux `/dev/vcsa*`.
+- **Observed Live Symptom:** Live probing on `test-freebsd` (FreeBSD 15.2-RELEASE, `kern.vty: vt`) returned `vidcontrol: illegal option -- p`.
+- **Adapter Decision:** Fail honest — do not shell out to `vidcontrol -p` or fabricate console contents on FreeBSD `vt(4)`. Leave `PlatformAdapter::namespace_console_vts` / `namespace_console_screen` returning explicit `CapabilityUnavailable` (`Unsupported`) on FreeBSD.
+- **Capability Handle:** `system.console` *(honestly unsupported on `vt(4)`)*
+- **Code & Test Anchor:**
+  - `crates/s2-engine/src/adapter.rs`: default `PlatformAdapter::namespace_console_screen` / `namespace_console_vts`
+
+---
+
+### 9. Cold-Cache `service -e` (`rcorder`) >5s Timeout Surfaced Honestly as `Indeterminate`
+
+- **OS Quirk / Trap:** FreeBSD's `service -e` invokes `rcorder` across all `/etc/rc.d/*` and `/usr/local/etc/rc.d/*` scripts. On low-power thin-client storage right after heavy compilation or disk I/O, `service -e` can occasionally exceed a tight `5000ms` subprocess timeout.
+- **Observed Live Symptom:** On `test-freebsd` (Wyse 5070 Pentium J5005) immediately after a 6-minute release compile, `s2 doctor` hit `failed to execute 'service -e': 'service' timed out after 5000ms`. Thanks to S2-01's 3-state health verdict, instead of silently claiming `OK (0 anomalies)`, S² accurately reported `health: INDETERMINATE (coverage=partial, 4/5 domains complete)` with the exact `services` timeout gap.
+- **Adapter Decision:** Preserve strict `ObservationCoverage` propagation so any subprocess timeout degrades health to `Indeterminate` (never false `Ok`), and track raising/caching `service -e` in follow-up tuning (`CONTINUATION.md`).
+- **Capability Handle:** `rc_d`, `observation_coverage`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-freebsd/src/services.rs`: `read_services`
+  - `crates/s2-engine/src/adapter.rs`: `collect_host_audit`, `aggregate_doctor_report`

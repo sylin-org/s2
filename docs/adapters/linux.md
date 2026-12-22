@@ -299,3 +299,41 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/services.rs`: `parse_runit_run_script`, `parse_runit_sv_status_output`, `resolve_runit_from_proc`, `runit_records_from_data`
   - `crates/s2-adapter-linux/src/setup.rs`: `build_daemon_item` (`"runit"`)
   - Unit tests: `parses_void_runit_run_scripts_binaries_and_dependencies`, `resolves_void_runit_services_from_proc_skipping_loggers_when_sv_status_denied`, `parses_root_runit_sv_status_output_and_plans_all_verbs_with_blast_radius`, `void_linux_runit_daemon_snippet_and_xbps_commands`
+
+---
+
+### 19. NVIDIA Driver VRAM Reservations & Missing DRM Usage Counters Must Never Imply 100% Free
+
+- **OS Quirk / Trap:** Two Linux GPU telemetry sources silently over-report available VRAM if naively subtracted:
+  1. Proprietary `nvidia-smi` reports `memory.total`, `memory.used`, and `memory.free` where `used + free < total` because the NVIDIA driver reserves several hundred MiB for firmware/page tables. Computing `available = total - used` invents ~400–600 MiB of phantom VRAM.
+  2. Linux DRM drivers (such as Intel i915/xe or older amdgpu/nouveau setups) often expose `mem_info_vram_total` without `mem_info_vram_used`. Defaulting `used_bytes.unwrap_or(0)` turns an unmeasured GPU into a fabricated "100% free" pool.
+- **Observed Live Symptom:** On `test-cachyos` (NVIDIA GeForce RTX 3050, `8192 MiB` total), `nvidia-smi` reported `7.6 GiB` free when idle due to ~400 MiB driver reservation. When running `s2 lan/all suitable inference vram=8GiB`, preserving `memory.free` and `reserved_mb` accurately classified `test-cachyos` as `busy` (`7.6 GiB < 8.0 GiB`) instead of falsely recommending it and OOM-crashing a model load.
+- **Adapter Decision:** Tag every `MemoryPool` with `MemoryMeasurementKind` (`direct_free | computed_from_usage | os_budget | capacity_only`), `reported_free_mb`, `reserved_mb`, `measurement_source`, and `available_measured`. Keep `NvidiaGpuInfo.used_mb`/`free_mb` as `Option<u64>`, use `free_mb` directly when present (`direct_free` + `reserved_mb`), and enforce in `MemoryPool::from_measured` that `capacity_only` ALWAYS zeroes `available_mb` and sets `available_measured = false`.
+- **Capability Handle:** `drm_vram`, `nvidia_vram`
+- **Code & Test Anchor:**
+  - `crates/s2-spec/src/domains.rs`: `MemoryMeasurementKind`, `MemoryEvidence`, `MemoryPool::from_measured`
+  - `crates/s2-adapter-linux/src/memory.rs`: `parse_nvidia_smi_csv`, `memory_pools_from_nvidia_with_context`, `memory_pools_from_drm`
+
+---
+
+### 20. Universal Linux UTF-32 + VGA Console Buffers (`/dev/vcsa*` + `/dev/vcsu*`) & `root:tty` `0660` Permissions
+
+- **OS Quirk / Trap:** Every modern Linux kernel (`>= 4.19`) exposes virtual consoles via both `/dev/vcsa<N>` (4-byte header `[rows, cols, cursor_x, cursor_y]` + 2-byte `(char, vga_attr)` cells) and `/dev/vcsu<N>` (4-byte little-endian UTF-32 Unicode code points), with active VT at `/sys/class/tty/tty0/active`. However, across distros these device nodes are `crw-rw---- root:tty`, so unprivileged users get `EACCES` until added to the `tty` group.
+- **Observed Live Symptom:** Live probing across all 6 Linux distros in the test flotilla (CachyOS, Bluefin, Alpine, NixOS, Pop!_OS, Void) confirmed 100% presence of both `/dev/vcsa*` and `/dev/vcsu*` with `crw-rw---- root:tty` permissions, while `tty0/active` varied by distro (`tty1`, `tty7` on Void LightDM, `tty8` on Alpine).
+- **Adapter Decision:** Implement pure-Rust `crates/s2-adapter-linux/src/console.rs` zipping `/dev/vcsa*` (dimensions, cursor, 16-color VGA attributes) with `/dev/vcsu*` (real UTF-32 Unicode characters) with clean 1-byte fallback. Report `system.console` at `TrustRing::Local` + `Secret` by default, list `system.console.vts` metadata even when unreadable (`readable: false`), and emit a read-only `priv-tty-console` item in `s2 setup --check` (`usermod -aG tty`, Alpine `addgroup`, or NixOS `users.users.<user>.extraGroups = [ "tty" ];`).
+- **Capability Handle:** `linux/vcsa+vcsu` *(Tier-0 `system.console`)*
+- **Code & Test Anchor:**
+  - `crates/s2-spec/src/console.rs`: `ConsoleScreen`, `ConsoleVtRecord`, `format_vga_console_row`, `rasterize_console_rgb`
+  - `crates/s2-adapter-linux/src/console.rs`, `crates/s2-adapter-linux/src/setup.rs`: `decode_vcsa_and_vcsu`, `probe_console_availability`, `priv-tty-console`
+
+---
+
+### 21. DRM Connector DPMS Sleep Capture Diagnostics & Multi-Distro Daemon Detach (`setsid` / BusyBox `killall`)
+
+- **OS Quirk / Trap:** When a connected DRM output enters DPMS `Off`/`Standby`/`Suspend` (`/sys/class/drm/card*-*/dpms`) or a Wayland session locks (`loginctl LockedHint=yes`), Wayland compositors such as `cosmic-comp` halt frame presentation and screenshot tools time out with opaque errors. Additionally, BusyBox on Alpine lacks `pkill -x` (requiring `killall s2`), and SSH daemon launches without `setsid` + closed fds can hold remote SSH pipes open.
+- **Observed Live Symptom:** On `test-popos` (Pop!_OS COSMIC), `HDMI-A-2` entering DPMS `Off` caused `cosmic-screenshot` to time out after 6s; during fleet rollout on `test-alpine`, `pkill -x s2` failed silently under BusyBox leaving the previous daemon PID bound to port `7722`.
+- **Adapter Decision:** Added pure-Rust `probe_drm_display_power` (`/sys/class/drm/card*-*/status` + `dpms`) and `diagnose_display_capture_failure` (with `loginctl LockedHint`) wired into `desktop/mod.rs`'s central capture dispatcher so sleeping/locked displays always report exact root causes instead of generic timeouts. Standardize Linux remote daemon restarts on `setsid ... >/tmp/s2-serve.log 2>&1 </dev/null &` and BusyBox-safe `killall s2` on Alpine.
+- **Capability Handle:** `linux_display_subadapters`, `system.display.virtual`
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/desktop/mod.rs`: `probe_drm_display_power`, `diagnose_display_capture_failure`, `probe_virtual_display_runtimes`
+  - Unit tests: `probe_drm_display_power_classifies_sleeping_awake_and_disconnected_outputs`, `probe_virtual_display_runtimes_follows_native_first_priority`

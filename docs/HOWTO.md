@@ -655,7 +655,9 @@ Every capability namespace is guarded by a 4-ring × 4-verb policy (`off < local
 
 | Sensitive Namespace | Built-in Default | Rationale |
 | :--- | :--- | :--- |
-| `system.display.capture` / `system.display.preview` | `read=local`, `stream=local` | Screen content stays loopback-only unless explicitly widened. |
+| `system.display.capture` / `system.display.preview` / `system.display.virtual` | `read=local`, `stream=local` | Screen content and virtual displays stay loopback-only unless explicitly widened. |
+| `system.console` | `read=local`, `stream=local`, `write=off`, `run=off` | Live kernel virtual console buffers (`/dev/vcsa*`/`/dev/vcsu*`) remain local & read-only by default. |
+| `system.file.read` | `read=local`, `stream=local` | Local media/image file sources never cross network rings. |
 | `system.audio.devices.recording` | `read=local`, `stream=local` | Microphone enumeration & capture remain local by default. |
 | `system.clipboard` | `read=local`, `stream=off` | Clipboard secrets stay local and are never streamed by default. |
 | `system.audio.spectrum` | `stream=mesh` | Frequency-domain FFT bars (non-reversible audio) allowed across trusted Koi mesh peers. |
@@ -677,4 +679,114 @@ curl -s -X PUT http://127.0.0.1:7722/api/policy \
 curl -s -X PUT http://127.0.0.1:7722/api/policy \
   -H "Content-Type: application/json" \
   -d '{"namespace":"system.display.capture","read":"default","stream":"default"}'
+```
+
+---
+
+## 13. OS-Aware Host Setup & Readiness (`s2 setup` & `/api/this/setup`)
+
+Inspect firewall ports (`7722/tcp`, `5353/udp`), privilege boundaries (`tty` group, `CAP_DAC_READ_SEARCH`, `doas`/`sudo`), media/virtual-display runtimes, and daemon persistence without ever mutating declarative configs silently:
+
+```bash
+# Read-only categorized readiness audit (network, privileges, media, daemon)
+s2 setup --check
+s2 setup --check --category privileges
+s2 setup --check --json
+
+# Interactive consent-driven apply (never edits NixOS configuration.nix or pf.conf silently)
+s2 setup --apply
+
+# HTTP read-only endpoint
+curl -s "http://127.0.0.1:7722/api/this/setup?category=privileges"
+```
+
+---
+
+## 14. Explainable Fleet Workload Recommendations & Global Fleet Queries
+
+Ask **which verified machine can run a workload, and why** — strictly read-only, enforcing per-device VRAM capacity (two 8 GiB GPUs never satisfy a single-device 12 GiB requirement), permissible GPU measurement scopes (missing DRM/DXGI usage never implies 100% free; NVIDIA driver reservations are preserved), evidence freshness limits, and unrelated health warning preservation:
+
+```bash
+# Fleet-wide read-only workload placement (`inference`, `encoding`, `build`)
+s2 lan/all suitable inference vram=12GiB ram=16GiB
+s2 lan/all suitable encoding vram=4GiB ram=8GiB
+s2 lan/all suitable build cores=4 ram=8GiB disk=20GiB
+
+# Standalone single-host suitability check (works without Koi)
+s2 suitable inference vram=8GiB ram=16GiB
+
+# Versioned structured global fleet query (merges, sorts, and caps across peers)
+s2 lan/all global memory where medium=dram orderby available_mb desc take 8
+
+# HTTP endpoint (also exposed through the existing 2-tool MCP `s2_exec`)
+curl -s "http://127.0.0.1:7722/api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB"
+```
+
+---
+
+## 15. Text-Mode Virtual Consoles (`system.console`, `watch console`, & Live Web ANSI Viewer)
+
+On Linux hosts, S² reads `/dev/vcsa*` (dimensions, cursor, 16-color VGA attributes) zipped with `/dev/vcsu*` (full UTF-32 Unicode) in pure Rust with zero external dependencies. Windows omits `system.console` and FreeBSD `vt(4)` reports `Unsupported` honestly.
+
+```bash
+# Discover virtual consoles (`tty1..ttyN`), active VT, Unicode support, and readability
+s2 console.vts
+s2 console.vts where active=true
+
+# Read the active virtual console or a specific VT (requires `tty` group; see `s2 setup --check --category privileges`)
+s2 console
+s2 console/tty1
+
+# Negotiate plain text, 16-color ANSI SGR, or pure-Rust 5x7 bitmap PNG output
+s2 console as text/plain
+s2 console as text/x-ansi
+s2 console as image/png --out tty1.png
+
+# Stream incremental changed-line diffs (0% idle load when unsubscribed)
+s2 watch console
+s2 watch console/tty1
+
+# HTTP & SSE equivalents (local-only by default unless widened to `mesh` via `/api/policy`)
+curl -s -H "Accept: text/plain" http://127.0.0.1:7722/api/this/ns/console
+curl -s "http://127.0.0.1:7722/api/this/ns/console?mime=image/png&format=raw" --output tty1.png
+curl -N http://127.0.0.1:7722/api/watch/console
+```
+
+In the **Web Console (`http://127.0.0.1:7722/`)**, view live 16-color ANSI consoles in:
+- **Live tab:** 6th live stream tile (**Console · `system.console`**) with VT picker, Start/Stop SSE, Snapshot, Copy, and PNG export.
+- **Cards view:** Per-host **Console** lens (local & remote peers) and the **Fleet Control Plane Wall** (`GET /api/lan/{target}/tile`).
+- **Workbench:** `console` / `console.vts` presets and live `watch console` terminal rendering.
+
+---
+
+## 16. Virtual Display Readiness (`system.display.virtual`) & Fleet Control Plane Wall
+
+```bash
+# Passive 0%-idle virtual display & DRM DPMS status check (Linux headless runtimes / Windows WDDM IDD)
+s2 get display.virtual
+
+# Read-only Fleet Control Plane Wall tile for local host or any discovered peer
+# Automatically selects Pixel Preview -> Live Console -> Honest Telemetry Fallback
+curl -s http://127.0.0.1:7722/api/lan/this/tile
+```
+
+---
+
+## 17. Cross-OS Host Renaming (`get/set system.name`)
+
+Read or rename a host using strict RFC-1123 validation (`1..=63` ASCII `[A-Za-z0-9-]`), always previewable with `--dry-run` (alias: `hostname`):
+
+```bash
+# Read current host name
+s2 get system.name
+s2 hostname
+
+# Preview OS-native rename plan without modifying state
+# - Linux systemd : hostnamectl set-hostname <name>
+# - Linux OpenRC  : /etc/hostname + hostname -F /etc/hostname
+# - Linux runit   : /etc/hostname + hostname <name>
+# - Linux NixOS   : declarative networking.hostName snippet (never silently mutated)
+# - FreeBSD       : hostname <name> && sysrc hostname="<name>"
+# - Windows       : SetComputerNameExW(ComputerNamePhysicalDnsHostname) + reboot notice
+s2 set system.name fleet-node-01 --dry-run
 ```

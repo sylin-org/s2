@@ -57,7 +57,8 @@ cargo build --release --target x86_64-unknown-linux-musl -p s2-cli
 
 ## Key References
 
-- **[Trustworthy observations and fleet workload recommendations](docs/epics/trustworthy-fleet-queries.md)** — Specialist epic with implementation order, source links, acceptance tests and handoff log. Start with S2-01 for this work.
+- **[Agent Continuation & Handover Guide](CONTINUATION.md)** — Current shipped baseline, operational gotchas, prioritized next queue, and verification commands.
+- **[Trustworthy observations and fleet workload recommendations](docs/epics/trustworthy-fleet-queries.md)** — Closed epic (S2-01..S2-05) with full 3-OS native verification log.
 - **Collaborating a New Setup / OS / Sub-Adapter:** [`docs/adapters/ADAPTER_PLAYBOOK.md`](docs/adapters/ADAPTER_PLAYBOOK.md)
 - **Per-OS Adapter Lessons Ledger:** [`docs/adapters/README.md`](docs/adapters/README.md) · [`docs/adapters/linux.md`](docs/adapters/linux.md) · [`docs/adapters/windows.md`](docs/adapters/windows.md) · [`docs/adapters/freebsd.md`](docs/adapters/freebsd.md)
 - **Hot Query Codec & Binary Wire Outputs:** [`docs/CODEC.md`](docs/CODEC.md)
