@@ -73,6 +73,7 @@ enum CliAction {
     Serve {
         addr: SocketAddr,
         read_only: bool,
+        locked: bool,
         no_mdns: bool,
         no_koi: bool,
     },
@@ -80,6 +81,7 @@ enum CliAction {
     Launch {
         addr: SocketAddr,
         read_only: bool,
+        locked: bool,
         no_mdns: bool,
         no_koi: bool,
         foreground: bool,
@@ -113,11 +115,12 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--no-mdns] [--no-koi]\n\n\
+                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi]\n\n\
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
                    --read-only, --ro  Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
+                   --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration"
             );
@@ -126,21 +129,27 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::Serve {
             addr,
             read_only,
+            locked,
             no_mdns,
             no_koi,
         } => {
-            run_serve(addr, read_only, no_mdns, no_koi, opts).await
+            let serve_opts = ServeOptions {
+                read_only,
+                initial_locked: locked,
+            };
+            run_serve(addr, serve_opts, no_mdns, no_koi, opts).await
         }
         CliAction::LaunchHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--no-mdns] [--no-koi] [--foreground] [--no-open]\n\n\
+                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi] [--foreground] [--no-open]\n\n\
                  Starts the S² web console (or reuses an already-running instance on the target port)\n\
                  and opens it in your default browser.\n\n\
                  Options:\n  \
                    --bind <addr>       Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>   TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
                    --read-only, --ro   Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
+                   --locked            Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
                    --no-koi            Disable opportunistic Koi route/offer/readiness integration\n  \
                    --foreground, -f    Keep server attached in the foreground instead of detaching\n  \
@@ -151,12 +160,17 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::Launch {
             addr,
             read_only,
+            locked,
             no_mdns,
             no_koi,
             foreground,
             no_open,
         } => {
-            run_launch(addr, read_only, no_mdns, no_koi, foreground, no_open, opts).await
+            let serve_opts = ServeOptions {
+                read_only,
+                initial_locked: locked,
+            };
+            run_launch(addr, serve_opts, no_mdns, no_koi, foreground, no_open, opts).await
         }
         CliAction::McpHelp => {
             let _ = writeln!(
@@ -316,6 +330,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
     let mut bind_addr: Option<SocketAddr> = None;
     let mut port_override: Option<u16> = None;
     let mut read_only = false;
+    let mut locked = false;
     let mut no_mdns = false;
     let mut no_koi = false;
 
@@ -351,6 +366,9 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         } else if arg == "--read-only" || arg == "--ro" {
             read_only = true;
             i += 1;
+        } else if arg == "--locked" {
+            locked = true;
+            i += 1;
         } else if arg == "--no-mdns" {
             no_mdns = true;
             i += 1;
@@ -361,7 +379,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
             return Err((
                 format!("unexpected argument `{arg}` for `s2 serve`"),
                 Some(format!(
-                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--no-mdns] [--no-koi]`"
+                    "Usage: `s2 serve [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi]`"
                 )),
             ));
         }
@@ -380,6 +398,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
     Ok(CliAction::Serve {
         addr,
         read_only,
+        locked,
         no_mdns,
         no_koi,
     })
@@ -389,6 +408,7 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
     let mut bind_addr: Option<SocketAddr> = None;
     let mut port_override: Option<u16> = None;
     let mut read_only = false;
+    let mut locked = false;
     let mut no_mdns = false;
     let mut no_koi = false;
     let mut foreground = false;
@@ -426,6 +446,9 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
         } else if arg == "--read-only" || arg == "--ro" {
             read_only = true;
             i += 1;
+        } else if arg == "--locked" {
+            locked = true;
+            i += 1;
         } else if arg == "--no-mdns" {
             no_mdns = true;
             i += 1;
@@ -442,7 +465,7 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
             return Err((
                 format!("unexpected argument `{arg}` for `s2 launch`"),
                 Some(format!(
-                    "Usage: `s2 launch [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--no-mdns] [--no-koi] [--foreground] [--no-open]`"
+                    "Usage: `s2 launch [--bind 127.0.0.1:{DEFAULT_SERVE_PORT}] [--port <port>] [--read-only] [--locked] [--no-mdns] [--no-koi] [--foreground] [--no-open]`"
                 )),
             ));
         }
@@ -461,6 +484,7 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
     Ok(CliAction::Launch {
         addr,
         read_only,
+        locked,
         no_mdns,
         no_koi,
         foreground,
@@ -470,14 +494,17 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
 
 async fn run_serve(
     addr: SocketAddr,
-    read_only: bool,
+    serve_opts: ServeOptions,
     no_mdns: bool,
     no_koi: bool,
     opts: CliOptions,
 ) -> ExitCode {
     let engine = Arc::new(native_engine_with_koi(!no_koi));
-    let serve_opts = ServeOptions { read_only };
-    let card_mode = if read_only { CardMode::Ro } else { CardMode::Rw };
+    let card_mode = if serve_opts.read_only {
+        CardMode::Ro
+    } else {
+        CardMode::Rw
+    };
 
     let mdns_handle = if no_mdns {
         eprintln!("s2 mDNS advertising disabled (--no-mdns)");
@@ -598,15 +625,18 @@ fn open_browser_url(url: &str) -> io::Result<()> {
 
 fn spawn_detached_serve(
     addr: SocketAddr,
-    read_only: bool,
+    serve_opts: ServeOptions,
     no_mdns: bool,
     no_koi: bool,
 ) -> io::Result<u32> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve").arg("--bind").arg(addr.to_string());
-    if read_only {
+    if serve_opts.read_only {
         cmd.arg("--read-only");
+    }
+    if serve_opts.initial_locked {
+        cmd.arg("--locked");
     }
     if no_mdns {
         cmd.arg("--no-mdns");
@@ -650,7 +680,7 @@ async fn wait_for_console_ready(addr: SocketAddr, allow_koi_https: bool, timeout
 
 async fn run_launch(
     addr: SocketAddr,
-    read_only: bool,
+    serve_opts: ServeOptions,
     no_mdns: bool,
     no_koi: bool,
     foreground: bool,
@@ -681,10 +711,10 @@ async fn run_launch(
                 }
             });
         }
-        return run_serve(addr, read_only, no_mdns, no_koi, opts).await;
+        return run_serve(addr, serve_opts, no_mdns, no_koi, opts).await;
     }
 
-    let pid = match spawn_detached_serve(addr, read_only, no_mdns, no_koi) {
+    let pid = match spawn_detached_serve(addr, serve_opts, no_mdns, no_koi) {
         Ok(pid) => pid,
         Err(err) => {
             let formatted = render::render_cli_error(
@@ -2343,6 +2373,7 @@ mod tests {
             CliAction::Serve {
                 addr: "127.0.0.1:7722".parse().unwrap(),
                 read_only: false,
+                locked: false,
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2354,6 +2385,7 @@ mod tests {
             CliAction::Serve {
                 addr: "127.0.0.1:8088".parse().unwrap(),
                 read_only: false,
+                locked: false,
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2374,6 +2406,7 @@ mod tests {
             CliAction::Serve {
                 addr: "0.0.0.0:9001".parse().unwrap(),
                 read_only: true,
+                locked: false,
                 no_mdns: true,
                 no_koi: true,
             }
@@ -2386,6 +2419,19 @@ mod tests {
             CliAction::Serve {
                 addr: "127.0.0.1:7733".parse().unwrap(),
                 read_only: true,
+                locked: false,
+                no_mdns: false,
+                no_koi: false,
+            }
+        );
+
+        let (_, act_locked) = parse_cli_args(&args(&["serve", "--locked"])).unwrap();
+        assert_eq!(
+            act_locked,
+            CliAction::Serve {
+                addr: "127.0.0.1:7722".parse().unwrap(),
+                read_only: false,
+                locked: true,
                 no_mdns: false,
                 no_koi: false,
             }
@@ -2406,6 +2452,7 @@ mod tests {
             CliAction::Launch {
                 addr: "127.0.0.1:7722".parse().unwrap(),
                 read_only: false,
+                locked: false,
                 no_mdns: false,
                 no_koi: false,
                 foreground: false,
@@ -2420,6 +2467,7 @@ mod tests {
             "-p",
             "7799",
             "--ro",
+            "--locked",
             "--no-mdns",
             "--no-koi",
             "-f",
@@ -2431,6 +2479,7 @@ mod tests {
             CliAction::Launch {
                 addr: "0.0.0.0:7799".parse().unwrap(),
                 read_only: true,
+                locked: true,
                 no_mdns: true,
                 no_koi: true,
                 foreground: true,

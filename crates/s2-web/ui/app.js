@@ -511,9 +511,13 @@
     lanPeers: [],
     lanAvailable: true,
     koi: null,
-    policyState: null, // { policy, read_only_clamp, caller_ring, policy_path }
+    policyState: null, // { policy, read_only_clamp, locked, effective_read_only, caller_ring, policy_path }
     policyError: null,
     policyBusy: false,
+    readOnlyClamp: false,
+    locked: false,
+    readOnly: false,
+    lockBusy: false,
     codecInfo: null, // { descriptor, stats, display_encoders }
     codecError: null,
     codecLoading: false,
@@ -1213,12 +1217,32 @@
       svcEl.hidden = true;
     }
 
-    // Mode chip
+    // Mode chip (forced --read-only clamp vs localhost-only runtime safety lock)
     const modeChip = $("mode-chip");
-    if (state.manifest?.mode) {
-      const isRo = state.manifest.mode === "ro";
-      modeChip.dataset.mode = isRo ? "ro" : "rw";
-      modeChip.textContent = isRo ? "Read-only" : "Read-write";
+    if (modeChip && (state.manifest || state.policyState)) {
+      const remoteCaller = Boolean(
+        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
+      );
+      if (state.readOnlyClamp) {
+        modeChip.dataset.mode = "ro-forced";
+        modeChip.textContent = "Read-only (forced)";
+        modeChip.disabled = true;
+        modeChip.title = "Started with --read-only clamp — mutations cannot be enabled at runtime";
+      } else if (state.locked) {
+        modeChip.dataset.mode = "locked";
+        modeChip.textContent = "Locked (ro)";
+        modeChip.disabled = state.lockBusy || remoteCaller;
+        modeChip.title = remoteCaller
+          ? "Safety lock engaged — unlock from localhost only"
+          : "Safety lock engaged — click to unlock live read-write mode (localhost only)";
+      } else {
+        modeChip.dataset.mode = "rw";
+        modeChip.textContent = "Live (rw)";
+        modeChip.disabled = state.lockBusy || remoteCaller;
+        modeChip.title = remoteCaller
+          ? "Live read-write mode — safety lock can only be toggled from localhost"
+          : "Live read-write mode — click to engage safety lock (blocks mutations)";
+      }
       modeChip.hidden = false;
     }
 
@@ -1332,8 +1356,11 @@
     if (results[7].status === "fulfilled" && results[7].value && typeof results[7].value === "object") {
       applyPolicyResponse(results[7].value);
       state.policyError = null;
-    } else if (results[7].status === "rejected") {
-      state.policyError = results[7].reason?.error || null;
+    } else {
+      syncSafetyLockState();
+      if (results[7].status === "rejected") {
+        state.policyError = results[7].reason?.error || null;
+      }
     }
 
     if (results[8].status === "fulfilled" && results[8].value && typeof results[8].value === "object") {
@@ -4355,8 +4382,8 @@
   function renderControlsSublens(container, machineKey, peerCard, targetPrefix) {
     const isThis = machineKey === "this";
     const isReadOnly = isThis
-      ? state.manifest?.mode === "ro"
-      : (state.manifest?.mode === "ro" || String(peerCard?.mode || "").toLowerCase() === "ro");
+      ? Boolean(state.readOnly)
+      : (Boolean(state.readOnly) || String(peerCard?.mode || "").toLowerCase() === "ro");
 
     const slot = getControlsSlot(machineKey);
     if (!slot.loaded && !slot.loading) {
@@ -4397,9 +4424,12 @@
     const stack = el("div", { class: "controls-stack" });
 
     if (isReadOnly) {
+      const roBannerText = (isThis && state.locked && !state.readOnlyClamp)
+        ? "Safety lock engaged — controls preview --dry-run plans"
+        : "Read-only mode — controls preview --dry-run plans";
       stack.appendChild(el("div", { class: "controls-ro-banner", role: "status" },
         buildMetaIcon("info", { compact: true, title: "Read-only mode" }),
-        el("span", { text: "Read-only mode — controls preview --dry-run plans" })
+        el("span", { text: roBannerText })
       ));
     }
 
@@ -6977,7 +7007,9 @@
     ));
 
     // Calm 4-card live health strip
-    const mode = state.manifest?.mode === "ro" ? "Read-only" : "Read-write";
+    const mode = state.readOnlyClamp
+      ? "Read-only (forced)"
+      : (state.locked ? "Locked (ro)" : "Live (rw)");
     const adapter = state.manifest?.adapter || state.overview?.adapter || "—";
     const elev = state.manifest?.elevation || state.overview?.elevation || "—";
     const peers = state.lanPeers.length;
@@ -7021,15 +7053,25 @@
       return;
     }
 
-    const modeText = m.mode === "ro" ? "Read-only (ro)" : "Read-write (rw)";
+    const modeText = state.readOnlyClamp
+      ? "Read-only (forced)"
+      : (state.locked ? "Locked (ro)" : "Live (rw)");
+    const modeShort = state.readOnlyClamp
+      ? "Read-only (forced)"
+      : (state.locked ? "Locked" : "Live (rw)");
+    const modeDetail = state.readOnlyClamp
+      ? "Started with --read-only clamp; mutations cannot be enabled at runtime (--dry-run plans remain available)."
+      : (state.locked
+        ? "Runtime safety lock is engaged; live mutations return 403 locked until unlocked from localhost (--dry-run plans remain available)."
+        : "Live mutations permitted when authorized by 4-ring policy and caller elevation.");
     if (railState) {
-      const summary = `${m.mode === "ro" ? "Read-only" : "Read-write"} · ${m.adapter || "adapter"}`;
+      const summary = `${modeShort} · ${m.adapter || "adapter"}`;
       railState.textContent = summary;
       railState.title = summary;
     }
 
     const rows = [
-      ["Mode", modeText, m.mode === "ro" ? "Mutations rejected with 403; --dry-run plans remain available." : "Live service mutations permitted when caller is elevated."],
+      ["Mode", modeText, modeDetail],
       ["Adapter", m.adapter || "—", `OS family: ${m.os_family || "—"}`],
       ["Elevation", m.elevation || "—", `Caller user: ${m.caller_user || "—"}`],
       ["Capabilities", (m.capabilities || []).join(", ") || "None advertised", "Native probes active in this binary."],
@@ -7384,24 +7426,96 @@
     return hit ? hit.label : "Trusted mesh";
   }
 
+  function syncSafetyLockState() {
+    const ps = state.policyState;
+    const m = state.manifest;
+    const clamp = Boolean(ps?.read_only_clamp || m?.read_only_clamp);
+    const locked = ps && typeof ps.locked === "boolean"
+      ? ps.locked
+      : (m && typeof m.locked === "boolean" ? m.locked : clamp);
+    state.readOnlyClamp = clamp;
+    state.locked = clamp || locked;
+    state.readOnly = Boolean(
+      ps && typeof ps.effective_read_only === "boolean"
+        ? ps.effective_read_only
+        : (state.readOnlyClamp || state.locked || m?.mode === "ro")
+    );
+    if (state.manifest && typeof state.manifest === "object") {
+      state.manifest.read_only_clamp = state.readOnlyClamp;
+      state.manifest.locked = state.locked;
+      state.manifest.effective_read_only = state.readOnly;
+      state.manifest.mode = state.readOnly ? "ro" : "rw";
+    }
+  }
+
   function applyPolicyResponse(data) {
     if (!data || typeof data !== "object") return;
     if (data.policy && typeof data.policy === "object") {
+      const readOnlyClamp = Boolean(data.read_only_clamp);
+      const locked = typeof data.locked === "boolean" ? data.locked : readOnlyClamp;
+      const effectiveReadOnly = typeof data.effective_read_only === "boolean"
+        ? data.effective_read_only
+        : (readOnlyClamp || locked);
       state.policyState = {
         policy: data.policy,
-        read_only_clamp: Boolean(data.read_only_clamp),
+        read_only_clamp: readOnlyClamp,
+        locked,
+        effective_read_only: effectiveReadOnly,
         caller_ring: String(data.caller_ring || "local"),
         policy_path: String(data.policy_path || "~/.s2/policy.json")
       };
     } else if (data.posture) {
       state.policyState = {
         ...(state.policyState || {
-          read_only_clamp: state.manifest?.mode === "ro",
+          read_only_clamp: Boolean(state.manifest?.read_only_clamp),
+          locked: Boolean(state.manifest?.locked ?? state.manifest?.read_only_clamp),
+          effective_read_only: Boolean(state.manifest?.effective_read_only ?? (state.manifest?.mode === "ro")),
           caller_ring: "local",
           policy_path: "~/.s2/policy.json"
         }),
         policy: data
       };
+    }
+    syncSafetyLockState();
+  }
+
+  async function toggleSafetyLock() {
+    if (state.readOnlyClamp || state.lockBusy) return;
+    const remoteCaller = Boolean(
+      state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
+    );
+    if (remoteCaller) {
+      showToast("Safety lock can only be toggled from localhost", true);
+      return;
+    }
+
+    const nextLocked = !state.locked;
+    state.lockBusy = true;
+    updateLampAndRibbon();
+    try {
+      const resp = await apiJson("/api/policy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ locked: nextLocked })
+      });
+      applyPolicyResponse(resp);
+      state.policyError = null;
+      showToast(
+        state.locked
+          ? "Safety lock engaged — live mutations paused (--dry-run still allowed)"
+          : "Safety lock released — live read-write mode active"
+      );
+      updateLampAndRibbon();
+      renderCardsPane();
+      renderDaemonSettings();
+      renderSettingsPolicy();
+      renderConnectView();
+      renderAboutFacts();
+    } catch (e) {
+      showToast(e?.error || "Failed to toggle runtime safety lock", true);
+    } finally {
+      state.lockBusy = false;
+      updateLampAndRibbon();
     }
   }
 
@@ -7526,11 +7640,14 @@
     const ps = state.policyState;
     const policy = ps?.policy || null;
     const readOnlyClamp = Boolean(ps?.read_only_clamp);
+    const runtimeLocked = Boolean(state.locked && !readOnlyClamp);
 
     if (railState) {
       if (policy) {
         const label = postureDisplayLabel(policy.posture);
-        const summary = readOnlyClamp ? `${label} · ro clamp` : label;
+        const summary = readOnlyClamp
+          ? `${label} · ro clamp`
+          : (runtimeLocked ? `${label} · locked` : label);
         railState.textContent = summary;
         railState.title = summary;
       } else if (state.policyError) {
@@ -7552,7 +7669,7 @@
 
     const stack = el("div", { class: "policy-stack" });
 
-    // 1. Read-only clamp notice
+    // 1. Read-only clamp or runtime safety lock notice
     if (readOnlyClamp) {
       stack.appendChild(el("div", { class: "policy-notice", role: "status" },
         buildMetaIcon("info", { compact: true, title: "Read-only clamp active" }),
@@ -7568,6 +7685,23 @@
           " while ",
           el("code", { class: "inline-code", text: "--dry-run" }),
           " plans remain available."
+        )
+      ));
+    } else if (runtimeLocked) {
+      stack.appendChild(el("div", { class: "policy-notice", role: "status" },
+        buildMetaIcon("info", { compact: true, title: "Runtime safety lock active" }),
+        el("span", null,
+          "Runtime safety lock is engaged — live ",
+          el("code", { class: "inline-code", text: "write" }),
+          " and ",
+          el("code", { class: "inline-code", text: "run" }),
+          " mutations return ",
+          el("code", { class: "inline-code", text: "403 locked" }),
+          " while ",
+          el("code", { class: "inline-code", text: "--dry-run" }),
+          " plans remain available. Click the top-bar ",
+          el("code", { class: "inline-code", text: "Locked (ro)" }),
+          " chip from localhost to unlock."
         )
       ));
     }
@@ -7697,8 +7831,11 @@
       ? `${state.thisRollup.hostname} (${state.thisRollup.os_version}, ${state.thisRollup.arch})`
       : (state.thisCard?.id || "—");
     $("about-adapter").textContent = m?.adapter || state.overview?.adapter || "—";
+    const aboutModeLabel = state.readOnlyClamp
+      ? "read-only (forced)"
+      : (state.locked ? "locked (ro)" : "live (rw)");
     $("about-mode").textContent = m
-      ? `${m.mode === "ro" ? "read-only (ro)" : "read-write (rw)"} · ${m.elevation || "standard"}`
+      ? `${aboutModeLabel} · ${m.elevation || "standard"}`
       : "—";
     $("about-fleet").textContent = `${state.lanPeers.length} peer(s) on _s2._tcp.local.`;
     $("about-caps").textContent = (m?.capabilities || state.thisRollup?.capabilities || []).join(", ") || "—";
@@ -12887,6 +13024,10 @@
     window.addEventListener("hashchange", () => navigate(readHashView(), false));
 
     // Cards controls
+    $("mode-chip")?.addEventListener("click", () => {
+      toggleSafetyLock();
+    });
+
     $("cards-find")?.addEventListener("input", (ev) => {
       state.machineFilter = ev.target.value;
       renderCardsRail();

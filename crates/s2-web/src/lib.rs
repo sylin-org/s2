@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -45,12 +46,32 @@ const MASCOT_PNG: &[u8] = include_bytes!("../ui/assets/s2-mascot.png");
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ServeOptions {
     pub read_only: bool,
+    pub initial_locked: bool,
 }
 
 #[derive(Clone)]
 struct AppState {
     engine: Arc<S2Engine>,
     opts: ServeOptions,
+    locked: Arc<AtomicBool>,
+}
+
+impl AppState {
+    fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+
+    fn is_effective_read_only(&self) -> bool {
+        self.opts.read_only || self.is_locked()
+    }
+
+    fn mutation_blocked_error(&self) -> ApiError {
+        if self.opts.read_only {
+            ApiError::read_only()
+        } else {
+            ApiError::locked()
+        }
+    }
 }
 
 /// Builds the Axum router serving the self-describing Web Console, REST API, and SSE Watch streams
@@ -61,7 +82,11 @@ pub fn build_router(engine: Arc<S2Engine>) -> axum::Router {
 
 /// Builds the Axum router with explicit [`ServeOptions`] (such as `--read-only` telemetry mode).
 pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> axum::Router {
-    let state = AppState { engine, opts };
+    let state = AppState {
+        engine,
+        opts,
+        locked: Arc::new(AtomicBool::new(opts.read_only || opts.initial_locked)),
+    };
     axum::Router::new()
         .route("/", get(root_handler))
         .route("/ui/styles.css", get(styles_css_handler))
@@ -118,7 +143,13 @@ pub async fn serve_with_options(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let info = engine.adapter_info();
-    let mode = if opts.read_only { "ro" } else { "rw" };
+    let mode = if opts.read_only {
+        "ro"
+    } else if opts.initial_locked {
+        "locked"
+    } else {
+        "rw"
+    };
 
     eprintln!(
         "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/this/card | /api/lan/cards | /api/watch/services",
@@ -311,6 +342,17 @@ impl ApiError {
                 "read_only",
                 "mutations are disabled in read-only telemetry mode (use --dry-run to plan)",
                 "Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
+            ),
+        )
+    }
+
+    fn locked() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            ErrorBody::simple(
+                "locked",
+                "mutations are paused by the runtime safety lock (use --dry-run to preview)",
+                "Unlock the safety lock from localhost (top-bar Lock chip or PUT /api/policy {\"locked\":false}), or append --dry-run to preview.",
             ),
         )
     }
@@ -728,6 +770,9 @@ struct DiscoveryManifest {
     version: &'static str,
     target: &'static str,
     mode: &'static str,
+    read_only_clamp: bool,
+    locked: bool,
+    effective_read_only: bool,
     adapter: String,
     os_family: String,
     caller_user: String,
@@ -748,11 +793,16 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
     let info = state.engine.adapter_info();
     let guide = state.engine.help();
+    let locked = state.is_locked();
+    let effective_read_only = state.opts.read_only || locked;
     let manifest = DiscoveryManifest {
         service: "s2-semantic-substrate",
         version: env!("CARGO_PKG_VERSION"),
         target: "this",
-        mode: if state.opts.read_only { "ro" } else { "rw" },
+        mode: if effective_read_only { "ro" } else { "rw" },
+        read_only_clamp: state.opts.read_only,
+        locked,
+        effective_read_only,
         adapter: info.adapter_id,
         os_family: info.os_family,
         caller_user: info.caller_user,
@@ -965,7 +1015,7 @@ async fn capabilities_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
-    let read_only = state.opts.read_only;
+    let read_only = state.is_effective_read_only();
     let linq = params.to_linq_string();
     let dq = parse_domain_query_str(CanonicalDomain::Capabilities, &linq)?;
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
@@ -1577,7 +1627,7 @@ async fn namespace_get_handler(
         &parsed_path.canonical,
         PolicyVerb::Read,
         caller_ring,
-        state.opts.read_only,
+        state.is_effective_read_only(),
     )?;
 
     let parsed_width = match params.width.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1771,7 +1821,7 @@ async fn namespace_put_handler(
                 &parsed_path.canonical,
                 PolicyVerb::Read,
                 caller_ring,
-                state.opts.read_only,
+                state.is_effective_read_only(),
             )?;
         } else {
             check_mutation_policy(
@@ -1780,8 +1830,8 @@ async fn namespace_put_handler(
                 PolicyVerb::Write,
                 caller_ring,
             )?;
-            if state.opts.read_only {
-                return Err(ApiError::read_only());
+            if state.is_effective_read_only() {
+                return Err(state.mutation_blocked_error());
             }
         }
         let body_vec = body.to_vec();
@@ -1817,7 +1867,7 @@ async fn namespace_put_handler(
             &parsed_path.canonical,
             PolicyVerb::Read,
             caller_ring,
-            state.opts.read_only,
+            state.is_effective_read_only(),
         )?;
     } else {
         state.engine.check_policy(
@@ -1826,8 +1876,8 @@ async fn namespace_put_handler(
             caller_ring,
             false,
         )?;
-        if state.opts.read_only {
-            return Err(ApiError::read_only());
+        if state.is_effective_read_only() {
+            return Err(state.mutation_blocked_error());
         }
     }
 
@@ -1940,7 +1990,7 @@ async fn namespace_post_handler(
             &parsed_path.canonical,
             PolicyVerb::Read,
             caller_ring,
-            state.opts.read_only,
+            state.is_effective_read_only(),
         )?;
     } else {
         check_mutation_policy(
@@ -1949,8 +1999,8 @@ async fn namespace_post_handler(
             PolicyVerb::Run,
             caller_ring,
         )?;
-        if state.opts.read_only {
-            return Err(ApiError::read_only());
+        if state.is_effective_read_only() {
+            return Err(state.mutation_blocked_error());
         }
     }
 
@@ -2071,7 +2121,7 @@ async fn domain_query_handler(
         }
         CanonicalDomain::Capabilities => {
             let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
-            let read_only = state.opts.read_only;
+            let read_only = state.is_effective_read_only();
             let linq = params.to_linq_string();
             let dq = parse_domain_query_str(CanonicalDomain::Capabilities, &linq)?;
             let wire_fmt =
@@ -2137,7 +2187,7 @@ async fn domain_point_lookup_handler(
     }
     let resp = if canonical == CanonicalDomain::Capabilities {
         let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
-        let read_only = state.opts.read_only;
+        let read_only = state.is_effective_read_only();
         run_engine_blocking(Arc::clone(&state.engine), move |eng| {
             eng.execute_capabilities_for_caller(
                 WireQuery::default(),
@@ -2319,14 +2369,15 @@ async fn lan_exec_handler(
         format!("lan/{target} {}", body.cmd.trim())
     };
     let parsed = parse_command_str(&full_cmd)?;
+    let effective_read_only = state.is_effective_read_only();
     check_command_policy(
         state.engine.as_ref(),
         &parsed,
         caller_ring,
-        state.opts.read_only,
+        effective_read_only,
     )?;
-    if state.opts.read_only && command_contains_mutation(&parsed) {
-        return Err(ApiError::read_only());
+    if effective_read_only && command_contains_mutation(&parsed) {
+        return Err(state.mutation_blocked_error());
     }
 
     let resp = run_engine_blocking(state.engine, move |eng| eng.execute_str(&full_cmd)).await?;
@@ -2488,7 +2539,7 @@ async fn lan_tile_handler(
     }
 
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
-    let read_only = state.opts.read_only;
+    let read_only = state.is_effective_read_only();
 
     let tile = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
         let local_card = match eng.execute_command(S2Command::Card)? {
@@ -2677,6 +2728,8 @@ async fn koi_handler(State(state): State<AppState>) -> Result<impl IntoResponse,
 struct PolicyResponse {
     policy: CapabilityPolicy,
     read_only_clamp: bool,
+    locked: bool,
+    effective_read_only: bool,
     caller_ring: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_path: Option<String>,
@@ -2751,9 +2804,12 @@ async fn policy_get_handler(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let locked = state.is_locked();
     Ok(Json(PolicyResponse {
         policy: state.engine.policy(),
         read_only_clamp: state.opts.read_only,
+        locked,
+        effective_read_only: state.opts.read_only || locked,
         caller_ring: caller_ring.as_str(),
         policy_path: policy_path_string(),
         warning: None,
@@ -2798,6 +2854,23 @@ async fn policy_put_handler(
 
     let mut next = state.engine.policy();
     let mut touched = false;
+    let mut policy_changed = false;
+    let mut want_locked_opt: Option<bool> = None;
+
+    if let Some(locked_val) = obj.get("locked") {
+        let Some(want_locked) = locked_val.as_bool() else {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`locked` must be a boolean",
+                "Example: {\"locked\": true} or {\"locked\": false}.",
+            ));
+        };
+        if state.opts.read_only && !want_locked {
+            return Err(ApiError::read_only());
+        }
+        want_locked_opt = Some(want_locked);
+        touched = true;
+    }
 
     if let Some(full_policy_val) = obj.get("policy") {
         let parsed: CapabilityPolicy =
@@ -2810,6 +2883,7 @@ async fn policy_put_handler(
             })?;
         next = parsed;
         touched = true;
+        policy_changed = true;
     }
 
     if let Some(posture_val) = obj.get("posture") {
@@ -2838,6 +2912,7 @@ async fn policy_put_handler(
             next.overrides = preset.overrides;
         }
         touched = true;
+        policy_changed = true;
     }
 
     if let Some(defaults_val) = obj.get("defaults") {
@@ -2858,6 +2933,7 @@ async fn policy_put_handler(
         apply_policy_verb_field(defaults_obj, "write", PolicyVerb::Write, &mut next.defaults)?;
         apply_policy_verb_field(defaults_obj, "run", PolicyVerb::Run, &mut next.defaults)?;
         touched = true;
+        policy_changed = true;
     }
 
     if let Some(ns_val) = obj.get("namespace") {
@@ -2886,22 +2962,34 @@ async fn policy_put_handler(
             next.overrides.insert(canonical_ns, rule);
         }
         touched = true;
+        policy_changed = true;
     }
 
     if !touched {
         return Err(ApiError::bad_request(
             "parse",
-            "PUT /api/policy requires at least one of `posture`, `namespace`, `defaults`, or `policy`",
-            "Example: {\"posture\": \"trusted_mesh\"} or {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}.",
+            "PUT /api/policy requires at least one of `locked`, `posture`, `namespace`, `defaults`, or `policy`",
+            "Example: {\"locked\": true}, {\"posture\": \"trusted_mesh\"}, or {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}.",
         ));
     }
 
-    state.engine.set_policy(next.clone());
-    let warning = persist_policy_best_effort(&next);
+    if let Some(want_locked) = want_locked_opt {
+        state.locked.store(want_locked, Ordering::Release);
+    }
 
+    let warning = if policy_changed {
+        state.engine.set_policy(next.clone());
+        persist_policy_best_effort(&next)
+    } else {
+        None
+    };
+
+    let locked = state.is_locked();
     Ok(Json(PolicyResponse {
         policy: next,
         read_only_clamp: state.opts.read_only,
+        locked,
+        effective_read_only: state.opts.read_only || locked,
         caller_ring: caller_ring.as_str(),
         policy_path: policy_path_string(),
         warning,
@@ -2965,7 +3053,7 @@ async fn exec_handler(
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
-    let read_only = state.opts.read_only;
+    let read_only = state.is_effective_read_only();
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let Json(val) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
@@ -3000,7 +3088,7 @@ async fn exec_handler(
             read_only,
         )?;
         if read_only && command_contains_mutation(&parsed) {
-            return Err(ApiError::read_only());
+            return Err(state.mutation_blocked_error());
         }
         let cmd_output_format = match &parsed {
             S2Command::Query(dq) => dq.output_format,
@@ -4074,7 +4162,7 @@ async fn dispatch_media_pipeline_response(
         state.engine.as_ref(),
         &pipeline,
         caller_ring,
-        state.opts.read_only,
+        state.is_effective_read_only(),
     )?;
 
     if pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
@@ -4478,7 +4566,7 @@ async fn watch_handler(
         &policy_target,
         PolicyVerb::Stream,
         caller_ring,
-        state.opts.read_only,
+        state.is_effective_read_only(),
     )?;
 
     let resolved_wire = spec
@@ -4606,6 +4694,12 @@ const MCP_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const MCP_ERR_INVALID_PARAMS: i64 = -32602;
 const MCP_ERR_INTERNAL: i64 = -32603;
 
+#[derive(Clone, Copy, Debug)]
+struct McpSafetyState {
+    read_only_clamp: bool,
+    effective_read_only: bool,
+}
+
 async fn mcp_handler(
     State(state): State<AppState>,
     connect_info: MaybeConnectInfo,
@@ -4613,10 +4707,13 @@ async fn mcp_handler(
     body: String,
 ) -> Response {
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let safety = McpSafetyState {
+        read_only_clamp: state.opts.read_only,
+        effective_read_only: state.is_effective_read_only(),
+    };
     let engine = state.engine;
-    let opts = state.opts;
     let outcome = tokio::task::spawn_blocking(move || {
-        handle_mcp_jsonrpc(engine.as_ref(), opts, caller_ring, &body)
+        handle_mcp_jsonrpc(engine.as_ref(), safety, caller_ring, &body)
     })
     .await;
 
@@ -4635,7 +4732,7 @@ async fn mcp_handler(
 
 fn handle_mcp_jsonrpc(
     engine: &S2Engine,
-    opts: ServeOptions,
+    safety: McpSafetyState,
     caller_ring: TrustRing,
     raw: &str,
 ) -> Option<Value> {
@@ -4701,7 +4798,7 @@ fn handle_mcp_jsonrpc(
         }
         "ping" => Some(mcp_jsonrpc_result(id, json!({}))),
         "tools/list" => Some(mcp_jsonrpc_result(id, mcp_tools_list_payload())),
-        "tools/call" => Some(handle_mcp_tools_call(engine, opts, caller_ring, id, params)),
+        "tools/call" => Some(handle_mcp_tools_call(engine, safety, caller_ring, id, params)),
         _ => Some(mcp_jsonrpc_error(
             id,
             MCP_ERR_METHOD_NOT_FOUND,
@@ -4767,7 +4864,7 @@ fn mcp_tools_list_payload() -> Value {
 
 fn handle_mcp_tools_call(
     engine: &S2Engine,
-    opts: ServeOptions,
+    safety: McpSafetyState,
     caller_ring: TrustRing,
     id: Value,
     params: Option<&Value>,
@@ -4804,7 +4901,7 @@ fn handle_mcp_tools_call(
 
     let result = match name {
         "s2_discover" => call_mcp_s2_discover(engine, args),
-        "s2_exec" => call_mcp_s2_exec(engine, opts, caller_ring, args),
+        "s2_exec" => call_mcp_s2_exec(engine, safety, caller_ring, args),
         _ => mcp_tool_error(&format!(
             "unknown tool `{name}`; available tools: s2_discover, s2_exec"
         )),
@@ -4862,7 +4959,7 @@ fn call_mcp_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>
 
 fn call_mcp_s2_exec(
     engine: &S2Engine,
-    opts: ServeOptions,
+    safety: McpSafetyState,
     caller_ring: TrustRing,
     args: &serde_json::Map<String, Value>,
 ) -> Value {
@@ -4877,15 +4974,27 @@ fn call_mcp_s2_exec(
             Ok(c) => c,
             Err(err) => return mcp_tool_s2_error(&err),
         };
-        if let Err(err) = check_command_policy(engine, &parsed, caller_ring, opts.read_only) {
+        if let Err(err) =
+            check_command_policy(engine, &parsed, caller_ring, safety.effective_read_only)
+        {
             return mcp_tool_s2_error(&err);
         }
-        if opts.read_only && command_contains_mutation(&parsed) {
+        if safety.effective_read_only && command_contains_mutation(&parsed) {
+            if safety.read_only_clamp {
+                return mcp_tool_error(
+                    "mutations are disabled in read-only telemetry mode (use --dry-run to plan). Hint: Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
+                );
+            }
             return mcp_tool_error(
-                "mutations are disabled in read-only telemetry mode (use --dry-run to plan). Hint: Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
+                "mutations are paused by the runtime safety lock (use --dry-run to preview). Hint: Unlock the safety lock from localhost (top-bar Lock chip or PUT /api/policy {\"locked\":false}), or append --dry-run to preview.",
             );
         }
-        return match execute_command_for_caller(engine, parsed, caller_ring, opts.read_only) {
+        return match execute_command_for_caller(
+            engine,
+            parsed,
+            caller_ring,
+            safety.effective_read_only,
+        ) {
             Ok(resp) => finish_mcp_exec_response(resp),
             Err(err) => mcp_tool_s2_error(&err),
         };
@@ -5844,7 +5953,10 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
-        let srv = spawn_fleet_server(ServeOptions { read_only: true }).await;
+        let srv = spawn_fleet_server(ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        }).await;
 
         // Discovery manifest advertises mode: "ro"
         let root_res = http_request(
@@ -5979,7 +6091,10 @@ mod tests {
 
     #[tokio::test]
     async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement() {
-        let srv = spawn_fleet_server(ServeOptions { read_only: true }).await;
+        let srv = spawn_fleet_server(ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        }).await;
 
         async fn post_mcp(addr: SocketAddr, payload: &str) -> HttpResponse {
             http_request(
@@ -6134,7 +6249,10 @@ mod tests {
         let srv_rw = spawn_fixture_server().await;
         let srv_ro = spawn_server(
             Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
-            ServeOptions { read_only: true },
+            ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        },
         )
         .await;
 
@@ -6686,7 +6804,10 @@ mod tests {
         //    while live Write/Run remains clamped to 403!
         let srv_ro = spawn_server(
             Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
-            ServeOptions { read_only: true },
+            ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        },
         )
         .await;
         let ro_put_pol = http_request(
@@ -8632,7 +8753,10 @@ mod tests {
         assert_eq!(lan_desc_v["caller_permitted"], false);
 
         // 4. Read-only daemon clamps Exec actions to permission_denied while keeping Rw readable
-        let ro_srv = spawn_fleet_server(ServeOptions { read_only: true }).await;
+        let ro_srv = spawn_fleet_server(ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        }).await;
         let ro_sync = http_request(
             ro_srv.addr,
             "GET",
@@ -9007,7 +9131,10 @@ mod tests {
             }),
         ));
         // Strictly read-only daemon mode: workload recommendation MUST remain allowed!
-        let srv = spawn_server(engine, ServeOptions { read_only: true }).await;
+        let srv = spawn_server(engine, ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        }).await;
 
         // 1. GET /api/lan/suitable
         let get_res = http_request(
@@ -9466,7 +9593,10 @@ mod tests {
             Arc::new(FixtureAdapter),
             Arc::new(WallTestFleet),
         ));
-        let srv = spawn_server(engine, ServeOptions { read_only: true }).await;
+        let srv = spawn_server(engine, ServeOptions {
+            read_only: true,
+            ..ServeOptions::default()
+        }).await;
 
         // 0. Endpoint directory advertises GET /api/lan/{target}/tile
         let root_res = http_request(
@@ -9651,5 +9781,147 @@ mod tests {
                 "app.js missing required console symbol/endpoint `{sym}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_safety_lock_toggles_localhost_only_and_never_overrides_forced_read_only() {
+        // 1. Live server starting with runtime safety lock engaged (read_only=false, initial_locked=true)
+        let srv = spawn_fleet_server(ServeOptions {
+            read_only: false,
+            initial_locked: true,
+        })
+        .await;
+
+        // Manifest reports mode="ro", read_only_clamp=false, locked=true, effective_read_only=true
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert_eq!(manifest["mode"], "ro");
+        assert_eq!(manifest["read_only_clamp"], false);
+        assert_eq!(manifest["locked"], true);
+        assert_eq!(manifest["effective_read_only"], true);
+
+        // Live mutation blocked with 403 kind="locked"
+        let stop_body = json!({"cmd": "service Spooler stop"}).to_string();
+        let locked_mut = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&stop_body),
+        )
+        .await;
+        assert_eq!(locked_mut.status, 403, "body: {}", locked_mut.body);
+        let locked_v: Value = serde_json::from_str(&locked_mut.body).unwrap();
+        assert_eq!(locked_v["kind"], "locked");
+
+        // --dry-run preview remains permitted while locked
+        let dry_body = json!({"cmd": "service Spooler stop --dry-run"}).to_string();
+        let dry_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&dry_body),
+        )
+        .await;
+        assert_eq!(dry_res.status, 200, "body: {}", dry_res.body);
+        let dry_v: Value = serde_json::from_str(&dry_res.body).unwrap();
+        assert_eq!(dry_v["kind"], "mutation");
+        assert_eq!(dry_v["dry_run"], true);
+
+        // Remote LAN caller cannot toggle safety lock (403 policy_denied)
+        let remote_unlock = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "192.168.1.250"),
+            ],
+            Some(r#"{"locked":false}"#),
+        )
+        .await;
+        assert_eq!(remote_unlock.status, 403, "body: {}", remote_unlock.body);
+        let remote_v: Value = serde_json::from_str(&remote_unlock.body).unwrap();
+        assert_eq!(remote_v["kind"], "policy_denied");
+
+        // Localhost unlock succeeds and flips locked=false, effective_read_only=false
+        let local_unlock = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"locked":false}"#),
+        )
+        .await;
+        assert_eq!(local_unlock.status, 200, "body: {}", local_unlock.body);
+        let unlock_v: Value = serde_json::from_str(&local_unlock.body).unwrap();
+        assert_eq!(unlock_v["locked"], false);
+        assert_eq!(unlock_v["effective_read_only"], false);
+        assert_eq!(unlock_v["read_only_clamp"], false);
+
+        // Live mutation now succeeds
+        let live_mut = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&stop_body),
+        )
+        .await;
+        assert_eq!(live_mut.status, 200, "body: {}", live_mut.body);
+
+        // Re-engaging safety lock from localhost blocks mutations again
+        let local_relock = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"locked":true}"#),
+        )
+        .await;
+        assert_eq!(local_relock.status, 200, "body: {}", local_relock.body);
+        let relock_v: Value = serde_json::from_str(&local_relock.body).unwrap();
+        assert_eq!(relock_v["locked"], true);
+        assert_eq!(relock_v["effective_read_only"], true);
+
+        let blocked_again = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&stop_body),
+        )
+        .await;
+        assert_eq!(blocked_again.status, 403, "body: {}", blocked_again.body);
+        let blocked_v: Value = serde_json::from_str(&blocked_again.body).unwrap();
+        assert_eq!(blocked_v["kind"], "locked");
+
+        // 2. Forced --read-only server NEVER permits unlocking from localhost
+        let ro_srv = spawn_fleet_server(ServeOptions {
+            read_only: true,
+            initial_locked: false,
+        })
+        .await;
+
+        let ro_unlock = http_request(
+            ro_srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"locked":false}"#),
+        )
+        .await;
+        assert_eq!(ro_unlock.status, 403, "body: {}", ro_unlock.body);
+        let ro_unlock_v: Value = serde_json::from_str(&ro_unlock.body).unwrap();
+        assert_eq!(ro_unlock_v["kind"], "read_only");
     }
 }

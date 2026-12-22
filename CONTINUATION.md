@@ -1,7 +1,7 @@
 # S² (Semantic Substrate) — Agent Continuation & Handover Guide
 
-> **Baseline:** `main` @ `54babf5` (plus this documentation sync)  
-> **Status:** Core substrate, **Trustworthy Fleet Queries epic (S2-01..S2-05)**, **`system.console`**, **DPMS/lock diagnostics & `system.display.virtual`**, **Fleet Control Plane Wall**, **Web Console live ANSI Terminal Viewer**, and **`get/set system.name`** are all implemented, tested, and pushed.
+> **Baseline:** `main` @ `aea4e1e`+ (with runtime safety lock & pencil rename UI)  
+> **Status:** Core substrate, **Trustworthy Fleet Queries epic (S2-01..S2-05)**, **`system.console`**, **DPMS/lock diagnostics & `system.display.virtual`**, **Fleet Control Plane Wall**, **Web Console live ANSI Terminal Viewer**, **`get/set system.name`** (with inline Cards pencil UI), and **Forced `--read-only` vs Localhost-Only Runtime Safety Lock (`--locked`)** are all implemented, tested, and pushed.
 
 Read **[`AGENTS.md`](AGENTS.md)** first — all invariants there are non-negotiable. This document captures exact project state, engineering discipline, hard-won cross-OS lessons, and the prioritized next queue so incoming agents can resume cleanly with zero drift.
 
@@ -27,7 +27,7 @@ Read **[`AGENTS.md`](AGENTS.md)** first — all invariants there are non-negotia
    - **Text-Mode Console (`ca11d0e`):** Pure-Rust Linux `/dev/vcsa*` + `/dev/vcsu*` reader (UTF-32 Unicode + 16-color VGA attributes + cursor), `s2 console`, `s2 console/tty1`, `s2 console.vts`, `as text/plain`, `as text/x-ansi`, pure-Rust 5×7 bitmap `as image/png`, live diff-only `watch console` SSE stream, `priv-tty-console` in `s2 setup --check`, default `TrustRing::Local` + `Secret`. Honestly omitted on Windows and `Unsupported` on FreeBSD `vt(4)`.
    - **DPMS/Lock Diagnostics & `system.display.virtual` (`36f7b86`):** Linux `/sys/class/drm/card*-*/dpms` + `loginctl LockedHint` capture failure diagnosis; passive 0%-idle virtual display runtime probes (`weston`/`cage`/`sway`/`Xvfb` on Linux, WDDM IDD drivers on Windows).
    - **Fleet Control Plane Wall (`178852b`) & Web Console Live ANSI Viewer (`96b1036`):** `GET /api/lan/{target}/tile` (pixel → console → honest telemetry fallback enforcing `TrustRing::Local` & Koi HTTPS) + zero-`innerHTML` Web Console Fleet Wall, 6th Live tab Console card, per-host Console lens (local + remote), and Workbench rich ANSI terminal rendering.
-   - **Host Naming (`54babf5`):** `get system.name` & `set system.name <name>` (moniker: `hostname`) with strict RFC-1123 validation, `--dry-run`, `no_op` detection, and native executors across Linux (systemd/OpenRC/runit/NixOS declarative), FreeBSD (`hostname` + `sysrc`), and Windows (`Get/SetComputerNameExW` + reboot notice).
+   - **Host Naming (`54babf5`, UI `aea4e1e`) & Runtime Safety Lock:** `get system.name` & `set system.name <name>` (moniker: `hostname`) with strict RFC-1123 validation, inline pencil rename drawer on Cards panes, and a two-layer safety model: forced startup `--read-only` clamp (cannot be unlocked at runtime) vs live mode (`s2 serve` / `s2 serve --locked`) with localhost-only `PUT /api/policy {"locked": true|false}` and clickable top-bar `Locked (ro)` / `Live (rw)` toggle chip.
 
 ### Verified Test Baselines
 - **Windows 11 x86_64:** `457 passed, 0 failed` (`cargo test --workspace -- --test-threads=1`), `0` Clippy warnings.
