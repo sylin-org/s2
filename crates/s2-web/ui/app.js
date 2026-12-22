@@ -13,6 +13,7 @@
   const SUBLENSES = [
     { id: "overview", label: "Overview" },
     { id: "operations", label: "Operations", domain: "power" },
+    { id: "packages", label: "Packages", domain: "packages" },
     { id: "controls", label: "Controls", domain: "capabilities" },
     { id: "console", label: "Console", domain: "console" },
     { id: "devices", label: "Devices", domain: "devices" },
@@ -527,11 +528,21 @@
     selectedMachine: "this", // "this" | "all" | "peer:<id>" | "uninstrumented:<name>"
     machineFilter: "",
     uninstrumentedOpen: false,
-    activeSublens: "overview", // overview | operations | controls | console | devices | services | processes | sockets | diff
-    peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, controls, operations, console, lastDiff, lastSnapshot }
+    activeSublens: "overview", // overview | operations | packages | controls | console | devices | services | processes | sockets | diff
+    peerCache: new Map(), // peerId -> { doctor, rollup, lenses: Map, controls, operations, packages, console, lastDiff, lastSnapshot }
     thisLenses: new Map(), // domain -> response
     thisControls: null, // { loading, error, capabilities, audio, playbackDevices, recordingDevices, appearance, clock, clipboardMimes, lastReceipt }
-    thisOperations: null, // { loading, loaded, error, power, session, substrate, wolCache, activeAction, lastReceipt }
+    thisOperations: null, // { loading, loaded, error, power, session, substrate, update, wolCache, activeAction, lastReceipt }
+    thisPackages: null, // { loading, loaded, error, managers, packages, updates, filter, tab, upgradeDrawerOpen, busy, receipt }
+    fleetUpdate: {
+      open: false,
+      scope: "all",
+      busy: false,
+      lastCmd: "",
+      lastDryRun: true,
+      result: null,
+      error: null
+    },
     wolCache: [],
     wolCacheLoaded: false,
     wolCacheLoading: false,
@@ -574,6 +585,13 @@
 
   let settingsCtrl = null;
   let toastTimer = null;
+
+  // Demand-activated async update job poller (2.5s only while job is checking/downloading/applying; 0% idle load)
+  const updatePollState = {
+    timer: null,
+    machineKey: null,
+    inFlight: false
+  };
 
   // Demand-activated Audio Spectrum Visualizer state (0% CPU while idle)
   const spectrumState = {
@@ -1407,6 +1425,7 @@
     if (target !== "cards") {
       stopSpectrum();
       stopCardsConsoleStream();
+      stopUpdateJobPoll();
       stopFleetWallAutoRefresh();
     }
     if (target !== "live") {
@@ -1685,6 +1704,7 @@
         click: () => {
           stopSpectrum();
           stopCardsConsoleStream();
+          stopUpdateJobPoll();
           state.selectedMachine = "all";
           renderCardsRail();
           renderCardsPane();
@@ -1732,6 +1752,7 @@
         "aria-current": state.selectedMachine === "this" ? "true" : undefined,
         on: {
           click: () => {
+            stopUpdateJobPoll();
             state.selectedMachine = "this";
             renderCardsRail();
             renderCardsPane();
@@ -1789,6 +1810,7 @@
             click: () => {
               stopSpectrum();
               stopCardsConsoleStream();
+              stopUpdateJobPoll();
               state.selectedMachine = key;
               renderCardsRail();
               renderCardsPane();
@@ -1858,6 +1880,7 @@
               click: () => {
                 stopSpectrum();
                 stopCardsConsoleStream();
+                stopUpdateJobPoll();
                 state.selectedMachine = key;
                 state.uninstrumentedOpen = true;
                 renderCardsRail();
@@ -1892,6 +1915,7 @@
         lenses: new Map(),
         controls: null,
         operations: null,
+        packages: null,
         console: null,
         snapshot: null,
         diff: null
@@ -1927,6 +1951,10 @@
     if (lens === "overview" || lens === "diff") return;
     if (lens === "operations") {
       await loadOperationsData(machineKey, false);
+      return;
+    }
+    if (lens === "packages") {
+      await loadPackagesData(machineKey, false);
       return;
     }
     if (lens === "controls") {
@@ -2440,6 +2468,9 @@
     if (state.selectedMachine !== "this" || state.activeSublens !== "controls") {
       stopSpectrum();
     }
+    if (state.activeSublens !== "operations" || updatePollState.machineKey !== state.selectedMachine) {
+      stopUpdateJobPoll();
+    }
     if (state.selectedMachine !== "all") {
       stopFleetWallAutoRefresh();
     }
@@ -2708,6 +2739,9 @@
             if (l.id !== "console") {
               stopCardsConsoleStream();
             }
+            if (l.id !== "operations") {
+              stopUpdateJobPoll();
+            }
             state.activeSublens = l.id;
             renderCardsPane();
             loadSublensData(state.selectedMachine, l.id);
@@ -2742,6 +2776,8 @@
       renderOverviewSublens(lensBody, rollup, peerCard, targetPrefix);
     } else if (state.activeSublens === "operations") {
       renderOperationsSublens(lensBody, state.selectedMachine, peerCard, rollup, targetPrefix);
+    } else if (state.activeSublens === "packages") {
+      renderPackagesSublens(lensBody, state.selectedMachine, peerCard, rollup, targetPrefix);
     } else if (state.activeSublens === "controls") {
       renderControlsSublens(lensBody, state.selectedMachine, peerCard, targetPrefix);
     } else if (state.activeSublens === "console") {
@@ -3510,6 +3546,51 @@
     return null;
   }
 
+  const UPDATE_SCOPES = [
+    { id: "all", label: "All" },
+    { id: "software", label: "Software" },
+    { id: "security", label: "Security" },
+    { id: "firmware", label: "Firmware" }
+  ];
+
+  const UPDATE_REBOOT_OPTIONS = [
+    { id: "never", label: "Never auto-reboot" },
+    { id: "if_needed", label: "Reboot if needed" }
+  ];
+
+  const UPDATE_ACTIVE_JOB_STATES = new Set(["checking", "downloading", "applying"]);
+  const PKG_ROW_CAP = 200;
+
+  function s2Get(cmd, opts = {}) {
+    return apiJson(`/api/v1/s2?c=${encodeURIComponent(cmd)}`, opts);
+  }
+
+  function s2Post(cmd, opts = {}) {
+    const { headers, ...rest } = opts;
+    return apiJson("/api/v1/s2", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      body: JSON.stringify({ c: cmd }),
+      ...rest
+    });
+  }
+
+  function s2CommandForMachine(machineKey, innerCmd) {
+    if (machineKey === "this") return innerCmd;
+    const peerId = machineKey.slice(5);
+    return `fleet/${peerId} ${innerCmd}`;
+  }
+
+  async function s2ExecForMachine(machineKey, innerCmd, { method = "GET", timeoutMs } = {}) {
+    const fullCmd = s2CommandForMachine(machineKey, innerCmd);
+    const reqOpts = timeoutMs ? { timeoutMs } : {};
+    const raw = method === "POST"
+      ? await s2Post(fullCmd, reqOpts)
+      : await s2Get(fullCmd, reqOpts);
+    if (machineKey === "this") return raw;
+    return unwrapOpsFleetResponse(raw, machineKey.slice(5));
+  }
+
   function unwrapOpsFleetResponse(resp, peerId) {
     if (resp && resp.kind === "fleet_result") {
       const fail = (resp.failures || [])[0];
@@ -3521,6 +3602,13 @@
         };
       }
       const first = (resp.results || [])[0];
+      if (!first && Array.isArray(resp.skipped_hosts) && resp.skipped_hosts.length > 0) {
+        throw {
+          kind: "capability_unavailable",
+          error: `${peerId} skipped this query (capability unavailable on host)`,
+          hint: ""
+        };
+      }
       return first?.response || null;
     }
     return resp;
@@ -3622,17 +3710,94 @@
       power: null,
       session: null,
       substrate: null,
+      update: null,
       powerError: null,
       sessionError: null,
       substrateError: null,
+      updateError: null,
       wolCache: [],
       activeAction: null,
       delay: "2s",
       busy: false,
       lastReceipt: null,
+      updateDrawerOpen: false,
+      updateScope: "all",
+      updateReboot: "never",
+      updateBusy: false,
+      updateReceipt: null,
       wolBusy: false,
       wolReceipt: null
     };
+  }
+
+  function isUpdateJobActive(updateData) {
+    const st = String(updateData?.active_job?.state || "").trim().toLowerCase();
+    return UPDATE_ACTIVE_JOB_STATES.has(st);
+  }
+
+  function stopUpdateJobPoll() {
+    if (updatePollState.timer) {
+      clearInterval(updatePollState.timer);
+      updatePollState.timer = null;
+    }
+    updatePollState.machineKey = null;
+    updatePollState.inFlight = false;
+  }
+
+  function syncUpdateJobPoll(machineKey, updateData) {
+    const viewingOps = state.view === "cards"
+      && state.selectedMachine === machineKey
+      && state.activeSublens === "operations";
+    if (!viewingOps || !isUpdateJobActive(updateData)) {
+      if (updatePollState.machineKey === machineKey || !viewingOps) {
+        stopUpdateJobPoll();
+      }
+      return;
+    }
+    if (updatePollState.timer && updatePollState.machineKey === machineKey) {
+      return;
+    }
+    stopUpdateJobPoll();
+    updatePollState.machineKey = machineKey;
+    updatePollState.timer = setInterval(() => {
+      if (
+        state.view !== "cards"
+        || state.selectedMachine !== machineKey
+        || state.activeSublens !== "operations"
+      ) {
+        stopUpdateJobPoll();
+        return;
+      }
+      refreshUpdateStatusOnly(machineKey);
+    }, 2500);
+  }
+
+  async function refreshUpdateStatusOnly(machineKey) {
+    if (updatePollState.inFlight) return;
+    const slot = getOperationsSlot(machineKey);
+    const wasActive = isUpdateJobActive(slot.update);
+    updatePollState.inFlight = true;
+    try {
+      const raw = await s2ExecForMachine(machineKey, "get update", { method: "GET", timeoutMs: 20000 });
+      slot.update = extractNamespaceEntries(raw);
+      slot.updateError = null;
+      const nowActive = isUpdateJobActive(slot.update);
+      syncUpdateJobPoll(machineKey, slot.update);
+      if (wasActive && !nowActive) {
+        // Refresh full operations snapshot once the background update finishes (e.g. reboot_required)
+        loadOperationsData(machineKey, true);
+      } else if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+        renderCardsPane();
+      }
+    } catch (err) {
+      slot.updateError = formatOpsError(err).message;
+      stopUpdateJobPoll();
+      if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+        renderCardsPane();
+      }
+    } finally {
+      updatePollState.inFlight = false;
+    }
   }
 
   function getOperationsSlot(machineKey) {
@@ -3685,7 +3850,8 @@
           apiJson("/api/this/ns/system.power"),
           apiJson("/api/this/ns/system.session"),
           apiJson("/api/this/ns/system.substrate"),
-          apiJson("/api/lan/wol")
+          apiJson("/api/lan/wol"),
+          s2ExecForMachine("this", "get update", { method: "GET", timeoutMs: 25000 })
         ]);
       }
       const peerId = machineKey.slice(5);
@@ -3701,12 +3867,13 @@
         execRemote("get power"),
         execRemote("get session"),
         execRemote("get substrate"),
-        apiJson("/api/lan/wol")
+        apiJson("/api/lan/wol"),
+        s2ExecForMachine(machineKey, "get update", { method: "GET", timeoutMs: 25000 })
       ]);
     };
 
     try {
-      const [powerRes, sessionRes, substrateRes, wolRes] = await fetchLocalOrRemote();
+      const [powerRes, sessionRes, substrateRes, wolRes, updateRes] = await fetchLocalOrRemote();
 
       if (powerRes.status === "fulfilled") {
         slot.power = extractNamespaceEntries(powerRes.value);
@@ -3741,10 +3908,19 @@
         slot.wolCache = Array.isArray(state.wolCache) ? state.wolCache : [];
       }
 
-      if (!slot.power && !slot.session && !slot.substrate) {
-        slot.error = slot.powerError || slot.sessionError || slot.substrateError || "Failed to load operations telemetry";
+      if (updateRes.status === "fulfilled") {
+        slot.update = extractNamespaceEntries(updateRes.value);
+        slot.updateError = null;
+      } else {
+        slot.update = null;
+        slot.updateError = formatOpsError(updateRes.reason).message;
+      }
+
+      if (!slot.power && !slot.session && !slot.substrate && !slot.update) {
+        slot.error = slot.powerError || slot.sessionError || slot.substrateError || slot.updateError || "Failed to load operations telemetry";
       }
       slot.loaded = true;
+      syncUpdateJobPoll(machineKey, slot.update);
     } catch (err) {
       slot.error = formatOpsError(err).message;
       slot.loaded = true;
@@ -3754,6 +3930,424 @@
         renderCardsPane();
       }
     }
+  }
+
+  async function executeUpdateCheck(machineKey) {
+    const slot = getOperationsSlot(machineKey);
+    if (slot.updateBusy) return;
+    slot.updateBusy = true;
+    const innerCmd = "run update.check";
+    slot.updateReceipt = {
+      tone: "muted",
+      title: "Checking for software & firmware updates…",
+      outcome: "",
+      message: s2CommandForMachine(machineKey, innerCmd),
+      nativeAction: "",
+      hint: ""
+    };
+    if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+      renderCardsPane();
+    }
+    try {
+      const receipt = await s2ExecForMachine(machineKey, innerCmd, { method: "POST", timeoutMs: 45000 });
+      const outcome = receipt?.outcome || "applied";
+      const message = receipt?.message || "Update check completed";
+      const nativeAction = receipt?.native_action || "";
+      slot.updateReceipt = {
+        tone: "ok",
+        title: "Update check completed",
+        outcome,
+        message,
+        nativeAction,
+        hint: ""
+      };
+      showToast(`Check updates: ${outcome}`);
+      await refreshUpdateStatusOnly(machineKey);
+    } catch (err) {
+      const parsed = formatOpsError(err);
+      const kindSuffix = parsed.kind ? ` (${parsed.kind})` : "";
+      slot.updateReceipt = {
+        tone: "error",
+        title: `Update check failed${kindSuffix}`,
+        outcome: parsed.kind || "error",
+        message: parsed.message,
+        nativeAction: "",
+        hint: parsed.hint
+      };
+      showToast(parsed.message, true);
+    } finally {
+      slot.updateBusy = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  async function executeSystemUpdateRun(machineKey, { scope = "all", reboot = "never", dryRun = true } = {}) {
+    const slot = getOperationsSlot(machineKey);
+    if (slot.updateBusy) return;
+    slot.updateBusy = true;
+    const innerCmd = `run update.run scope=${scope} reboot=${reboot}${dryRun ? " --dry-run" : ""}`;
+    slot.updateReceipt = {
+      tone: "muted",
+      title: dryRun ? "Planning system update…" : "Starting system update…",
+      outcome: "",
+      message: s2CommandForMachine(machineKey, innerCmd),
+      nativeAction: "",
+      hint: ""
+    };
+    if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+      renderCardsPane();
+    }
+    try {
+      const receipt = await s2ExecForMachine(machineKey, innerCmd, {
+        method: dryRun ? "GET" : "POST",
+        timeoutMs: 45000
+      });
+      const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
+      const message = receipt?.message || (dryRun ? "System update dry-run planned" : "System update started");
+      const nativeAction = receipt?.native_action || "";
+      slot.updateReceipt = {
+        tone: dryRun ? "plan" : "ok",
+        title: dryRun ? `Dry-run plan — System Update (${scope})` : `System Update started (${scope})`,
+        outcome,
+        message,
+        nativeAction,
+        hint: ""
+      };
+      if (!dryRun) {
+        showToast(`System update (${scope}): ${outcome}`);
+        setTimeout(() => {
+          refreshUpdateStatusOnly(machineKey);
+        }, 350);
+      }
+    } catch (err) {
+      const parsed = formatOpsError(err);
+      const kindSuffix = parsed.kind ? ` (${parsed.kind})` : "";
+      slot.updateReceipt = {
+        tone: "error",
+        title: `System update declined or failed${kindSuffix}`,
+        outcome: parsed.kind || "error",
+        message: parsed.message,
+        nativeAction: "",
+        hint: parsed.hint
+      };
+      showToast(parsed.message, true);
+    } finally {
+      slot.updateBusy = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  function updateOutcomeBadgeClass(outcome) {
+    const v = String(outcome || "").trim().toLowerCase();
+    if (!v || v === "unknown" || v === "never" || v === "none") return "badge";
+    if (v.includes("fail") || v.includes("err")) return "badge crit";
+    if (v.includes("ok") || v.includes("success") || v.includes("up_to_date") || v.includes("completed") || v.includes("clean")) {
+      return "ops-badge-ok";
+    }
+    return "ops-badge-warn";
+  }
+
+  function buildSystemUpdateCard(machineKey, hostname, slot, hostReadOnly, hostReadOnlyReason) {
+    const update = slot.update;
+    syncUpdateJobPoll(machineKey, update);
+
+    const card = el("section", { class: "ops-section ops-update-card" });
+    const runBtnActive = Boolean(slot.updateDrawerOpen);
+    card.appendChild(el("div", { class: "ops-section-head" },
+      el("span", { class: "kicker", text: "System Updates & Firmware" }),
+      el("div", { class: "ops-update-head-actions" },
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: slot.updateBusy || hostReadOnly,
+          title: hostReadOnly ? hostReadOnlyReason : `Run update check on ${hostname}`,
+          text: slot.updateBusy ? "Working…" : "Check Updates",
+          on: { click: () => executeUpdateCheck(machineKey) }
+        }),
+        el("button", {
+          class: `primary-button sm${runBtnActive ? " active" : ""}`,
+          type: "button",
+          "aria-expanded": String(runBtnActive),
+          text: "Run System Update",
+          on: {
+            click: () => {
+              slot.updateDrawerOpen = !slot.updateDrawerOpen;
+              renderCardsPane();
+            }
+          }
+        })
+      )
+    ));
+
+    if (!update) {
+      card.appendChild(el("div", {
+        class: "ops-stat-sub",
+        text: slot.updateError || "System update telemetry unavailable on this host."
+      }));
+    } else {
+      // Badges row: Auto-update + schedule, Last outcome, Tracks pills
+      const autoLabel = update.auto_update_enabled === true
+        ? "Auto-update: On"
+        : update.auto_update_enabled === false
+          ? "Auto-update: Off"
+          : "Auto-update: Unknown";
+      const autoClass = update.auto_update_enabled === true
+        ? "ops-badge-ok"
+        : update.auto_update_enabled === false
+          ? "ops-badge-warn"
+          : "badge";
+      const lastOutcome = String(update.last_outcome || update.state || "unknown");
+      const tracks = Array.isArray(update.tracks) ? update.tracks : [];
+
+      const badgesRow = el("div", { class: "ops-update-badges" },
+        el("span", {
+          class: autoClass,
+          text: update.auto_update_schedule ? `${autoLabel} · ${update.auto_update_schedule}` : autoLabel
+        }),
+        el("span", {
+          class: updateOutcomeBadgeClass(lastOutcome),
+          title: update.last_run_at_ms ? `Last run ${formatEpochMsRelative(update.last_run_at_ms)}` : "",
+          text: `Last: ${lastOutcome}`
+        }),
+        update.last_run_at_ms
+          ? el("span", { class: "ops-update-meta-note", text: formatEpochMsRelative(update.last_run_at_ms) })
+          : null,
+        update.reboot_required
+          ? el("span", { class: "ops-badge-warn", text: "Reboot required" })
+          : null
+      );
+      if (tracks.length > 0) {
+        const tracksWrap = el("div", { class: "ops-update-tracks", "aria-label": "Update tracks" },
+          tracks.map((t) => el("span", { class: "ops-track-pill", text: String(t) }))
+        );
+        badgesRow.appendChild(tracksWrap);
+      }
+      card.appendChild(badgesRow);
+
+      // Pending counts strip: Software, Security (amber if >0), Firmware (amber if >0)
+      const swCount = Number(update.pending_software_count || 0);
+      const secCount = Number(update.pending_security_count || 0);
+      const fwCount = Number(update.pending_firmware_count || 0);
+
+      card.appendChild(el("div", { class: "ops-update-counts" },
+        el("div", { class: `ops-update-count-cell${swCount > 0 ? " is-active" : ""}` },
+          el("span", { class: "ops-stat-label", text: "Software" }),
+          el("span", { class: "ops-update-count-val", text: String(swCount) })
+        ),
+        el("div", { class: `ops-update-count-cell${secCount > 0 ? " is-warn" : ""}` },
+          el("span", { class: "ops-stat-label", text: "Security" }),
+          el("span", { class: "ops-update-count-val", text: String(secCount) })
+        ),
+        el("div", { class: `ops-update-count-cell${fwCount > 0 ? " is-warn" : ""}` },
+          el("span", { class: "ops-stat-label", text: "Firmware" }),
+          el("span", { class: "ops-update-count-val", text: String(fwCount) })
+        )
+      ));
+
+      // Pending firmware updates list when non-empty
+      const fwList = Array.isArray(update.firmware_updates) ? update.firmware_updates : [];
+      if (fwList.length > 0) {
+        const fwBox = el("div", { class: "ops-fw-list" },
+          el("span", { class: "ops-stat-label", text: `Pending firmware capsules (${fwList.length})` }),
+          el("ul", { class: "ops-fw-items" },
+            fwList.map((fw) => el("li", { class: "ops-fw-item" },
+              el("div", { class: "ops-fw-item-head" },
+                el("strong", { text: fw.device || "Firmware device" }),
+                el("code", {
+                  class: "ops-mono",
+                  text: `${fw.current_version || "?"} → ${fw.available_version || "?"}`
+                })
+              ),
+              fw.summary ? el("div", { class: "ops-stat-sub", text: fw.summary }) : null
+            ))
+          )
+        );
+        card.appendChild(fwBox);
+      }
+
+      if (update.detail) {
+        card.appendChild(el("div", { class: "ops-stat-sub", text: String(update.detail) }));
+      }
+
+      // Active / Recent Async Job Progress Box
+      const job = update.active_job;
+      if (job && typeof job === "object") {
+        const jobState = String(job.state || "unknown");
+        const jobActive = UPDATE_ACTIVE_JOB_STATES.has(jobState.toLowerCase());
+        const hasPct = job.progress_pct !== null && job.progress_pct !== undefined && Number.isFinite(Number(job.progress_pct));
+        const pct = hasPct ? Math.max(0, Math.min(100, Number(job.progress_pct))) : (jobState.toLowerCase() === "completed" ? 100 : null);
+        const logLines = Array.isArray(job.log_tail) ? job.log_tail : [];
+
+        const jobBox = el("div", { class: `ops-job-box${jobActive ? " is-running" : ""}` },
+          el("div", { class: "ops-job-head" },
+            el("div", { class: "ops-job-title-row" },
+              el("span", {
+                class: jobActive ? "ops-badge-warn" : updateOutcomeBadgeClass(jobState),
+                text: jobState
+              }),
+              el("code", { class: "ops-mono", text: job.job_id || "update-job" }),
+              job.scope ? el("span", { class: "ops-track-pill", text: `scope=${job.scope}` }) : null
+            ),
+            el("div", { class: "ops-job-meta" },
+              job.phase ? el("span", { class: "ops-job-phase", text: job.phase }) : null,
+              pct !== null ? el("span", { class: "ops-mono", text: `${pct}%` }) : null,
+              jobActive ? el("span", { class: "ops-job-live", text: "Live · 2.5s" }) : null
+            )
+          ),
+          el("div", {
+            class: "ops-progress-track",
+            role: "progressbar",
+            "aria-valuemin": "0",
+            "aria-valuemax": "100",
+            "aria-valuenow": pct !== null ? String(pct) : undefined
+          },
+            el("div", {
+              class: `ops-progress-fill${jobActive && pct === null ? " is-indeterminate" : ""}${jobState.toLowerCase().includes("fail") ? " is-error" : ""}`,
+              style: pct !== null ? { width: `${pct}%` } : undefined
+            })
+          ),
+          job.error ? el("div", { class: "ops-receipt-hint", text: `Error: ${job.error}` }) : null,
+          logLines.length > 0
+            ? el("div", { class: "ops-log-tail", role: "log", "aria-label": "Update job log tail" },
+                logLines.map((line) => el("div", { class: "ops-log-line", text: String(line) }))
+              )
+            : null
+        );
+        card.appendChild(jobBox);
+      }
+    }
+
+    // Safe 2-step Inline Confirm Drawer for Run System Update
+    if (slot.updateDrawerOpen) {
+      const previewCmd = `run update.run scope=${slot.updateScope} reboot=${slot.updateReboot}`;
+      const runUnsupported = update?.supports_run === false;
+      const startDisabled = slot.updateBusy || hostReadOnly || runUnsupported;
+      const startTitle = hostReadOnly
+        ? hostReadOnlyReason
+        : runUnsupported
+          ? "This host reports supports_run=false (declarative or unmanaged update pipeline)."
+          : `Execute ${previewCmd} on ${hostname}`;
+
+      const drawer = el("div", { class: "ops-confirm-drawer" },
+        el("div", { class: "ops-confirm-head" },
+          el("div", { class: "ops-confirm-title-wrap" },
+            el("strong", { class: "ops-confirm-title", text: `Run System Update — ${hostname}` }),
+            el("code", { class: "ops-confirm-cmd", text: previewCmd })
+          ),
+          el("span", {
+            class: "ops-confirm-desc",
+            text: "Preview (--dry-run) shows the exact native command without modifying the host."
+          })
+        ),
+        el("div", { class: "ops-delay-row" },
+          el("span", { class: "ops-delay-label", text: "Scope" }),
+          el("div", { class: "ops-delay-pills", role: "group", "aria-label": "Update scope" },
+            UPDATE_SCOPES.map((opt) => {
+              const chosen = slot.updateScope === opt.id;
+              return el("button", {
+                class: `ops-delay-pill${chosen ? " active" : ""}`,
+                type: "button",
+                "aria-pressed": String(chosen),
+                disabled: slot.updateBusy,
+                text: opt.label,
+                on: {
+                  click: () => {
+                    slot.updateScope = opt.id;
+                    renderCardsPane();
+                  }
+                }
+              });
+            })
+          )
+        ),
+        el("div", { class: "ops-delay-row" },
+          el("span", { class: "ops-delay-label", text: "Reboot" }),
+          el("div", { class: "ops-delay-pills", role: "group", "aria-label": "Reboot policy" },
+            UPDATE_REBOOT_OPTIONS.map((opt) => {
+              const chosen = slot.updateReboot === opt.id;
+              return el("button", {
+                class: `ops-delay-pill${chosen ? " active" : ""}`,
+                type: "button",
+                "aria-pressed": String(chosen),
+                disabled: slot.updateBusy,
+                text: opt.label,
+                on: {
+                  click: () => {
+                    slot.updateReboot = opt.id;
+                    renderCardsPane();
+                  }
+                }
+              });
+            })
+          )
+        ),
+        el("div", { class: "ops-confirm-actions" },
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            disabled: slot.updateBusy,
+            text: "Preview (--dry-run)",
+            on: {
+              click: () => executeSystemUpdateRun(machineKey, {
+                scope: slot.updateScope,
+                reboot: slot.updateReboot,
+                dryRun: true
+              })
+            }
+          }),
+          el("button", {
+            class: "primary-button sm",
+            type: "button",
+            disabled: startDisabled,
+            title: startTitle,
+            text: slot.updateBusy ? "Starting…" : "Start Update",
+            on: {
+              click: () => executeSystemUpdateRun(machineKey, {
+                scope: slot.updateScope,
+                reboot: slot.updateReboot,
+                dryRun: false
+              })
+            }
+          }),
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            disabled: slot.updateBusy,
+            text: "Cancel",
+            on: {
+              click: () => {
+                slot.updateDrawerOpen = false;
+                renderCardsPane();
+              }
+            }
+          })
+        ),
+        hostReadOnly
+          ? el("div", { class: "ops-confirm-ro-note", text: hostReadOnlyReason })
+          : runUnsupported
+            ? el("div", { class: "ops-confirm-ro-note", text: "Live update execution is disabled on this host (supports_run=false). Preview (--dry-run) remains available." })
+            : null
+      );
+
+      if (slot.updateReceipt) {
+        drawer.appendChild(buildOpsReceiptBox(slot.updateReceipt, () => {
+          slot.updateReceipt = null;
+          renderCardsPane();
+        }));
+      }
+      card.appendChild(drawer);
+    } else if (slot.updateReceipt) {
+      card.appendChild(buildOpsReceiptBox(slot.updateReceipt, () => {
+        slot.updateReceipt = null;
+        renderCardsPane();
+      }));
+    }
+
+    return card;
   }
 
   async function executeOperationsAction(machineKey, actionDef, { dryRun = true, delay = "2s" } = {}) {
@@ -4089,6 +4683,9 @@
 
     wrap.appendChild(grid);
 
+    // ---- System Updates & Firmware Card ----
+    wrap.appendChild(buildSystemUpdateCard(machineKey, hostname, slot, hostReadOnly, hostReadOnlyReason));
+
     // ---- Admin Actions Grid + 2-step Inline Confirmation Drawer ----
     const actionsSection = el("section", { class: "ops-section" });
     actionsSection.appendChild(el("div", { class: "ops-section-head" },
@@ -4311,6 +4908,521 @@
     }
 
     wrap.appendChild(wolSection);
+    container.appendChild(wrap);
+  }
+
+  // ---------------------------- Packages Sub-Tab ---------------------------
+
+  function createEmptyPackagesSlot() {
+    return {
+      loading: false,
+      loaded: false,
+      error: null,
+      managers: [],
+      managersError: null,
+      packages: [],
+      packagesError: null,
+      updates: [],
+      updatesError: null,
+      filter: "",
+      tab: "all",
+      upgradeDrawerOpen: false,
+      busy: false,
+      receipt: null
+    };
+  }
+
+  function getPackagesSlot(machineKey) {
+    if (machineKey === "this") {
+      if (!state.thisPackages) {
+        state.thisPackages = createEmptyPackagesSlot();
+      }
+      return state.thisPackages;
+    }
+    const peerId = machineKey.slice(5);
+    const entry = getPeerEntry(peerId);
+    if (!entry.packages) {
+      entry.packages = createEmptyPackagesSlot();
+    }
+    return entry.packages;
+  }
+
+  function extractPackageRows(resp) {
+    if (!resp) return [];
+    if (Array.isArray(resp.rows)) return resp.rows;
+    if (Array.isArray(resp)) return resp;
+    return [];
+  }
+
+  function extractPackageManagers(resp) {
+    const entries = extractNamespaceEntries(resp);
+    if (Array.isArray(entries?.managers)) return entries.managers;
+    if (Array.isArray(resp?.managers)) return resp.managers;
+    if (Array.isArray(resp?.rows)) return resp.rows;
+    return [];
+  }
+
+  async function loadPackagesData(machineKey, force = false) {
+    const slot = getPackagesSlot(machineKey);
+    if (slot.loading) return;
+    if (slot.loaded && !force) return;
+
+    slot.loading = true;
+    slot.error = null;
+    if (state.selectedMachine === machineKey && state.activeSublens === "packages") {
+      renderCardsPane();
+    }
+
+    try {
+      const [mgrRes, pkgRes, updRes] = await Promise.allSettled([
+        s2ExecForMachine(machineKey, "get packages.managers", { method: "GET", timeoutMs: 25000 }),
+        s2ExecForMachine(machineKey, "packages", { method: "GET", timeoutMs: 30000 }),
+        s2ExecForMachine(machineKey, "packages.updates", { method: "GET", timeoutMs: 30000 })
+      ]);
+
+      if (mgrRes.status === "fulfilled") {
+        slot.managers = extractPackageManagers(mgrRes.value);
+        slot.managersError = null;
+      } else {
+        slot.managers = [];
+        slot.managersError = formatOpsError(mgrRes.reason).message;
+      }
+
+      if (pkgRes.status === "fulfilled") {
+        slot.packages = extractPackageRows(pkgRes.value);
+        slot.packagesError = null;
+      } else {
+        slot.packages = [];
+        slot.packagesError = formatOpsError(pkgRes.reason).message;
+      }
+
+      if (updRes.status === "fulfilled") {
+        slot.updates = extractPackageRows(updRes.value);
+        slot.updatesError = null;
+      } else {
+        slot.updates = [];
+        slot.updatesError = formatOpsError(updRes.reason).message;
+      }
+
+      if (mgrRes.status === "rejected" && pkgRes.status === "rejected" && updRes.status === "rejected") {
+        slot.error = slot.packagesError || slot.managersError || slot.updatesError || "Failed to load package inventory";
+      }
+      slot.loaded = true;
+    } catch (err) {
+      slot.error = formatOpsError(err).message;
+      slot.loaded = true;
+    } finally {
+      slot.loading = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "packages") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  async function executePackageAction(machineKey, action, { dryRun = false } = {}) {
+    const slot = getPackagesSlot(machineKey);
+    if (slot.busy) return;
+    slot.busy = true;
+    const label = action === "refresh" ? "Refresh Index" : "Upgrade Packages";
+    const innerCmd = `run packages.${action}${dryRun ? " --dry-run" : ""}`;
+    slot.receipt = {
+      tone: "muted",
+      title: dryRun ? `Planning ${label}…` : `Running ${label}…`,
+      outcome: "",
+      message: s2CommandForMachine(machineKey, innerCmd),
+      nativeAction: "",
+      hint: ""
+    };
+    if (state.selectedMachine === machineKey && state.activeSublens === "packages") {
+      renderCardsPane();
+    }
+
+    try {
+      const receipt = await s2ExecForMachine(machineKey, innerCmd, {
+        method: dryRun ? "GET" : "POST",
+        timeoutMs: 60000
+      });
+      const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
+      const message = receipt?.message || `${label} completed`;
+      const nativeAction = receipt?.native_action || "";
+      slot.receipt = {
+        tone: dryRun ? "plan" : "ok",
+        title: dryRun ? `Dry-run plan — ${label}` : `${label} completed`,
+        outcome,
+        message,
+        nativeAction,
+        hint: ""
+      };
+      if (!dryRun) {
+        showToast(`${label}: ${outcome}`);
+        setTimeout(() => {
+          loadPackagesData(machineKey, true);
+        }, 450);
+      }
+    } catch (err) {
+      const parsed = formatOpsError(err);
+      const kindSuffix = parsed.kind ? ` (${parsed.kind})` : "";
+      slot.receipt = {
+        tone: "error",
+        title: `${label} declined or failed${kindSuffix}`,
+        outcome: parsed.kind || "error",
+        message: parsed.message,
+        nativeAction: "",
+        hint: parsed.hint
+      };
+      showToast(parsed.message, true);
+    } finally {
+      slot.busy = false;
+      if (state.selectedMachine === machineKey && state.activeSublens === "packages") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  function pkgParadigmBadgeClass(paradigm) {
+    const p = String(paradigm || "").toLowerCase();
+    if (p === "declarative") return "ops-badge-warn";
+    if (p === "image_atomic") return "badge action";
+    return "ops-badge-ok";
+  }
+
+  function renderPackagesTableInto(hostNode, slot) {
+    clearNode(hostNode);
+
+    const updateByKey = new Map();
+    for (const u of slot.updates) {
+      if (u?.id) updateByKey.set(String(u.id), u);
+      const mk = `${u?.manager || ""}:${u?.name || ""}`;
+      if (u?.name) updateByKey.set(mk, u);
+    }
+
+    const sourceRows = slot.tab === "updates"
+      ? slot.updates
+      : slot.packages.map((p) => {
+          const matchedUpd = updateByKey.get(String(p?.id || "")) || updateByKey.get(`${p?.manager || ""}:${p?.name || ""}`);
+          if (!matchedUpd) return p;
+          return {
+            ...p,
+            available_version: p.available_version || matchedUpd.available_version,
+            update_available: Boolean(p.update_available || matchedUpd.update_available || matchedUpd.available_version),
+            security: Boolean(p.security || matchedUpd.security)
+          };
+        });
+
+    const needle = String(slot.filter || "").trim().toLowerCase();
+    const matched = needle
+      ? sourceRows.filter((pkg) => {
+          const hay = [
+            pkg?.name,
+            pkg?.version,
+            pkg?.available_version,
+            pkg?.manager,
+            pkg?.origin,
+            pkg?.summary,
+            pkg?.arch
+          ].filter(Boolean).join(" ").toLowerCase();
+          return hay.includes(needle);
+        })
+      : sourceRows;
+
+    const activeErr = slot.tab === "updates" ? slot.updatesError : slot.packagesError;
+    if (activeErr && sourceRows.length === 0) {
+      hostNode.appendChild(el("div", { class: "error-strip", text: activeErr }));
+      return;
+    }
+
+    if (matched.length === 0) {
+      hostNode.appendChild(el("p", {
+        class: "muted-note",
+        text: needle
+          ? `No packages match "${slot.filter}".`
+          : (slot.tab === "updates" ? "No pending package updates detected." : "0 packages returned for this host.")
+      }));
+      return;
+    }
+
+    const capped = matched.slice(0, PKG_ROW_CAP);
+    const table = el("table", { class: "pkg-table" },
+      el("thead", null,
+        el("tr", null,
+          el("th", { text: "Name" }),
+          el("th", { text: "Version" }),
+          el("th", { text: "Available" }),
+          el("th", { text: "Manager" }),
+          el("th", { text: "Origin" }),
+          el("th", { text: "Summary" })
+        )
+      ),
+      el("tbody", null,
+        capped.map((pkg) => {
+          const hasUpdate = Boolean(pkg.update_available || pkg.available_version);
+          const isSec = Boolean(pkg.security);
+          return el("tr", null,
+            el("td", { class: "pkg-name-cell" },
+              el("span", { class: "pkg-name-text", text: pkg.name || pkg.id || "—" }),
+              isSec ? el("span", { class: "pkg-badge-sec", text: "security" }) : null,
+              hasUpdate && !isSec ? el("span", { class: "pkg-badge-upd", text: "update" }) : null
+            ),
+            el("td", { class: "ops-mono pkg-ver-cell", text: pkg.version || "—" }),
+            el("td", {
+              class: `ops-mono pkg-ver-cell${hasUpdate ? " pkg-avail-highlight" : ""}`,
+              text: pkg.available_version || "—"
+            }),
+            el("td", null,
+              pkg.manager ? el("span", { class: "ops-track-pill", text: pkg.manager }) : el("span", { text: "—" })
+            ),
+            el("td", { class: "pkg-origin-cell", text: pkg.origin || "—" }),
+            el("td", { class: "pkg-summary-cell", text: pkg.summary || "—", title: pkg.summary || "" })
+          );
+        })
+      )
+    );
+
+    hostNode.appendChild(el("div", { class: "table-wrap pkg-table-wrap" }, table));
+
+    const footerText = matched.length > PKG_ROW_CAP
+      ? `Showing ${PKG_ROW_CAP} of ${matched.length} matches — refine search`
+      : `Showing ${matched.length} of ${sourceRows.length} ${slot.tab === "updates" ? "pending updates" : "packages"}`;
+    hostNode.appendChild(el("div", { class: "pkg-table-footer", text: footerText }));
+  }
+
+  function renderPackagesSublens(container, machineKey, peerCard, rollup, _targetPrefix) {
+    const isThis = machineKey === "this";
+    const peerId = isThis ? null : machineKey.slice(5);
+    const hostname = peerCard?.id || rollup?.hostname || peerId || "this";
+    const hostReadOnly = isThis
+      ? Boolean(state.readOnly)
+      : String(peerCard?.mode || "").toLowerCase() === "ro";
+    const hostReadOnlyReason = isThis
+      ? (state.readOnlyClamp
+          ? "Daemon was started with --read-only — live package mutations are disabled (Preview --dry-run remains available)."
+          : "Safety lock is engaged — unlock from localhost to refresh or upgrade packages (Preview --dry-run remains available).")
+      : "Remote peer is serving in read-only mode — Preview (--dry-run) works safely; live upgrades require read-write mode.";
+
+    const slot = getPackagesSlot(machineKey);
+    if (!slot.loaded && !slot.loading) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: `Loading package managers and installed packages for ${hostname}…`
+      }));
+      loadPackagesData(machineKey, false);
+      return;
+    }
+
+    if (slot.loading && !slot.loaded) {
+      container.appendChild(el("p", {
+        class: "muted-note",
+        text: `Querying package inventory for ${hostname}…`
+      }));
+      return;
+    }
+
+    const wrap = el("div", { class: "ops-wrap pkg-wrap" });
+
+    // Top bar
+    wrap.appendChild(el("div", { class: "ops-head" },
+      el("span", { class: "kicker", text: `SOFTWARE PACKAGES · ${hostname.toUpperCase()}` }),
+      el("span", {
+        class: "ops-section-note",
+        text: `${slot.packages.length} installed · ${slot.updates.length} updates`
+      })
+    ));
+
+    if (slot.error) {
+      wrap.appendChild(el("div", { class: "error-strip", text: slot.error }));
+      container.appendChild(wrap);
+      return;
+    }
+
+    // ---- Managers Strip ----
+    const managersRow = el("div", { class: "pkg-managers-row" });
+    if (slot.managers.length > 0) {
+      for (const mgr of slot.managers) {
+        const paradigm = String(mgr.paradigm || "imperative");
+        managersRow.appendChild(el("div", {
+          class: "pkg-manager-pill",
+          title: mgr.detail || `${mgr.name} (${paradigm})`
+        },
+          el("strong", { class: "pkg-manager-name", text: mgr.name || "manager" }),
+          el("span", { class: pkgParadigmBadgeClass(paradigm), text: paradigm }),
+          mgr.detail ? el("span", { class: "pkg-manager-detail", text: mgr.detail }) : null
+        ));
+      }
+    } else {
+      managersRow.appendChild(el("span", {
+        class: "ops-stat-sub",
+        text: slot.managersError || "No native package managers reported on this host."
+      }));
+    }
+    wrap.appendChild(managersRow);
+
+    // ---- Toolbar ----
+    const tableHost = el("div", { class: "pkg-table-host" });
+    const allDeclarative = slot.managers.length > 0
+      && slot.managers.every((m) => String(m.paradigm || "").toLowerCase() === "declarative");
+    const anySupportsUpgrade = slot.managers.length === 0
+      || slot.managers.some((m) => m.supports_upgrade !== false);
+    const anySupportsRefresh = slot.managers.length === 0
+      || slot.managers.some((m) => m.supports_updates_check !== false);
+
+    const filterInput = el("input", {
+      class: "composer-input pkg-filter-input",
+      type: "search",
+      value: slot.filter,
+      placeholder: "Filter packages…",
+      "aria-label": "Filter packages",
+      autocomplete: "off",
+      spellcheck: "false",
+      on: {
+        input: (ev) => {
+          slot.filter = ev.target.value;
+          renderPackagesTableInto(tableHost, slot);
+        }
+      }
+    });
+
+    const toolbar = el("div", { class: "pkg-toolbar" },
+      filterInput,
+      el("div", { class: "seg-row pkg-tab-toggle", role: "tablist", "aria-label": "Package view" },
+        el("button", {
+          class: `seg-btn${slot.tab === "all" ? " active" : ""}`,
+          type: "button",
+          role: "tab",
+          "aria-selected": String(slot.tab === "all"),
+          text: `All (${slot.packages.length})`,
+          on: {
+            click: () => {
+              slot.tab = "all";
+              renderCardsPane();
+            }
+          }
+        }),
+        el("button", {
+          class: `seg-btn${slot.tab === "updates" ? " active" : ""}`,
+          type: "button",
+          role: "tab",
+          "aria-selected": String(slot.tab === "updates"),
+          text: `Updates (${slot.updates.length})`,
+          on: {
+            click: () => {
+              slot.tab = "updates";
+              renderCardsPane();
+            }
+          }
+        })
+      ),
+      el("div", { class: "pkg-toolbar-actions" },
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: slot.loading,
+          text: slot.loading ? "Refreshing…" : "Refresh",
+          on: { click: () => loadPackagesData(machineKey, true) }
+        }),
+        el("button", {
+          class: `primary-button sm${slot.upgradeDrawerOpen ? " active" : ""}`,
+          type: "button",
+          "aria-expanded": String(slot.upgradeDrawerOpen),
+          text: "Upgrade",
+          on: {
+            click: () => {
+              slot.upgradeDrawerOpen = !slot.upgradeDrawerOpen;
+              renderCardsPane();
+            }
+          }
+        })
+      )
+    );
+    wrap.appendChild(toolbar);
+
+    // ---- Upgrade Inline Action Drawer ----
+    if (slot.upgradeDrawerOpen) {
+      const declarativeReason = "All detected package managers are declarative (e.g. NixOS). Imperative package upgrades are honestly disabled — update your declarative configuration and rebuild the host.";
+      const drawer = el("div", { class: "ops-confirm-drawer" },
+        el("div", { class: "ops-confirm-head" },
+          el("div", { class: "ops-confirm-title-wrap" },
+            el("strong", { class: "ops-confirm-title", text: `Package Maintenance — ${hostname}` }),
+            el("code", { class: "ops-confirm-cmd", text: "run packages.upgrade" })
+          ),
+          el("span", {
+            class: "ops-confirm-desc",
+            text: "Preview (--dry-run) inspects the upgrade plan safely before applying package changes."
+          })
+        ),
+        allDeclarative
+          ? el("div", { class: "ops-confirm-ro-note", text: declarativeReason })
+          : null,
+        el("div", { class: "ops-confirm-actions" },
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            disabled: slot.busy || allDeclarative,
+            title: allDeclarative ? declarativeReason : `Preview packages.upgrade on ${hostname}`,
+            text: "Preview (--dry-run)",
+            on: { click: () => executePackageAction(machineKey, "upgrade", { dryRun: true }) }
+          }),
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            disabled: slot.busy || hostReadOnly || allDeclarative || !anySupportsRefresh,
+            title: allDeclarative
+              ? declarativeReason
+              : hostReadOnly
+                ? hostReadOnlyReason
+                : `Refresh package metadata index on ${hostname}`,
+            text: "Refresh Index",
+            on: { click: () => executePackageAction(machineKey, "refresh", { dryRun: false }) }
+          }),
+          el("button", {
+            class: "primary-button sm",
+            type: "button",
+            disabled: slot.busy || hostReadOnly || allDeclarative || !anySupportsUpgrade,
+            title: allDeclarative
+              ? declarativeReason
+              : hostReadOnly
+                ? hostReadOnlyReason
+                : !anySupportsUpgrade
+                  ? "No detected package manager supports imperative upgrades on this host."
+                  : `Upgrade packages on ${hostname}`,
+            text: slot.busy ? "Working…" : "Upgrade Packages",
+            on: { click: () => executePackageAction(machineKey, "upgrade", { dryRun: false }) }
+          }),
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            disabled: slot.busy,
+            text: "Close",
+            on: {
+              click: () => {
+                slot.upgradeDrawerOpen = false;
+                renderCardsPane();
+              }
+            }
+          })
+        ),
+        !allDeclarative && hostReadOnly
+          ? el("div", { class: "ops-confirm-ro-note", text: hostReadOnlyReason })
+          : null
+      );
+
+      if (slot.receipt) {
+        drawer.appendChild(buildOpsReceiptBox(slot.receipt, () => {
+          slot.receipt = null;
+          renderCardsPane();
+        }));
+      }
+      wrap.appendChild(drawer);
+    } else if (slot.receipt) {
+      wrap.appendChild(buildOpsReceiptBox(slot.receipt, () => {
+        slot.receipt = null;
+        renderCardsPane();
+      }));
+    }
+
+    // ---- Packages Table ----
+    renderPackagesTableInto(tableHost, slot);
+    wrap.appendChild(tableHost);
+
     container.appendChild(wrap);
   }
 
@@ -5996,9 +7108,239 @@
     ));
   }
 
+  async function executeFleetUpdate({ scope = "all", dryRun = true } = {}) {
+    const fu = state.fleetUpdate;
+    if (fu.busy) return;
+    fu.busy = true;
+    fu.error = null;
+    fu.lastDryRun = Boolean(dryRun);
+    const cmd = `fleet/all run update.run scope=${scope}${dryRun ? " --dry-run" : ""}`;
+    fu.lastCmd = cmd;
+    if (state.selectedMachine === "all") renderCardsPane();
+
+    try {
+      const resp = dryRun
+        ? await s2Get(cmd, { timeoutMs: 45000 })
+        : await s2Post(cmd, { timeoutMs: 60000 });
+      fu.result = resp;
+      fu.error = null;
+      const okCount = Array.isArray(resp?.results) ? resp.results.length : 0;
+      const failCount = Array.isArray(resp?.failures) ? resp.failures.length : 0;
+      if (!dryRun) {
+        if (failCount > 0) {
+          showToast(`Fleet update (${scope}): ${okCount} accepted, ${failCount} failed`, true);
+        } else {
+          showToast(`Fleet update (${scope}) dispatched to ${okCount || 1} host${okCount === 1 ? "" : "s"}`);
+        }
+      }
+    } catch (err) {
+      const parsed = formatOpsError(err);
+      fu.result = null;
+      fu.error = parsed.hint ? `${parsed.message} — ${parsed.hint}` : parsed.message;
+      showToast(parsed.message, true);
+    } finally {
+      fu.busy = false;
+      if (state.selectedMachine === "all") renderCardsPane();
+    }
+  }
+
+  function buildFleetUpdateResultsNode(fu) {
+    if (fu.error) {
+      return el("div", { class: "error-strip", text: fu.error });
+    }
+    const resp = fu.result;
+    if (!resp || typeof resp !== "object") return null;
+
+    const results = Array.isArray(resp.results) ? resp.results : [];
+    const failures = Array.isArray(resp.failures) ? resp.failures : [];
+    const skipped = Array.isArray(resp.skipped_hosts) ? resp.skipped_hosts : [];
+
+    // Fallback when a single non-fleet receipt comes back
+    if (resp.kind !== "fleet_result" && !results.length && !failures.length) {
+      return buildOpsReceiptBox({
+        tone: fu.lastDryRun ? "plan" : "ok",
+        title: fu.lastDryRun ? "Fleet dry-run plan" : "Fleet update receipt",
+        outcome: resp.outcome || (fu.lastDryRun ? "planned_dry_run" : "applied"),
+        message: resp.message || "Completed",
+        nativeAction: resp.native_action || "",
+        hint: ""
+      });
+    }
+
+    const box = el("div", { class: "fleet-update-results" });
+    box.appendChild(el("div", { class: "fleet-update-summary" },
+      el("strong", {
+        text: fu.lastDryRun ? "Dry-run preview across fleet" : "Fleet update dispatch"
+      }),
+      el("span", { class: "ops-badge-ok", text: `${results.length} ok` }),
+      failures.length > 0 ? el("span", { class: "badge crit", text: `${failures.length} failed` }) : null,
+      skipped.length > 0 ? el("span", { class: "badge", text: `${skipped.length} skipped` }) : null,
+      el("button", {
+        class: "ghost-button sm ops-receipt-close",
+        type: "button",
+        text: "Clear",
+        on: {
+          click: () => {
+            fu.result = null;
+            fu.error = null;
+            renderCardsPane();
+          }
+        }
+      })
+    ));
+
+    if (results.length > 0) {
+      const list = el("div", { class: "fleet-update-host-list" });
+      for (const item of results) {
+        const host = item?.host || "host";
+        const r = item?.response || {};
+        const outcome = r.outcome || (fu.lastDryRun ? "planned_dry_run" : "applied");
+        const isWarn = String(outcome).toLowerCase().includes("unsupported")
+          || String(outcome).toLowerCase().includes("skip");
+        list.appendChild(el("div", { class: "fleet-update-host-row" },
+          el("div", { class: "fleet-update-host-head" },
+            el("strong", { class: "ops-mono", text: host }),
+            el("span", {
+              class: fu.lastDryRun || isWarn ? "ops-badge-warn" : "ops-badge-ok",
+              text: outcome
+            })
+          ),
+          r.message ? el("div", { class: "ops-receipt-detail", text: r.message }) : null,
+          r.native_action ? el("code", { class: "ops-receipt-native", text: r.native_action }) : null
+        ));
+      }
+      box.appendChild(list);
+    }
+
+    if (failures.length > 0) {
+      const failList = el("div", { class: "fleet-update-host-list" });
+      for (const fail of failures) {
+        failList.appendChild(el("div", { class: "fleet-update-host-row is-error" },
+          el("div", { class: "fleet-update-host-head" },
+            el("strong", { class: "ops-mono", text: fail?.host || "host" }),
+            el("span", { class: "badge crit", text: fail?.kind || "error" })
+          ),
+          el("div", { class: "ops-receipt-detail", text: fail?.error || "Remote update call failed" }),
+          fail?.hint ? el("div", { class: "ops-receipt-hint", text: `Hint: ${fail.hint}` }) : null
+        ));
+      }
+      box.appendChild(failList);
+    }
+
+    if (skipped.length > 0) {
+      box.appendChild(el("div", {
+        class: "ops-stat-sub",
+        text: `Skipped (capability unavailable): ${skipped.join(", ")}`
+      }));
+    }
+
+    if (results.length === 0 && failures.length === 0 && skipped.length === 0) {
+      box.appendChild(el("div", {
+        class: "ops-stat-sub",
+        text: "No hosts responded to fleet/all."
+      }));
+    }
+
+    return box;
+  }
+
+  function buildFleetUpdateDrawer() {
+    const fu = state.fleetUpdate;
+    const localReadOnly = Boolean(state.readOnly);
+    const localReadOnlyReason = state.readOnlyClamp
+      ? "Local daemon was started with --read-only — live fleet updates are disabled (Preview --dry-run remains available)."
+      : "Local safety lock is engaged — unlock from localhost to dispatch live fleet updates (Preview --dry-run remains available).";
+    const previewCmd = `fleet/all run update.run scope=${fu.scope}`;
+
+    const drawer = el("section", {
+      class: "ops-confirm-drawer fleet-update-drawer",
+      "aria-label": "Fleet-wide system update"
+    },
+      el("div", { class: "ops-confirm-head" },
+        el("div", { class: "ops-confirm-title-wrap" },
+          el("strong", { class: "ops-confirm-title", text: "Fleet Update — All LAN Hosts" }),
+          el("code", { class: "ops-confirm-cmd", text: previewCmd })
+        ),
+        el("span", {
+          class: "ops-confirm-desc",
+          text: "Fans out system.update.run across this machine and every reachable LAN peer. Preview (--dry-run) shows each host's exact native plan first."
+        })
+      ),
+      el("div", { class: "ops-delay-row" },
+        el("span", { class: "ops-delay-label", text: "Scope" }),
+        el("div", { class: "ops-delay-pills", role: "group", "aria-label": "Fleet update scope" },
+          UPDATE_SCOPES.map((opt) => {
+            const chosen = fu.scope === opt.id;
+            return el("button", {
+              class: `ops-delay-pill${chosen ? " active" : ""}`,
+              type: "button",
+              "aria-pressed": String(chosen),
+              disabled: fu.busy,
+              text: opt.label,
+              on: {
+                click: () => {
+                  fu.scope = opt.id;
+                  renderCardsPane();
+                }
+              }
+            });
+          })
+        )
+      ),
+      el("div", { class: "ops-confirm-actions" },
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: fu.busy,
+          text: fu.busy && fu.lastDryRun ? "Previewing…" : "Preview (--dry-run)",
+          on: { click: () => executeFleetUpdate({ scope: fu.scope, dryRun: true }) }
+        }),
+        el("button", {
+          class: "primary-button sm",
+          type: "button",
+          disabled: fu.busy || localReadOnly,
+          title: localReadOnly ? localReadOnlyReason : `Dispatch ${previewCmd} to all hosts`,
+          text: fu.busy && !fu.lastDryRun ? "Dispatching…" : "Start Fleet Update",
+          on: { click: () => executeFleetUpdate({ scope: fu.scope, dryRun: false }) }
+        }),
+        el("button", {
+          class: "ghost-button sm",
+          type: "button",
+          disabled: fu.busy,
+          text: "Close",
+          on: {
+            click: () => {
+              fu.open = false;
+              renderCardsPane();
+            }
+          }
+        })
+      ),
+      localReadOnly ? el("div", { class: "ops-confirm-ro-note", text: localReadOnlyReason }) : null,
+      buildFleetUpdateResultsNode(fu)
+    );
+    return drawer;
+  }
+
   function renderAllLanPane(container) {
+    const fu = state.fleetUpdate;
     container.appendChild(el("div", { class: "fleet-bar" },
-      el("span", { class: "kicker", text: "LAN fleet query (_s2._tcp.local.)" }),
+      el("div", { class: "fleet-bar-head" },
+        el("span", { class: "kicker", text: "LAN fleet query (_s2._tcp.local.)" }),
+        el("button", {
+          class: `ghost-button sm${fu.open ? " active" : ""}`,
+          type: "button",
+          "aria-expanded": String(fu.open),
+          text: "Fleet Update",
+          on: {
+            click: () => {
+              fu.open = !fu.open;
+              renderCardsPane();
+            }
+          }
+        })
+      ),
+      fu.open ? buildFleetUpdateDrawer() : null,
       (() => {
         const input = el("input", {
           class: "composer-input",
@@ -6075,6 +7417,7 @@
           click: () => {
             stopSpectrum();
             stopCardsConsoleStream();
+            stopUpdateJobPoll();
             state.selectedMachine = `peer:${p.id}`;
             state.activeSublens = "overview";
             renderCardsRail();
@@ -6561,6 +7904,7 @@
           stopFleetWallAutoRefresh();
           stopSpectrum();
           stopCardsConsoleStream();
+          stopUpdateJobPoll();
           state.selectedMachine = target.isLocal ? "this" : `peer:${target.key}`;
           state.activeSublens = "overview";
           renderCardsRail();
@@ -14069,6 +15413,7 @@
     $("cards-refresh")?.addEventListener("click", () => {
       stopSpectrum();
       stopCardsConsoleStream();
+      stopUpdateJobPoll();
       stopAllLiveStreams();
       liveState.devicesLoaded = false;
       liveState.monitorsLoaded = false;
@@ -14082,6 +15427,7 @@
       state.thisLenses.clear();
       state.thisControls = null;
       state.thisOperations = null;
+      state.thisPackages = null;
       state.wolCacheLoaded = false;
       state.wolUninstrumentedStatus.clear();
       state.peerCache.clear();
@@ -14095,12 +15441,14 @@
     window.addEventListener("pagehide", () => {
       stopSpectrum();
       stopCardsConsoleStream();
+      stopUpdateJobPoll();
       stopSse();
       stopAllLiveStreams();
     });
     window.addEventListener("beforeunload", () => {
       stopSpectrum();
       stopCardsConsoleStream();
+      stopUpdateJobPoll();
       stopSse();
       stopAllLiveStreams();
     });

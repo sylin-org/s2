@@ -827,6 +827,22 @@ pub fn namespace_capabilities(
         crate::operator::substrate_backend_for(init),
         restart_supported,
     ));
+    let pkg_sig = crate::packages::probe_package_signals();
+    let pkg_managers = crate::packages::detect_package_managers_from_signals(&pkg_sig);
+    let pkg_backend = crate::packages::packages_backend_for(&pkg_managers);
+    let (supports_upgrade, supports_install_remove) =
+        crate::packages::primary_mutation_support(&pkg_managers);
+    caps.extend(s2_spec::packages_namespace_descriptors(
+        &pkg_backend,
+        supports_upgrade,
+        supports_install_remove,
+    ));
+    let update_backend = crate::packages::update_backend_for(&pkg_managers, pkg_sig.has_fwupdmgr);
+    let supports_run = crate::packages::supports_update_run(&pkg_managers);
+    caps.extend(s2_spec::update_namespace_descriptors(
+        &update_backend,
+        supports_run,
+    ));
     caps
 }
 

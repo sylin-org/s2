@@ -31,6 +31,11 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("session", "system.session"),
     ("sessions", "system.session"),
     ("substrate", "system.substrate"),
+    ("packages", "system.packages"),
+    ("package", "system.packages"),
+    ("pkg", "system.packages"),
+    ("update", "system.update"),
+    ("updates", "system.update"),
 ];
 
 /// Expands a Tier-0 moniker head token (e.g. `"audio"`, `"clip"`, `"time"`) into its
@@ -2396,6 +2401,232 @@ pub fn substrate_namespace_descriptors(
             elevation_required: true,
             example: "s2 run substrate.restart --dry-run".into(),
             params: Vec::new(),
+            item_properties: Vec::new(),
+        });
+    }
+
+    out
+}
+
+/// Builds the canonical `system.packages.*` capability descriptors across imperative,
+/// atomic-image (OSTree), and declarative (NixOS) package managers.
+pub fn packages_namespace_descriptors(
+    backend: &str,
+    supports_upgrade: bool,
+    supports_install_remove: bool,
+) -> Vec<NamespaceDescriptor> {
+    let pkg_param = ParamSpec {
+        position: 0,
+        name: "package".into(),
+        value_type: ValueType::String,
+        required: true,
+        default: None,
+        description: "Package name to install or remove (validated against shell metacharacters).".into(),
+    };
+
+    let mut out = vec![
+        NamespaceDescriptor {
+            namespace: "system.packages".into(),
+            monikers: "packages,package,pkg".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection {
+                record_type: "PackageRecord".into(),
+            }
+            .label(),
+            backend: backend.into(),
+            summary: "Installed software packages normalized across OS package managers (supports full LINQ filtering).".into(),
+            elevation_required: false,
+            example: "s2 packages where name ~ openssl".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.packages.updates".into(),
+            monikers: "packages.updates,pkg.updates".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection {
+                record_type: "PackageRecord".into(),
+            }
+            .label(),
+            backend: backend.into(),
+            summary: "Pending software package upgrades (read-only check; never triggers partial upgrades).".into(),
+            elevation_required: false,
+            example: "s2 fleet/all packages.updates where security=true".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.packages.managers".into(),
+            monikers: "packages.managers,pkg.managers".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "array".into(),
+            backend: backend.into(),
+            summary: "Detected host package managers with paradigm honesty (`imperative`, `image_atomic`, `declarative`).".into(),
+            elevation_required: false,
+            example: "s2 get packages.managers".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.packages.refresh".into(),
+            monikers: "packages.refresh,pkg.refresh".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Refresh package repository metadata safely where supported by the host manager.".into(),
+            elevation_required: true,
+            example: "s2 run packages.refresh --dry-run".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+    ];
+
+    if supports_upgrade {
+        out.push(NamespaceDescriptor {
+            namespace: "system.packages.upgrade".into(),
+            monikers: "packages.upgrade,pkg.upgrade".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Upgrade pending software packages using the host's native package manager (`--dry-run` previews).".into(),
+            elevation_required: true,
+            example: "s2 run packages.upgrade --dry-run".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        });
+    }
+
+    if supports_install_remove {
+        out.push(NamespaceDescriptor {
+            namespace: "system.packages.install".into(),
+            monikers: "packages.install,pkg.install".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Install a named software package via the host's primary package manager (`--dry-run` previews).".into(),
+            elevation_required: true,
+            example: "s2 run packages.install ripgrep --dry-run".into(),
+            params: vec![pkg_param.clone()],
+            item_properties: Vec::new(),
+        });
+        out.push(NamespaceDescriptor {
+            namespace: "system.packages.remove".into(),
+            monikers: "packages.remove,pkg.remove".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Remove a named software package via the host's primary package manager (`--dry-run` previews).".into(),
+            elevation_required: true,
+            example: "s2 run packages.remove ripgrep --dry-run".into(),
+            params: vec![pkg_param],
+            item_properties: Vec::new(),
+        });
+    }
+
+    out
+}
+
+/// Builds the canonical `system.update.*` capability descriptors (whole-machine software +
+/// firmware update status, check, and async orchestrated run).
+pub fn update_namespace_descriptors(
+    backend: &str,
+    supports_run: bool,
+) -> Vec<NamespaceDescriptor> {
+    let mut out = vec![
+        NamespaceDescriptor {
+            namespace: "system.update".into(),
+            monikers: "update,updates".into(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "object".into(),
+            backend: backend.into(),
+            summary: "Whole-machine auto-update status, software/security/firmware pending counts, tracks, and active async job progress (supports `watch update`).".into(),
+            elevation_required: false,
+            example: "s2 get update".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.update.check".into(),
+            monikers: "update.check".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Check for pending software and firmware updates without modifying installed state.".into(),
+            elevation_required: false,
+            example: "s2 run update.check --dry-run".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+    ];
+
+    if supports_run {
+        out.push(NamespaceDescriptor {
+            namespace: "system.update.run".into(),
+            monikers: "update.run".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Trigger an asynchronous whole-machine software + firmware update job (`scope=all|software|security|firmware`, `reboot=never|if_needed`; stream progress via `s2 watch update`).".into(),
+            elevation_required: true,
+            example: "s2 fleet/all run update.run --dry-run".into(),
+            params: vec![
+                ParamSpec {
+                    position: 0,
+                    name: "scope".into(),
+                    value_type: ValueType::String,
+                    required: false,
+                    default: Some("all".into()),
+                    description: "Update scope: `all`, `software`, `security`, or `firmware`.".into(),
+                },
+                ParamSpec {
+                    position: 1,
+                    name: "reboot".into(),
+                    value_type: ValueType::String,
+                    required: false,
+                    default: Some("never".into()),
+                    description: "Post-update reboot policy: `never` (default; flags `reboot_required`) or `if_needed`.".into(),
+                },
+            ],
             item_properties: Vec::new(),
         });
     }

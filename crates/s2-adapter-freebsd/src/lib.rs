@@ -8,6 +8,7 @@ pub mod memory;
 pub mod metrics;
 pub mod namespaces;
 pub mod operator;
+pub mod packages;
 pub mod processes;
 pub mod services;
 pub mod setup;
@@ -16,13 +17,14 @@ pub mod storage;
 
 use host::CpuTimeSample;
 use namespaces::{CachedProbe, FreeBsdNamespaceProbe, TtyAppearanceState};
-use s2_engine::{HostFacts, PlatformAdapter, PowerActionScheduler, S2Error};
+use s2_engine::{HostFacts, PlatformAdapter, PowerActionScheduler, S2Error, UpdateJobManager};
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, DeviceExport, DeviceRecord, MemoryPool, MetricSample,
     MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    PowerStatus, ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SessionOverview,
-    SetupReport, SocketBinding, StorageVolume, power_namespace_descriptors,
-    session_namespace_descriptors, substrate_namespace_descriptors,
+    PackageManagerInfo, PackageRecord, PowerStatus, ProcessRecord, ServiceDependency,
+    ServiceRecord, ServiceVerb, SessionOverview, SetupReport, SocketBinding, StorageVolume,
+    SystemUpdateStatus, UpdateScope, packages_namespace_descriptors, power_namespace_descriptors,
+    session_namespace_descriptors, substrate_namespace_descriptors, update_namespace_descriptors,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -34,6 +36,7 @@ pub struct FreeBsdAdapter {
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
     power_scheduler: PowerActionScheduler,
+    update_jobs: UpdateJobManager,
 }
 
 impl FreeBsdAdapter {
@@ -44,6 +47,7 @@ impl FreeBsdAdapter {
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             power_scheduler: PowerActionScheduler::new(),
+            update_jobs: UpdateJobManager::new(),
         }
     }
 
@@ -59,6 +63,7 @@ impl FreeBsdAdapter {
             })),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             power_scheduler: PowerActionScheduler::new(),
+            update_jobs: UpdateJobManager::new(),
         }
     }
 
@@ -146,6 +151,12 @@ impl PlatformAdapter for FreeBsdAdapter {
             operator::SUBSTRATE_BACKEND,
             restart_supported,
         ));
+        caps.extend(packages_namespace_descriptors(
+            packages::PACKAGES_BACKEND,
+            true,
+            true,
+        ));
+        caps.extend(update_namespace_descriptors(packages::UPDATE_BACKEND, true));
         caps
     }
 
@@ -184,6 +195,55 @@ impl PlatformAdapter for FreeBsdAdapter {
     fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
         let elevated = self.info().elevation.is_privileged();
         operator::execute_substrate_restart(elevated, dry_run)
+    }
+
+    fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
+        Ok(packages::detect_package_managers())
+    }
+
+    fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        packages::list_installed_packages()
+    }
+
+    fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        packages::list_package_updates()
+    }
+
+    fn package_action(
+        &self,
+        action: &str,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        packages::execute_package_action(elevated, action, args, dry_run)
+    }
+
+    fn system_update_status(&self) -> Result<SystemUpdateStatus, S2Error> {
+        Ok(packages::read_system_update_status(
+            &self.power_scheduler,
+            &self.update_jobs,
+        ))
+    }
+
+    fn system_update_check(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        packages::execute_system_update_check(dry_run)
+    }
+
+    fn system_update_run(
+        &self,
+        scope: UpdateScope,
+        auto_reboot: bool,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        packages::execute_system_update_run(
+            elevated,
+            &self.update_jobs,
+            scope,
+            auto_reboot,
+            dry_run,
+        )
     }
 
     fn namespace_get(

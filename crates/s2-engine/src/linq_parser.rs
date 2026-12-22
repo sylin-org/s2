@@ -144,6 +144,7 @@ pub fn namespace_collection_schema(canonical: &str) -> Option<&'static Schema> {
         "system.clipboard.mime" => Some(ClipboardMimeEntry::schema()),
         "system.display.monitors" => Some(DisplayMonitorRecord::schema()),
         "system.console.vts" => Some(ConsoleVtRecord::schema()),
+        "system.packages" | "system.packages.updates" => Some(s2_spec::PackageRecord::schema()),
         _ => None,
     }
 }
@@ -469,13 +470,19 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return Ok(S2Command::Help);
     }
 
-    // Gear-2 Fleet fan-out: `lan/<host_or_all> <rest...>`
-    if head.starts_with("lan/") {
-        let target_host = slice[0][4..].trim().to_owned();
+    // Gear-2 Fleet fan-out: `fleet/<host_or_all> <rest...>` (and legacy `lan/<host_or_all>`)
+    if let Some(prefix_len) = if head.starts_with("fleet/") {
+        Some(6)
+    } else if head.starts_with("lan/") {
+        Some(4)
+    } else {
+        None
+    } {
+        let target_host = slice[0][prefix_len..].trim().to_owned();
         if target_host.is_empty() {
             return Err(S2Error::Parse {
-                message: "`lan/<target>` requires a peer host name or `all`".into(),
-                hint: "Try `s2 lan/all doctor`, `s2 lan/all suitable inference vram=12GiB ram=16GiB`, or `s2 lan/test-01 storage`.".into(),
+                message: "`fleet/<target>` requires a peer host name or `all`".into(),
+                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all packages.updates`, `s2 fleet/all run update.run --dry-run`, or `s2 fleet/test-popos get power`.".into(),
             });
         }
         if tail
@@ -1635,6 +1642,7 @@ fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<NamespaceWatch
         "system.appearance" => "system.appearance",
         "system.clipboard" => "system.clipboard",
         "system.clipboard.mime" => "system.clipboard.mime",
+        "system.update" => "system.update",
         _ => return None,
     };
     Some(NamespaceWatchTarget {

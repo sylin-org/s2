@@ -11,6 +11,7 @@ pub mod memory;
 pub mod metrics;
 pub mod namespaces;
 pub mod operator;
+pub mod packages;
 pub mod processes;
 pub mod services;
 pub mod setup;
@@ -26,15 +27,15 @@ use namespaces::{CachedProbe, LinuxNamespaceProbe, TtyAppearanceState};
 use s2_engine::{
     AudioCaptureInfo, AudioEncoderSession, EncodedDisplayImage, HostFacts, MediaFileOpenOptions,
     MediaFileProbe, MediaFileReaderSession, PlatformAdapter, PowerActionScheduler, RawAudioChunk,
-    RawDisplayImage, S2Error, VideoEncodeOptions, VideoEncoderSession,
+    RawDisplayImage, S2Error, UpdateJobManager, VideoEncodeOptions, VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, ConsoleScreen,
     ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayMonitorRecord,
     MemoryPool, MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath,
-    NamespaceReadReport, NamespaceReceipt, PowerStatus, ProcessRecord, ServiceDependency,
-    ServiceRecord, ServiceVerb, SessionOverview, SetupReport, SocketBinding, StorageVolume,
-    SystemEventRecord,
+    NamespaceReadReport, NamespaceReceipt, PackageManagerInfo, PackageRecord, PowerStatus,
+    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SessionOverview, SetupReport,
+    SocketBinding, StorageVolume, SystemEventRecord, SystemUpdateStatus, UpdateScope,
 };
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -52,7 +53,8 @@ pub struct LinuxAdapter {
     tty_appearance: Mutex<TtyAppearanceState>,
     display_encoder_probe: OnceLock<DisplayEncoderProbe>,
     media_probe: OnceLock<LinuxMediaProbe>,
-    power_scheduler: PowerActionScheduler,
+    power_scheduler: Arc<PowerActionScheduler>,
+    update_jobs: UpdateJobManager,
 }
 
 impl LinuxAdapter {
@@ -70,7 +72,8 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             display_encoder_probe: OnceLock::new(),
             media_probe: OnceLock::new(),
-            power_scheduler: PowerActionScheduler::new(),
+            power_scheduler: Arc::new(PowerActionScheduler::new()),
+            update_jobs: UpdateJobManager::new(),
         }
     }
 
@@ -88,7 +91,8 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             display_encoder_probe: OnceLock::new(),
             media_probe: OnceLock::new(),
-            power_scheduler: PowerActionScheduler::new(),
+            power_scheduler: Arc::new(PowerActionScheduler::new()),
+            update_jobs: UpdateJobManager::new(),
         }
     }
 
@@ -303,6 +307,60 @@ impl PlatformAdapter for LinuxAdapter {
         operator::execute_substrate_restart(self.init_system, elevated, dry_run)
     }
 
+    fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
+        Ok(packages::detect_package_managers())
+    }
+
+    fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        packages::list_installed_packages()
+    }
+
+    fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        packages::list_package_updates()
+    }
+
+    fn package_action(
+        &self,
+        action: &str,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        let host = self.host_label();
+        packages::execute_package_action(&host, elevated, action, args, dry_run)
+    }
+
+    fn system_update_status(&self) -> Result<SystemUpdateStatus, S2Error> {
+        Ok(packages::read_system_update_status(
+            self.init_system,
+            &self.update_jobs,
+        ))
+    }
+
+    fn system_update_check(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        packages::execute_system_update_check(dry_run)
+    }
+
+    fn system_update_run(
+        &self,
+        scope: UpdateScope,
+        auto_reboot: bool,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = self.info().elevation.is_privileged();
+        let host = self.host_label();
+        packages::execute_system_update_run(
+            self.init_system,
+            &host,
+            elevated,
+            &self.update_jobs,
+            &self.power_scheduler,
+            scope,
+            auto_reboot,
+            dry_run,
+        )
+    }
+
     fn capture_display_screenshot(
         &self,
         monitor_key: Option<&str>,
@@ -446,6 +504,17 @@ mod tests {
         assert!(!caps.iter().any(|d| d.namespace == "system.session.lock"));
         assert!(caps.iter().any(|d| d.namespace == "system.substrate"));
         assert!(caps.iter().any(|d| d.namespace == "system.substrate.uptime"));
+        assert!(caps.iter().any(|d| d.namespace == "system.packages"));
+        assert!(caps.iter().any(|d| d.namespace == "system.packages.updates"));
+        assert!(caps.iter().any(|d| d.namespace == "system.packages.managers"));
+        assert!(caps.iter().any(|d| d.namespace == "system.update"));
+        assert!(caps.iter().any(|d| d.namespace == "system.update.check"));
+
+        let check_dry = dyn_ref.system_update_check(true).unwrap();
+        assert!(check_dry.dry_run);
+        assert_eq!(check_dry.outcome, "planned_dry_run");
+        let _status = dyn_ref.system_update_status().unwrap();
+        let _managers = dyn_ref.package_managers().unwrap();
 
         let dry = dyn_ref.power_action("reboot", 5, true).unwrap();
         assert!(dry.dry_run);

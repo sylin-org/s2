@@ -11,8 +11,8 @@ use linqr_codec::{Codec, CodecError};
 use s2_spec::{
     AudioDeviceRecord, AudioSpectrumFrame, ClipboardMimeEntry, ConsoleVtRecord, DeviceExport,
     DeviceRecord, DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool,
-    MetricSample, NamespaceCapabilityRow, ProcessRecord, ServiceDependency, ServiceRecord,
-    SocketBinding, StorageVolume, SystemEventRecord,
+    MetricSample, NamespaceCapabilityRow, PackageRecord, ProcessRecord, ServiceDependency,
+    ServiceRecord, SocketBinding, StorageVolume, SystemEventRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -68,6 +68,17 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             .entity_with_aliases::<ConsoleVtRecord>(
                 "system.console.vts",
                 &["console.vts", "tty.vts"],
+            )
+            .entity_with_aliases::<PackageRecord>(
+                "system.packages",
+                &[
+                    "packages",
+                    "package",
+                    "pkg",
+                    "system.packages.updates",
+                    "packages.updates",
+                    "pkg.updates",
+                ],
             )
             .schema_with_aliases(
                 "audio.spectrum",

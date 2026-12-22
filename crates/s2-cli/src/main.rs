@@ -136,7 +136,10 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
-                   --no-koi           Disable opportunistic Koi route/offer/readiness integration"
+                   --no-koi           Disable opportunistic Koi route/offer/readiness integration\n\n\
+                 Unified API:\n  \
+                   GET  /api/v1/s2?c=card | packages | get%20update | watch%20update\n  \
+                   POST /api/v1/s2  {{\"c\": \"fleet/all run update.run --dry-run\"}}"
             );
             ExitCode::SUCCESS
         }
@@ -1307,13 +1310,15 @@ fn media_output_extension(fmt: S2OutputFormat) -> &'static str {
     }
 }
 
-fn watch_entity_name(spec: &WatchSpec) -> &'static str {
+fn watch_entity_name(spec: &WatchSpec) -> &str {
     if spec.console.is_some() {
         "system.console"
     } else if spec.display.is_some() {
         "display.capture"
     } else if spec.spectrum.is_some() {
         "audio.spectrum"
+    } else if let Some(ref ns) = spec.namespace {
+        ns.canonical.as_str()
     } else {
         spec.domain.name()
     }
@@ -2203,7 +2208,7 @@ async fn stream_watch_binary<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
-    let entity = watch_entity_name(&spec);
+    let entity = watch_entity_name(&spec).to_owned();
     let mut stream = engine.watch(spec);
     let mut file_sink: Option<BufWriter<std::fs::File>> = None;
     if let Some(ref dest) = opts.out_path {
@@ -2236,7 +2241,7 @@ async fn stream_watch_binary<W: Write, E: Write>(
                     let encoded = match wire_fmt {
                         WireFormat::Protobuf => {
                             let batch = match engine.encode_rows_for(
-                                entity,
+                                &entity,
                                 std::slice::from_ref(&event.row),
                                 WireFormat::Protobuf,
                             ) {
@@ -2272,7 +2277,7 @@ async fn stream_watch_binary<W: Write, E: Write>(
                                 }
                             };
                             match engine.encode_rows_for(
-                                entity,
+                                &entity,
                                 std::slice::from_ref(&ev_val),
                                 WireFormat::CborSeq,
                             ) {
@@ -3717,5 +3722,140 @@ mod tests {
         assert_eq!(ev["id"], "tty1");
         assert_eq!(ev["full"], true);
         assert_eq!(ev["seq"], 1);
+    }
+
+    #[tokio::test]
+    async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
+        use s2_engine::FixtureFleetProvider;
+
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(FixtureFleetProvider),
+        ));
+
+        // 1. `s2 fleet` -> lists discovered fleet cards cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["fleet"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let fleet_txt = String::from_utf8(out).unwrap();
+        assert!(!fleet_txt.trim().is_empty(), "expected non-empty `s2 fleet` output");
+
+        // 2. `s2 fleet/all packages.updates` -> executes across fleet peers and formats cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["fleet/all", "packages.updates"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let fleet_pkgs = String::from_utf8(out).unwrap();
+        assert!(
+            fleet_pkgs.contains("FLEET RESULT:"),
+            "expected FLEET RESULT header, got:\n{fleet_pkgs}"
+        );
+
+        // 3. `s2 fleet/all run update.run --dry-run` -> executes fleet fan-out & formats cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["fleet/all", "run", "update.run", "--dry-run"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let fleet_upd = String::from_utf8(out).unwrap();
+        assert!(
+            fleet_upd.contains("FLEET RESULT:"),
+            "expected FLEET RESULT header, got:\n{fleet_upd}"
+        );
+
+        // 3b. Local `s2 run update.run --dry-run` -> formats DRY-RUN receipt cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["run", "update.run", "--dry-run"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let local_upd = String::from_utf8(out).unwrap();
+        assert!(
+            local_upd.contains("system.update.run") && local_upd.contains("DRY-RUN"),
+            "expected system.update.run DRY-RUN receipt, got:\n{local_upd}"
+        );
+
+        // 4. `s2 packages` -> lists packages cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["packages"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let pkgs_txt = String::from_utf8(out).unwrap();
+        assert!(
+            pkgs_txt.contains("system.packages") || pkgs_txt.contains("NAME"),
+            "expected package table output, got:\n{pkgs_txt}"
+        );
+
+        // 5. `s2 get update` -> formats system.update status cleanly
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["get", "update"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let upd_txt = String::from_utf8(out).unwrap();
+        assert!(
+            upd_txt.contains("system.update"),
+            "expected system.update report, got:\n{upd_txt}"
+        );
+
+        // 6. `s2 watch update take 1` -> streams valid NDJSON event for system.update
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["watch", "update", "take", "1"]),
+            CliOptions::default(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+        let watch_txt = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = watch_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "expected 1 snapshot line, got:\n{watch_txt}");
+        let ev: Value = serde_json::from_str(lines[0]).expect("valid NDJSON event");
+        assert_eq!(ev["domain"], "system.update");
+        assert_eq!(ev["event"], "snapshot");
     }
 }

@@ -24,6 +24,8 @@ mod namespaces;
 #[cfg(windows)]
 mod operator;
 #[cfg(windows)]
+mod packages;
+#[cfg(windows)]
 mod processes;
 #[cfg(windows)]
 mod services;
@@ -41,7 +43,8 @@ use s2_engine::{HostFacts, PlatformAdapter, S2Error};
 use s2_engine::{
     AudioCaptureInfo, AudioEncoderSession, DisplayCaptureSession, EncodedDisplayImage,
     HardwareAccel, MediaFileOpenOptions, MediaFileProbe, MediaFileReaderSession,
-    PowerActionScheduler, RawAudioChunk, RawDisplayImage, VideoEncodeOptions, VideoEncoderSession,
+    PowerActionScheduler, RawAudioChunk, RawDisplayImage, UpdateJobManager, VideoEncodeOptions,
+    VideoEncoderSession,
 };
 use s2_spec::{
     AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
@@ -51,7 +54,8 @@ use s2_spec::{
 use s2_spec::{
     AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DisplayCaptureOptions,
     DisplayMonitorRecord, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
-    NamespaceReceipt, PowerStatus, SessionOverview, SetupReport, SystemEventRecord,
+    NamespaceReceipt, PackageManagerInfo, PackageRecord, PowerStatus, SessionOverview, SetupReport,
+    SystemEventRecord, SystemUpdateStatus, UpdateScope,
 };
 #[cfg(windows)]
 use std::sync::Arc;
@@ -71,6 +75,8 @@ pub struct WindowsAdapter {
     cpu_sampler: host::CpuSampler,
     #[cfg(windows)]
     power_scheduler: PowerActionScheduler,
+    #[cfg(windows)]
+    update_jobs: UpdateJobManager,
 }
 
 impl WindowsAdapter {
@@ -226,6 +232,50 @@ impl PlatformAdapter for WindowsAdapter {
     fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
         let elevated = identity::is_process_token_elevated();
         operator::execute_substrate_restart(elevated, dry_run)
+    }
+
+    fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
+        Ok(packages::detect_package_managers())
+    }
+
+    fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Ok(packages::list_installed_packages())
+    }
+
+    fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Ok(packages::list_package_updates())
+    }
+
+    fn package_action(
+        &self,
+        action: &str,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = identity::is_process_token_elevated();
+        packages::execute_package_action(elevated, action, args, dry_run)
+    }
+
+    fn system_update_status(&self) -> Result<SystemUpdateStatus, S2Error> {
+        Ok(packages::read_system_update_status(
+            &self.power_scheduler,
+            &self.update_jobs,
+        ))
+    }
+
+    fn system_update_check(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = identity::is_process_token_elevated();
+        packages::execute_system_update_check(elevated, dry_run)
+    }
+
+    fn system_update_run(
+        &self,
+        scope: UpdateScope,
+        auto_reboot: bool,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let elevated = identity::is_process_token_elevated();
+        packages::execute_system_update_run(elevated, &self.update_jobs, scope, auto_reboot, dry_run)
     }
 
     fn open_display_session(

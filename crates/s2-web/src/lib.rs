@@ -96,6 +96,7 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/ui/assets/s2-mascot.png", get(mascot_png_handler))
         .route("/api", get(help_handler))
         .route("/api/help", get(help_handler))
+        .route("/api/v1/s2", get(s2_v1_get_handler).post(s2_v1_post_handler))
         .route("/api/describe", get(describe_overview_handler))
         .route("/api/describe/codec", get(describe_codec_handler))
         .route("/api/describe/proto/{*entity}", get(describe_proto_handler))
@@ -156,7 +157,7 @@ pub async fn serve_with_options(
     let posture = engine.policy().posture;
 
     eprintln!(
-        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode}, posture={posture})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/describe | /api/this | /api/this/card | /api/lan/cards | /api/watch/services",
+        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode}, posture={posture})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/v1/s2?c=card | /api/describe | /api/this | /api/lan/cards | /api/watch/services",
         env!("CARGO_PKG_VERSION"),
         info.adapter_id,
         info.elevation,
@@ -313,6 +314,13 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, ErrorBody::simple(kind, error, hint))
     }
 
+    fn method_not_allowed(error: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            ErrorBody::simple("method_not_allowed", error, hint),
+        )
+    }
+
     fn watch_required(spec: &WatchSpec) -> Self {
         let url = build_watch_url(spec);
         let target_label = if let Some(ref pipeline) = spec.pipeline {
@@ -380,6 +388,28 @@ fn command_contains_mutation(cmd: &S2Command) -> bool {
     }
 }
 
+fn force_dry_run(cmd: &mut S2Command) {
+    match cmd {
+        S2Command::ServiceAction { dry_run, .. }
+        | S2Command::NamespaceSet { dry_run, .. }
+        | S2Command::NamespaceRun { dry_run, .. } => {
+            *dry_run = true;
+        }
+        S2Command::Batch { clauses, .. } => {
+            for clause in clauses {
+                force_dry_run(clause);
+            }
+        }
+        S2Command::FleetExec { inner_cmd, .. } => {
+            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
+            if parse_command_str(stripped).is_ok_and(|inner| command_contains_mutation(&inner)) {
+                inner_cmd.push_str(" --dry-run");
+            }
+        }
+        _ => {}
+    }
+}
+
 impl From<S2Error> for ApiError {
     fn from(value: S2Error) -> Self {
         Self::from_s2(value)
@@ -406,6 +436,14 @@ fn parse_domain_or_404(raw: &str) -> Result<CanonicalDomain, ApiError> {
 
 fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
+        (
+            "GET /api/v1/s2?c=<cmd>",
+            "Unified thin S² read/query/dry-run/stream gateway (also accepts ?cmd=): executes any read-only S² command (JSON, binary wire, or raw image/blob via `as image/*` / Accept: image/*) and streams `watch ...` commands directly (SSE, MJPEG, fMP4, WAV, CBOR-Seq, Protobuf); rejects live mutations with 405 Method Not Allowed (CSRF-safe)",
+        ),
+        (
+            "POST /api/v1/s2",
+            "Unified thin S² command executor accepting JSON {\"c\": \"...\"} (or {\"cmd\": \"...\"}, optional \"dry_run\": bool, \"as\"/\"format\": \"...\") for local & fleet reads, queries, --dry-run plans, and live mutations (enforces 4-ring trust policy, runtime safety lock, and --read-only clamp)",
+        ),
         (
             "GET /",
             "Content-negotiated root: JSON discovery manifest (default) or interactive dark-mode HTML Console (Accept: text/html)",
@@ -824,6 +862,10 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
         domains: all_canonical_domain_names(),
         endpoints: endpoint_map(),
         examples: vec![
+            "GET /api/v1/s2?c=card",
+            "GET /api/v1/s2?c=packages%20where%20name%20~%20open",
+            "GET /api/v1/s2?c=watch%20update",
+            "POST /api/v1/s2 {\"c\":\"fleet/all run update.run --dry-run\"}",
             "GET /api/this",
             "GET /api/this/card",
             "GET /api/this/doctor",
@@ -1616,6 +1658,119 @@ fn negotiate_namespace_mime(
     (mime_hint, wants_raw)
 }
 
+fn is_raw_blob_output_format(fmt: S2OutputFormat) -> bool {
+    matches!(
+        fmt,
+        S2OutputFormat::TextPlain
+            | S2OutputFormat::TextAnsi
+            | S2OutputFormat::ImagePng
+            | S2OutputFormat::ImageJpeg
+            | S2OutputFormat::AudioWav
+            | S2OutputFormat::AudioAac
+            | S2OutputFormat::AudioMp3
+            | S2OutputFormat::VideoMp4
+    )
+}
+
+fn negotiate_v1_blob_accept(accept_header: Option<&str>) -> (Option<String>, bool) {
+    let Some(raw_accept) = accept_header else {
+        return (None, false);
+    };
+
+    let mut json_or_html_q: Option<f32> = None;
+    let mut best_blob: Option<(String, f32)> = None;
+
+    for part in raw_accept.split(',') {
+        let mut segments = part.split(';');
+        let media = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+        if media.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in segments {
+            let p = param.trim();
+            if let Some(val) = p
+                .strip_prefix("q=")
+                .or_else(|| p.strip_prefix("Q="))
+                && let Ok(parsed) = val.trim().parse::<f32>()
+            {
+                q = parsed;
+            }
+        }
+        if q <= 0.0 {
+            continue;
+        }
+        if media == "application/json" || media.ends_with("+json") || media == "text/html" {
+            json_or_html_q = Some(json_or_html_q.map_or(q, |cur| cur.max(q)));
+        } else if media == "image/*"
+            || media.starts_with("image/")
+            || media == "text/plain"
+            || media == "text/x-ansi"
+            || media == "application/octet-stream"
+        {
+            match &best_blob {
+                Some((cur_m, cur_q))
+                    if *cur_q > q || (*cur_q == q && !cur_m.ends_with("/*")) => {}
+                _ => best_blob = Some((media, q)),
+            }
+        }
+    }
+
+    let wants_raw = match (&best_blob, json_or_html_q) {
+        (Some((_, bq)), Some(jq)) => *bq > jq,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let mime_hint = if wants_raw {
+        best_blob.and_then(|(m, _)| match m.as_str() {
+            "image/png" | "image/jpeg" | "text/plain" | "text/x-ansi" => Some(m),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    (mime_hint, wants_raw)
+}
+
+fn blob_raw_response(report: &s2_spec::NamespaceReadReport) -> Option<Response> {
+    let NamespaceValue::Blob {
+        mime,
+        preview,
+        raw_bytes,
+        text,
+        ..
+    } = &report.value
+    else {
+        return None;
+    };
+    let payload = if !raw_bytes.is_empty() {
+        raw_bytes.clone()
+    } else if let Some(t) = text.as_deref() {
+        t.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut http_resp = Response::new(Body::from(payload));
+    if let Ok(ct) = header::HeaderValue::from_str(mime) {
+        http_resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if mime.starts_with("image/") || report.namespace.starts_with("system.console") {
+        http_resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    if let Some(encoder) = extract_encoder_from_blob_preview(preview)
+        && let Ok(val) = header::HeaderValue::from_str(encoder)
+    {
+        http_resp
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-s2-encoder"), val);
+    }
+    Some(http_resp)
+}
+
 fn json_scalar_to_arg(val: &Value) -> Option<String> {
     match val {
         Value::Null => None,
@@ -1765,31 +1920,9 @@ async fn namespace_get_handler(
             .await?;
 
     if wants_raw
-        && let S2Response::NamespaceRead(report) = &resp
-        && let NamespaceValue::Blob {
-            mime,
-            preview,
-            raw_bytes,
-            ..
-        } = &report.value
+        && let S2Response::NamespaceRead(ref report) = resp
+        && let Some(http_resp) = blob_raw_response(report)
     {
-        let mut http_resp = Response::new(Body::from(raw_bytes.clone()));
-        if let Ok(ct) = header::HeaderValue::from_str(mime) {
-            http_resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-        }
-        if mime.starts_with("image/") || report.namespace.starts_with("system.console") {
-            http_resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-        }
-        if let Some(encoder) = extract_encoder_from_blob_preview(preview)
-            && let Ok(val) = header::HeaderValue::from_str(encoder)
-        {
-            http_resp
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-s2-encoder"), val);
-        }
         return Ok(http_resp);
     }
 
@@ -3215,6 +3348,238 @@ fn execute_command_for_caller(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct S2V1QueryParams {
+    c: Option<String>,
+    cmd: Option<String>,
+    #[serde(rename = "as")]
+    r#as: Option<String>,
+    format: Option<String>,
+}
+
+async fn execute_parsed_command_response(
+    state: &AppState,
+    mut parsed: S2Command,
+    caller_ring: TrustRing,
+    explicit_as: Option<&str>,
+    accept: Option<&str>,
+    allow_watch_stream: bool,
+    allow_raw_blob: bool,
+) -> Result<Response, ApiError> {
+    let explicit_trimmed = explicit_as.map(str::trim).filter(|s| !s.is_empty());
+
+    if allow_watch_stream && let S2Command::Watch(mut spec) = parsed {
+        if spec.output_format.is_none()
+            && let Some(raw_fmt) = explicit_trimmed
+        {
+            spec.output_format = Some(S2OutputFormat::parse(raw_fmt)?);
+        }
+        return dispatch_watch_spec_response(state, spec, caller_ring, accept).await;
+    }
+
+    let read_only = state.is_effective_read_only();
+    check_command_policy(state.engine.as_ref(), &parsed, caller_ring, read_only)?;
+    if read_only && command_contains_mutation(&parsed) {
+        return Err(state.mutation_blocked_error());
+    }
+
+    let mut explicit_wire_str: Option<&str> = None;
+    let mut explicit_raw_blob = false;
+    let mut explicit_raw_format: Option<S2OutputFormat> = None;
+
+    if let Some(raw_fmt) = explicit_trimmed {
+        if allow_raw_blob && raw_fmt.eq_ignore_ascii_case("raw") {
+            explicit_raw_blob = true;
+        } else if allow_raw_blob
+            && let Ok(parsed_fmt) = S2OutputFormat::parse(raw_fmt)
+            && is_raw_blob_output_format(parsed_fmt)
+        {
+            explicit_raw_blob = true;
+            explicit_raw_format = Some(parsed_fmt);
+        } else {
+            explicit_wire_str = Some(raw_fmt);
+        }
+    }
+
+    let (accept_blob_mime, accept_wants_blob) = if allow_raw_blob {
+        negotiate_v1_blob_accept(accept)
+    } else {
+        (None, false)
+    };
+
+    if allow_raw_blob
+        && let S2Command::NamespaceGet {
+            ref mut mime_hint,
+            ref mut output_format,
+            ..
+        } = parsed
+    {
+        if let Some(fmt) = explicit_raw_format {
+            if output_format.is_none() {
+                *output_format = Some(fmt);
+            }
+            if mime_hint.is_none() {
+                *mime_hint = Some(fmt.as_mime().to_owned());
+            }
+        } else if let Some(fmt) = (*output_format).filter(|f| is_raw_blob_output_format(*f)) {
+            if mime_hint.is_none() {
+                *mime_hint = Some(fmt.as_mime().to_owned());
+            }
+        } else if accept_wants_blob
+            && output_format.is_none()
+            && let Some(ref m) = accept_blob_mime
+        {
+            if mime_hint.is_none() {
+                *mime_hint = Some(m.clone());
+            }
+            if let Ok(fmt) = S2OutputFormat::parse(m) {
+                *output_format = Some(fmt);
+            }
+        }
+    }
+
+    let cmd_output_format = match &parsed {
+        S2Command::Query(dq) => dq.output_format,
+        S2Command::NamespaceGet { output_format, .. } => *output_format,
+        _ => None,
+    };
+
+    let wire_fmt = resolve_domain_wire_format(explicit_wire_str, cmd_output_format, accept)?;
+    if wire_fmt == Some(WireFormat::ProtoSchema)
+        && let S2Command::Query(ref dq) = parsed
+    {
+        return proto_schema_response(state.engine.as_ref(), dq.domain.name());
+    }
+
+    let wants_raw_blob = allow_raw_blob
+        && wire_fmt.is_none()
+        && (explicit_raw_blob
+            || cmd_output_format.is_some_and(is_raw_blob_output_format)
+            || accept_wants_blob);
+
+    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+        let resp = execute_command_for_caller(eng, parsed, caller_ring, read_only)?;
+        harvest_wol_nics_from_response(eng, "", &resp);
+        Ok(resp)
+    })
+    .await?;
+
+    if let S2Response::WatchRequired(spec) = resp {
+        return Err(ApiError::watch_required(&spec));
+    }
+
+    if wants_raw_blob
+        && let S2Response::NamespaceRead(ref report) = resp
+        && let Some(http_resp) = blob_raw_response(report)
+    {
+        return Ok(http_resp);
+    }
+
+    encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
+}
+
+async fn s2_v1_get_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    Query(params): Query<S2V1QueryParams>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let raw_cmd = params
+        .c
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            params
+                .cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(cmd_str) = raw_cmd else {
+        return Err(ApiError::bad_request(
+            "parse",
+            "missing `c` query parameter for GET /api/v1/s2",
+            "Pass an S² command in `?c=<command>`, e.g. GET /api/v1/s2?c=card or GET /api/v1/s2?c=watch%20update.",
+        ));
+    };
+
+    let parsed = parse_command_str(cmd_str)?;
+
+    // Strict CSRF safety: HTTP GET must never execute live state mutations.
+    if command_contains_mutation(&parsed) {
+        return Err(ApiError::method_not_allowed(
+            "live mutations are not allowed via GET /api/v1/s2",
+            "GET /api/v1/s2 only executes reads, queries, --dry-run plans, and watch streams. Use POST /api/v1/s2 with JSON body {\"c\": \"...\"} for live mutations.",
+        ));
+    }
+
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let explicit_as = params.r#as.as_deref().or(params.format.as_deref());
+
+    execute_parsed_command_response(&state, parsed, caller_ring, explicit_as, accept, true, true)
+        .await
+}
+
+async fn s2_v1_post_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let Json(val) = payload.map_err(|rej| {
+        ApiError::from_json_rejection(
+            rej,
+            "Send JSON body {\"c\": \"run update.run --dry-run\"} or {\"c\": \"fleet/all packages.updates\"}.",
+        )
+    })?;
+
+    let Some(obj) = val.as_object() else {
+        return Err(ApiError::bad_request(
+            "parse",
+            "POST /api/v1/s2 expects a JSON object",
+            "Send JSON body {\"c\": \"...\"} (or {\"cmd\": \"...\"}, optional \"dry_run\": bool, \"format\": \"...\").",
+        ));
+    };
+
+    let cmd_val = obj.get("c").or_else(|| obj.get("cmd"));
+    let Some(cmd_str) = cmd_val.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(ApiError::bad_request(
+            "parse",
+            "missing or empty `c` command string in POST /api/v1/s2 body",
+            "Example: {\"c\": \"run update.run --dry-run\"} or {\"c\": \"fleet/all packages.updates\"}.",
+        ));
+    };
+
+    let dry_run = match obj.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "parse",
+                "`dry_run` field must be a boolean",
+                "Example: {\"c\": \"run update.run\", \"dry_run\": true}.",
+            ));
+        }
+    };
+
+    let explicit_as = obj
+        .get("as")
+        .or_else(|| obj.get("format"))
+        .and_then(Value::as_str);
+
+    let mut parsed = parse_command_str(cmd_str)?;
+    if dry_run {
+        force_dry_run(&mut parsed);
+    }
+
+    execute_parsed_command_response(&state, parsed, caller_ring, explicit_as, accept, false, true)
+        .await
+}
+
 async fn exec_handler(
     State(state): State<AppState>,
     connect_info: MaybeConnectInfo,
@@ -3250,34 +3615,16 @@ async fn exec_handler(
             ));
         };
         let parsed = parse_command_str(cmd_str)?;
-        check_command_policy(
-            state.engine.as_ref(),
-            &parsed,
+        return execute_parsed_command_response(
+            &state,
+            parsed,
             caller_ring,
-            read_only,
-        )?;
-        if read_only && command_contains_mutation(&parsed) {
-            return Err(state.mutation_blocked_error());
-        }
-        let cmd_output_format = match &parsed {
-            S2Command::Query(dq) => dq.output_format,
-            S2Command::NamespaceGet { output_format, .. } => *output_format,
-            _ => None,
-        };
-        let wire_fmt = resolve_domain_wire_format(explicit_as, cmd_output_format, accept)?;
-        if wire_fmt == Some(WireFormat::ProtoSchema)
-            && let S2Command::Query(ref dq) = parsed
-        {
-            return proto_schema_response(state.engine.as_ref(), dq.domain.name());
-        }
-        let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-            execute_command_for_caller(eng, parsed, caller_ring, read_only)
-        })
-        .await?;
-        if let S2Response::WatchRequired(spec) = resp {
-            return Err(ApiError::watch_required(&spec));
-        }
-        return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
+            explicit_as,
+            accept,
+            false,
+            false,
+        )
+        .await;
     }
 
     if obj.contains_key("domain") {
@@ -4728,8 +5075,27 @@ async fn watch_handler(
         return dispatch_media_pipeline_response(&state, pipeline, caller_ring).await;
     }
 
-    // Enforce Stream capability policy BEFORE opening ANY stream (SSE, Multipart, CBOR-Seq, or Protobuf).
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    dispatch_watch_spec_response(&state, spec, caller_ring, accept).await
+}
+
+async fn dispatch_watch_spec_response(
+    state: &AppState,
+    mut spec: WatchSpec,
+    caller_ring: TrustRing,
+    accept: Option<&str>,
+) -> Result<Response, ApiError> {
+    if let Some(mut pipeline) = spec.pipeline.take() {
+        if pipeline.take.is_none() {
+            pipeline.take = spec.take;
+        }
+        if pipeline.within.is_none() {
+            pipeline.within = spec.within;
+        }
+        return dispatch_media_pipeline_response(state, pipeline, caller_ring).await;
+    }
+
+    // Enforce Stream capability policy BEFORE opening ANY stream (SSE, Multipart, CBOR-Seq, or Protobuf).
     let policy_target = watch_policy_target(&spec);
     state.engine.check_policy(
         &policy_target,
@@ -4745,16 +5111,16 @@ async fn watch_handler(
 
     match resolved_wire {
         Some(WireFormat::MultipartMixedReplace) => {
-            return build_multipart_display_response(state.engine, spec);
+            return build_multipart_display_response(Arc::clone(&state.engine), spec);
         }
         Some(WireFormat::CborSeq | WireFormat::Cbor) => {
-            return Ok(build_cbor_seq_watch_response(state.engine, spec));
+            return Ok(build_cbor_seq_watch_response(Arc::clone(&state.engine), spec));
         }
         Some(WireFormat::Protobuf) => {
-            return build_protobuf_watch_response(state.engine, spec);
+            return build_protobuf_watch_response(Arc::clone(&state.engine), spec);
         }
         Some(WireFormat::Ndjson) => {
-            return Ok(build_ndjson_watch_response(state.engine, spec));
+            return Ok(build_ndjson_watch_response(Arc::clone(&state.engine), spec));
         }
         Some(WireFormat::ProtoSchema) => {
             let Some(entity) = watch_codec_entity(&spec) else {
@@ -10508,5 +10874,378 @@ mod tests {
         let lan_wake_v: Value = serde_json::from_str(&lan_wake.body).unwrap();
         assert_eq!(lan_wake_v["kind"], "policy_denied");
         assert_eq!(lan_wake_v["caller_ring"], "lan");
+    }
+
+    #[tokio::test]
+    async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
+        let srv = spawn_fleet_server(ServeOptions::default()).await;
+
+        // 0. Root manifest documents GET /api/v1/s2?c=<cmd> and POST /api/v1/s2
+        let root = http_request(srv.addr, "GET", "/", &[], None).await;
+        assert_eq!(root.status, 200);
+        let manifest: Value = serde_json::from_str(&root.body).unwrap();
+        assert!(
+            manifest["endpoints"]["GET /api/v1/s2?c=<cmd>"].is_string(),
+            "expected GET /api/v1/s2?c=<cmd> in endpoint_map"
+        );
+        assert!(
+            manifest["endpoints"]["POST /api/v1/s2"].is_string(),
+            "expected POST /api/v1/s2 in endpoint_map"
+        );
+
+        // 1. Missing/empty `c` -> 400 Bad Request with clear example
+        let missing = http_request(srv.addr, "GET", "/api/v1/s2", &[], None).await;
+        assert_eq!(missing.status, 400, "body: {}", missing.body);
+        let missing_v: Value = serde_json::from_str(&missing.body).unwrap();
+        assert_eq!(missing_v["kind"], "parse");
+        assert!(
+            missing_v["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("GET /api/v1/s2?c=card"),
+            "unexpected hint: {missing_v}"
+        );
+
+        // 2. GET /api/v1/s2?c=card -> 200 JSON card
+        let card = http_request(srv.addr, "GET", "/api/v1/s2?c=card", &[], None).await;
+        assert_eq!(card.status, 200, "body: {}", card.body);
+        let card_v: Value = serde_json::from_str(&card.body).unwrap();
+        assert_eq!(card_v["kind"], "card");
+        assert!(card_v["id"].is_string());
+
+        // 3. GET /api/v1/s2?c=packages%20where%20name%20~%20open -> 200 JSON filtered packages
+        let pkgs = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=packages%20where%20name%20~%20open",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(pkgs.status, 200, "body: {}", pkgs.body);
+        let pkgs_v: Value = serde_json::from_str(&pkgs.body).unwrap();
+        assert_eq!(pkgs_v["kind"], "query_result");
+        assert_eq!(pkgs_v["domain"], "system.packages");
+        let rows = pkgs_v["rows"].as_array().expect("rows array");
+        assert!(!rows.is_empty(), "expected open* packages in fixture: {pkgs_v}");
+        assert!(
+            rows.iter()
+                .all(|r| r["name"].as_str().unwrap_or("").to_ascii_lowercase().contains("open")),
+            "expected all rows to match ~ open: {rows:?}"
+        );
+
+        // 4. GET /api/v1/s2?c=get%20update -> 200 JSON system.update
+        let upd = http_request(srv.addr, "GET", "/api/v1/s2?c=get%20update", &[], None).await;
+        assert_eq!(upd.status, 200, "body: {}", upd.body);
+        let upd_v: Value = serde_json::from_str(&upd.body).unwrap();
+        assert_eq!(upd_v["namespace"], "system.update");
+        assert_eq!(upd_v["kind"], "subtree");
+
+        // 5. GET /api/v1/s2?c=run%20update.run%20--dry-run -> 200 planned_dry_run
+        let dry_upd = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=run%20update.run%20--dry-run",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(dry_upd.status, 200, "body: {}", dry_upd.body);
+        let dry_upd_v: Value = serde_json::from_str(&dry_upd.body).unwrap();
+        assert_eq!(dry_upd_v["kind"], "namespace_receipt");
+        assert_eq!(dry_upd_v["namespace"], "system.update.run");
+        assert_eq!(dry_upd_v["dry_run"], true);
+        assert_eq!(dry_upd_v["outcome"], "planned_dry_run");
+
+        // 6. Strict CSRF safety: live mutations rejected on GET with 405 Method Not Allowed
+        let live_reboot = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=run%20power.reboot",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(live_reboot.status, 405, "body: {}", live_reboot.body);
+        let live_reboot_v: Value = serde_json::from_str(&live_reboot.body).unwrap();
+        assert_eq!(live_reboot_v["kind"], "method_not_allowed");
+        assert!(
+            live_reboot_v["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("POST /api/v1/s2"),
+            "expected POST /api/v1/s2 hint: {live_reboot_v}"
+        );
+
+        let fleet_live_mut = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=fleet/all%20run%20power.reboot",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(fleet_live_mut.status, 405, "body: {}", fleet_live_mut.body);
+        let fleet_mut_v: Value = serde_json::from_str(&fleet_live_mut.body).unwrap();
+        assert_eq!(fleet_mut_v["kind"], "method_not_allowed");
+
+        // 7. Raw binary image/blob negotiation via `as image/jpeg` and `Accept: image/*`, default JSON
+        let preview_json = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=get%20display.preview",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(preview_json.status, 200, "body: {}", preview_json.body);
+        let preview_v: Value = serde_json::from_str(&preview_json.body).unwrap();
+        assert_eq!(preview_v["namespace"], "system.display.preview");
+        assert_eq!(preview_v["kind"], "property");
+
+        let preview_png = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=get%20display.preview%20as%20image/png",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(preview_png.status, 200);
+        assert_eq!(
+            preview_png.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert!(
+            preview_png
+                .body_bytes
+                .starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "expected raw PNG bytes"
+        );
+
+        let preview_jpeg = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=get%20display.preview%20as%20image/jpeg",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(preview_jpeg.status, 200);
+        assert!(
+            preview_jpeg
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("image/")),
+            "expected raw image/* content-type, got {:?}",
+            preview_jpeg.headers.get("content-type")
+        );
+        assert!(
+            preview_jpeg.body_bytes.starts_with(&[0xFF, 0xD8])
+                || preview_jpeg
+                    .body_bytes
+                    .starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "expected raw encoded image bytes"
+        );
+
+        let preview_accept_img = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=get%20display.preview",
+            &[("Accept", "image/*")],
+            None,
+        )
+        .await;
+        assert_eq!(preview_accept_img.status, 200);
+        assert!(
+            preview_accept_img
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("image/")),
+            "expected image/* content-type, got {:?}",
+            preview_accept_img.headers.get("content-type")
+        );
+        assert!(!preview_accept_img.body_bytes.is_empty());
+
+        // 8. Watch streaming via GET /api/v1/s2?c=watch%20update%20take%201 -> SSE
+        let sse_v1 = http_request(
+            srv.addr,
+            "GET",
+            "/api/v1/s2?c=watch%20update%20take%201",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(sse_v1.status, 200, "body: {}", sse_v1.body);
+        assert!(
+            sse_v1
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("text/event-stream")),
+            "expected text/event-stream, got {:?}",
+            sse_v1.headers.get("content-type")
+        );
+        assert!(
+            sse_v1.body.contains("event: snapshot"),
+            "expected snapshot SSE event, got:\n{}",
+            sse_v1.body
+        );
+        assert!(
+            sse_v1.body.contains("system.update"),
+            "expected system.update in SSE payload, got:\n{}",
+            sse_v1.body
+        );
+        assert!(
+            sse_v1.body.contains("event: done"),
+            "expected done SSE event, got:\n{}",
+            sse_v1.body
+        );
+
+        // 9. Verify legacy GET /api/watch/update?take=1 also streams valid SSE for system.update
+        let sse_legacy = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/update?take=1",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(sse_legacy.status, 200, "body: {}", sse_legacy.body);
+        assert!(
+            sse_legacy
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("text/event-stream")),
+            "expected text/event-stream, got {:?}",
+            sse_legacy.headers.get("content-type")
+        );
+        assert!(sse_legacy.body.contains("event: snapshot"));
+        assert!(sse_legacy.body.contains("system.update"));
+        assert!(sse_legacy.body.contains("event: done"));
+    }
+
+    #[tokio::test]
+    async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_policy() {
+        let srv = spawn_fleet_server(ServeOptions {
+            read_only: false,
+            initial_locked: true,
+        })
+        .await;
+
+        let json_ct = [("Content-Type", "application/json")];
+        let lan_headers = [
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "192.168.1.250"),
+        ];
+
+        // 1. Live `run update.run scope=software` is blocked with 403 `locked` while locked
+        let locked_run = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &json_ct,
+            Some(r#"{"c":"run update.run scope=software"}"#),
+        )
+        .await;
+        assert_eq!(locked_run.status, 403, "body: {}", locked_run.body);
+        let locked_v: Value = serde_json::from_str(&locked_run.body).unwrap();
+        assert_eq!(locked_v["kind"], "locked");
+
+        // 2. Optional `dry_run: true` field allows preview while locked
+        let dry_field = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &json_ct,
+            Some(r#"{"c":"run update.run scope=software","dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(dry_field.status, 200, "body: {}", dry_field.body);
+        let dry_v: Value = serde_json::from_str(&dry_field.body).unwrap();
+        assert_eq!(dry_v["kind"], "namespace_receipt");
+        assert_eq!(dry_v["namespace"], "system.update.run");
+        assert_eq!(dry_v["dry_run"], true);
+        assert_eq!(dry_v["outcome"], "planned_dry_run");
+
+        // 3. Fleet dry-run command works via POST /api/v1/s2 even while locked
+        let fleet_dry = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &json_ct,
+            Some(r#"{"c":"fleet/all run update.run --dry-run"}"#),
+        )
+        .await;
+        assert_eq!(fleet_dry.status, 200, "body: {}", fleet_dry.body);
+        let fleet_v: Value = serde_json::from_str(&fleet_dry.body).unwrap();
+        assert_eq!(fleet_v["kind"], "fleet_result");
+        assert_eq!(fleet_v["target"], "all");
+
+        // 4. `cmd` fallback field works for package queries
+        let pkgs = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &json_ct,
+            Some(r#"{"cmd":"packages where name ~ open"}"#),
+        )
+        .await;
+        assert_eq!(pkgs.status, 200, "body: {}", pkgs.body);
+        let pkgs_v: Value = serde_json::from_str(&pkgs.body).unwrap();
+        assert_eq!(pkgs_v["kind"], "query_result");
+        assert_eq!(pkgs_v["domain"], "system.packages");
+
+        // 5. Unverified LAN caller is blocked with 403 `policy_denied`
+        let lan_before = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &lan_headers,
+            Some(r#"{"c":"run update.run scope=software"}"#),
+        )
+        .await;
+        assert_eq!(lan_before.status, 403, "body: {}", lan_before.body);
+        let lan_before_v: Value = serde_json::from_str(&lan_before.body).unwrap();
+        assert_eq!(lan_before_v["kind"], "policy_denied");
+        assert_eq!(lan_before_v["caller_ring"], "lan");
+
+        // 6. Unlock locally via PUT /api/policy -> localhost live `run update.run scope=software` succeeds
+        let unlock = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &json_ct,
+            Some(r#"{"locked":false}"#),
+        )
+        .await;
+        assert_eq!(unlock.status, 200, "body: {}", unlock.body);
+
+        let live_run = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &json_ct,
+            Some(r#"{"c":"run update.run scope=software"}"#),
+        )
+        .await;
+        assert_eq!(live_run.status, 200, "body: {}", live_run.body);
+        let live_v: Value = serde_json::from_str(&live_run.body).unwrap();
+        assert_eq!(live_v["kind"], "namespace_receipt");
+        assert_eq!(live_v["namespace"], "system.update.run");
+        assert_eq!(live_v["dry_run"], false);
+
+        // 7. Unverified LAN caller is STILL blocked 403 `policy_denied` even when unlocked
+        let lan_after = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &lan_headers,
+            Some(r#"{"c":"run update.run scope=software"}"#),
+        )
+        .await;
+        assert_eq!(lan_after.status, 403, "body: {}", lan_after.body);
+        let lan_after_v: Value = serde_json::from_str(&lan_after.body).unwrap();
+        assert_eq!(lan_after_v["kind"], "policy_denied");
+        assert_eq!(lan_after_v["caller_ring"], "lan");
     }
 }

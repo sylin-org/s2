@@ -5,14 +5,14 @@
 //! Strictly `#![forbid(unsafe_code)]`, zero third-party dependencies beyond stdlib/serde.
 
 use s2_spec::{
-    PendingPowerAction, WolCacheEntry, WolNicInfo, build_wol_magic_packet, format_mac_address,
-    parse_mac_address,
+    PendingPowerAction, UpdateJobSnapshot, UpdateScope, WolCacheEntry, WolNicInfo,
+    build_wol_magic_packet, format_mac_address, parse_mac_address,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -320,6 +320,205 @@ impl PowerActionScheduler {
         let prev = guard.take()?;
         prev.cancelled.store(true, Ordering::Release);
         Some(prev.info)
+    }
+}
+
+/// Handle passed to an asynchronous update worker thread so it can stream structured phase,
+/// progress percentage, and bounded log lines back into [`UpdateJobManager`].
+#[derive(Clone)]
+pub struct UpdateJobHandle {
+    state: Arc<Mutex<Option<UpdateJobSnapshot>>>,
+    running: Arc<AtomicBool>,
+}
+
+impl UpdateJobHandle {
+    /// Updates the job's current state (`checking` | `downloading` | `applying`), human phase,
+    /// and optional completion percentage (`0..=100`).
+    pub fn set_phase(&self, state: &str, phase: impl Into<String>, progress_pct: Option<u8>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = guard.as_mut() {
+            job.state = state.to_owned();
+            job.phase = phase.into();
+            job.updated_at_ms = now_epoch_ms();
+            if let Some(pct) = progress_pct {
+                job.progress_pct = Some(pct.min(100));
+            }
+        }
+    }
+
+    /// Appends a bounded log line (retaining the most recent 25 lines) to the active job snapshot.
+    pub fn push_log(&self, line: impl Into<String>) {
+        let text = line.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = guard.as_mut() {
+            job.log_tail.push(trimmed.to_owned());
+            if job.log_tail.len() > 25 {
+                let overflow = job.log_tail.len() - 25;
+                job.log_tail.drain(0..overflow);
+            }
+            job.updated_at_ms = now_epoch_ms();
+        }
+    }
+
+    /// Marks the job as completed successfully.
+    pub fn finish_ok(&self, phase: impl Into<String>, reboot_required: bool) {
+        let now = now_epoch_ms();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(job) = guard.as_mut() {
+                job.state = if reboot_required {
+                    "reboot_required".into()
+                } else {
+                    "completed".into()
+                };
+                job.phase = phase.into();
+                job.progress_pct = Some(100);
+                job.reboot_required = reboot_required;
+                job.updated_at_ms = now;
+                job.finished_at_ms = Some(now);
+            }
+        }
+        self.running.store(false, Ordering::Release);
+    }
+
+    /// Marks the job as failed with a structured error message.
+    pub fn finish_err(&self, error: impl Into<String>) {
+        let err_str = error.into();
+        let now = now_epoch_ms();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(job) = guard.as_mut() {
+                job.state = "failed".into();
+                job.phase = "Update failed".into();
+                job.error = Some(err_str);
+                job.updated_at_ms = now;
+                job.finished_at_ms = Some(now);
+            }
+        }
+        self.running.store(false, Ordering::Release);
+    }
+}
+
+/// Single-flight asynchronous whole-machine update job manager (`system.update.run`).
+///
+/// Prevents overlapping package/firmware managers from colliding on locks, keeps HTTP responses
+/// immediate (<5ms), and feeds live state into `GET /api/this/ns/system.update` & `s2 watch update`.
+#[derive(Default)]
+pub struct UpdateJobManager {
+    state: Arc<Mutex<Option<UpdateJobSnapshot>>>,
+    running: Arc<AtomicBool>,
+    seq: AtomicU64,
+}
+
+impl UpdateJobManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if an update job is currently executing.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Returns the active or most-recent [`UpdateJobSnapshot`], if any.
+    pub fn snapshot(&self) -> Option<UpdateJobSnapshot> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Starts a single-flight background update worker. Returns `Err(Box<active_job>)` if a job
+    /// is already running.
+    pub fn start_job<F>(
+        &self,
+        scope: UpdateScope,
+        initial_phase: impl Into<String>,
+        worker: F,
+    ) -> Result<UpdateJobSnapshot, Box<UpdateJobSnapshot>>
+    where
+        F: FnOnce(UpdateJobHandle) + Send + 'static,
+    {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let active = self.snapshot().unwrap_or(UpdateJobSnapshot {
+                job_id: "upd-active".into(),
+                scope: scope.as_str().into(),
+                state: "applying".into(),
+                phase: "Another update job is currently running".into(),
+                started_at_ms: now_epoch_ms(),
+                updated_at_ms: now_epoch_ms(),
+                finished_at_ms: None,
+                progress_pct: None,
+                reboot_required: false,
+                log_tail: Vec::new(),
+                error: None,
+            });
+            return Err(Box::new(active));
+        }
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = now_epoch_ms();
+        let snap = UpdateJobSnapshot {
+            job_id: format!("upd-{now}-{seq}"),
+            scope: scope.as_str().into(),
+            state: "checking".into(),
+            phase: initial_phase.into(),
+            started_at_ms: now,
+            updated_at_ms: now,
+            finished_at_ms: None,
+            progress_pct: Some(5),
+            reboot_required: false,
+            log_tail: Vec::new(),
+            error: None,
+        };
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(snap.clone());
+        }
+
+        let handle = UpdateJobHandle {
+            state: Arc::clone(&self.state),
+            running: Arc::clone(&self.running),
+        };
+        let panic_guard_running = Arc::clone(&self.running);
+        let _ = std::thread::Builder::new()
+            .name(format!("s2-update-{seq}"))
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker(handle.clone());
+                }));
+                if res.is_err() {
+                    handle.finish_err("update worker panicked unexpectedly");
+                } else if panic_guard_running.load(Ordering::Acquire) {
+                    // Ensure running flag is always cleared even if worker returned early.
+                    handle.finish_ok("Update worker finished", false);
+                }
+            });
+
+        Ok(snap)
     }
 }
 

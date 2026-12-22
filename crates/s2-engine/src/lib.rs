@@ -51,7 +51,10 @@ pub use linq_parser::{
     parse_workload_max_age_secs, resolve_schema_column, schema_for_domain, tokenize_command_str,
     valid_fields_hint,
 };
-pub use operator::{PowerActionScheduler, WolCache, default_wol_cache_path, send_wol_magic_packet};
+pub use operator::{
+    PowerActionScheduler, UpdateJobHandle, UpdateJobManager, WolCache, default_wol_cache_path,
+    send_wol_magic_packet,
+};
 pub use s2_spec::{
     PeerWorkloadEvidence, WorkloadCandidateEvaluation, WorkloadDecision, WorkloadProfile,
     WorkloadReasonCode, WorkloadRecommendationReport, WorkloadSpec, parse_capacity_mb,
@@ -2315,6 +2318,34 @@ impl S2Engine {
                         details,
                     );
                 }
+                "system.packages" => {
+                    let rows = self
+                        .adapter
+                        .namespace_packages()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::PackageRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                "system.packages.updates" => {
+                    let rows = self
+                        .adapter
+                        .namespace_package_updates()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::PackageRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
                 "system.console" => {
                     return self.execute_console_read(path, None, mime_hint, output_format);
                 }
@@ -2429,11 +2460,103 @@ impl S2Engine {
         if path.canonical == "system.substrate" || path.canonical == "system.substrate.uptime" {
             return self.execute_substrate_get(path);
         }
+        if path.canonical == "system.packages.managers" {
+            return self.execute_package_managers_get(path);
+        }
+        if path.canonical == "system.update" {
+            return self.execute_system_update_get(path);
+        }
 
         self.adapter
             .namespace_get(path, mime_hint)
             .map(S2Response::NamespaceRead)
             .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn execute_package_managers_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
+        let managers = self
+            .adapter
+            .package_managers()
+            .map_err(|e| self.enrich_capability_unavailable(e))?;
+        let backend = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace == "system.packages")
+            .map(|d| d.backend)
+            .unwrap_or_else(|| self.adapter.info().adapter_id);
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert("count".into(), serde_json::json!(managers.len()));
+        entries.insert("managers".into(), serde_json::json!(managers));
+        Ok(S2Response::NamespaceRead(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            backend,
+            value: NamespaceValue::Subtree { entries },
+        }))
+    }
+
+    fn execute_system_update_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
+        let status = self
+            .adapter
+            .system_update_status()
+            .map_err(|e| self.enrich_capability_unavailable(e))?;
+        let backend = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace == "system.update")
+            .map(|d| d.backend)
+            .unwrap_or_else(|| self.adapter.info().adapter_id);
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            "auto_update_enabled".into(),
+            serde_json::json!(status.auto_update_enabled),
+        );
+        entries.insert(
+            "auto_update_schedule".into(),
+            serde_json::json!(status.auto_update_schedule),
+        );
+        entries.insert("state".into(), serde_json::json!(status.state));
+        entries.insert(
+            "last_run_at_ms".into(),
+            serde_json::json!(status.last_run_at_ms),
+        );
+        entries.insert("last_outcome".into(), serde_json::json!(status.last_outcome));
+        entries.insert("tracks".into(), serde_json::json!(status.tracks));
+        entries.insert(
+            "pending_software_count".into(),
+            serde_json::json!(status.pending_software_count),
+        );
+        entries.insert(
+            "pending_security_count".into(),
+            serde_json::json!(status.pending_security_count),
+        );
+        entries.insert(
+            "pending_firmware_count".into(),
+            serde_json::json!(status.pending_firmware_count),
+        );
+        entries.insert(
+            "firmware_updates".into(),
+            serde_json::json!(status.firmware_updates),
+        );
+        entries.insert(
+            "reboot_required".into(),
+            serde_json::json!(status.reboot_required),
+        );
+        entries.insert("supports_run".into(), serde_json::json!(status.supports_run));
+        entries.insert("detail".into(), serde_json::json!(status.detail));
+        entries.insert("active_job".into(), serde_json::json!(status.active_job));
+        Ok(S2Response::NamespaceRead(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: NamespaceKind::Subtree,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            backend,
+            value: NamespaceValue::Subtree { entries },
+        }))
     }
 
     fn execute_power_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
@@ -2894,6 +3017,53 @@ impl S2Engine {
                 return self
                     .adapter
                     .substrate_restart(dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.packages.refresh" => {
+                return self
+                    .adapter
+                    .package_action("refresh", args, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.packages.upgrade" => {
+                return self
+                    .adapter
+                    .package_action("upgrade", args, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.packages.install" => {
+                return self
+                    .adapter
+                    .package_action("install", args, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.packages.remove" => {
+                return self
+                    .adapter
+                    .package_action("remove", args, dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.update.check" => {
+                return self
+                    .adapter
+                    .system_update_check(dry_run)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e));
+            }
+            "system.update.run" => {
+                let (scope, auto_reboot) =
+                    s2_spec::parse_update_run_args(args).map_err(|message| S2Error::Parse {
+                        message,
+                        hint: "Example: `s2 run update.run scope=all --dry-run` or `s2 fleet/all run update.run scope=software`.".into(),
+                    })?;
+                return self
+                    .adapter
+                    .system_update_run(scope, auto_reboot, dry_run)
                     .map(S2Response::NamespaceReceipt)
                     .map_err(|e| self.enrich_capability_unavailable(e));
             }
@@ -8685,5 +8855,113 @@ mod tests {
             engine.execute_str("run substrate.restart --dry-run").unwrap(),
             S2Response::NamespaceReceipt(_)
         ));
+    }
+
+    #[test]
+    fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
+        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+
+        // 1. `fleet/<target>` canonical prefix parses identically to `lan/<target>`
+        assert_eq!(
+            parse_command_str("fleet/all run update.run --dry-run").unwrap(),
+            S2Command::FleetExec {
+                target_host: "all".into(),
+                inner_cmd: "run update.run --dry-run".into(),
+            }
+        );
+        assert_eq!(
+            parse_command_str("fleet/test-popos packages.updates").unwrap(),
+            S2Command::FleetExec {
+                target_host: "test-popos".into(),
+                inner_cmd: "packages.updates".into(),
+            }
+        );
+
+        // 2. Full Shell-Native LINQ on `system.packages` and `system.packages.updates`
+        match engine.execute_str("packages where name ~ open").unwrap() {
+            S2Response::QueryResult { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["name"], "openssl");
+                assert_eq!(rows[0]["security"], true);
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        match engine.execute_str("packages.updates where security=true").unwrap() {
+            S2Response::QueryResult { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["id"], "apt:openssl");
+            }
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+
+        // 3. `get packages.managers` & `get update`
+        assert!(matches!(
+            engine.execute_str("get packages.managers").unwrap(),
+            S2Response::NamespaceRead(_)
+        ));
+        match engine.execute_str("get update").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.update");
+                match rep.value {
+                    NamespaceValue::Subtree { entries } => {
+                        assert_eq!(entries["auto_update_enabled"], serde_json::json!(true));
+                        assert_eq!(entries["pending_software_count"], serde_json::json!(1));
+                        assert_eq!(entries["supports_run"], serde_json::json!(true));
+                    }
+                    other => panic!("expected Subtree, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 4. Dry-run package & update actions
+        for cmd in [
+            "run packages.refresh --dry-run",
+            "run packages.upgrade --dry-run",
+            "run packages.install ripgrep --dry-run",
+            "run packages.remove ripgrep --dry-run",
+            "run update.check --dry-run",
+            "run update.run scope=software --dry-run",
+        ] {
+            match engine.execute_str(cmd).expect(cmd) {
+                S2Response::NamespaceReceipt(rec) => {
+                    assert!(rec.dry_run, "{cmd}");
+                    assert_eq!(rec.outcome, "planned_dry_run", "{cmd}");
+                }
+                other => panic!("expected NamespaceReceipt for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        // 5. `watch update` parses cleanly as a WatchRequired(NamespaceWatchTarget)
+        match parse_command_str("watch update").unwrap() {
+            S2Command::Watch(spec) => {
+                assert_eq!(
+                    spec.namespace.as_ref().map(|n| n.canonical.as_str()),
+                    Some("system.update")
+                );
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+
+        // 6. UpdateJobManager single-flight execution & log tailing
+        let mgr = UpdateJobManager::new();
+        let started = mgr
+            .start_job(s2_spec::UpdateScope::All, "Starting test update", |h| {
+                h.set_phase("applying", "Upgrading 1 package", Some(50));
+                h.push_log("upgraded openssl 3.0.13 -> 3.0.14");
+                h.finish_ok("Completed cleanly", false);
+            })
+            .expect("should start job");
+        assert!(started.job_id.starts_with("upd-"));
+        for _ in 0..40 {
+            if !mgr.is_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let final_snap = mgr.snapshot().expect("snapshot present");
+        assert_eq!(final_snap.state, "completed");
+        assert_eq!(final_snap.progress_pct, Some(100));
+        assert_eq!(final_snap.log_tail.len(), 1);
     }
 }

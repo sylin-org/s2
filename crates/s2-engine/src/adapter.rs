@@ -13,17 +13,19 @@ use s2_spec::{
     ElevationLevel, FleetFailureKind, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium,
     MemoryPool, MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
     NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
-    ObservationCoverage, PolicyDenial, PolicyVerb, PortForm, PowerStatus,
-    ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom, RawSocketAtom,
-    RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind,
-    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
-    SessionEntry, SessionOverview, SetupCategory, SetupCheckItem, SetupItemStatus, SetupReport,
-    SocketBinding, SocketProto, SocketState, SourceObservation, StorageVolume,
-    ThisRollup, TrustRing, VersionedWireQuery, WIRE_QUERY_PROTOCOL_VERSION, WolNicInfo,
-    console_descriptors, display_namespace_descriptors, normalize_color_token, plan_service_impact,
-    power_namespace_descriptors, round_ratio, session_namespace_descriptors,
+    ObservationCoverage, PackageManagerInfo, PackageParadigm, PackageRecord, PolicyDenial,
+    PolicyVerb, PortForm, PowerStatus, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom,
+    RawProcessAtom, RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome,
+    ServiceDependency, ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction,
+    ServiceStartMode, ServiceStatus, ServiceVerb, SessionEntry, SessionOverview, SetupCategory,
+    SetupCheckItem, SetupItemStatus, SetupReport, SocketBinding, SocketProto, SocketState,
+    SourceObservation, StorageVolume, SystemUpdateStatus, ThisRollup, TrustRing, UpdateScope,
+    VersionedWireQuery, WIRE_QUERY_PROTOCOL_VERSION, WolNicInfo, console_descriptors,
+    display_namespace_descriptors, normalize_color_token, packages_namespace_descriptors,
+    plan_service_impact, power_namespace_descriptors, round_ratio, session_namespace_descriptors,
     substrate_namespace_descriptors, system_events_descriptor, system_name_descriptor,
-    validate_hostname, wave1_namespace_descriptors,
+    update_namespace_descriptors, validate_hostname, validate_package_name,
+    wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -400,6 +402,87 @@ pub trait PlatformAdapter: Send + Sync + 'static {
             namespace: "system.substrate.restart".into(),
             host: self.info().adapter_id,
             reason: "S² is running in foreground mode without a managed OS supervisor".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Detects available OS package managers and their paradigm (`system.packages.managers`).
+    fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.packages.managers".into(),
+            host: self.info().adapter_id,
+            reason: "package manager introspection is not implemented by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Enumerates installed software packages (`system.packages`).
+    fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.packages".into(),
+            host: self.info().adapter_id,
+            reason: "software package inventory is not implemented by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Enumerates pending software package upgrades (`system.packages.updates`, strictly read-only).
+    fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.packages.updates".into(),
+            host: self.info().adapter_id,
+            reason: "pending package update enumeration is not implemented by this host adapter"
+                .into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Executes or dry-run plans a package manager action (`refresh`, `upgrade`, `install`, `remove`).
+    fn package_action(
+        &self,
+        action: &str,
+        _args: &[String],
+        _dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: format!("system.packages.{action}"),
+            host: self.info().adapter_id,
+            reason: format!("package action `{action}` is not supported by this host adapter"),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Reads whole-machine auto-update status, firmware/software counts, and active job (`system.update`).
+    fn system_update_status(&self) -> Result<SystemUpdateStatus, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.update".into(),
+            host: self.info().adapter_id,
+            reason: "system update orchestration is not implemented by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Checks for pending software & firmware updates without mutating installed state (`system.update.check`).
+    fn system_update_check(&self, _dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.update.check".into(),
+            host: self.info().adapter_id,
+            reason: "system update check is not implemented by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Triggers or dry-run plans an asynchronous whole-machine software + firmware update (`system.update.run`).
+    fn system_update_run(
+        &self,
+        _scope: UpdateScope,
+        _auto_reboot: bool,
+        _dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.update.run".into(),
+            host: self.info().adapter_id,
+            reason: "system update execution is not implemented by this host adapter".into(),
             siblings: Vec::new(),
         })
     }
@@ -2315,6 +2398,8 @@ impl PlatformAdapter for FixtureAdapter {
         caps.extend(power_namespace_descriptors("fixture/power", true));
         caps.extend(session_namespace_descriptors("fixture/session", true));
         caps.extend(substrate_namespace_descriptors("fixture/substrate", true));
+        caps.extend(packages_namespace_descriptors("fixture/packages", true, true));
+        caps.extend(update_namespace_descriptors("fixture/update", true));
         caps.push(system_events_descriptor("fixture/events"));
         caps
     }
@@ -2454,6 +2539,201 @@ impl PlatformAdapter for FixtureAdapter {
             },
             native_action: Some("fixture-supervisor restart s2".into()),
             inspect_cmd: Some("s2 get substrate".into()),
+        })
+    }
+
+    fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
+        Ok(vec![PackageManagerInfo {
+            name: "apt".into(),
+            paradigm: PackageParadigm::Imperative,
+            supports_query: true,
+            supports_updates_check: true,
+            supports_upgrade: true,
+            supports_install_remove: true,
+            detail: Some("Fixture imperative package manager".into()),
+        }])
+    }
+
+    fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Ok(vec![
+            PackageRecord {
+                id: "apt:openssl".into(),
+                name: "openssl".into(),
+                version: "3.0.13-1ubuntu3.4".into(),
+                available_version: Some("3.0.13-1ubuntu3.5".into()),
+                manager: "apt".into(),
+                arch: "amd64".into(),
+                summary: "Secure Sockets Layer toolkit".into(),
+                update_available: true,
+                security: true,
+                origin: "system".into(),
+            },
+            PackageRecord {
+                id: "apt:ripgrep".into(),
+                name: "ripgrep".into(),
+                version: "14.1.0-1".into(),
+                available_version: None,
+                manager: "apt".into(),
+                arch: "amd64".into(),
+                summary: "Recursively searches directories for a regex pattern".into(),
+                update_available: false,
+                security: false,
+                origin: "explicit".into(),
+            },
+        ])
+    }
+
+    fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Ok(self
+            .namespace_packages()?
+            .into_iter()
+            .filter(|p| p.update_available)
+            .collect())
+    }
+
+    fn package_action(
+        &self,
+        action: &str,
+        args: &[String],
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let pkg_arg = match action {
+            "install" | "remove" => {
+                let raw = args.first().map(String::as_str).unwrap_or("");
+                Some(validate_package_name(raw).map_err(|message| S2Error::Parse {
+                    message,
+                    hint: format!("Example: `s2 run packages.{action} ripgrep --dry-run`."),
+                })?)
+            }
+            "refresh" | "upgrade" => None,
+            other => {
+                return Err(S2Error::CapabilityUnavailable {
+                    namespace: format!("system.packages.{other}"),
+                    host: "node-zero".into(),
+                    reason: format!("unknown package action `{other}`"),
+                    siblings: Vec::new(),
+                });
+            }
+        };
+        let native = match (action, pkg_arg.as_deref()) {
+            ("refresh", _) => "apt-get update".into(),
+            ("upgrade", _) => "apt-get -y upgrade".into(),
+            ("install", Some(p)) => format!("apt-get -y install {p}"),
+            ("remove", Some(p)) => format!("apt-get -y remove {p}"),
+            _ => unreachable!(),
+        };
+        Ok(NamespaceReceipt {
+            namespace: format!("system.packages.{action}"),
+            verb: "run".into(),
+            dry_run,
+            outcome: if dry_run {
+                "planned_dry_run".into()
+            } else {
+                "applied".into()
+            },
+            backend: "fixture/packages".into(),
+            elevation_required: true,
+            elapsed_ms: 0,
+            previous: None,
+            current: Some(serde_json::json!({ "action": action, "package": pkg_arg })),
+            message: if dry_run {
+                format!("[dry-run] Would execute `{native}` on `node-zero`.")
+            } else {
+                format!("Executed `{native}` on `node-zero`.")
+            },
+            native_action: Some(native),
+            inspect_cmd: Some("s2 packages.updates".into()),
+        })
+    }
+
+    fn system_update_status(&self) -> Result<SystemUpdateStatus, S2Error> {
+        Ok(SystemUpdateStatus {
+            auto_update_enabled: Some(true),
+            auto_update_schedule: Some("apt-daily-upgrade.timer (daily)".into()),
+            state: "idle".into(),
+            last_run_at_ms: Some(1_700_000_000_000),
+            last_outcome: "ok".into(),
+            tracks: vec!["os".into(), "packages".into(), "firmware".into()],
+            pending_software_count: 1,
+            pending_security_count: 1,
+            pending_firmware_count: 0,
+            firmware_updates: Vec::new(),
+            reboot_required: true,
+            supports_run: true,
+            detail: Some("Fixture update orchestrator ready".into()),
+            active_job: None,
+        })
+    }
+
+    fn system_update_check(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+        Ok(NamespaceReceipt {
+            namespace: "system.update.check".into(),
+            verb: "run".into(),
+            dry_run,
+            outcome: if dry_run {
+                "planned_dry_run".into()
+            } else {
+                "applied".into()
+            },
+            backend: "fixture/update".into(),
+            elevation_required: false,
+            elapsed_ms: 0,
+            previous: None,
+            current: Some(serde_json::json!({
+                "pending_software_count": 1,
+                "pending_security_count": 1,
+                "pending_firmware_count": 0
+            })),
+            message: if dry_run {
+                "[dry-run] Would check software and firmware update feeds on `node-zero`.".into()
+            } else {
+                "Checked software and firmware update feeds: 1 software (1 security), 0 firmware pending."
+                    .into()
+            },
+            native_action: Some("apt-get update && fwupdmgr get-updates --json".into()),
+            inspect_cmd: Some("s2 get update".into()),
+        })
+    }
+
+    fn system_update_run(
+        &self,
+        scope: UpdateScope,
+        auto_reboot: bool,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        Ok(NamespaceReceipt {
+            namespace: "system.update.run".into(),
+            verb: "run".into(),
+            dry_run,
+            outcome: if dry_run {
+                "planned_dry_run".into()
+            } else {
+                "started".into()
+            },
+            backend: "fixture/update".into(),
+            elevation_required: true,
+            elapsed_ms: 0,
+            previous: None,
+            current: Some(serde_json::json!({
+                "job_id": "upd-fixture-1",
+                "scope": scope.as_str(),
+                "auto_reboot": auto_reboot,
+                "state": if dry_run { "idle" } else { "applying" }
+            })),
+            message: if dry_run {
+                format!(
+                    "[dry-run] Would start async system update (scope={}, reboot={}) on `node-zero`.",
+                    scope.as_str(),
+                    if auto_reboot { "if_needed" } else { "never" }
+                )
+            } else {
+                format!(
+                    "Started async system update job `upd-fixture-1` (scope={}); follow with `s2 watch update`.",
+                    scope.as_str()
+                )
+            },
+            native_action: Some(format!("fixture-update --scope={}", scope.as_str())),
+            inspect_cmd: Some("s2 watch update".into()),
         })
     }
 

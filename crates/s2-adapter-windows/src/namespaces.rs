@@ -117,6 +117,16 @@ pub fn namespace_capabilities() -> Vec<NamespaceDescriptor> {
         crate::operator::SUBSTRATE_BACKEND,
         restart_supported,
     ));
+    let has_winget = crate::packages::find_winget_exe().is_some();
+    caps.extend(s2_spec::packages_namespace_descriptors(
+        crate::packages::PACKAGES_BACKEND,
+        has_winget,
+        has_winget,
+    ));
+    caps.extend(s2_spec::update_namespace_descriptors(
+        crate::packages::UPDATE_BACKEND,
+        true,
+    ));
     caps.push(system_events_descriptor(EVENTS_BACKEND));
     caps
 }

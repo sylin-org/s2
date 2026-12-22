@@ -5202,6 +5202,457 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   }
 }
 
+/* ---------------------------- System Updates & Firmware Card --------- */
+.ops-update-card {
+  gap: 12px;
+}
+
+.ops-update-head-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ops-update-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ops-update-meta-note {
+  color: var(--ink-4);
+  font: 400 11px/1.2 var(--mono);
+}
+
+.ops-update-tracks {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.ops-track-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .028);
+  color: var(--ink-3);
+  font: 500 10.5px/1.1 var(--mono);
+  white-space: nowrap;
+}
+
+.ops-update-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ops-update-count-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+  min-width: 0;
+}
+
+.ops-update-count-cell.is-active {
+  border-color: rgba(var(--argb), .36);
+  background: rgba(var(--argb), .055);
+}
+
+.ops-update-count-cell.is-warn {
+  border-color: rgba(var(--amber-rgb), .42);
+  background: rgba(var(--amber-rgb), .08);
+}
+
+.ops-update-count-val {
+  font: 600 18px/1.2 var(--mono);
+  color: var(--ink);
+}
+
+.ops-update-count-cell.is-active .ops-update-count-val {
+  color: var(--accent, var(--a));
+}
+
+.ops-update-count-cell.is-warn .ops-update-count-val {
+  color: var(--warn, var(--amber));
+}
+
+.ops-fw-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid rgba(var(--amber-rgb), .32);
+  border-radius: 7px;
+  background: rgba(var(--amber-rgb), .05);
+}
+
+.ops-fw-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ops-fw-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 5px;
+  border-top: 1px solid var(--line);
+}
+
+.ops-fw-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.ops-fw-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.ops-job-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, .24);
+}
+
+.ops-job-box.is-running {
+  border-color: rgba(var(--argb), .44);
+}
+
+.ops-job-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ops-job-title-row,
+.ops-job-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ops-job-phase {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.ops-job-live {
+  font: 500 10px/1 var(--mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--accent, var(--a));
+}
+
+.ops-progress-track {
+  position: relative;
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .07);
+  overflow: hidden;
+}
+
+.ops-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(var(--argb), .85), var(--accent, var(--a)));
+  transition: width .3s var(--calm);
+}
+
+.ops-progress-fill.is-error {
+  background: var(--danger);
+}
+
+.ops-progress-fill.is-indeterminate {
+  width: 36%;
+  animation: opsProgressSlide 1.4s ease-in-out infinite;
+}
+
+@keyframes opsProgressSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.ops-log-tail {
+  max-height: 138px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .34);
+  font: 400 11px/1.45 var(--mono);
+  color: var(--ink-3);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ops-log-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---------------------------- Packages Sub-Lens ---------------------- */
+.pkg-managers-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.pkg-manager-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid var(--border, var(--line-2));
+  border-radius: 8px;
+  background: var(--surface, var(--panel));
+  min-width: 0;
+}
+
+.pkg-manager-name {
+  font: 600 12px/1.2 var(--mono);
+  color: var(--ink);
+}
+
+.pkg-manager-detail {
+  color: var(--ink-4);
+  font-size: 11px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pkg-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pkg-filter-input {
+  flex: 1 1 220px;
+  min-width: 160px;
+}
+
+.pkg-tab-toggle {
+  flex: none;
+}
+
+.pkg-toolbar-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+}
+
+.pkg-table-wrap {
+  margin-top: 0;
+}
+
+.pkg-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.pkg-table th,
+.pkg-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+
+.pkg-table th {
+  color: var(--ink-4);
+  font: 500 10px/1 var(--mono);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  background: rgba(255, 255, 255, .018);
+  white-space: nowrap;
+}
+
+.pkg-table tbody tr:hover {
+  background: rgba(255, 255, 255, .022);
+}
+
+.pkg-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.pkg-name-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 140px;
+}
+
+.pkg-name-text {
+  color: var(--ink);
+  font: 500 12px/1.3 var(--mono);
+  word-break: break-word;
+}
+
+.pkg-ver-cell {
+  white-space: nowrap;
+}
+
+.pkg-avail-highlight {
+  color: var(--warn, var(--amber));
+}
+
+.pkg-origin-cell {
+  color: var(--ink-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.pkg-summary-cell {
+  color: var(--ink-3);
+  font-size: 11.5px;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pkg-badge-sec,
+.pkg-badge-upd {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font: 500 9.5px/1.1 var(--mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.pkg-badge-sec {
+  border: 1px solid rgba(var(--amber-rgb), .52);
+  background: rgba(var(--amber-rgb), .16);
+  color: var(--warn, var(--amber));
+}
+
+.pkg-badge-upd {
+  border: 1px solid rgba(var(--amber-rgb), .36);
+  background: rgba(var(--amber-rgb), .08);
+  color: var(--warn, var(--amber));
+}
+
+.pkg-table-footer {
+  margin-top: 8px;
+  color: var(--ink-4);
+  font: 400 11.5px/1.3 var(--mono);
+}
+
+/* ---------------------------- ALL LAN Fleet Update Drawer ------------ */
+.fleet-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fleet-update-drawer {
+  margin-top: 2px;
+}
+
+.fleet-update-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.fleet-update-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.fleet-update-host-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fleet-update-host-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .02);
+}
+
+.fleet-update-host-row.is-error {
+  border-color: rgba(var(--danger-rgb), .42);
+  background: rgba(var(--danger-rgb), .05);
+}
+
+.fleet-update-host-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .ops-update-tracks {
+    margin-left: 0;
+  }
+  .ops-update-counts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pkg-toolbar-actions {
+    margin-left: 0;
+  }
+  .pkg-summary-cell {
+    max-width: 180px;
+  }
+}
+
 /* ---------------------------- Forced Colors (High Contrast) ---------- */
 @media (forced-colors: active) {
   .lampband { border-bottom: 1px solid CanvasText; }
@@ -5211,7 +5662,7 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   .tab { border: 1px solid ButtonBorder; color: ButtonText; }
   .tab.active { border-color: Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }
   .ghost-button, .primary-button, .danger-button, .ask-trigger { border-color: ButtonBorder; color: ButtonText; }
-  .rail-entry, .detail-pane, .fleet-card, .fleet-wall-tile, .machine-hero, .ops-stat-card, .ops-section, .ops-confirm-drawer, .ops-pending-banner { border: 1px solid ButtonBorder; }
+  .rail-entry, .detail-pane, .fleet-card, .fleet-wall-tile, .machine-hero, .ops-stat-card, .ops-section, .ops-confirm-drawer, .ops-pending-banner, .ops-update-card, .ops-job-box, .pkg-manager-pill, .fleet-update-drawer, .fleet-update-host-row { border: 1px solid ButtonBorder; }
   .rail-entry.active, .rail-entry[aria-current="true"] { border-color: Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }
   .ask-bar, .ask-match { border: 1px solid ButtonBorder; }
 }

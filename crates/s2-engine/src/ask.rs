@@ -539,6 +539,28 @@ const CATALOG: &[CatalogEntry] = &[
         web: "POST /api/this/ns/system.substrate.restart",
         keywords: &["substrate", "s2", "daemon", "restart", "supervisor", "uptime", "version"],
     },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Query installed software packages and pending upgrades across any OS using LINQ (`system.packages`, `system.packages.updates`)",
+        cli: "s2 fleet/all packages.updates where security=true",
+        web: "GET /api/this/ns/system.packages",
+        keywords: &[
+            "packages", "package", "pkg", "apt", "pacman", "apk", "xbps", "rpm-ostree", "flatpak",
+            "nix", "winget", "software", "installed", "upgrade", "updates", "security",
+        ],
+    },
+    CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: true,
+        intent: "Inspect auto-update status or trigger asynchronous software + firmware updates across a host or fleet (`system.update`, `system.update.run`, `watch update`)",
+        cli: "s2 fleet/all run update.run --dry-run",
+        web: "POST /api/this/ns/system.update.run",
+        keywords: &[
+            "update", "updates", "auto-update", "firmware", "fwupdmgr", "uefi", "bios", "upgrade",
+            "patch", "fleet", "watch",
+        ],
+    },
 ];
 
 fn expand_synonyms(token: &str) -> &'static [&'static str] {
@@ -569,6 +591,12 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         }
         "wol" | "wake" => &["wake", "wol", "power", "magic"],
         "substrate" => &["substrate", "daemon", "restart", "supervisor"],
+        "apt" | "pacman" | "apk" | "xbps" | "winget" | "flatpak" | "pkg" | "rpm" => {
+            &["packages", "package", "software", "updates", "upgrade"]
+        }
+        "firmware" | "bios" | "uefi" | "fwupd" | "patch" => {
+            &["update", "updates", "firmware", "upgrade"]
+        }
         "machines" | "hosts" | "fleet" | "peers" | "nodes" | "cluster" => {
             &["lan", "cards", "fleet", "peers", "machines"]
         }
