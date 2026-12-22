@@ -15,9 +15,10 @@ pub use adapter::{
     FixtureFleetProvider, FleetProvider, HardwareAccel, HostAuditBundle, HostFacts,
     MediaFileOpenOptions, MediaFilePacket, MediaFileProbe, MediaFileReaderSession,
     NoopFleetProvider, PlatformAdapter, S2Error, VideoEncodeOptions, VideoEncoderSession,
-    aggregate_doctor_report, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
-    collect_host_audit, enrich_machine_card_with_koi, evaluate_doctor,
-    evaluate_doctor_with_provenance,
+    aggregate_doctor_report, assemble_machine_card, assemble_machine_card_with_policy,
+    assemble_this_rollup, capture_host_snapshot, classify_s2_error_for_fleet, collect_host_audit,
+    enrich_machine_card_with_koi, evaluate_doctor, evaluate_doctor_with_provenance,
+    reconcile_namespace_descriptors,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
 pub use codec::{
@@ -64,23 +65,30 @@ pub use watch::{
 
 use futures_core::Stream;
 use linqr::entity::{Queryable, Schema};
-use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery, WireResponse};
+use linqr_wire::{
+    WireError, WireExecError, WireLimits, WireQuery, WireResponse, WireSort, WireSortDir,
+    WireTerminal,
+};
 use s2_spec::{
     AdapterInfo, Archetype, AudioDirection, CanonicalDomain, CapabilityPolicy, CardMode,
-    DisplayCaptureOptions, DoctorReport, DomainDescriptor, ExplainReport,
-    ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary, MachineCard,
-    MutationReceipt, NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor, NamespaceKind,
-    NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
-    PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SetupCategory, SetupReport,
-    SocketState, SubstrateOverview, ThisRollup, TrustRing, describe_domain, describe_overview,
+    DEFAULT_FLEET_MAX_CONCURRENCY, DisplayCaptureOptions, DoctorReport, DomainDescriptor,
+    ExplainReport, ExplainStep, FleetAggregation, FleetFailureKind, FleetOrderScope,
+    FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary,
+    MachineCard, MutationReceipt, NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor,
+    NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity,
+    NamespaceValue, PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SetupCategory,
+    SetupReport, SocketState, SubstrateOverview, ThisRollup, TrustRing, VersionedWireQuery,
+    can_conclusively_prune_peer_for_vram, describe_domain, describe_overview,
+    wire_filter_conclusively_requires_vram,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Generous default limits so unfiltered collection queries (`s2 services`, `s2 processes`)
 /// do not silently truncate unless the caller explicitly specifies `take`.
@@ -110,10 +118,16 @@ pub struct FleetHostResponse {
     pub response: S2Response,
 }
 
+fn default_transport_failure_kind() -> FleetFailureKind {
+    FleetFailureKind::TransportError
+}
+
 /// Single peer execution failure recorded inside [`S2Response::FleetResult`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetHostFailure {
     pub host: String,
+    #[serde(default = "default_transport_failure_kind")]
+    pub kind: FleetFailureKind,
     pub error: String,
 }
 
@@ -139,10 +153,16 @@ pub enum S2Response {
     Diff(HostDiff),
     FleetResult {
         target: String,
+        #[serde(default)]
+        scope: FleetOrderScope,
         queried_hosts: Vec<String>,
         skipped_hosts: Vec<String>,
         failures: Vec<FleetHostFailure>,
         results: Vec<FleetHostResponse>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_outcomes: Vec<FleetPeerOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aggregation: Option<FleetAggregation>,
     },
     QueryResult {
         domain: String,
@@ -413,23 +433,52 @@ impl S2Engine {
         describe_domain(domain, &info)
     }
 
-    /// Cold descriptor for a single Tier-0 `system.*` capability namespace path.
-    pub fn describe_namespace(&self, path: &NamespacePath) -> Result<NamespaceDescriptor, S2Error> {
+    /// Returns all host capability namespace descriptors reconciled against active capability
+    /// policy, caller trust ring, read-only clamp, read-only `setup --check` prerequisites,
+    /// and adapter hardware/session cues.
+    pub fn reconciled_capabilities(
+        &self,
+        caller_ring: TrustRing,
+        read_only: bool,
+    ) -> Vec<NamespaceDescriptor> {
+        let policy = self.policy();
+        let setup = self.setup_check(None).ok();
+        reconcile_namespace_descriptors(
+            self.adapter.namespace_capabilities(),
+            &policy,
+            setup.as_ref(),
+            caller_ring,
+            read_only,
+        )
+    }
+
+    /// Returns a single reconciled [`NamespaceDescriptor`] for `path`, if registered on this host.
+    pub fn reconciled_capability_descriptor(
+        &self,
+        path: &NamespacePath,
+        caller_ring: TrustRing,
+        read_only: bool,
+    ) -> Option<NamespaceDescriptor> {
         let lookup_key = path.collection.as_deref().unwrap_or(&path.canonical);
-        let caps = self.adapter.namespace_capabilities();
-        if let Some(mut desc) = caps
+        self.reconciled_capabilities(caller_ring, read_only)
             .into_iter()
             .find(|d| d.namespace.eq_ignore_ascii_case(lookup_key))
-        {
-            if desc.exposure.is_empty() {
-                let policy = self.policy();
-                desc.exposure = policy.effective_exposure_summary(
-                    &desc.namespace,
-                    desc.access,
-                    desc.kind == NamespaceKind::Stream,
-                    false,
-                );
-            }
+    }
+
+    /// Cold descriptor for a single Tier-0 `system.*` capability namespace path (local caller).
+    pub fn describe_namespace(&self, path: &NamespacePath) -> Result<NamespaceDescriptor, S2Error> {
+        self.describe_namespace_for_caller(path, TrustRing::Local, false)
+    }
+
+    /// Reconciled descriptor for a single Tier-0 `system.*` capability namespace path evaluated
+    /// for an explicit `caller_ring` and `read_only` daemon posture.
+    pub fn describe_namespace_for_caller(
+        &self,
+        path: &NamespacePath,
+        caller_ring: TrustRing,
+        read_only: bool,
+    ) -> Result<NamespaceDescriptor, S2Error> {
+        if let Some(desc) = self.reconciled_capability_descriptor(path, caller_ring, read_only) {
             return Ok(desc);
         }
         Err(self.enrich_capability_unavailable(S2Error::CapabilityUnavailable {
@@ -438,6 +487,46 @@ impl S2Engine {
             reason: format!("capability `{}` is not registered on this host", path.canonical),
             siblings: Vec::new(),
         }))
+    }
+
+    /// Executes a `capabilities` [`WireQuery`] reconciled for an explicit `caller_ring` and
+    /// `read_only` daemon posture (used by HTTP/Web callers so `caller_permitted` and `status`
+    /// reflect their actual trust ring).
+    pub fn execute_capabilities_for_caller(
+        &self,
+        query: WireQuery,
+        point_key: Option<&str>,
+        details: bool,
+        caller_ring: TrustRing,
+        read_only: bool,
+    ) -> Result<S2Response, S2Error> {
+        let mut rows: Vec<NamespaceCapabilityRow> = self
+            .reconciled_capabilities(caller_ring, read_only)
+            .iter()
+            .map(NamespaceDescriptor::to_capability_row)
+            .collect();
+        if let Some(k) = point_key {
+            let normalized = NamespacePath::parse(k)
+                .map(|p| p.canonical)
+                .unwrap_or_else(|_| k.to_owned());
+            rows.retain(|r| {
+                r.namespace.eq_ignore_ascii_case(&normalized)
+                    || r.namespace.eq_ignore_ascii_case(k)
+            });
+            if rows.is_empty() {
+                return Err(S2Error::NotFound {
+                    domain: "capabilities".into(),
+                    id: k.to_owned(),
+                });
+            }
+        }
+        finish_wire_query(
+            CanonicalDomain::Capabilities,
+            Archetype::topology_and_bindings,
+            &rows,
+            query,
+            details,
+        )
     }
 
     /// Mutates a capability namespace using a raw MIME-typed byte payload (used by CLI `--in` and HTTP `PUT`).
@@ -498,7 +587,13 @@ impl S2Engine {
                 Ok(S2Response::HostRollup(rollup))
             }
             S2Command::Card => {
-                let mut card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                let policy = self.policy();
+                let mut card = assemble_machine_card_with_policy(
+                    self.adapter.as_ref(),
+                    CardMode::Local,
+                    0,
+                    &policy,
+                )?;
                 let koi = self.koi_space_summary();
                 enrich_machine_card_with_koi(&mut card, &koi);
                 Ok(S2Response::Card(card))
@@ -555,7 +650,18 @@ impl S2Engine {
         query: WireQuery,
         point_key: Option<&str>,
     ) -> Result<S2Response, S2Error> {
-        self.execute_wire_query_inner(domain, query, point_key, None, point_key.is_some())
+        self.execute_wire_query_with_details(domain, query, point_key, point_key.is_some())
+    }
+
+    /// Executes a [`WireQuery`] JSON AST directly against `domain` with an explicit `details` flag.
+    pub fn execute_wire_query_with_details(
+        &self,
+        domain: CanonicalDomain,
+        query: WireQuery,
+        point_key: Option<&str>,
+        details: bool,
+    ) -> Result<S2Response, S2Error> {
+        self.execute_wire_query_inner(domain, query, point_key, None, details)
     }
 
     /// Starts a reactive watch stream over `spec`.
@@ -1184,21 +1290,138 @@ impl S2Engine {
     }
 
     fn execute_fleet(&self, target_host: &str, inner_cmd: &str) -> Result<S2Response, S2Error> {
+        let (scope, stripped_cmd) = parse_fleet_scope_prefix(inner_cmd);
+        self.execute_fleet_with_scope(target_host, stripped_cmd, scope)
+    }
+
+    /// Executes a fleet command or structured query across `target_host` (`all` / `*` or a specific
+    /// peer ID) using an explicit [`FleetOrderScope`], sound capability pruning, and bounded
+    /// concurrency (`DEFAULT_FLEET_MAX_CONCURRENCY`).
+    pub fn execute_fleet_with_scope(
+        &self,
+        target_host: &str,
+        inner_cmd: &str,
+        scope: FleetOrderScope,
+    ) -> Result<S2Response, S2Error> {
+        let trimmed_cmd = inner_cmd.trim();
+        let parsed_inner = parse_command_str(trimmed_cmd);
+
+        // Validate global scope semantics upfront before contacting any peer.
+        let global_dq: Option<&DomainQuery> = if scope == FleetOrderScope::Global {
+            let Ok(S2Command::Query(ref dq)) = parsed_inner else {
+                return Err(S2Error::Query {
+                    domain: "lan".into(),
+                    message: "global fleet scope is only supported for collection queries (e.g. `lan/all global memory ...`)".into(),
+                    hint: "Omit `global` to execute non-query commands (`doctor`, `this`, `service ...`) per-host.".into(),
+                });
+            };
+            if schema_for_domain(dq.domain).is_none() {
+                return Err(S2Error::Query {
+                    domain: dq.domain.name().into(),
+                    message: format!(
+                        "global fleet scope is not supported for singleton domain `{}`",
+                        dq.domain.name()
+                    ),
+                    hint: "Omit `global` to run singleton commands per-host.".into(),
+                });
+            }
+            if dq.having.is_some() {
+                return Err(S2Error::Query {
+                    domain: dq.domain.name().into(),
+                    message: "global fleet scope does not support `having` sub-collection clauses (`having` is evaluated per-host only)".into(),
+                    hint: "Omit `global` to evaluate `having` per-host, or filter on primary domain fields.".into(),
+                });
+            }
+            if dq.wire_query.skip.is_some_and(|s| s > 0) && dq.wire_query.order_by.is_empty() {
+                return Err(S2Error::Query {
+                    domain: dq.domain.name().into(),
+                    message: "deterministic global `skip` requires an explicit `orderby` clause".into(),
+                    hint: "Add `orderby <field> [asc|desc]` before `skip <n>` when using `global` scope.".into(),
+                });
+            }
+            if dq.wire_query.group_by.is_some() || dq.wire_query.summarize.is_some() {
+                return Err(S2Error::Query {
+                    domain: dq.domain.name().into(),
+                    message: "global fleet scope does not support `group_by` or `summarize` (evaluated per-host only)".into(),
+                    hint: "Omit `global` to run grouped summaries per-host, or use `count`/`exists`/`orderby`+`take` globally.".into(),
+                });
+            }
+            Some(dq)
+        } else {
+            None
+        };
+
+        let requires_vram = match &parsed_inner {
+            Ok(S2Command::Query(dq)) if dq.domain == CanonicalDomain::Memory => dq
+                .wire_query
+                .filter
+                .as_ref()
+                .is_some_and(wire_filter_conclusively_requires_vram),
+            _ => false,
+        };
+
+        // Build structured VersionedWireQuery when dispatching a supported collection query.
+        let mut injected_sort_fields: Vec<String> = Vec::new();
+        let wire_req: Option<VersionedWireQuery> = match &parsed_inner {
+            Ok(S2Command::Query(dq))
+                if dq.having.is_none()
+                    && schema_for_domain(dq.domain).is_some()
+                    && self.fleet.supports_wire_query() =>
+            {
+                let mut peer_wq = dq.wire_query.clone();
+                if scope == FleetOrderScope::Global {
+                    peer_wq.skip = None;
+                    if peer_wq.terminal.is_none() {
+                        if !peer_wq.order_by.is_empty()
+                            && let Some(global_take) = dq.wire_query.take
+                        {
+                            let upper = dq
+                                .wire_query
+                                .skip
+                                .unwrap_or(0)
+                                .saturating_add(global_take)
+                                .min(DEFAULT_WIRE_LIMITS.max_take);
+                            peer_wq.take = Some(upper);
+                        } else {
+                            peer_wq.take = None;
+                        }
+                    }
+                    if let Some(ref mut sel) = peer_wq.select {
+                        for sort in &peer_wq.order_by {
+                            if !sel.iter().any(|f| f == &sort.field) {
+                                sel.push(sort.field.clone());
+                                injected_sort_fields.push(sort.field.clone());
+                            }
+                        }
+                    }
+                }
+                Some(VersionedWireQuery::new(
+                    dq.domain.name(),
+                    dq.point_key.clone(),
+                    peer_wq,
+                    dq.details || dq.point_key.is_some(),
+                ))
+            }
+            _ => None,
+        };
+
         let cards = self.fleet.discover_cards()?;
         let is_all = target_host.eq_ignore_ascii_case("all") || target_host == "*";
-        let prune_vram = is_all && inner_cmd_requires_vram(inner_cmd);
+        let prune_vram = is_all && requires_vram;
 
-        let mut selected = Vec::new();
-        let mut skipped_hosts = Vec::new();
+        enum PeerSlot {
+            Skipped {
+                host: String,
+                reason: String,
+            },
+            Executed {
+                host: String,
+                outcome: Box<Result<S2Response, (FleetFailureKind, String)>>,
+            },
+        }
 
-        if is_all {
-            for card in cards {
-                if prune_vram && card.vram_mb == 0 {
-                    skipped_hosts.push(card.id);
-                } else {
-                    selected.push(card);
-                }
-            }
+        let target_cards: Vec<MachineCard> = if is_all {
+            cards
         } else {
             let matched = cards
                 .into_iter()
@@ -1209,65 +1432,165 @@ impl S2Engine {
                     id: target_host.to_owned(),
                 });
             };
-            selected.push(peer);
+            vec![peer]
+        };
+
+        let total_slots = target_cards.len();
+        let mut initial_slots: Vec<Option<PeerSlot>> = (0..total_slots).map(|_| None).collect();
+        let mut work_items: Vec<(usize, &MachineCard)> = Vec::new();
+
+        for (idx, card) in target_cards.iter().enumerate() {
+            if prune_vram
+                && let Some(reason) = can_conclusively_prune_peer_for_vram(card)
+            {
+                initial_slots[idx] = Some(PeerSlot::Skipped {
+                    host: card.id.clone(),
+                    reason,
+                });
+            } else {
+                work_items.push((idx, card));
+            }
         }
 
-        let queried_hosts: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
-        let mut results = Vec::new();
-        let mut failures = Vec::new();
+        let exec_one = |peer: &MachineCard| -> Result<S2Response, (FleetFailureKind, String)> {
+            if let Some(ref req) = wire_req {
+                self.fleet.remote_wire_query(peer, req)
+            } else {
+                self.fleet
+                    .remote_exec(peer, trimmed_cmd)
+                    .map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))
+            }
+        };
 
-        if selected.len() <= 1 {
-            for peer in &selected {
-                match self.fleet.remote_exec(peer, inner_cmd) {
-                    Ok(response) => results.push(FleetHostResponse {
-                        host: peer.id.clone(),
-                        response,
-                    }),
-                    Err(e) => failures.push(FleetHostFailure {
-                        host: peer.id.clone(),
-                        error: e.to_string(),
-                    }),
-                }
+        if work_items.len() <= 1 {
+            for (idx, peer) in work_items {
+                let outcome = exec_one(peer);
+                initial_slots[idx] = Some(PeerSlot::Executed {
+                    host: peer.id.clone(),
+                    outcome: Box::new(outcome),
+                });
             }
         } else {
-            let outcomes: Vec<(String, Result<S2Response, S2Error>)> = std::thread::scope(|s| {
-                let handles: Vec<_> = selected
-                    .iter()
-                    .map(|peer| {
-                        let fleet = Arc::clone(&self.fleet);
-                        let host = peer.id.clone();
-                        s.spawn(move || (host, fleet.remote_exec(peer, inner_cmd)))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            (
-                                "unknown".to_owned(),
-                                Err(S2Error::Adapter("fleet worker thread panicked".into())),
-                            )
-                        })
-                    })
-                    .collect()
+            let worker_count = work_items.len().clamp(1, DEFAULT_FLEET_MAX_CONCURRENCY);
+            let queue = Mutex::new(VecDeque::from(work_items));
+            let slots_mutex = Mutex::new(initial_slots);
+
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    let queue_ref = &queue;
+                    let slots_ref = &slots_mutex;
+                    let exec_ref = &exec_one;
+                    s.spawn(move || {
+                        loop {
+                            let next = {
+                                let mut guard = queue_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.pop_front()
+                            };
+                            let Some((idx, peer)) = next else {
+                                break;
+                            };
+                            let outcome = exec_ref(peer);
+                            let mut out_guard = slots_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            out_guard[idx] = Some(PeerSlot::Executed {
+                                host: peer.id.clone(),
+                                outcome: Box::new(outcome),
+                            });
+                        }
+                    });
+                }
             });
-            for (host, outcome) in outcomes {
-                match outcome {
-                    Ok(response) => results.push(FleetHostResponse { host, response }),
-                    Err(e) => failures.push(FleetHostFailure {
+
+            initial_slots = slots_mutex
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+
+        let mut queried_hosts = Vec::new();
+        let mut skipped_hosts = Vec::new();
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+        let mut peer_outcomes = Vec::with_capacity(total_slots);
+
+        for slot in initial_slots.into_iter().flatten() {
+            match slot {
+                PeerSlot::Skipped { host, reason } => {
+                    skipped_hosts.push(host.clone());
+                    peer_outcomes.push(FleetPeerOutcome {
                         host,
-                        error: e.to_string(),
-                    }),
+                        status: FleetPeerStatus::SkippedByCapability,
+                        skip_reason: Some(reason),
+                        failure_kind: None,
+                        error: None,
+                        row_count: None,
+                    });
+                }
+                PeerSlot::Executed { host, outcome } => {
+                    queried_hosts.push(host.clone());
+                    match *outcome {
+                        Ok(response) => {
+                            let row_count = match &response {
+                                S2Response::QueryResult { rows, .. } => Some(rows.len()),
+                                S2Response::ScalarCount { count, .. } => {
+                                    usize::try_from(*count).ok()
+                                }
+                                S2Response::ScalarExists { exists, .. } => {
+                                    Some(usize::from(*exists))
+                                }
+                                _ => None,
+                            };
+                            peer_outcomes.push(FleetPeerOutcome {
+                                host: host.clone(),
+                                status: FleetPeerStatus::Queried,
+                                skip_reason: None,
+                                failure_kind: None,
+                                error: None,
+                                row_count,
+                            });
+                            results.push(FleetHostResponse { host, response });
+                        }
+                        Err((kind, error)) => {
+                            peer_outcomes.push(FleetPeerOutcome {
+                                host: host.clone(),
+                                status: FleetPeerStatus::Failed,
+                                skip_reason: None,
+                                failure_kind: Some(kind),
+                                error: Some(error.clone()),
+                                row_count: None,
+                            });
+                            failures.push(FleetHostFailure { host, kind, error });
+                        }
+                    }
+                }
+            }
+        }
+
+        let aggregation = global_dq.map(|dq| {
+            compute_global_fleet_aggregation(&dq.wire_query, &results, &injected_sort_fields)
+        });
+
+        if !injected_sort_fields.is_empty() {
+            for item in &mut results {
+                if let S2Response::QueryResult { rows, .. } = &mut item.response {
+                    for row in rows.iter_mut() {
+                        strip_injected_fields(row, &injected_sort_fields);
+                    }
                 }
             }
         }
 
         Ok(S2Response::FleetResult {
             target: target_host.to_owned(),
+            scope,
             queried_hosts,
             skipped_hosts,
             failures,
             results,
+            peer_outcomes,
+            aggregation,
         })
     }
 
@@ -1296,7 +1619,13 @@ impl S2Engine {
                 Ok(S2Response::HostRollup(rollup))
             }
             CanonicalDomain::Card => {
-                let mut card = assemble_machine_card(self.adapter.as_ref(), CardMode::Local, 0)?;
+                let policy = self.policy();
+                let mut card = assemble_machine_card_with_policy(
+                    self.adapter.as_ref(),
+                    CardMode::Local,
+                    0,
+                    &policy,
+                )?;
                 let koi = self.koi_space_summary();
                 enrich_machine_card_with_koi(&mut card, &koi);
                 Ok(S2Response::Card(card))
@@ -1322,45 +1651,12 @@ impl S2Engine {
             }
             CanonicalDomain::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
             CanonicalDomain::Capabilities => {
-                let policy = self.policy();
-                let mut rows: Vec<NamespaceCapabilityRow> = self
-                    .adapter
-                    .namespace_capabilities()
-                    .iter()
-                    .map(|desc| {
-                        let mut row = desc.to_capability_row();
-                        if row.exposure.is_empty() {
-                            row.exposure = policy.effective_exposure_summary(
-                                &desc.namespace,
-                                desc.access,
-                                desc.kind == NamespaceKind::Stream,
-                                false,
-                            );
-                        }
-                        row
-                    })
-                    .collect();
-                if let Some(k) = point_key {
-                    let normalized = NamespacePath::parse(k)
-                        .map(|p| p.canonical)
-                        .unwrap_or_else(|_| k.to_owned());
-                    rows.retain(|r| {
-                        r.namespace.eq_ignore_ascii_case(&normalized)
-                            || r.namespace.eq_ignore_ascii_case(k)
-                    });
-                    if rows.is_empty() {
-                        return Err(S2Error::NotFound {
-                            domain: "capabilities".into(),
-                            id: k.to_owned(),
-                        });
-                    }
-                }
-                finish_wire_query(
-                    domain,
-                    Archetype::topology_and_bindings,
-                    &rows,
+                self.execute_capabilities_for_caller(
                     query,
+                    point_key,
                     details,
+                    TrustRing::Local,
+                    false,
                 )
             }
             CanonicalDomain::Memory => {
@@ -2021,30 +2317,184 @@ impl S2Engine {
     }
 }
 
-fn filter_requires_vram(filter: &linqr_wire::WireFilter) -> bool {
-    match filter {
-        linqr_wire::WireFilter::Predicate { field, op, value } => {
-            field == "medium"
-                && matches!(op, linqr_wire::WireOp::Eq | linqr_wire::WireOp::Ieq)
-                && value
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| v.eq_ignore_ascii_case("vram"))
+/// Parses an optional leading fleet scope keyword (`global`, `scope=global`, `per_host`,
+/// `scope=per_host`) from a `lan/<target>` inner command string, defaulting to
+/// [`FleetOrderScope::PerHost`].
+pub fn parse_fleet_scope_prefix(inner_cmd: &str) -> (FleetOrderScope, &str) {
+    let trimmed = inner_cmd.trim();
+    if let Some((first, rest)) = split_first_whitespace_token(trimmed) {
+        let rest_trimmed = rest.trim_start();
+        if !rest_trimmed.is_empty() {
+            if first.eq_ignore_ascii_case("global") || first.eq_ignore_ascii_case("scope=global") {
+                return (FleetOrderScope::Global, rest_trimmed);
+            }
+            if first.eq_ignore_ascii_case("per_host")
+                || first.eq_ignore_ascii_case("scope=per_host")
+            {
+                return (FleetOrderScope::PerHost, rest_trimmed);
+            }
         }
-        linqr_wire::WireFilter::And { and } => and.iter().any(filter_requires_vram),
-        linqr_wire::WireFilter::Or { or } => !or.is_empty() && or.iter().all(filter_requires_vram),
-        linqr_wire::WireFilter::Not { .. } => false,
+    }
+    (FleetOrderScope::PerHost, trimmed)
+}
+
+fn split_first_whitespace_token(s: &str) -> Option<(&str, &str)> {
+    let idx = s.find(char::is_whitespace)?;
+    Some((&s[..idx], &s[idx..]))
+}
+
+fn json_get_path<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
+    if let Some(direct) = val.get(path) {
+        return Some(direct);
+    }
+    let mut current = val;
+    for segment in path.split('.') {
+        current = current.get(segment)?;
+    }
+    Some(current)
+}
+
+fn compare_json_values(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    match (a, b) {
+        (None, None) | (Some(Value::Null), Some(Value::Null)) => Ordering::Equal,
+        (None | Some(Value::Null), Some(_)) => Ordering::Less,
+        (Some(_), None | Some(Value::Null)) => Ordering::Greater,
+        (Some(Value::Bool(x)), Some(Value::Bool(y))) => x.cmp(y),
+        (Some(Value::Number(x)), Some(Value::Number(y))) => {
+            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+                xi.cmp(&yi)
+            } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
+                xu.cmp(&yu)
+            } else if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
+                xf.total_cmp(&yf)
+            } else {
+                x.to_string().cmp(&y.to_string())
+            }
+        }
+        (Some(Value::String(x)), Some(Value::String(y))) => x.cmp(y),
+        (Some(x), Some(y)) => {
+            let rank = |v: &Value| -> u8 {
+                match v {
+                    Value::Null => 0,
+                    Value::Bool(_) => 1,
+                    Value::Number(_) => 2,
+                    Value::String(_) => 3,
+                    Value::Array(_) => 4,
+                    Value::Object(_) => 5,
+                }
+            };
+            rank(x)
+                .cmp(&rank(y))
+                .then_with(|| x.to_string().cmp(&y.to_string()))
+        }
     }
 }
 
-fn inner_cmd_requires_vram(inner_cmd: &str) -> bool {
-    match parse_command_str(inner_cmd) {
-        Ok(S2Command::Query(dq)) if dq.domain == CanonicalDomain::Memory => dq
-            .wire_query
-            .filter
-            .as_ref()
-            .is_some_and(filter_requires_vram),
-        _ => false,
+fn compare_rows_by_sorts(
+    a_host: &str,
+    a_idx: usize,
+    a_row: &Value,
+    b_host: &str,
+    b_idx: usize,
+    b_row: &Value,
+    sorts: &[WireSort],
+) -> Ordering {
+    for sort in sorts {
+        let av = json_get_path(a_row, &sort.field);
+        let bv = json_get_path(b_row, &sort.field);
+        let ord = match sort.dir {
+            WireSortDir::Asc => compare_json_values(av, bv),
+            WireSortDir::Desc => compare_json_values(bv, av),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a_host.cmp(b_host).then_with(|| a_idx.cmp(&b_idx))
+}
+
+fn strip_injected_fields(row: &mut Value, injected_fields: &[String]) {
+    if let Some(obj) = row.as_object_mut() {
+        for field in injected_fields {
+            if let Some((head, _)) = field.split_once('.') {
+                obj.remove(head);
+            }
+            obj.remove(field);
+        }
+    }
+}
+
+fn compute_global_fleet_aggregation(
+    wire_query: &WireQuery,
+    results: &[FleetHostResponse],
+    injected_sort_fields: &[String],
+) -> FleetAggregation {
+    match wire_query.terminal {
+        Some(WireTerminal::Count) => {
+            let mut total_count: u64 = 0;
+            for item in results {
+                if let S2Response::ScalarCount { count, .. } = &item.response {
+                    total_count = total_count.saturating_add(*count);
+                }
+            }
+            FleetAggregation {
+                scope: FleetOrderScope::Global,
+                total_rows: 0,
+                returned_rows: 0,
+                count: Some(total_count),
+                exists: None,
+                rows: Vec::new(),
+            }
+        }
+        Some(WireTerminal::Exists) => {
+            let any_exists = results.iter().any(|item| {
+                matches!(item.response, S2Response::ScalarExists { exists: true, .. })
+            });
+            FleetAggregation {
+                scope: FleetOrderScope::Global,
+                total_rows: 0,
+                returned_rows: 0,
+                count: None,
+                exists: Some(any_exists),
+                rows: Vec::new(),
+            }
+        }
+        None => {
+            let mut merged: Vec<(&str, usize, Value)> = Vec::new();
+            for item in results {
+                if let S2Response::QueryResult { rows, .. } = &item.response {
+                    for (idx, row) in rows.iter().enumerate() {
+                        merged.push((item.host.as_str(), idx, row.clone()));
+                    }
+                }
+            }
+            let total_rows = merged.len();
+            if !wire_query.order_by.is_empty() {
+                merged.sort_by(|(ha, ia, ra), (hb, ib, rb)| {
+                    compare_rows_by_sorts(ha, *ia, ra, hb, *ib, rb, &wire_query.order_by)
+                });
+            }
+            let skip = wire_query.skip.unwrap_or(0);
+            let iter = merged.into_iter().skip(skip);
+            let mut rows: Vec<Value> = match wire_query.take {
+                Some(take) => iter.take(take).map(|(_, _, r)| r).collect(),
+                None => iter.map(|(_, _, r)| r).collect(),
+            };
+            if !injected_sort_fields.is_empty() {
+                for row in &mut rows {
+                    strip_injected_fields(row, injected_sort_fields);
+                }
+            }
+            let returned_rows = rows.len();
+            FleetAggregation {
+                scope: FleetOrderScope::Global,
+                total_rows,
+                returned_rows,
+                count: None,
+                exists: None,
+                rows,
+            }
+        }
     }
 }
 
@@ -3277,6 +3727,7 @@ mod tests {
                 skipped_hosts,
                 failures,
                 results,
+                ..
             } => {
                 assert_eq!(target, "all");
                 assert_eq!(queried_hosts, vec!["leo-desktop-01", "test-01"]);
@@ -6040,5 +6491,724 @@ mod tests {
             .expect("recovered event ok");
         assert_eq!(recovered.row["category"], "appearance");
         assert_eq!(recovered.row["event"], "theme_changed");
+    }
+
+    #[test]
+    fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card() {
+        use s2_spec::{
+            CapabilityAvailability, CapabilityStatus, ElevationLevel, SetupCheckItem,
+            SetupItemStatus, display_namespace_descriptors, wave1_namespace_descriptors,
+        };
+
+        struct ReconcileFixtureAdapter {
+            setup_calls: AtomicUsize,
+        }
+
+        impl PlatformAdapter for ReconcileFixtureAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+                FixtureAdapter.services(point_key)
+            }
+            fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+                let mut caps = wave1_namespace_descriptors(
+                    "linux/audio-none",
+                    "linux/unsupported-appearance",
+                    "linux/timedatectl",
+                    "linux/wl-clipboard",
+                );
+                caps.extend(display_namespace_descriptors("linux/headless"));
+                caps.push(NamespaceDescriptor {
+                    namespace: "system.power.reboot".into(),
+                    monikers: "power".into(),
+                    kind: NamespaceKind::Action,
+                    access: NamespaceAccess::Exec,
+                    sensitivity: NamespaceSensitivity::Privileged,
+                    exposure: String::new(),
+                    availability: CapabilityAvailability::available(),
+                    value_type: "action".into(),
+                    backend: "linux/logind".into(),
+                    summary: "Reboot host".into(),
+                    elevation_required: true,
+                    example: "s2 run power.reboot --dry-run".into(),
+                    params: Vec::new(),
+                    item_properties: Vec::new(),
+                });
+                caps
+            }
+            fn setup_check(&self) -> Result<SetupReport, S2Error> {
+                self.setup_calls.fetch_add(1, Ordering::AcqRel);
+                let info = self.info();
+                let facts = self.host_facts()?;
+                Ok(SetupReport::from_items(
+                    facts.hostname,
+                    facts.os_family,
+                    facts.os_version,
+                    "systemd".into(),
+                    info.adapter_id,
+                    info.caller_user,
+                    info.elevation == ElevationLevel::elevated,
+                    vec![
+                        SetupCheckItem {
+                            id: "media.ffmpeg".into(),
+                            category: SetupCategory::media_desktop,
+                            title: "Install ffmpeg for display/media capture".into(),
+                            status: SetupItemStatus::optional,
+                            requires_elevation: false,
+                            elevation_tool: String::new(),
+                            impact_without: "Basic capture only".into(),
+                            unlocks: "Display H.264 stream encoding".into(),
+                            detected_detail: "ffmpeg missing".into(),
+                            native_commands: Vec::new(),
+                            config_snippet: None,
+                            auto_applicable: false,
+                        },
+                        SetupCheckItem {
+                            id: "priv.sudo".into(),
+                            category: SetupCategory::privileges,
+                            title: "Configure sudo elevation".into(),
+                            status: SetupItemStatus::action_needed,
+                            requires_elevation: true,
+                            elevation_tool: "sudo".into(),
+                            impact_without: "Read-only telemetry works".into(),
+                            unlocks: "Privileged host actions".into(),
+                            detected_detail: "standard user".into(),
+                            native_commands: vec!["visudo".into()],
+                            config_snippet: None,
+                            auto_applicable: false,
+                        },
+                        SetupCheckItem {
+                            id: "clipboard.wl".into(),
+                            category: SetupCategory::media_desktop,
+                            title: "Clipboard helper".into(),
+                            status: SetupItemStatus::satisfied,
+                            requires_elevation: false,
+                            elevation_tool: String::new(),
+                            impact_without: String::new(),
+                            unlocks: "Clipboard access".into(),
+                            detected_detail: "wl-clipboard installed".into(),
+                            native_commands: Vec::new(),
+                            config_snippet: None,
+                            auto_applicable: false,
+                        },
+                    ],
+                ))
+            }
+        }
+
+        let adapter = Arc::new(ReconcileFixtureAdapter {
+            setup_calls: AtomicUsize::new(0),
+        });
+        let engine = S2Engine::new(Arc::clone(&adapter) as Arc<dyn PlatformAdapter>);
+
+        // 1. Reconciled capabilities list (`s2 capabilities`)
+        let caps_resp = engine.execute_str("capabilities").unwrap();
+        let rows = match caps_resp {
+            S2Response::QueryResult { rows, .. } => rows,
+            other => panic!("expected QueryResult, got {other:?}"),
+        };
+        let row_by_ns = |ns: &str| -> &Value {
+            rows.iter()
+                .find(|r| r["namespace"] == ns)
+                .unwrap_or_else(|| panic!("missing capability row `{ns}`"))
+        };
+
+        // Display on headless backend -> SessionUnavailable + linked `media.ffmpeg`
+        let disp_row = row_by_ns("system.display.capture");
+        assert_eq!(disp_row["status"], "session_unavailable");
+        assert_eq!(disp_row["session_available"], false);
+        assert_eq!(disp_row["setup_item_id"], "media.ffmpeg");
+        assert!(disp_row["unavailable_reason"].is_string());
+
+        // Describe agrees identically with capabilities row
+        let disp_desc = engine
+            .describe_namespace(&NamespacePath::parse("display.capture").unwrap())
+            .unwrap();
+        assert_eq!(disp_desc.availability.status, CapabilityStatus::SessionUnavailable);
+        assert!(!disp_desc.availability.session_available);
+        assert_eq!(
+            disp_desc.availability.setup_item_id.as_deref(),
+            Some("media.ffmpeg")
+        );
+        assert_eq!(disp_desc.backend, disp_row["backend"].as_str().unwrap());
+
+        // Audio with `none` backend -> HardwareAbsent
+        let audio_desc = engine
+            .describe_namespace(&NamespacePath::parse("audio.volume").unwrap())
+            .unwrap();
+        let audio_row = row_by_ns("system.audio.volume");
+        assert_eq!(audio_desc.availability.status, CapabilityStatus::HardwareAbsent);
+        assert!(!audio_desc.availability.hardware_present);
+        assert_eq!(audio_row["status"], "hardware_absent");
+
+        // Appearance with `unsupported` backend -> Unsupported
+        let app_desc = engine
+            .describe_namespace(&NamespacePath::parse("appearance.theme").unwrap())
+            .unwrap();
+        let app_row = row_by_ns("system.appearance.theme");
+        assert_eq!(app_desc.availability.status, CapabilityStatus::Unsupported);
+        assert!(!app_desc.availability.implemented);
+        assert_eq!(app_row["status"], "unsupported");
+
+        // Power reboot (`run=off` in default policy + elevation_required) -> PermissionDenied + linked `priv.sudo`
+        let reboot_desc = engine
+            .describe_namespace(&NamespacePath::parse("power.reboot").unwrap())
+            .unwrap();
+        let reboot_row = row_by_ns("system.power.reboot");
+        assert_eq!(reboot_desc.availability.status, CapabilityStatus::PermissionDenied);
+        assert!(!reboot_desc.availability.caller_permitted);
+        assert_eq!(reboot_desc.availability.setup_item_id.as_deref(), Some("priv.sudo"));
+        assert_eq!(reboot_row["status"], "permission_denied");
+        assert_eq!(reboot_row["caller_permitted"], false);
+        assert_eq!(reboot_row["setup_item_id"], "priv.sudo");
+
+        // Clipboard has satisfied setup item -> Available and setup_item_id MUST NOT be set!
+        let clip_desc = engine
+            .describe_namespace(&NamespacePath::parse("clipboard").unwrap())
+            .unwrap();
+        let clip_row = row_by_ns("system.clipboard");
+        assert_eq!(clip_desc.availability.status, CapabilityStatus::Available);
+        assert_eq!(clip_desc.availability.setup_item_id, None);
+        assert_eq!(clip_row["status"], "available");
+        assert!(clip_row.get("setup_item_id").is_none() || clip_row["setup_item_id"].is_null());
+
+        // Remote Mesh caller evaluating clipboard sees PermissionDenied!
+        let remote_clip = engine
+            .describe_namespace_for_caller(
+                &NamespacePath::parse("clipboard").unwrap(),
+                TrustRing::Mesh,
+                false,
+            )
+            .unwrap();
+        assert_eq!(remote_clip.availability.status, CapabilityStatus::PermissionDenied);
+        assert!(!remote_clip.availability.caller_permitted);
+
+        // MachineCard MUST NOT advertise unavailable subsystems (`system.display`, `system.audio`,
+        // `system.appearance`, `system.power`), while advertising available ones (`system.clock`, `system.clipboard`)!
+        let card = match engine.execute_str("card").unwrap() {
+            S2Response::Card(c) => c,
+            other => panic!("expected Card, got {other:?}"),
+        };
+        let advertised: Vec<&str> = card.caps.split(',').collect();
+        assert!(advertised.contains(&"system.clock"), "caps={}", card.caps);
+        assert!(advertised.contains(&"system.clipboard"), "caps={}", card.caps);
+        assert!(!advertised.contains(&"system.display"), "caps={}", card.caps);
+        assert!(!advertised.contains(&"system.audio"), "caps={}", card.caps);
+        assert!(!advertised.contains(&"system.appearance"), "caps={}", card.caps);
+        assert!(!advertised.contains(&"system.power"), "caps={}", card.caps);
+
+        // Setup was strictly read-only inspection (probed, never auto-applied).
+        assert!(adapter.setup_calls.load(Ordering::Acquire) >= 1);
+    }
+
+    #[test]
+    fn s2_04_mixed_boolean_vram_pruning_and_coverage_safety() {
+        use s2_spec::{CardHealth, CardTrust, CoverageState, RawMemoryPoolAtom};
+
+        fn mk_card(id: &str, vram_mb: u64, gpu: &str, coverage: CoverageState) -> MachineCard {
+            MachineCard {
+                id: id.into(),
+                address: "192.168.1.10".into(),
+                port: 7722,
+                os: "linux".into(),
+                distro: "Debian 13".into(),
+                arch: "x86_64".into(),
+                init: "systemd".into(),
+                mode: CardMode::Ro,
+                cpu_brand: "Test CPU".into(),
+                cpu_cores: 8,
+                cpu_threads: 16,
+                dram_mb: 16_384,
+                gpu: gpu.into(),
+                vram_mb,
+                storage_gb: 512,
+                storage_buses: "nvme".into(),
+                caps: "procfs,systemd".into(),
+                health: CardHealth::Ok,
+                anomalies: 0,
+                coverage,
+                trust: CardTrust::Ambient,
+                https_url: String::new(),
+            }
+        }
+
+        struct PruningTestFleet {
+            cards: Vec<MachineCard>,
+        }
+
+        impl FleetProvider for PruningTestFleet {
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                Ok(self.cards.clone())
+            }
+            fn remote_exec(&self, _peer: &MachineCard, _cmd: &str) -> Result<S2Response, S2Error> {
+                unreachable!("should dispatch structured VersionedWireQuery")
+            }
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+            fn remote_wire_query(
+                &self,
+                peer: &MachineCard,
+                req: &VersionedWireQuery,
+            ) -> Result<S2Response, (FleetFailureKind, String)> {
+                let mut pools = vec![MemoryPool::from_atom(RawMemoryPoolAtom {
+                    id: format!("dram-{}", peer.id),
+                    name: "DRAM".into(),
+                    medium: s2_spec::MemoryMedium::dram,
+                    adapter: "system".into(),
+                    total_mb: peer.dram_mb,
+                    used_mb: 4096,
+                    available_mb: peer.dram_mb.saturating_sub(4096),
+                })];
+                if peer.vram_mb > 0 {
+                    pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
+                        id: format!("vram-{}", peer.id),
+                        name: "VRAM".into(),
+                        medium: s2_spec::MemoryMedium::vram,
+                        adapter: peer.gpu.clone(),
+                        total_mb: peer.vram_mb,
+                        used_mb: 1024,
+                        available_mb: peer.vram_mb.saturating_sub(1024),
+                    }));
+                }
+                finish_wire_query(
+                    CanonicalDomain::Memory,
+                    Archetype::pool_and_claims,
+                    &pools,
+                    req.wire_query.clone(),
+                    req.details,
+                )
+                .map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))
+            }
+        }
+
+        let fleet = Arc::new(PruningTestFleet {
+            cards: vec![
+                mk_card("gpu-confirmed", 24_576, "RTX 4090", CoverageState::Available),
+                mk_card("cpu-only-confirmed", 0, "none", CoverageState::Available),
+                mk_card("unmeasured-gpu", 0, "AMD Radeon RX 7900 XTX", CoverageState::Available),
+                mk_card("partial-coverage", 0, "none", CoverageState::Partial),
+                mk_card("stale-coverage", 0, "none", CoverageState::Stale),
+            ],
+        });
+        let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), fleet);
+
+        // Queries that MUST NOT prune ANY peer (even cpu-only-confirmed!)
+        for non_pruning_cmd in [
+            "lan/all memory where medium=vram or medium=dram",
+            "lan/all memory where not medium=vram",
+            "lan/all memory where not (medium=vram and available_mb lt 4096)",
+        ] {
+            match engine.execute_str(non_pruning_cmd).unwrap() {
+                S2Response::FleetResult {
+                    queried_hosts,
+                    skipped_hosts,
+                    peer_outcomes,
+                    ..
+                } => {
+                    assert_eq!(
+                        queried_hosts.len(),
+                        5,
+                        "`{non_pruning_cmd}` must NOT prune any peer, skipped={skipped_hosts:?}"
+                    );
+                    assert!(skipped_hosts.is_empty(), "`{non_pruning_cmd}` skipped={skipped_hosts:?}");
+                    assert_eq!(peer_outcomes.len(), 5);
+                }
+                other => panic!("expected FleetResult for `{non_pruning_cmd}`, got {other:?}"),
+            }
+        }
+
+        // Queries that MUST prune ONLY `cpu-only-confirmed` (never partial, stale, or unmeasured GPU!)
+        for pruning_cmd in [
+            "lan/all memory where medium=vram and available_mb ge 4096",
+            "lan/all memory where not (medium ne vram)",
+        ] {
+            match engine.execute_str(pruning_cmd).unwrap() {
+                S2Response::FleetResult {
+                    queried_hosts,
+                    skipped_hosts,
+                    peer_outcomes,
+                    failures,
+                    ..
+                } => {
+                    assert!(failures.is_empty());
+                    assert_eq!(
+                        skipped_hosts,
+                        vec!["cpu-only-confirmed"],
+                        "`{pruning_cmd}` must prune ONLY conclusively confirmed cpu-only peer"
+                    );
+                    assert_eq!(
+                        queried_hosts,
+                        vec![
+                            "gpu-confirmed",
+                            "unmeasured-gpu",
+                            "partial-coverage",
+                            "stale-coverage",
+                        ]
+                    );
+                    assert_eq!(peer_outcomes.len(), 5);
+                    let skipped_outcome = peer_outcomes
+                        .iter()
+                        .find(|o| o.host == "cpu-only-confirmed")
+                        .unwrap();
+                    assert_eq!(skipped_outcome.status, FleetPeerStatus::SkippedByCapability);
+                    assert!(skipped_outcome.skip_reason.is_some());
+
+                    // Empty result from `unmeasured-gpu` is Queried with row_count=Some(0), NOT Failed!
+                    let empty_outcome = peer_outcomes
+                        .iter()
+                        .find(|o| o.host == "unmeasured-gpu")
+                        .unwrap();
+                    assert_eq!(empty_outcome.status, FleetPeerStatus::Queried);
+                    assert_eq!(empty_outcome.row_count, Some(0));
+                }
+                other => panic!("expected FleetResult for `{pruning_cmd}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn s2_04_bounded_fleet_fanout_respects_max_concurrency_and_order() {
+        use s2_spec::{CardHealth, CardTrust, CoverageState};
+
+        struct ConcurrencyMeasuringFleet {
+            cards: Vec<MachineCard>,
+            inflight: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        impl FleetProvider for ConcurrencyMeasuringFleet {
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                Ok(self.cards.clone())
+            }
+            fn remote_exec(&self, _peer: &MachineCard, _cmd: &str) -> Result<S2Response, S2Error> {
+                unreachable!("uses wire_query")
+            }
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+            fn remote_wire_query(
+                &self,
+                peer: &MachineCard,
+                _req: &VersionedWireQuery,
+            ) -> Result<S2Response, (FleetFailureKind, String)> {
+                let active = self.inflight.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak.fetch_max(active, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(25));
+                self.inflight.fetch_sub(1, Ordering::AcqRel);
+                Ok(S2Response::ScalarCount {
+                    domain: "memory".into(),
+                    count: peer.cpu_cores,
+                })
+            }
+        }
+
+        let cards: Vec<MachineCard> = (0..20)
+            .map(|i| MachineCard {
+                id: format!("node-{i:02}"),
+                address: format!("192.168.1.{}", 10 + i),
+                port: 7722,
+                os: "linux".into(),
+                distro: "Debian".into(),
+                arch: "x86_64".into(),
+                init: "systemd".into(),
+                mode: CardMode::Ro,
+                cpu_brand: "CPU".into(),
+                cpu_cores: (i + 1) as u64,
+                cpu_threads: 8,
+                dram_mb: 8_192,
+                gpu: "none".into(),
+                vram_mb: 0,
+                storage_gb: 256,
+                storage_buses: "nvme".into(),
+                caps: "procfs".into(),
+                health: CardHealth::Ok,
+                anomalies: 0,
+                coverage: CoverageState::Available,
+                trust: CardTrust::Ambient,
+                https_url: String::new(),
+            })
+            .collect();
+
+        let fleet = Arc::new(ConcurrencyMeasuringFleet {
+            cards,
+            inflight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::clone(&fleet) as Arc<dyn FleetProvider>);
+
+        let resp = engine.execute_str("lan/all memory count").unwrap();
+        match resp {
+            S2Response::FleetResult {
+                queried_hosts,
+                results,
+                failures,
+                peer_outcomes,
+                ..
+            } => {
+                assert!(failures.is_empty());
+                assert_eq!(queried_hosts.len(), 20);
+                assert_eq!(results.len(), 20);
+                assert_eq!(peer_outcomes.len(), 20);
+                let expected_order: Vec<String> = (0..20).map(|i| format!("node-{i:02}")).collect();
+                assert_eq!(queried_hosts, expected_order);
+                let result_hosts: Vec<String> = results.iter().map(|r| r.host.clone()).collect();
+                assert_eq!(result_hosts, expected_order);
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        let peak = fleet.peak.load(Ordering::Acquire);
+        assert!(
+            peak <= DEFAULT_FLEET_MAX_CONCURRENCY,
+            "peak concurrency {peak} exceeded DEFAULT_FLEET_MAX_CONCURRENCY ({DEFAULT_FLEET_MAX_CONCURRENCY})"
+        );
+        assert!(peak >= 2, "expected concurrent fan-out (peak={peak})");
+    }
+
+    #[test]
+    fn s2_04_per_host_vs_global_ordering_limits_aggregation_and_rejections() {
+        use s2_spec::{CardHealth, CardTrust, CoverageState, RawMemoryPoolAtom};
+
+        struct OrderingFleet;
+
+        impl FleetProvider for OrderingFleet {
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                let mk = |id: &str| MachineCard {
+                    id: id.into(),
+                    address: "127.0.0.1".into(),
+                    port: 7722,
+                    os: "linux".into(),
+                    distro: "Debian".into(),
+                    arch: "x86_64".into(),
+                    init: "systemd".into(),
+                    mode: CardMode::Ro,
+                    cpu_brand: "CPU".into(),
+                    cpu_cores: 8,
+                    cpu_threads: 16,
+                    dram_mb: 32_768,
+                    gpu: "GPU".into(),
+                    vram_mb: 16_384,
+                    storage_gb: 512,
+                    storage_buses: "nvme".into(),
+                    caps: "procfs".into(),
+                    health: CardHealth::Ok,
+                    anomalies: 0,
+                    coverage: CoverageState::Available,
+                    trust: CardTrust::Ambient,
+                    https_url: String::new(),
+                };
+                // Intentionally unsorted discovery order (`peer-b` before `peer-a`) to verify tie-break determinism!
+                Ok(vec![mk("peer-b"), mk("peer-a"), mk("peer-c")])
+            }
+            fn remote_exec(&self, _peer: &MachineCard, _cmd: &str) -> Result<S2Response, S2Error> {
+                unreachable!("uses wire_query")
+            }
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+            fn remote_wire_query(
+                &self,
+                peer: &MachineCard,
+                req: &VersionedWireQuery,
+            ) -> Result<S2Response, (FleetFailureKind, String)> {
+                let pools = match peer.id.as_str() {
+                    "peer-a" => vec![
+                        MemoryPool::from_atom(RawMemoryPoolAtom {
+                            id: "a-tie".into(),
+                            name: "A Tie".into(),
+                            medium: s2_spec::MemoryMedium::vram,
+                            adapter: "gpu-a".into(),
+                            total_mb: 16_384,
+                            used_mb: 4_384,
+                            available_mb: 12_000,
+                        }),
+                        MemoryPool::from_atom(RawMemoryPoolAtom {
+                            id: "a-low".into(),
+                            name: "A Low".into(),
+                            medium: s2_spec::MemoryMedium::vram,
+                            adapter: "gpu-a".into(),
+                            total_mb: 8_192,
+                            used_mb: 6_192,
+                            available_mb: 2_000,
+                        }),
+                    ],
+                    "peer-b" => vec![MemoryPool::from_atom(RawMemoryPoolAtom {
+                        id: "b-tie".into(),
+                        name: "B Tie".into(),
+                        medium: s2_spec::MemoryMedium::vram,
+                        adapter: "gpu-b".into(),
+                        total_mb: 16_384,
+                        used_mb: 4_384,
+                        available_mb: 12_000,
+                    })],
+                    "peer-c" => vec![MemoryPool::from_atom(RawMemoryPoolAtom {
+                        id: "c-top".into(),
+                        name: "C Top".into(),
+                        medium: s2_spec::MemoryMedium::vram,
+                        adapter: "gpu-c".into(),
+                        total_mb: 24_576,
+                        used_mb: 4_576,
+                        available_mb: 20_000,
+                    })],
+                    _ => Vec::new(),
+                };
+                finish_wire_query(
+                    CanonicalDomain::Memory,
+                    Archetype::pool_and_claims,
+                    &pools,
+                    req.wire_query.clone(),
+                    req.details,
+                )
+                .map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))
+            }
+        }
+
+        let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(OrderingFleet));
+
+        // 1. Default PerHost scope: each peer applies `take 1`, no global aggregation
+        match engine
+            .execute_str("lan/all memory orderby available_mb desc take 1")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                scope,
+                results,
+                aggregation,
+                ..
+            } => {
+                assert_eq!(scope, FleetOrderScope::PerHost);
+                assert!(aggregation.is_none());
+                assert_eq!(results.len(), 3);
+                for r in &results {
+                    if let S2Response::QueryResult { count, .. } = r.response {
+                        assert_eq!(count, 1);
+                    }
+                }
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        // 2. Global scope with orderby desc + take 2 + select omitting sort field (`available_mb`)
+        // Expected global order: `c-top` (20000), then tie between `peer-a` (`a-tie`, 12000) and `peer-b` (`b-tie`, 12000)
+        // Deterministic host tie-break MUST place `a-tie` (peer-a) BEFORE `b-tie` (peer-b)!
+        match engine
+            .execute_str("lan/all global memory orderby available_mb desc take 2 select id,adapter")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                scope,
+                aggregation: Some(agg),
+                ..
+            } => {
+                assert_eq!(scope, FleetOrderScope::Global);
+                assert_eq!(agg.scope, FleetOrderScope::Global);
+                assert_eq!(agg.total_rows, 4);
+                assert_eq!(agg.returned_rows, 2);
+                assert_eq!(agg.rows.len(), 2);
+                assert_eq!(agg.rows[0]["id"], "c-top");
+                assert_eq!(agg.rows[1]["id"], "a-tie");
+                // Injected sort field (`available_mb`) MUST be stripped from final projection!
+                assert!(agg.rows[0].get("available_mb").is_none());
+                assert!(agg.rows[1].get("available_mb").is_none());
+            }
+            other => panic!("expected global FleetResult with aggregation, got {other:?}"),
+        }
+
+        // 3. Global skip + take with orderby
+        match engine
+            .execute_str("lan/all global memory orderby available_mb desc skip 1 take 2 select id")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                aggregation: Some(agg),
+                ..
+            } => {
+                assert_eq!(agg.returned_rows, 2);
+                assert_eq!(agg.rows[0]["id"], "a-tie");
+                assert_eq!(agg.rows[1]["id"], "b-tie");
+            }
+            other => panic!("expected global skip+take FleetResult, got {other:?}"),
+        }
+
+        // 4. Global count & exists
+        match engine.execute_str("lan/all global memory count").unwrap() {
+            S2Response::FleetResult {
+                aggregation: Some(agg),
+                ..
+            } => {
+                assert_eq!(agg.count, Some(4));
+            }
+            other => panic!("expected global count aggregation, got {other:?}"),
+        }
+        match engine
+            .execute_str("lan/all global memory where available_mb ge 15000 exists")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                aggregation: Some(agg),
+                ..
+            } => {
+                assert_eq!(agg.exists, Some(true));
+            }
+            other => panic!("expected global exists aggregation, got {other:?}"),
+        }
+        match engine
+            .execute_str("lan/all global memory where available_mb ge 99999 exists")
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                aggregation: Some(agg),
+                ..
+            } => {
+                assert_eq!(agg.exists, Some(false));
+            }
+            other => panic!("expected global false exists aggregation, got {other:?}"),
+        }
+
+        // 5. Unsupported global combinations MUST be rejected explicitly with S2Error::Query
+        for unsupported in [
+            "lan/all global devices having exports where domain=memory",
+            "lan/all global memory skip 1 take 2",
+            "lan/all global doctor",
+        ] {
+            let err = engine
+                .execute_str(unsupported)
+                .expect_err(&format!("`{unsupported}` must be rejected"));
+            assert!(
+                matches!(err, S2Error::Query { .. }),
+                "expected S2Error::Query for `{unsupported}`, got {err:?}"
+            );
+        }
     }
 }

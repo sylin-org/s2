@@ -1,8 +1,9 @@
 use s2_engine::S2Error;
+use s2_spec::FleetFailureKind;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -219,17 +220,78 @@ pub fn http_delete(
     Ok(resp)
 }
 
-fn decode_json_response<T: DeserializeOwned>(
+/// Sends a lightweight HTTP/1.1 `POST` request with a JSON body and deserializes the JSON response
+/// into `T`, returning an explicit [`FleetFailureKind`] classification on error.
+pub fn http_post_json_classified<B: Serialize, T: DeserializeOwned>(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &B,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<T, (FleetFailureKind, String)> {
+    let payload = serde_json::to_vec(body).map_err(|e| {
+        (
+            FleetFailureKind::QueryError,
+            format!("failed to serialize peer request JSON: {e}"),
+        )
+    })?;
+    let resp = send_http_request_classified(
+        "POST",
+        host,
+        port,
+        path,
+        Some(&payload),
+        "application/json",
+        connect_timeout,
+        read_timeout,
+    )?;
+    decode_json_response_classified(host, port, resp)
+}
+
+pub(crate) fn classify_io_error(err: &std::io::Error) -> FleetFailureKind {
+    match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => FleetFailureKind::Timeout,
+        ErrorKind::ConnectionRefused
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::AddrNotAvailable => FleetFailureKind::Unreachable,
+        _ => FleetFailureKind::TransportError,
+    }
+}
+
+pub(crate) fn classify_http_error(status: u16, body: &[u8]) -> (FleetFailureKind, String) {
+    let detail = extract_error_detail(body);
+    let body_kind = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+        });
+    let kind = match (status, body_kind.as_deref()) {
+        (426, _) | (_, Some("unsupported_version")) => FleetFailureKind::UnsupportedVersion,
+        (403, _) | (_, Some("policy_denied" | "read_only")) => FleetFailureKind::PolicyDenied,
+        (408 | 504, _) => FleetFailureKind::Timeout,
+        (501, _) | (_, Some("capability_unavailable")) => FleetFailureKind::CapabilityUnavailable,
+        (400, _) | (_, Some("query" | "parse")) => FleetFailureKind::QueryError,
+        (502 | 503, _) => FleetFailureKind::Unreachable,
+        _ => FleetFailureKind::TransportError,
+    };
+    (kind, detail)
+}
+
+fn decode_json_response_classified<T: DeserializeOwned>(
     host: &str,
     port: u16,
     resp: HttpResponse,
-) -> Result<T, S2Error> {
+) -> Result<T, (FleetFailureKind, String)> {
     if !(200..300).contains(&resp.status) {
-        let detail = extract_error_detail(&resp.body);
-        return Err(S2Error::Adapter(format!(
-            "peer {host}:{port} returned HTTP {}: {detail}",
-            resp.status
-        )));
+        let (kind, detail) = classify_http_error(resp.status, &resp.body);
+        return Err((
+            kind,
+            format!("peer {host}:{port} returned HTTP {}: {detail}", resp.status),
+        ));
     }
 
     let body_slice = if resp.status == 204 || resp.body.iter().all(u8::is_ascii_whitespace) {
@@ -239,10 +301,19 @@ fn decode_json_response<T: DeserializeOwned>(
     };
 
     serde_json::from_slice(body_slice).map_err(|e| {
-        S2Error::Adapter(format!(
-            "invalid JSON response from peer {host}:{port}: {e}"
-        ))
+        (
+            FleetFailureKind::InvalidResponse,
+            format!("invalid JSON response from peer {host}:{port}: {e}"),
+        )
     })
+}
+
+fn decode_json_response<T: DeserializeOwned>(
+    host: &str,
+    port: u16,
+    resp: HttpResponse,
+) -> Result<T, S2Error> {
+    decode_json_response_classified(host, port, resp).map_err(|(_, msg)| S2Error::Adapter(msg))
 }
 
 pub(crate) fn extract_error_detail(body: &[u8]) -> String {
@@ -286,13 +357,45 @@ fn send_http_request(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<HttpResponse, S2Error> {
-    let mut stream = connect_with_timeout(host, port, connect_timeout)?;
-    stream
-        .set_read_timeout(Some(read_timeout))
-        .map_err(|e| S2Error::Adapter(format!("failed to set read timeout for {host}:{port}: {e}")))?;
+    send_http_request_classified(
+        method,
+        host,
+        port,
+        path,
+        body,
+        accept,
+        connect_timeout,
+        read_timeout,
+    )
+    .map_err(|(_, msg)| S2Error::Adapter(msg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_http_request_classified(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Option<&[u8]>,
+    accept: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<HttpResponse, (FleetFailureKind, String)> {
+    let mut stream = connect_with_timeout_classified(host, port, connect_timeout)?;
+    stream.set_read_timeout(Some(read_timeout)).map_err(|e| {
+        (
+            classify_io_error(&e),
+            format!("failed to set read timeout for {host}:{port}: {e}"),
+        )
+    })?;
     stream
         .set_write_timeout(Some(connect_timeout))
-        .map_err(|e| S2Error::Adapter(format!("failed to set write timeout for {host}:{port}: {e}")))?;
+        .map_err(|e| {
+            (
+                classify_io_error(&e),
+                format!("failed to set write timeout for {host}:{port}: {e}"),
+            )
+        })?;
 
     let host_header = format_host_header(host, port);
     let normalized_path = if path.starts_with('/') {
@@ -316,31 +419,43 @@ fn send_http_request(
         request.extend_from_slice(payload);
     }
 
-    stream
-        .write_all(&request)
-        .map_err(|e| S2Error::Adapter(format!("failed to write HTTP request to {host}:{port}: {e}")))?;
-    stream
-        .flush()
-        .map_err(|e| S2Error::Adapter(format!("failed to flush HTTP request to {host}:{port}: {e}")))?;
+    stream.write_all(&request).map_err(|e| {
+        (
+            classify_io_error(&e),
+            format!("failed to write HTTP request to {host}:{port}: {e}"),
+        )
+    })?;
+    stream.flush().map_err(|e| {
+        (
+            classify_io_error(&e),
+            format!("failed to flush HTTP request to {host}:{port}: {e}"),
+        )
+    })?;
 
-    read_http_response(&mut stream, host, port)
+    read_http_response_classified(&mut stream, host, port)
 }
 
-fn connect_with_timeout(
+fn connect_with_timeout_classified(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<TcpStream, S2Error> {
+) -> Result<TcpStream, (FleetFailureKind, String)> {
     let clean_host = host.trim().trim_matches(['[', ']']);
     let addrs: Vec<SocketAddr> = (clean_host, port)
         .to_socket_addrs()
-        .map_err(|e| S2Error::Adapter(format!("failed to resolve peer {host}:{port}: {e}")))?
+        .map_err(|e| {
+            (
+                FleetFailureKind::Unreachable,
+                format!("failed to resolve peer {host}:{port}: {e}"),
+            )
+        })?
         .collect();
 
     if addrs.is_empty() {
-        return Err(S2Error::Adapter(format!(
-            "peer {host}:{port} resolved to no socket addresses"
-        )));
+        return Err((
+            FleetFailureKind::Unreachable,
+            format!("peer {host}:{port} resolved to no socket addresses"),
+        ));
     }
 
     let mut last_err = None;
@@ -351,10 +466,20 @@ fn connect_with_timeout(
         }
     }
 
-    let err = last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string());
-    Err(S2Error::Adapter(format!(
-        "failed to connect to peer {host}:{port}: {err}"
-    )))
+    let (kind, err_msg) = match last_err {
+        Some(e) => {
+            let kind = match e.kind() {
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => FleetFailureKind::Timeout,
+                _ => FleetFailureKind::Unreachable,
+            };
+            (kind, e.to_string())
+        }
+        None => (FleetFailureKind::Unreachable, "unknown error".to_owned()),
+    };
+    Err((
+        kind,
+        format!("failed to connect to peer {host}:{port}: {err_msg}"),
+    ))
 }
 
 struct ParsedHeaders {
@@ -363,11 +488,11 @@ struct ParsedHeaders {
     chunked: bool,
 }
 
-fn read_http_response(
+fn read_http_response_classified(
     stream: &mut TcpStream,
     host: &str,
     port: u16,
-) -> Result<HttpResponse, S2Error> {
+) -> Result<HttpResponse, (FleetFailureKind, String)> {
     let mut raw = Vec::with_capacity(4096);
     let mut scratch = [0_u8; READ_BUF_SIZE];
 
@@ -376,22 +501,28 @@ fn read_http_response(
             break idx;
         }
         if raw.len() > MAX_HEADER_BYTES {
-            return Err(S2Error::Adapter(format!(
-                "peer {host}:{port} sent HTTP headers exceeding {MAX_HEADER_BYTES} bytes"
-            )));
+            return Err((
+                FleetFailureKind::InvalidResponse,
+                format!("peer {host}:{port} sent HTTP headers exceeding {MAX_HEADER_BYTES} bytes"),
+            ));
         }
-        let n = stream
-            .read(&mut scratch)
-            .map_err(|e| S2Error::Adapter(format!("failed reading HTTP headers from {host}:{port}: {e}")))?;
+        let n = stream.read(&mut scratch).map_err(|e| {
+            (
+                classify_io_error(&e),
+                format!("failed reading HTTP headers from {host}:{port}: {e}"),
+            )
+        })?;
         if n == 0 {
-            return Err(S2Error::Adapter(format!(
-                "peer {host}:{port} closed connection before completing HTTP headers"
-            )));
+            return Err((
+                FleetFailureKind::TransportError,
+                format!("peer {host}:{port} closed connection before completing HTTP headers"),
+            ));
         }
         raw.extend_from_slice(&scratch[..n]);
     };
 
-    let headers = parse_headers(&raw[..body_start], host, port)?;
+    let headers = parse_headers(&raw[..body_start], host, port)
+        .map_err(|e| (FleetFailureKind::InvalidResponse, e.to_string()))?;
 
     if headers.status == 204 || headers.status == 304 {
         return Ok(HttpResponse {
@@ -411,26 +542,32 @@ fn read_http_response(
                 }
                 ChunkedResult::Incomplete => {
                     if raw.len() >= MAX_RESPONSE_BYTES {
-                        return Err(S2Error::Adapter(format!(
-                            "chunked response from peer {host}:{port} exceeded {MAX_RESPONSE_BYTES} bytes"
-                        )));
+                        return Err((
+                            FleetFailureKind::InvalidResponse,
+                            format!(
+                                "chunked response from peer {host}:{port} exceeded {MAX_RESPONSE_BYTES} bytes"
+                            ),
+                        ));
                     }
                     let n = stream.read(&mut scratch).map_err(|e| {
-                        S2Error::Adapter(format!(
-                            "failed reading chunked body from peer {host}:{port}: {e}"
-                        ))
+                        (
+                            classify_io_error(&e),
+                            format!("failed reading chunked body from peer {host}:{port}: {e}"),
+                        )
                     })?;
                     if n == 0 {
-                        return Err(S2Error::Adapter(format!(
-                            "peer {host}:{port} closed connection mid-chunk"
-                        )));
+                        return Err((
+                            FleetFailureKind::TransportError,
+                            format!("peer {host}:{port} closed connection mid-chunk"),
+                        ));
                     }
                     raw.extend_from_slice(&scratch[..n]);
                 }
                 ChunkedResult::Invalid(msg) => {
-                    return Err(S2Error::Adapter(format!(
-                        "malformed chunked HTTP response from peer {host}:{port}: {msg}"
-                    )));
+                    return Err((
+                        FleetFailureKind::InvalidResponse,
+                        format!("malformed chunked HTTP response from peer {host}:{port}: {msg}"),
+                    ));
                 }
             }
         }
@@ -438,21 +575,28 @@ fn read_http_response(
 
     if let Some(expected_len) = headers.content_length {
         if expected_len > MAX_RESPONSE_BYTES {
-            return Err(S2Error::Adapter(format!(
-                "peer {host}:{port} declared Content-Length {expected_len} exceeding {MAX_RESPONSE_BYTES} bytes"
-            )));
+            return Err((
+                FleetFailureKind::InvalidResponse,
+                format!(
+                    "peer {host}:{port} declared Content-Length {expected_len} exceeding {MAX_RESPONSE_BYTES} bytes"
+                ),
+            ));
         }
         while raw.len().saturating_sub(body_start) < expected_len {
             let n = stream.read(&mut scratch).map_err(|e| {
-                S2Error::Adapter(format!(
-                    "failed reading HTTP body from peer {host}:{port}: {e}"
-                ))
+                (
+                    classify_io_error(&e),
+                    format!("failed reading HTTP body from peer {host}:{port}: {e}"),
+                )
             })?;
             if n == 0 {
-                return Err(S2Error::Adapter(format!(
-                    "peer {host}:{port} truncated HTTP body (expected {expected_len} bytes, got {})",
-                    raw.len().saturating_sub(body_start)
-                )));
+                return Err((
+                    FleetFailureKind::TransportError,
+                    format!(
+                        "peer {host}:{port} truncated HTTP body (expected {expected_len} bytes, got {})",
+                        raw.len().saturating_sub(body_start)
+                    ),
+                ));
             }
             raw.extend_from_slice(&scratch[..n]);
         }
@@ -465,14 +609,16 @@ fn read_http_response(
 
     loop {
         if raw.len() >= MAX_RESPONSE_BYTES {
-            return Err(S2Error::Adapter(format!(
-                "response from peer {host}:{port} exceeded {MAX_RESPONSE_BYTES} bytes"
-            )));
+            return Err((
+                FleetFailureKind::InvalidResponse,
+                format!("response from peer {host}:{port} exceeded {MAX_RESPONSE_BYTES} bytes"),
+            ));
         }
         let n = stream.read(&mut scratch).map_err(|e| {
-            S2Error::Adapter(format!(
-                "failed reading HTTP body to EOF from peer {host}:{port}: {e}"
-            ))
+            (
+                classify_io_error(&e),
+                format!("failed reading HTTP body to EOF from peer {host}:{port}: {e}"),
+            )
         })?;
         if n == 0 {
             break;

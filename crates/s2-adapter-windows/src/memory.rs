@@ -1,6 +1,8 @@
 use crate::win32_util::{bytes_to_mb, from_pwstr, from_wide_slice, to_wide};
 use s2_engine::S2Error;
-use s2_spec::{MemoryMedium, MemoryPool, RawMemoryPoolAtom};
+use s2_spec::{
+    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
+};
 use std::collections::HashMap;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Dxgi::{
@@ -47,9 +49,11 @@ pub struct DxgiGpuInfo {
     pub dedicated_vram_mb: u64,
     pub local_used_mb: u64,
     pub local_budget_mb: u64,
+    pub local_budget_queried: bool,
     pub shared_system_mb: u64,
     pub non_local_used_mb: u64,
     pub non_local_budget_mb: u64,
+    pub non_local_budget_queried: bool,
 }
 
 /// Fast physical DRAM total in MiB (used by `processes()` for `memory_share`).
@@ -120,49 +124,57 @@ pub fn enumerate_dxgi_gpus() -> Vec<DxgiGpuInfo> {
         let dedicated_vram_mb = bytes_to_mb(desc.DedicatedVideoMemory as u64);
         let shared_system_mb = bytes_to_mb(desc.SharedSystemMemory as u64);
 
-        let (local_used_mb, local_budget_mb, non_local_used_mb, non_local_budget_mb) =
-            if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
-                let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                let local_ok = unsafe {
-                    adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
-                }
-                .is_ok();
+        let (
+            local_used_mb,
+            local_budget_mb,
+            local_budget_queried,
+            non_local_used_mb,
+            non_local_budget_mb,
+            non_local_budget_queried,
+        ) = if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let local_ok = unsafe {
+                adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+            }
+            .is_ok();
 
-                let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                let non_local_ok = unsafe {
-                    adapter3.QueryVideoMemoryInfo(
-                        0,
-                        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-                        &mut non_local,
-                    )
-                }
-                .is_ok();
-
-                (
-                    if local_ok {
-                        bytes_to_mb(local.CurrentUsage)
-                    } else {
-                        0
-                    },
-                    if local_ok {
-                        bytes_to_mb(local.Budget)
-                    } else {
-                        0
-                    },
-                    if non_local_ok {
-                        bytes_to_mb(non_local.CurrentUsage)
-                    } else {
-                        0
-                    },
-                    if non_local_ok {
-                        bytes_to_mb(non_local.Budget)
-                    } else {
-                        0
-                    },
+            let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let non_local_ok = unsafe {
+                adapter3.QueryVideoMemoryInfo(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                    &mut non_local,
                 )
-            } else {
-                (0, 0, 0, 0)
-            };
+            }
+            .is_ok();
+
+            (
+                if local_ok {
+                    bytes_to_mb(local.CurrentUsage)
+                } else {
+                    0
+                },
+                if local_ok {
+                    bytes_to_mb(local.Budget)
+                } else {
+                    0
+                },
+                local_ok && local.Budget > 0,
+                if non_local_ok {
+                    bytes_to_mb(non_local.CurrentUsage)
+                } else {
+                    0
+                },
+                if non_local_ok {
+                    bytes_to_mb(non_local.Budget)
+                } else {
+                    0
+                },
+                non_local_ok && non_local.Budget > 0,
+            )
+        } else {
+            (0, 0, false, 0, 0, false)
+        };
 
         let index = gpus.len();
         gpus.push(DxgiGpuInfo {
@@ -180,13 +192,152 @@ pub fn enumerate_dxgi_gpus() -> Vec<DxgiGpuInfo> {
             dedicated_vram_mb,
             local_used_mb,
             local_budget_mb,
+            local_budget_queried,
             shared_system_mb,
             non_local_used_mb,
             non_local_budget_mb,
+            non_local_budget_queried,
         });
     }
 
     gpus
+}
+
+/// Synthesizes per-GPU dedicated VRAM and shared aperture [`MemoryPool`] records from DXGI
+/// adapter metadata and optional cross-process Win32 PDH readings, preserving honest 3-tier
+/// measurement provenance (`computed_from_usage` -> `os_budget` -> `capacity_only`).
+pub fn synthesize_gpu_memory_pools(
+    gpus: &[DxgiGpuInfo],
+    pdh_gpu_mem: &HashMap<(u32, i32), (u64, u64)>,
+) -> Vec<MemoryPool> {
+    let mut pools = Vec::new();
+
+    for gpu in gpus {
+        let pdh_usage = pdh_gpu_mem.get(&(gpu.luid_low, gpu.luid_high)).copied();
+
+        if gpu.dedicated_vram_mb > 0 {
+            let os_budget_mb =
+                (gpu.local_budget_queried && gpu.local_budget_mb > 0).then_some(gpu.local_budget_mb);
+            let (vram_used_mb, vram_avail_mb, evidence) = if let Some((pdh_ded_mb, _)) = pdh_usage {
+                let used = pdh_ded_mb.min(gpu.dedicated_vram_mb);
+                let avail = gpu.dedicated_vram_mb.saturating_sub(used);
+                (
+                    used,
+                    avail,
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::computed_from_usage,
+                        measurement_source: "win32:pdh_gpu_adapter_memory".to_owned(),
+                        reported_free_mb: None,
+                        reserved_mb: None,
+                        os_budget_mb,
+                    },
+                )
+            } else if gpu.local_budget_queried && gpu.local_budget_mb > 0 {
+                let effective_budget = gpu.local_budget_mb.min(gpu.dedicated_vram_mb);
+                let used = gpu.local_used_mb.min(gpu.dedicated_vram_mb);
+                let avail = effective_budget.saturating_sub(gpu.local_used_mb);
+                (
+                    used,
+                    avail,
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::os_budget,
+                        measurement_source: "win32:dxgi_budget".to_owned(),
+                        reported_free_mb: None,
+                        reserved_mb: None,
+                        os_budget_mb: Some(gpu.local_budget_mb),
+                    },
+                )
+            } else {
+                (
+                    0,
+                    0,
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::capacity_only,
+                        measurement_source: "win32:dxgi_capacity_only".to_owned(),
+                        reported_free_mb: None,
+                        reserved_mb: None,
+                        os_budget_mb: None,
+                    },
+                )
+            };
+
+            pools.push(MemoryPool::from_measured(
+                RawMemoryPoolAtom {
+                    id: format!("vram-gpu-{}", gpu.index),
+                    name: format!("{} Dedicated VRAM", gpu.name),
+                    medium: MemoryMedium::vram,
+                    adapter: gpu.name.clone(),
+                    total_mb: gpu.dedicated_vram_mb,
+                    used_mb: vram_used_mb,
+                    available_mb: vram_avail_mb,
+                },
+                evidence,
+            ));
+        }
+
+        if gpu.shared_system_mb > 0 {
+            let os_budget_mb = (gpu.non_local_budget_queried && gpu.non_local_budget_mb > 0)
+                .then_some(gpu.non_local_budget_mb);
+            let (shared_used_mb, shared_avail_mb, evidence) =
+                if let Some((_, pdh_shared_mb)) = pdh_usage {
+                    let used = pdh_shared_mb.min(gpu.shared_system_mb);
+                    let avail = gpu.shared_system_mb.saturating_sub(used);
+                    (
+                        used,
+                        avail,
+                        MemoryEvidence {
+                            measurement_kind: MemoryMeasurementKind::computed_from_usage,
+                            measurement_source: "win32:pdh_gpu_adapter_memory".to_owned(),
+                            reported_free_mb: None,
+                            reserved_mb: None,
+                            os_budget_mb,
+                        },
+                    )
+                } else if gpu.non_local_budget_queried && gpu.non_local_budget_mb > 0 {
+                    let effective_budget = gpu.non_local_budget_mb.min(gpu.shared_system_mb);
+                    let used = gpu.non_local_used_mb.min(gpu.shared_system_mb);
+                    let avail = effective_budget.saturating_sub(gpu.non_local_used_mb);
+                    (
+                        used,
+                        avail,
+                        MemoryEvidence {
+                            measurement_kind: MemoryMeasurementKind::os_budget,
+                            measurement_source: "win32:dxgi_budget".to_owned(),
+                            reported_free_mb: None,
+                            reserved_mb: None,
+                            os_budget_mb: Some(gpu.non_local_budget_mb),
+                        },
+                    )
+                } else {
+                    (
+                        0,
+                        0,
+                        MemoryEvidence {
+                            measurement_kind: MemoryMeasurementKind::capacity_only,
+                            measurement_source: "win32:dxgi_capacity_only".to_owned(),
+                            reported_free_mb: None,
+                            reserved_mb: None,
+                            os_budget_mb: None,
+                        },
+                    )
+                };
+
+            pools.push(MemoryPool::from_measured(
+                RawMemoryPoolAtom {
+                    id: format!("shared-gpu-{}", gpu.index),
+                    name: format!("{} Shared System Aperture", gpu.name),
+                    medium: MemoryMedium::shared_gpu,
+                    adapter: gpu.name.clone(),
+                    total_mb: gpu.shared_system_mb,
+                    used_mb: shared_used_mb,
+                    available_mb: shared_avail_mb,
+                },
+                evidence,
+            ));
+        }
+    }
+
+    pools
 }
 
 pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
@@ -203,15 +354,24 @@ pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
     let dram_total_mb = bytes_to_mb(mem.ullTotalPhys);
     let dram_avail_mb = bytes_to_mb(mem.ullAvailPhys);
     let dram_used_mb = dram_total_mb.saturating_sub(dram_avail_mb);
-    pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-        id: "dram-system".into(),
-        name: "System Physical DRAM".into(),
-        medium: MemoryMedium::dram,
-        adapter: "system".into(),
-        total_mb: dram_total_mb,
-        used_mb: dram_used_mb,
-        available_mb: dram_avail_mb,
-    }));
+    pools.push(MemoryPool::from_measured(
+        RawMemoryPoolAtom {
+            id: "dram-system".into(),
+            name: "System Physical DRAM".into(),
+            medium: MemoryMedium::dram,
+            adapter: "system".into(),
+            total_mb: dram_total_mb,
+            used_mb: dram_used_mb,
+            available_mb: dram_avail_mb,
+        },
+        MemoryEvidence {
+            measurement_kind: MemoryMeasurementKind::direct_free,
+            measurement_source: "win32:global_memory_status".to_owned(),
+            reported_free_mb: Some(dram_avail_mb),
+            reserved_mb: None,
+            os_budget_mb: None,
+        },
+    ));
 
     // 2. System OS Commit / Pagefile via GetPerformanceInfo
     let mut perf = PERFORMANCE_INFORMATION {
@@ -223,15 +383,24 @@ pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
         let commit_total_mb = bytes_to_mb((perf.CommitLimit as u64).saturating_mul(page_size));
         let commit_used_mb = bytes_to_mb((perf.CommitTotal as u64).saturating_mul(page_size));
         let commit_avail_mb = commit_total_mb.saturating_sub(commit_used_mb);
-        pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-            id: "commit-system".into(),
-            name: "System OS Virtual Commit".into(),
-            medium: MemoryMedium::commit,
-            adapter: "system".into(),
-            total_mb: commit_total_mb,
-            used_mb: commit_used_mb,
-            available_mb: commit_avail_mb,
-        }));
+        pools.push(MemoryPool::from_measured(
+            RawMemoryPoolAtom {
+                id: "commit-system".into(),
+                name: "System OS Virtual Commit".into(),
+                medium: MemoryMedium::commit,
+                adapter: "system".into(),
+                total_mb: commit_total_mb,
+                used_mb: commit_used_mb,
+                available_mb: commit_avail_mb,
+            },
+            MemoryEvidence {
+                measurement_kind: MemoryMeasurementKind::computed_from_usage,
+                measurement_source: "win32:get_performance_info".to_owned(),
+                reported_free_mb: None,
+                reserved_mb: None,
+                os_budget_mb: None,
+            },
+        ));
     }
 
     // 3. Hardware GPU Dedicated VRAM & Shared System Aperture via DXGI 1.4 + Win32 PDH
@@ -242,65 +411,7 @@ pub fn collect_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
         query_pdh_gpu_memory_by_luid()
     };
 
-    for gpu in dxgi_gpus {
-        let pdh_usage = pdh_gpu_mem.get(&(gpu.luid_low, gpu.luid_high)).copied();
-
-        if gpu.dedicated_vram_mb > 0 {
-            let (vram_used_mb, vram_avail_mb) = match pdh_usage {
-                Some((pdh_ded_mb, _)) if pdh_ded_mb > 0 => {
-                    let used = pdh_ded_mb.min(gpu.dedicated_vram_mb);
-                    (used, gpu.dedicated_vram_mb.saturating_sub(used))
-                }
-                _ => {
-                    let avail = if gpu.local_budget_mb > 0 {
-                        gpu.local_budget_mb
-                            .min(gpu.dedicated_vram_mb)
-                            .saturating_sub(gpu.local_used_mb)
-                    } else {
-                        gpu.dedicated_vram_mb.saturating_sub(gpu.local_used_mb)
-                    };
-                    (gpu.dedicated_vram_mb.saturating_sub(avail), avail)
-                }
-            };
-            pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-                id: format!("vram-gpu-{}", gpu.index),
-                name: format!("{} Dedicated VRAM", gpu.name),
-                medium: MemoryMedium::vram,
-                adapter: gpu.name.clone(),
-                total_mb: gpu.dedicated_vram_mb,
-                used_mb: vram_used_mb,
-                available_mb: vram_avail_mb,
-            }));
-        }
-
-        if gpu.shared_system_mb > 0 {
-            let (shared_used_mb, shared_avail_mb) = match pdh_usage {
-                Some((_, pdh_shared_mb)) => {
-                    let used = pdh_shared_mb.min(gpu.shared_system_mb);
-                    (used, gpu.shared_system_mb.saturating_sub(used))
-                }
-                None => {
-                    let avail = if gpu.non_local_budget_mb > 0 {
-                        gpu.non_local_budget_mb
-                            .min(gpu.shared_system_mb)
-                            .saturating_sub(gpu.non_local_used_mb)
-                    } else {
-                        gpu.shared_system_mb.saturating_sub(gpu.non_local_used_mb)
-                    };
-                    (gpu.shared_system_mb.saturating_sub(avail), avail)
-                }
-            };
-            pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-                id: format!("shared-gpu-{}", gpu.index),
-                name: format!("{} Shared System Aperture", gpu.name),
-                medium: MemoryMedium::shared_gpu,
-                adapter: gpu.name.clone(),
-                total_mb: gpu.shared_system_mb,
-                used_mb: shared_used_mb,
-                available_mb: shared_avail_mb,
-            }));
-        }
-    }
+    pools.extend(synthesize_gpu_memory_pools(&dxgi_gpus, &pdh_gpu_mem));
 
     Ok(pools)
 }
@@ -454,5 +565,208 @@ pub fn pci_vendor_name(vendor_id: u32) -> String {
         0x15AD => "VMware".into(),
         0x1AF4 => "Red Hat (VirtIO)".into(),
         other => format!("PCI\\VEN_{other:04X}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s2_spec::PressureLevel;
+
+    fn sample_gpu(
+        index: usize,
+        name: &str,
+        luid_low: u32,
+        local_budget: Option<(u64, u64)>,
+        non_local_budget: Option<(u64, u64)>,
+    ) -> DxgiGpuInfo {
+        let (local_budget_queried, local_budget_mb, local_used_mb) = match local_budget {
+            Some((budget, used)) => (true, budget, used),
+            None => (false, 0, 0),
+        };
+        let (non_local_budget_queried, non_local_budget_mb, non_local_used_mb) =
+            match non_local_budget {
+                Some((budget, used)) => (true, budget, used),
+                None => (false, 0, 0),
+            };
+        DxgiGpuInfo {
+            index,
+            name: name.to_owned(),
+            vendor: "NVIDIA".to_owned(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            luid_low,
+            luid_high: 0,
+            dedicated_vram_mb: 24_576,
+            local_used_mb,
+            local_budget_mb,
+            local_budget_queried,
+            shared_system_mb: 32_768,
+            non_local_used_mb,
+            non_local_budget_mb,
+            non_local_budget_queried,
+        }
+    }
+
+    #[test]
+    fn pdh_cross_process_reading_including_idle_zero_reports_computed_from_usage() {
+        let gpus = vec![
+            sample_gpu(
+                0,
+                "NVIDIA RTX 4090 Active",
+                0x1001,
+                Some((22_000, 512)),
+                Some((30_000, 128)),
+            ),
+            sample_gpu(
+                1,
+                "NVIDIA RTX 4090 Idle",
+                0x1002,
+                Some((22_500, 0)),
+                Some((31_000, 0)),
+            ),
+        ];
+        let pdh = HashMap::from([
+            ((0x1001, 0), (4_096, 1_024)),
+            // Idle GPU with valid PDH reading of 0 MiB dedicated & 0 MiB shared
+            ((0x1002, 0), (0, 0)),
+        ]);
+
+        let pools = synthesize_gpu_memory_pools(&gpus, &pdh);
+        assert_eq!(pools.len(), 4);
+
+        let vram0 = pools.iter().find(|p| p.id == "vram-gpu-0").unwrap();
+        assert_eq!(
+            vram0.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(vram0.measurement_source, "win32:pdh_gpu_adapter_memory");
+        assert_eq!(vram0.used_mb, 4_096);
+        assert_eq!(vram0.available_mb, 20_480);
+        assert_eq!(vram0.os_budget_mb, Some(22_000));
+        assert_eq!(vram0.reported_free_mb, None);
+        assert!(vram0.available_measured);
+
+        let shared0 = pools.iter().find(|p| p.id == "shared-gpu-0").unwrap();
+        assert_eq!(
+            shared0.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(shared0.measurement_source, "win32:pdh_gpu_adapter_memory");
+        assert_eq!(shared0.used_mb, 1_024);
+        assert_eq!(shared0.available_mb, 31_744);
+        assert_eq!(shared0.os_budget_mb, Some(30_000));
+
+        // 0 MiB PDH reading MUST be accepted as a live measurement (not fall back to DXGI).
+        let vram1 = pools.iter().find(|p| p.id == "vram-gpu-1").unwrap();
+        assert_eq!(
+            vram1.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(vram1.measurement_source, "win32:pdh_gpu_adapter_memory");
+        assert_eq!(vram1.used_mb, 0);
+        assert_eq!(vram1.available_mb, 24_576);
+        assert_eq!(vram1.os_budget_mb, Some(22_500));
+        assert!(vram1.available_measured);
+    }
+
+    #[test]
+    fn dxgi_budget_fallback_without_pdh_marks_os_budget_distinct_from_direct_free() {
+        let gpus = vec![sample_gpu(
+            0,
+            "NVIDIA RTX 4090",
+            0x2001,
+            Some((21_000, 1_000)),
+            Some((28_000, 500)),
+        )];
+        let pdh = HashMap::new();
+
+        let pools = synthesize_gpu_memory_pools(&gpus, &pdh);
+        assert_eq!(pools.len(), 2);
+
+        let vram = &pools[0];
+        assert_eq!(vram.id, "vram-gpu-0");
+        assert_eq!(vram.measurement_kind, MemoryMeasurementKind::os_budget);
+        assert_eq!(vram.measurement_source, "win32:dxgi_budget");
+        assert_eq!(vram.os_budget_mb, Some(21_000));
+        assert_eq!(vram.reported_free_mb, None);
+        assert_eq!(vram.used_mb, 1_000);
+        assert_eq!(vram.available_mb, 20_000);
+        assert!(vram.available_measured);
+
+        let shared = &pools[1];
+        assert_eq!(shared.id, "shared-gpu-0");
+        assert_eq!(shared.measurement_kind, MemoryMeasurementKind::os_budget);
+        assert_eq!(shared.measurement_source, "win32:dxgi_budget");
+        assert_eq!(shared.os_budget_mb, Some(28_000));
+        assert_eq!(shared.used_mb, 500);
+        assert_eq!(shared.available_mb, 27_500);
+        assert!(shared.available_measured);
+    }
+
+    #[test]
+    fn missing_pdh_and_dxgi_budget_yields_capacity_only_with_zero_available() {
+        let gpus = vec![sample_gpu(0, "Headless Compute GPU", 0x3001, None, None)];
+        let pdh = HashMap::new();
+
+        let pools = synthesize_gpu_memory_pools(&gpus, &pdh);
+        assert_eq!(pools.len(), 2);
+
+        for pool in &pools {
+            assert_eq!(pool.measurement_kind, MemoryMeasurementKind::capacity_only);
+            assert_eq!(pool.measurement_source, "win32:dxgi_capacity_only");
+            assert_eq!(pool.used_mb, 0);
+            assert_eq!(pool.available_mb, 0);
+            assert!(!pool.available_measured);
+            assert_eq!(pool.os_budget_mb, None);
+            assert_eq!(pool.reported_free_mb, None);
+            assert_eq!(pool.usage_ratio, 0.0);
+            assert_eq!(pool.pressure, PressureLevel::ok);
+        }
+    }
+
+    #[test]
+    fn multi_gpu_emits_independent_vram_pools_with_mixed_provenance() {
+        let gpus = vec![
+            sample_gpu(
+                0,
+                "NVIDIA RTX 4090 Primary",
+                0x4001,
+                Some((22_000, 500)),
+                Some((30_000, 200)),
+            ),
+            sample_gpu(
+                1,
+                "NVIDIA RTX 4090 Secondary",
+                0x4002,
+                None,
+                Some((28_000, 100)),
+            ),
+        ];
+        // Only GPU 0 has PDH telemetry; GPU 1 has neither PDH nor local DXGI budget (capacity_only),
+        // while its non-local shared budget succeeded (os_budget).
+        let pdh = HashMap::from([((0x4001, 0), (8_192, 2_048))]);
+
+        let pools = synthesize_gpu_memory_pools(&gpus, &pdh);
+        let vram0 = pools.iter().find(|p| p.id == "vram-gpu-0").unwrap();
+        let vram1 = pools.iter().find(|p| p.id == "vram-gpu-1").unwrap();
+        let shared1 = pools.iter().find(|p| p.id == "shared-gpu-1").unwrap();
+
+        assert_eq!(vram0.adapter, "NVIDIA RTX 4090 Primary");
+        assert_eq!(
+            vram0.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(vram0.available_mb, 16_384);
+        assert!(vram0.available_measured);
+
+        assert_eq!(vram1.adapter, "NVIDIA RTX 4090 Secondary");
+        assert_eq!(vram1.measurement_kind, MemoryMeasurementKind::capacity_only);
+        assert_eq!(vram1.available_mb, 0);
+        assert!(!vram1.available_measured);
+
+        assert_eq!(shared1.measurement_kind, MemoryMeasurementKind::os_budget);
+        assert_eq!(shared1.available_mb, 27_900);
+        assert!(shared1.available_measured);
     }
 }

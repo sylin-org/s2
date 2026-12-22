@@ -1,6 +1,8 @@
 use crate::devices::{extract_last_pci_addr, pci_vendor_name};
 use s2_engine::S2Error;
-use s2_spec::{MemoryMedium, MemoryPool, RawMemoryPoolAtom};
+use s2_spec::{
+    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -10,6 +12,7 @@ use std::process::Command;
 pub struct MemInfoParsed {
     pub mem_total_kb: u64,
     pub mem_available_kb: u64,
+    pub saw_mem_available: bool,
     pub mem_free_kb: u64,
     pub buffers_kb: u64,
     pub cached_kb: u64,
@@ -34,8 +37,8 @@ pub struct NvidiaGpuInfo {
     pub index: usize,
     pub name: String,
     pub total_mb: u64,
-    pub used_mb: u64,
-    pub free_mb: u64,
+    pub used_mb: Option<u64>,
+    pub free_mb: Option<u64>,
     pub pci_bus_id: String,
 }
 
@@ -93,8 +96,8 @@ pub fn parse_nvidia_smi_csv(output: &str) -> Vec<NvidiaGpuInfo> {
         let Some(total_mb) = parse_mb_field(total_raw) else {
             continue;
         };
-        let used_mb = parse_mb_field(used_raw).unwrap_or(0);
-        let free_mb = parse_mb_field(free_raw).unwrap_or_else(|| total_mb.saturating_sub(used_mb));
+        let used_mb = parse_mb_field(used_raw);
+        let free_mb = parse_mb_field(free_raw);
         let pci_bus_id = normalize_pci_bus_id(pci_raw);
         if name.is_empty() || pci_bus_id.is_empty() {
             continue;
@@ -149,9 +152,9 @@ pub fn query_nvidia_smi_gpus(sys_root: &Path) -> Vec<NvidiaGpuInfo> {
         .unwrap_or_default()
 }
 
-/// Synthesizes `vram-gpu-*` `MemoryPool` rows from parsed `nvidia-smi` GPU telemetry.
-/// Keeps `used_mb + available_mb == total_mb` cleanly even when driver reservation causes
-/// `nvidia-smi`'s raw `used + free` to be slightly below `total`.
+/// Synthesizes `vram-gpu-*` `MemoryPool` rows from parsed `nvidia-smi` GPU telemetry,
+/// preserving reported free memory, driver/firmware reservations, and honest `capacity_only`
+/// provenance when counters are `[N/A]`.
 pub fn memory_pools_from_nvidia(gpus: &[NvidiaGpuInfo]) -> Vec<MemoryPool> {
     memory_pools_from_nvidia_with_context(gpus, &HashMap::new(), &HashSet::new())
 }
@@ -177,17 +180,81 @@ fn memory_pools_from_nvidia_with_context(
             continue;
         }
 
-        let used_mb = gpu.used_mb.min(gpu.total_mb);
-        let available_mb = gpu.total_mb.saturating_sub(used_mb);
-        pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-            id,
-            name: format!("{} Dedicated VRAM", gpu.name),
-            medium: MemoryMedium::vram,
-            adapter: gpu.name.clone(),
-            total_mb: gpu.total_mb,
-            used_mb,
-            available_mb,
-        }));
+        let (used_mb, available_mb, evidence) = match (gpu.used_mb, gpu.free_mb) {
+            (Some(used_raw), Some(free_raw)) => {
+                let used = used_raw.min(gpu.total_mb);
+                let available = free_raw.min(gpu.total_mb);
+                let reserved = gpu
+                    .total_mb
+                    .checked_sub(used_raw.saturating_add(free_raw))
+                    .filter(|&r| r > 0);
+                (
+                    used,
+                    available,
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::direct_free,
+                        measurement_source: "linux:nvidia-smi".to_owned(),
+                        reported_free_mb: Some(available),
+                        reserved_mb: reserved,
+                        os_budget_mb: None,
+                    },
+                )
+            }
+            (None, Some(free_raw)) => {
+                let available = free_raw.min(gpu.total_mb);
+                let used = gpu.total_mb.saturating_sub(available);
+                (
+                    used,
+                    available,
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::direct_free,
+                        measurement_source: "linux:nvidia-smi".to_owned(),
+                        reported_free_mb: Some(available),
+                        reserved_mb: None,
+                        os_budget_mb: None,
+                    },
+                )
+            }
+            (Some(used_raw), None) => {
+                let used = used_raw.min(gpu.total_mb);
+                let available = gpu.total_mb.saturating_sub(used);
+                (
+                    used,
+                    available,
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::computed_from_usage,
+                        measurement_source: "linux:nvidia-smi".to_owned(),
+                        reported_free_mb: None,
+                        reserved_mb: None,
+                        os_budget_mb: None,
+                    },
+                )
+            }
+            (None, None) => (
+                0,
+                0,
+                MemoryEvidence {
+                    measurement_kind: MemoryMeasurementKind::capacity_only,
+                    measurement_source: "linux:nvidia-smi".to_owned(),
+                    reported_free_mb: None,
+                    reserved_mb: None,
+                    os_budget_mb: None,
+                },
+            ),
+        };
+
+        pools.push(MemoryPool::from_measured(
+            RawMemoryPoolAtom {
+                id,
+                name: format!("{} Dedicated VRAM", gpu.name),
+                medium: MemoryMedium::vram,
+                adapter: gpu.name.clone(),
+                total_mb: gpu.total_mb,
+                used_mb,
+                available_mb,
+            },
+            evidence,
+        ));
     }
 
     pools
@@ -230,7 +297,6 @@ fn scan_drm_card_index_by_pci(sys_root: &Path) -> HashMap<String, usize> {
 /// Parses `/proc/meminfo` into structured KiB counters.
 pub fn parse_proc_meminfo(content: &str) -> MemInfoParsed {
     let mut parsed = MemInfoParsed::default();
-    let mut saw_mem_available = false;
 
     for line in content.lines() {
         let Some((key, rest)) = line.split_once(':') else {
@@ -247,7 +313,7 @@ pub fn parse_proc_meminfo(content: &str) -> MemInfoParsed {
             "MemTotal" => parsed.mem_total_kb = val,
             "MemAvailable" => {
                 parsed.mem_available_kb = val;
-                saw_mem_available = true;
+                parsed.saw_mem_available = true;
             }
             "MemFree" => parsed.mem_free_kb = val,
             "Buffers" => parsed.buffers_kb = val,
@@ -260,7 +326,7 @@ pub fn parse_proc_meminfo(content: &str) -> MemInfoParsed {
         }
     }
 
-    if !saw_mem_available {
+    if !parsed.saw_mem_available {
         parsed.mem_available_kb = parsed
             .mem_free_kb
             .saturating_add(parsed.buffers_kb)
@@ -279,15 +345,29 @@ pub fn memory_pools_from_meminfo(parsed: &MemInfoParsed) -> Vec<MemoryPool> {
         let total_mb = parsed.mem_total_kb / 1024;
         let available_mb = parsed.mem_available_kb.min(parsed.mem_total_kb) / 1024;
         let used_mb = total_mb.saturating_sub(available_mb);
-        pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-            id: "dram-system".to_owned(),
-            name: "System Physical DRAM".to_owned(),
-            medium: MemoryMedium::dram,
-            adapter: "system".to_owned(),
-            total_mb,
-            used_mb,
-            available_mb,
-        }));
+        let (measurement_kind, reported_free_mb) = if parsed.saw_mem_available {
+            (MemoryMeasurementKind::direct_free, Some(available_mb))
+        } else {
+            (MemoryMeasurementKind::computed_from_usage, None)
+        };
+        pools.push(MemoryPool::from_measured(
+            RawMemoryPoolAtom {
+                id: "dram-system".to_owned(),
+                name: "System Physical DRAM".to_owned(),
+                medium: MemoryMedium::dram,
+                adapter: "system".to_owned(),
+                total_mb,
+                used_mb,
+                available_mb,
+            },
+            MemoryEvidence {
+                measurement_kind,
+                measurement_source: "linux:proc_meminfo".to_owned(),
+                reported_free_mb,
+                reserved_mb: None,
+                os_budget_mb: None,
+            },
+        ));
     }
 
     match (parsed.commit_limit_kb, parsed.committed_as_kb) {
@@ -295,15 +375,24 @@ pub fn memory_pools_from_meminfo(parsed: &MemInfoParsed) -> Vec<MemoryPool> {
             let total_mb = limit_kb / 1024;
             let used_mb = committed_kb / 1024;
             let available_mb = total_mb.saturating_sub(used_mb);
-            pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-                id: "commit-system".to_owned(),
-                name: "Kernel Virtual Memory Commit".to_owned(),
-                medium: MemoryMedium::commit,
-                adapter: "system".to_owned(),
-                total_mb,
-                used_mb,
-                available_mb,
-            }));
+            pools.push(MemoryPool::from_measured(
+                RawMemoryPoolAtom {
+                    id: "commit-system".to_owned(),
+                    name: "Kernel Virtual Memory Commit".to_owned(),
+                    medium: MemoryMedium::commit,
+                    adapter: "system".to_owned(),
+                    total_mb,
+                    used_mb,
+                    available_mb,
+                },
+                MemoryEvidence {
+                    measurement_kind: MemoryMeasurementKind::computed_from_usage,
+                    measurement_source: "linux:proc_meminfo_commit".to_owned(),
+                    reported_free_mb: None,
+                    reserved_mb: None,
+                    os_budget_mb: None,
+                },
+            ));
         }
         _ if parsed.swap_total_kb > 0 => {
             let total_kb = parsed.mem_total_kb.saturating_add(parsed.swap_total_kb);
@@ -314,15 +403,24 @@ pub fn memory_pools_from_meminfo(parsed: &MemInfoParsed) -> Vec<MemoryPool> {
             let total_mb = total_kb / 1024;
             let available_mb = avail_kb / 1024;
             let used_mb = total_mb.saturating_sub(available_mb);
-            pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-                id: "commit-system".to_owned(),
-                name: "System Commit (DRAM + Swap)".to_owned(),
-                medium: MemoryMedium::commit,
-                adapter: "system".to_owned(),
-                total_mb,
-                used_mb,
-                available_mb,
-            }));
+            pools.push(MemoryPool::from_measured(
+                RawMemoryPoolAtom {
+                    id: "commit-system".to_owned(),
+                    name: "System Commit (DRAM + Swap)".to_owned(),
+                    medium: MemoryMedium::commit,
+                    adapter: "system".to_owned(),
+                    total_mb,
+                    used_mb,
+                    available_mb,
+                },
+                MemoryEvidence {
+                    measurement_kind: MemoryMeasurementKind::computed_from_usage,
+                    measurement_source: "linux:proc_meminfo_commit".to_owned(),
+                    reported_free_mb: None,
+                    reserved_mb: None,
+                    os_budget_mb: None,
+                },
+            ));
         }
         _ => {}
     }
@@ -338,32 +436,68 @@ pub fn memory_pools_from_drm(cards: &[DrmVramRaw]) -> Vec<MemoryPool> {
     for card in cards {
         if let Some(total_bytes) = card.vram_total_bytes.filter(|&b| b > 0) {
             let total_mb = total_bytes / MIB;
-            let used_mb = card.vram_used_bytes.unwrap_or(0) / MIB;
-            let available_mb = total_mb.saturating_sub(used_mb);
-            pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-                id: format!("vram-gpu-{}", card.card_index),
-                name: format!("{} Dedicated VRAM", card.adapter_name),
-                medium: MemoryMedium::vram,
-                adapter: card.adapter_name.clone(),
-                total_mb,
-                used_mb,
-                available_mb,
-            }));
+            let (used_mb, available_mb, measurement_kind) = match card.vram_used_bytes {
+                Some(used_bytes) => {
+                    let used = (used_bytes / MIB).min(total_mb);
+                    (
+                        used,
+                        total_mb.saturating_sub(used),
+                        MemoryMeasurementKind::computed_from_usage,
+                    )
+                }
+                None => (0, 0, MemoryMeasurementKind::capacity_only),
+            };
+            pools.push(MemoryPool::from_measured(
+                RawMemoryPoolAtom {
+                    id: format!("vram-gpu-{}", card.card_index),
+                    name: format!("{} Dedicated VRAM", card.adapter_name),
+                    medium: MemoryMedium::vram,
+                    adapter: card.adapter_name.clone(),
+                    total_mb,
+                    used_mb,
+                    available_mb,
+                },
+                MemoryEvidence {
+                    measurement_kind,
+                    measurement_source: "linux:drm_sysfs".to_owned(),
+                    reported_free_mb: None,
+                    reserved_mb: None,
+                    os_budget_mb: None,
+                },
+            ));
         }
 
         if let Some(total_bytes) = card.gtt_total_bytes.filter(|&b| b > 0) {
             let total_mb = total_bytes / MIB;
-            let used_mb = card.gtt_used_bytes.unwrap_or(0) / MIB;
-            let available_mb = total_mb.saturating_sub(used_mb);
-            pools.push(MemoryPool::from_atom(RawMemoryPoolAtom {
-                id: format!("shared-gpu-{}", card.card_index),
-                name: format!("{} Shared GTT Aperture", card.adapter_name),
-                medium: MemoryMedium::shared_gpu,
-                adapter: card.adapter_name.clone(),
-                total_mb,
-                used_mb,
-                available_mb,
-            }));
+            let (used_mb, available_mb, measurement_kind) = match card.gtt_used_bytes {
+                Some(used_bytes) => {
+                    let used = (used_bytes / MIB).min(total_mb);
+                    (
+                        used,
+                        total_mb.saturating_sub(used),
+                        MemoryMeasurementKind::computed_from_usage,
+                    )
+                }
+                None => (0, 0, MemoryMeasurementKind::capacity_only),
+            };
+            pools.push(MemoryPool::from_measured(
+                RawMemoryPoolAtom {
+                    id: format!("shared-gpu-{}", card.card_index),
+                    name: format!("{} Shared GTT Aperture", card.adapter_name),
+                    medium: MemoryMedium::shared_gpu,
+                    adapter: card.adapter_name.clone(),
+                    total_mb,
+                    used_mb,
+                    available_mb,
+                },
+                MemoryEvidence {
+                    measurement_kind,
+                    measurement_source: "linux:drm_sysfs".to_owned(),
+                    reported_free_mb: None,
+                    reserved_mb: None,
+                    os_budget_mb: None,
+                },
+            ));
         }
     }
 
@@ -524,6 +658,10 @@ Committed_AS:   12582912 kB
         assert_eq!(dram.total_mb, 32_768);
         assert_eq!(dram.available_mb, 20_480);
         assert_eq!(dram.used_mb, 12_288);
+        assert_eq!(dram.measurement_kind, MemoryMeasurementKind::direct_free);
+        assert_eq!(dram.measurement_source, "linux:proc_meminfo");
+        assert_eq!(dram.reported_free_mb, Some(20_480));
+        assert!(dram.available_measured);
         assert!((dram.usage_ratio - 0.375).abs() < 1e-6);
         assert_eq!(dram.pressure, PressureLevel::ok);
         assert!(dram.dedicated);
@@ -533,8 +671,38 @@ Committed_AS:   12582912 kB
         assert_eq!(commit.medium, MemoryMedium::commit);
         assert_eq!(commit.total_mb, 24_576);
         assert_eq!(commit.used_mb, 12_288);
+        assert_eq!(
+            commit.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(commit.measurement_source, "linux:proc_meminfo_commit");
+        assert_eq!(commit.reported_free_mb, None);
+        assert!(commit.available_measured);
         assert!((commit.usage_ratio - 0.5).abs() < 1e-6);
         assert!(!commit.dedicated);
+    }
+
+    #[test]
+    fn meminfo_without_mem_available_marks_dram_computed_from_usage() {
+        let meminfo = "\
+MemTotal:       16777216 kB
+MemFree:         4194304 kB
+Buffers:         1048576 kB
+Cached:          3145728 kB
+";
+        let parsed = parse_proc_meminfo(meminfo);
+        assert!(!parsed.saw_mem_available);
+        let pools = memory_pools_from_meminfo(&parsed);
+        assert_eq!(pools.len(), 1);
+        let dram = &pools[0];
+        assert_eq!(
+            dram.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(dram.measurement_source, "linux:proc_meminfo");
+        assert_eq!(dram.reported_free_mb, None);
+        assert_eq!(dram.available_mb, 8_192);
+        assert!(dram.available_measured);
     }
 
     #[test]
@@ -577,6 +745,12 @@ Committed_AS:   12582912 kB
         assert_eq!(vram.total_mb, 16_384);
         assert_eq!(vram.used_mb, 14_336);
         assert_eq!(vram.available_mb, 2_048);
+        assert_eq!(
+            vram.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(vram.measurement_source, "linux:drm_sysfs");
+        assert!(vram.available_measured);
         assert!((vram.usage_ratio - 0.875).abs() < 1e-6);
         assert_eq!(vram.pressure, PressureLevel::high);
         assert!(vram.dedicated);
@@ -586,30 +760,74 @@ Committed_AS:   12582912 kB
         assert_eq!(gtt.medium, MemoryMedium::shared_gpu);
         assert_eq!(gtt.total_mb, 16_384);
         assert_eq!(gtt.used_mb, 1_024);
+        assert_eq!(
+            gtt.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(gtt.measurement_source, "linux:drm_sysfs");
+        assert!(gtt.available_measured);
         assert!(!gtt.dedicated);
     }
 
     #[test]
-    fn parses_nvidia_smi_csv_and_synthesizes_consistent_vram_pool() {
+    fn drm_missing_used_counters_yield_capacity_only_never_100_percent_free() {
+        const MIB: u64 = 1024 * 1024;
+        let cards = vec![DrmVramRaw {
+            card_index: 0,
+            adapter_name: "AMD Radeon Instinct".to_owned(),
+            vram_total_bytes: Some(24_576 * MIB),
+            vram_used_bytes: None,
+            gtt_total_bytes: Some(16_384 * MIB),
+            gtt_used_bytes: None,
+        }];
+
+        let pools = memory_pools_from_drm(&cards);
+        assert_eq!(pools.len(), 2);
+
+        let vram = &pools[0];
+        assert_eq!(vram.id, "vram-gpu-0");
+        assert_eq!(vram.total_mb, 24_576);
+        assert_eq!(vram.used_mb, 0);
+        assert_eq!(vram.available_mb, 0);
+        assert!(!vram.available_measured);
+        assert_eq!(vram.measurement_kind, MemoryMeasurementKind::capacity_only);
+        assert_eq!(vram.measurement_source, "linux:drm_sysfs");
+        assert_eq!(vram.reported_free_mb, None);
+        assert_eq!(vram.usage_ratio, 0.0);
+        assert_eq!(vram.pressure, PressureLevel::ok);
+
+        let gtt = &pools[1];
+        assert_eq!(gtt.id, "shared-gpu-0");
+        assert_eq!(gtt.total_mb, 16_384);
+        assert_eq!(gtt.used_mb, 0);
+        assert_eq!(gtt.available_mb, 0);
+        assert!(!gtt.available_measured);
+        assert_eq!(gtt.measurement_kind, MemoryMeasurementKind::capacity_only);
+        assert_eq!(gtt.measurement_source, "linux:drm_sysfs");
+    }
+
+    #[test]
+    fn parses_nvidia_smi_csv_and_preserves_reported_free_and_driver_reservation() {
         let csv = "\
 NVIDIA GeForce RTX 3050, 8192, 4325, 3569, 00000000:01:00.0
 NVIDIA GeForce RTX 4090, 24576, 12000, 12576, 00000000:0A:00.0
+NVIDIA RTX 4090 Reserved, 24564, 4000, 20000, 00000000:0B:00.0
 ";
         let gpus = parse_nvidia_smi_csv(csv);
-        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus.len(), 3);
 
         assert_eq!(gpus[0].index, 0);
         assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 3050");
         assert_eq!(gpus[0].total_mb, 8_192);
-        assert_eq!(gpus[0].used_mb, 4_325);
-        assert_eq!(gpus[0].free_mb, 3_569);
+        assert_eq!(gpus[0].used_mb, Some(4_325));
+        assert_eq!(gpus[0].free_mb, Some(3_569));
         assert_eq!(gpus[0].pci_bus_id, "0000:01:00.0");
 
         assert_eq!(gpus[1].index, 1);
         assert_eq!(gpus[1].pci_bus_id, "0000:0a:00.0");
 
         let pools = memory_pools_from_nvidia(&gpus);
-        assert_eq!(pools.len(), 2);
+        assert_eq!(pools.len(), 3);
 
         let rtx3050 = &pools[0];
         assert_eq!(rtx3050.id, "vram-gpu-0");
@@ -617,10 +835,153 @@ NVIDIA GeForce RTX 4090, 24576, 12000, 12576, 00000000:0A:00.0
         assert_eq!(rtx3050.adapter, "NVIDIA GeForce RTX 3050");
         assert_eq!(rtx3050.total_mb, 8_192);
         assert_eq!(rtx3050.used_mb, 4_325);
-        assert_eq!(rtx3050.available_mb, 3_867);
-        // Keep used_mb + available_mb == total_mb cleanly despite driver reservation.
-        assert_eq!(rtx3050.used_mb + rtx3050.available_mb, rtx3050.total_mb);
+        assert_eq!(rtx3050.available_mb, 3_569);
+        assert_eq!(rtx3050.reported_free_mb, Some(3_569));
+        assert_eq!(rtx3050.reserved_mb, Some(298));
+        assert_eq!(rtx3050.measurement_kind, MemoryMeasurementKind::direct_free);
+        assert_eq!(rtx3050.measurement_source, "linux:nvidia-smi");
+        assert!(rtx3050.available_measured);
         assert!(rtx3050.dedicated);
+
+        let rtx4090_clean = &pools[1];
+        assert_eq!(rtx4090_clean.total_mb, 24_576);
+        assert_eq!(rtx4090_clean.used_mb, 12_000);
+        assert_eq!(rtx4090_clean.available_mb, 12_576);
+        assert_eq!(rtx4090_clean.reported_free_mb, Some(12_576));
+        assert_eq!(rtx4090_clean.reserved_mb, None);
+        assert_eq!(
+            rtx4090_clean.measurement_kind,
+            MemoryMeasurementKind::direct_free
+        );
+
+        let rtx4090_reserved = &pools[2];
+        assert_eq!(rtx4090_reserved.total_mb, 24_564);
+        assert_eq!(rtx4090_reserved.used_mb, 4_000);
+        assert_eq!(rtx4090_reserved.available_mb, 20_000);
+        assert_eq!(rtx4090_reserved.reported_free_mb, Some(20_000));
+        assert_eq!(rtx4090_reserved.reserved_mb, Some(564));
+        assert_eq!(
+            rtx4090_reserved.measurement_kind,
+            MemoryMeasurementKind::direct_free
+        );
+        assert_eq!(rtx4090_reserved.measurement_source, "linux:nvidia-smi");
+    }
+
+    #[test]
+    fn nvidia_missing_counters_distinguish_computed_direct_and_capacity_only() {
+        let csv = "\
+NVIDIA A100 Free Missing, 81920, 10240, [N/A], 00000000:01:00.0
+NVIDIA A100 Used Missing, 81920, [N/A], 61440, 00000000:02:00.0
+NVIDIA A100 Both Missing, 81920, [N/A], [N/A], 00000000:03:00.0
+";
+        let gpus = parse_nvidia_smi_csv(csv);
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0].used_mb, Some(10_240));
+        assert_eq!(gpus[0].free_mb, None);
+        assert_eq!(gpus[1].used_mb, None);
+        assert_eq!(gpus[1].free_mb, Some(61_440));
+        assert_eq!(gpus[2].used_mb, None);
+        assert_eq!(gpus[2].free_mb, None);
+
+        let pools = memory_pools_from_nvidia(&gpus);
+        assert_eq!(pools.len(), 3);
+
+        // Free missing -> computed_from_usage
+        let free_missing = &pools[0];
+        assert_eq!(
+            free_missing.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(free_missing.measurement_source, "linux:nvidia-smi");
+        assert_eq!(free_missing.used_mb, 10_240);
+        assert_eq!(free_missing.available_mb, 71_680);
+        assert_eq!(free_missing.reported_free_mb, None);
+        assert!(free_missing.available_measured);
+
+        // Used missing -> direct_free
+        let used_missing = &pools[1];
+        assert_eq!(
+            used_missing.measurement_kind,
+            MemoryMeasurementKind::direct_free
+        );
+        assert_eq!(used_missing.used_mb, 20_480);
+        assert_eq!(used_missing.available_mb, 61_440);
+        assert_eq!(used_missing.reported_free_mb, Some(61_440));
+        assert!(used_missing.available_measured);
+
+        // Both missing -> capacity_only (NEVER 100% free!)
+        let both_missing = &pools[2];
+        assert_eq!(
+            both_missing.measurement_kind,
+            MemoryMeasurementKind::capacity_only
+        );
+        assert_eq!(both_missing.measurement_source, "linux:nvidia-smi");
+        assert_eq!(both_missing.total_mb, 81_920);
+        assert_eq!(both_missing.used_mb, 0);
+        assert_eq!(both_missing.available_mb, 0);
+        assert!(!both_missing.available_measured);
+        assert_eq!(both_missing.reported_free_mb, None);
+        assert_eq!(both_missing.usage_ratio, 0.0);
+        assert_eq!(both_missing.pressure, PressureLevel::ok);
+    }
+
+    #[test]
+    fn multi_gpu_host_emits_independent_per_device_pools_across_drm_and_nvidia() {
+        const MIB: u64 = 1024 * 1024;
+        // Card 2 is an AMD GPU with missing VRAM usage counter.
+        let drm_cards = vec![DrmVramRaw {
+            card_index: 2,
+            adapter_name: "AMD Radeon RX 7800 XT".to_owned(),
+            vram_total_bytes: Some(16_384 * MIB),
+            vram_used_bytes: None,
+            gtt_total_bytes: None,
+            gtt_used_bytes: None,
+        }];
+        let drm_pools = memory_pools_from_drm(&drm_cards);
+        let existing_vram_ids: HashSet<String> = drm_pools
+            .iter()
+            .filter(|p| p.medium == MemoryMedium::vram)
+            .map(|p| p.id.clone())
+            .collect();
+
+        // Two NVIDIA GPUs mapped to card0 and card1.
+        let nv_gpus = parse_nvidia_smi_csv(
+            "\
+NVIDIA GeForce RTX 4090, 24564, 4000, 20000, 00000000:01:00.0
+NVIDIA GeForce RTX 4090, 24564, 18000, 6000, 00000000:02:00.0
+",
+        );
+        let drm_card_by_pci = HashMap::from([
+            ("0000:01:00.0".to_owned(), 0usize),
+            ("0000:02:00.0".to_owned(), 1usize),
+        ]);
+        let mut all_pools = drm_pools;
+        all_pools.extend(memory_pools_from_nvidia_with_context(
+            &nv_gpus,
+            &drm_card_by_pci,
+            &existing_vram_ids,
+        ));
+
+        assert_eq!(all_pools.len(), 3);
+        let gpu0 = all_pools.iter().find(|p| p.id == "vram-gpu-0").unwrap();
+        let gpu1 = all_pools.iter().find(|p| p.id == "vram-gpu-1").unwrap();
+        let gpu2 = all_pools.iter().find(|p| p.id == "vram-gpu-2").unwrap();
+
+        assert_eq!(gpu0.available_mb, 20_000);
+        assert_eq!(gpu0.reserved_mb, Some(564));
+        assert_eq!(gpu0.measurement_kind, MemoryMeasurementKind::direct_free);
+        assert!(gpu0.available_measured);
+
+        assert_eq!(gpu1.available_mb, 6_000);
+        assert_eq!(gpu1.reserved_mb, Some(564));
+        assert_eq!(gpu1.measurement_kind, MemoryMeasurementKind::direct_free);
+        assert!(gpu1.available_measured);
+
+        assert_eq!(gpu2.adapter, "AMD Radeon RX 7800 XT");
+        assert_eq!(gpu2.total_mb, 16_384);
+        assert_eq!(gpu2.available_mb, 0);
+        assert!(!gpu2.available_measured);
+        assert_eq!(gpu2.measurement_kind, MemoryMeasurementKind::capacity_only);
     }
 
     #[test]

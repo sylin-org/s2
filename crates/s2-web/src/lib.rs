@@ -15,8 +15,9 @@ use s2_engine::{
     MediaPipelineSubscription, PipelineSource, PipelineSpec, S2Command, S2Engine, S2Error,
     S2OutputFormat, S2Response, WatchSpec, WireFormat, default_pipeline_audio_gain,
     default_pipeline_video_interval, parse_command_str, parse_display_watch_query_str,
-    parse_domain_query_str, parse_duration, parse_namespace_watch_query_str,
-    parse_pipeline_query_str, parse_spectrum_watch_query_str, parse_watch_query_str, s2_codec,
+    parse_domain_query_str, parse_duration, parse_fleet_scope_prefix,
+    parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
+    parse_watch_query_str, s2_codec,
 };
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
@@ -321,7 +322,8 @@ fn command_contains_mutation(cmd: &S2Command) -> bool {
         | S2Command::NamespaceRun { dry_run: false, .. } => true,
         S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
         S2Command::FleetExec { inner_cmd, .. } => {
-            parse_command_str(inner_cmd).is_ok_and(|inner| command_contains_mutation(&inner))
+            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
+            parse_command_str(stripped).is_ok_and(|inner| command_contains_mutation(&inner))
         }
         _ => false,
     }
@@ -928,9 +930,12 @@ async fn setup_handler(
 
 async fn capabilities_handler(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
     Query(params): Query<DomainQueryParams>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let read_only = state.opts.read_only;
     let linq = params.to_linq_string();
     let dq = parse_domain_query_str(CanonicalDomain::Capabilities, &linq)?;
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
@@ -938,8 +943,15 @@ async fn capabilities_handler(
     if wire_fmt == Some(WireFormat::ProtoSchema) {
         return proto_schema_response(state.engine.as_ref(), "capabilities");
     }
+    let details = dq.details || dq.point_key.is_some();
     let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-        eng.execute_command(S2Command::Query(dq))
+        eng.execute_capabilities_for_caller(
+            dq.wire_query,
+            dq.point_key.as_deref(),
+            details,
+            caller_ring,
+            read_only,
+        )
     })
     .await?;
     encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
@@ -1410,7 +1422,8 @@ fn check_command_policy(
             }
         }
         S2Command::FleetExec { inner_cmd, .. } => {
-            if let Ok(inner) = parse_command_str(inner_cmd) {
+            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
+            if let Ok(inner) = parse_command_str(stripped) {
                 check_command_policy(engine, &inner, caller_ring, read_only)
             } else {
                 Ok(())
@@ -1969,6 +1982,7 @@ impl DomainQueryParams {
 
 async fn domain_query_handler(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
     Path(domain): Path<String>,
     Query(params): Query<DomainQueryParams>,
     headers: HeaderMap,
@@ -2004,6 +2018,29 @@ async fn domain_query_handler(
             .await?;
             encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
         }
+        CanonicalDomain::Capabilities => {
+            let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+            let read_only = state.opts.read_only;
+            let linq = params.to_linq_string();
+            let dq = parse_domain_query_str(CanonicalDomain::Capabilities, &linq)?;
+            let wire_fmt =
+                resolve_domain_wire_format(params.r#as.as_deref(), dq.output_format, accept)?;
+            if wire_fmt == Some(WireFormat::ProtoSchema) {
+                return proto_schema_response(state.engine.as_ref(), "capabilities");
+            }
+            let details = dq.details || dq.point_key.is_some();
+            let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+                eng.execute_capabilities_for_caller(
+                    dq.wire_query,
+                    dq.point_key.as_deref(),
+                    details,
+                    caller_ring,
+                    read_only,
+                )
+            })
+            .await?;
+            encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
+        }
         other => {
             let linq = params.to_linq_string();
             let dq = parse_domain_query_str(other, &linq)?;
@@ -2023,6 +2060,7 @@ async fn domain_query_handler(
 
 async fn domain_point_lookup_handler(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
     Path((domain, key)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -2046,10 +2084,25 @@ async fn domain_point_lookup_handler(
     if wire_fmt == Some(WireFormat::ProtoSchema) {
         return proto_schema_response(state.engine.as_ref(), canonical.name());
     }
-    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-        eng.execute_wire_query(canonical, WireQuery::default(), Some(&key))
-    })
-    .await?;
+    let resp = if canonical == CanonicalDomain::Capabilities {
+        let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+        let read_only = state.opts.read_only;
+        run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+            eng.execute_capabilities_for_caller(
+                WireQuery::default(),
+                Some(&key),
+                true,
+                caller_ring,
+                read_only,
+            )
+        })
+        .await?
+    } else {
+        run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+            eng.execute_wire_query(canonical, WireQuery::default(), Some(&key))
+        })
+        .await?
+    };
     encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
 }
 
@@ -2368,11 +2421,41 @@ async fn explain_handler(
 
 #[derive(Debug, Deserialize)]
 struct WireExecPayload {
+    #[serde(default = "s2_spec::default_wire_query_version")]
+    version: u32,
     domain: String,
     #[serde(default)]
     point_key: Option<String>,
     #[serde(default)]
     wire_query: WireQuery,
+    #[serde(default)]
+    details: bool,
+}
+
+fn execute_command_for_caller(
+    eng: &S2Engine,
+    parsed: S2Command,
+    caller_ring: TrustRing,
+    read_only: bool,
+) -> Result<S2Response, S2Error> {
+    match parsed {
+        S2Command::DescribeNamespace(path) => {
+            Ok(S2Response::DescribeNamespace(
+                eng.describe_namespace_for_caller(&path, caller_ring, read_only)?,
+            ))
+        }
+        S2Command::Query(dq) if dq.domain == CanonicalDomain::Capabilities => {
+            let details = dq.details || dq.point_key.is_some();
+            eng.execute_capabilities_for_caller(
+                dq.wire_query,
+                dq.point_key.as_deref(),
+                details,
+                caller_ring,
+                read_only,
+            )
+        }
+        other => eng.execute_command(other),
+    }
 }
 
 async fn exec_handler(
@@ -2382,6 +2465,7 @@ async fn exec_handler(
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let read_only = state.opts.read_only;
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let Json(val) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
@@ -2413,9 +2497,9 @@ async fn exec_handler(
             state.engine.as_ref(),
             &parsed,
             caller_ring,
-            state.opts.read_only,
+            read_only,
         )?;
-        if state.opts.read_only && command_contains_mutation(&parsed) {
+        if read_only && command_contains_mutation(&parsed) {
             return Err(ApiError::read_only());
         }
         let cmd_output_format = match &parsed {
@@ -2430,7 +2514,7 @@ async fn exec_handler(
             return proto_schema_response(state.engine.as_ref(), dq.domain.name());
         }
         let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-            eng.execute_command(parsed)
+            execute_command_for_caller(eng, parsed, caller_ring, read_only)
         })
         .await?;
         if let S2Response::WatchRequired(spec) = resp {
@@ -2445,15 +2529,48 @@ async fn exec_handler(
             ApiError::bad_request(
                 "parse",
                 format!("invalid wire query payload: {e}"),
-                "Expected {\"domain\": \"services\", \"point_key\": null, \"wire_query\": {...}}.",
+                "Expected {\"version\": 1, \"domain\": \"services\", \"point_key\": null, \"wire_query\": {...}}.",
             )
         })?;
+        if wire_req.version != s2_spec::WIRE_QUERY_PROTOCOL_VERSION {
+            return Err(ApiError::new(
+                StatusCode::UPGRADE_REQUIRED,
+                ErrorBody::simple(
+                    "unsupported_version",
+                    format!(
+                        "unsupported wire query protocol version {}; supported version is {}",
+                        wire_req.version,
+                        s2_spec::WIRE_QUERY_PROTOCOL_VERSION
+                    ),
+                    format!(
+                        "Send `version`: {} in structured POST /api/exec wire_query requests.",
+                        s2_spec::WIRE_QUERY_PROTOCOL_VERSION
+                    ),
+                ),
+            ));
+        }
         let canonical = parse_domain_or_404(&wire_req.domain)?;
         if wire_fmt == Some(WireFormat::ProtoSchema) {
             return proto_schema_response(state.engine.as_ref(), canonical.name());
         }
+        let details = wire_req.details || wire_req.point_key.is_some();
         let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-            eng.execute_wire_query(canonical, wire_req.wire_query, wire_req.point_key.as_deref())
+            if canonical == CanonicalDomain::Capabilities {
+                eng.execute_capabilities_for_caller(
+                    wire_req.wire_query,
+                    wire_req.point_key.as_deref(),
+                    details,
+                    caller_ring,
+                    read_only,
+                )
+            } else {
+                eng.execute_wire_query_with_details(
+                    canonical,
+                    wire_req.wire_query,
+                    wire_req.point_key.as_deref(),
+                    details,
+                )
+            }
         })
         .await?;
         return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
@@ -4218,7 +4335,7 @@ fn call_mcp_s2_exec(
                 "mutations are disabled in read-only telemetry mode (use --dry-run to plan). Hint: Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
             );
         }
-        return match engine.execute_command(parsed) {
+        return match execute_command_for_caller(engine, parsed, caller_ring, opts.read_only) {
             Ok(resp) => finish_mcp_exec_response(resp),
             Err(err) => mcp_tool_s2_error(&err),
         };
@@ -7866,5 +7983,322 @@ mod tests {
         .await;
         assert_eq!(still_blocked.status, 403, "body: {}", still_blocked.body);
         assert!(still_blocked.body.contains("verified Koi mesh identity"));
+    }
+
+    #[tokio::test]
+    async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconciliation() {
+        let srv = spawn_fleet_server(ServeOptions::default()).await;
+
+        // 1. Versioned WireQuery v1 succeeds on POST /api/exec
+        let v1_body = json!({
+            "version": s2_spec::WIRE_QUERY_PROTOCOL_VERSION,
+            "domain": "services",
+            "wire_query": {
+                "filter": { "field": "status", "op": "eq", "value": "up" },
+                "order_by": [{ "field": "working_set_mb", "dir": "desc" }],
+                "take": 2,
+                "select": ["id", "status", "working_set_mb"]
+            },
+            "details": false
+        })
+        .to_string();
+        let v1_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&v1_body),
+        )
+        .await;
+        assert_eq!(v1_res.status, 200, "body: {}", v1_res.body);
+        let v1_json: Value = serde_json::from_str(&v1_res.body).unwrap();
+        assert_eq!(v1_json["kind"], "query_result");
+        assert_eq!(v1_json["count"], 2);
+        assert_eq!(v1_json["rows"][0]["id"], "EventLog");
+        assert_eq!(v1_json["rows"][1]["id"], "RpcSs");
+
+        // 2. Unsupported version 99 -> HTTP 426 Upgrade Required + kind: "unsupported_version"
+        let v99_body = json!({
+            "version": 99,
+            "domain": "services",
+            "wire_query": {}
+        })
+        .to_string();
+        let v99_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&v99_body),
+        )
+        .await;
+        assert_eq!(v99_res.status, 426, "body: {}", v99_res.body);
+        let v99_json: Value = serde_json::from_str(&v99_res.body).unwrap();
+        assert_eq!(v99_json["kind"], "unsupported_version");
+
+        // 3. Capability reconciliation honors caller trust ring across GET /api/this/capabilities
+        //    AND POST /api/exec `describe display.capture`
+        let local_caps = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/capabilities?q=where%20namespace=system.display.capture",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(local_caps.status, 200, "body: {}", local_caps.body);
+        let local_caps_v: Value = serde_json::from_str(&local_caps.body).unwrap();
+        assert_eq!(local_caps_v["rows"][0]["status"], "available");
+        assert_eq!(local_caps_v["rows"][0]["caller_permitted"], true);
+
+        let lan_caps = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/capabilities?q=where%20namespace=system.display.capture",
+            &[("X-Forwarded-For", "192.168.1.99")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_caps.status, 200, "body: {}", lan_caps.body);
+        let lan_caps_v: Value = serde_json::from_str(&lan_caps.body).unwrap();
+        assert_eq!(lan_caps_v["rows"][0]["status"], "permission_denied");
+        assert_eq!(lan_caps_v["rows"][0]["caller_permitted"], false);
+        assert!(lan_caps_v["rows"][0]["unavailable_reason"].is_string());
+
+        let lan_desc = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Forwarded-For", "192.168.1.99"),
+            ],
+            Some(r#"{"cmd":"describe display.capture"}"#),
+        )
+        .await;
+        assert_eq!(lan_desc.status, 200, "body: {}", lan_desc.body);
+        let lan_desc_v: Value = serde_json::from_str(&lan_desc.body).unwrap();
+        assert_eq!(lan_desc_v["status"], "permission_denied");
+        assert_eq!(lan_desc_v["caller_permitted"], false);
+
+        // 4. Read-only daemon clamps Exec actions to permission_denied while keeping Rw readable
+        let ro_srv = spawn_fleet_server(ServeOptions { read_only: true }).await;
+        let ro_sync = http_request(
+            ro_srv.addr,
+            "GET",
+            "/api/this/capabilities?q=where%20namespace=system.clock.sync",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(ro_sync.status, 200, "body: {}", ro_sync.body);
+        let ro_sync_v: Value = serde_json::from_str(&ro_sync.body).unwrap();
+        assert_eq!(ro_sync_v["rows"][0]["status"], "permission_denied");
+        assert_eq!(ro_sync_v["rows"][0]["caller_permitted"], false);
+        assert_eq!(ro_sync_v["rows"][0]["exposure"], "run:off");
+
+        let ro_vol = http_request(
+            ro_srv.addr,
+            "GET",
+            "/api/this/capabilities?q=where%20namespace=system.audio.volume",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(ro_vol.status, 200, "body: {}", ro_vol.body);
+        let ro_vol_v: Value = serde_json::from_str(&ro_vol.body).unwrap();
+        assert_eq!(ro_vol_v["rows"][0]["status"], "available");
+        assert_eq!(ro_vol_v["rows"][0]["caller_permitted"], true);
+        assert_eq!(ro_vol_v["rows"][0]["exposure"], "r:mesh w:off");
+    }
+
+    #[tokio::test]
+    async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
+        use s2_engine::{FleetProvider, classify_s2_error_for_fleet};
+        use s2_spec::{CardMode, FleetFailureKind, MachineCard, VersionedWireQuery};
+
+        struct SinglePeerFixtureFleet;
+
+        impl FleetProvider for SinglePeerFixtureFleet {
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                Ok(vec![s2_engine::assemble_machine_card(
+                    &s2_engine::FixtureAdapter,
+                    CardMode::Ro,
+                    7722,
+                )?])
+            }
+            fn remote_exec(&self, _peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
+                S2Engine::new(Arc::new(s2_engine::FixtureAdapter)).execute_str(cmd)
+            }
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+            fn remote_wire_query(
+                &self,
+                _peer: &MachineCard,
+                req: &VersionedWireQuery,
+            ) -> Result<S2Response, (FleetFailureKind, String)> {
+                let domain = CanonicalDomain::parse(&req.domain).ok_or_else(|| {
+                    (
+                        FleetFailureKind::QueryError,
+                        format!("unknown domain `{}`", req.domain),
+                    )
+                })?;
+                S2Engine::new(Arc::new(s2_engine::FixtureAdapter))
+                    .execute_wire_query_with_details(
+                        domain,
+                        req.wire_query.clone(),
+                        req.point_key.as_deref(),
+                        req.details,
+                    )
+                    .map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))
+            }
+        }
+
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(s2_engine::FixtureAdapter),
+            Arc::new(SinglePeerFixtureFleet),
+        ));
+        let app = build_router_with_options(Arc::clone(&engine), ServeOptions::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let query_tail =
+            "where status=up orderby working_set_mb desc take 2 select id,status,working_set_mb";
+        let full_cmd = format!("services {query_tail}");
+
+        // Surface 1: Local S2Engine::execute_str
+        let local_rows = match engine.execute_str(&full_cmd).unwrap() {
+            S2Response::QueryResult { rows, .. } => rows,
+            other => panic!("expected QueryResult, got {other:?}"),
+        };
+        let expected_rows = vec![
+            json!({"id": "EventLog", "status": "up", "working_set_mb": 34}),
+            json!({"id": "RpcSs", "status": "up", "working_set_mb": 28}),
+        ];
+        assert_eq!(local_rows, expected_rows);
+
+        // Surface 2a: HTTP GET /api/this/services?q=...
+        let get_url = format!(
+            "/api/this/services?q={}",
+            percent_encode_query_component(query_tail)
+        );
+        let get_res = http_request(addr, "GET", &get_url, &[], None).await;
+        assert_eq!(get_res.status, 200, "body: {}", get_res.body);
+        let get_v: Value = serde_json::from_str(&get_res.body).unwrap();
+        assert_eq!(get_v["rows"], Value::Array(expected_rows.clone()));
+
+        // Surface 2b: HTTP POST /api/exec (cmd)
+        let exec_cmd_body = json!({"cmd": full_cmd}).to_string();
+        let exec_cmd_res = http_request(
+            addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&exec_cmd_body),
+        )
+        .await;
+        assert_eq!(exec_cmd_res.status, 200, "body: {}", exec_cmd_res.body);
+        let exec_cmd_v: Value = serde_json::from_str(&exec_cmd_res.body).unwrap();
+        assert_eq!(exec_cmd_v["rows"], Value::Array(expected_rows.clone()));
+
+        // Surface 2c: HTTP POST /api/exec (versioned WireQuery)
+        let parsed_dq = parse_domain_query_str(CanonicalDomain::Services, query_tail).unwrap();
+        let wire_body = serde_json::to_string(&VersionedWireQuery::new(
+            "services",
+            None,
+            parsed_dq.wire_query,
+            false,
+        ))
+        .unwrap();
+        let exec_wire_res = http_request(
+            addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(&wire_body),
+        )
+        .await;
+        assert_eq!(exec_wire_res.status, 200, "body: {}", exec_wire_res.body);
+        let exec_wire_v: Value = serde_json::from_str(&exec_wire_res.body).unwrap();
+        assert_eq!(exec_wire_v["rows"], Value::Array(expected_rows.clone()));
+
+        // Surface 3: HTTP MCP POST /mcp (s2_exec)
+        let mcp_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "s2_exec",
+                "arguments": { "cmd": full_cmd }
+            }
+        })
+        .to_string();
+        let mcp_res = http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            Some(&mcp_body),
+        )
+        .await;
+        assert_eq!(mcp_res.status, 200, "body: {}", mcp_res.body);
+        let mcp_env: Value = serde_json::from_str(&mcp_res.body).unwrap();
+        let mcp_text = mcp_env["result"]["content"][0]["text"].as_str().unwrap();
+        let mcp_payload: Value = serde_json::from_str(mcp_text).unwrap();
+        assert_eq!(mcp_payload["rows"], Value::Array(expected_rows.clone()));
+
+        // Surface 4: Watch initial snapshot (`watch services where status=up orderby working_set_mb desc take 2 select id,status,working_set_mb`)
+        let watch_spec = match parse_command_str(&format!("watch {full_cmd} within 2s")).unwrap() {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+        let mut watch_stream = engine.watch(watch_spec);
+        let mut watch_rows = Vec::new();
+        while let Some(item) = watch_stream.next().await {
+            let ev = item.expect("watch snapshot event ok");
+            assert_eq!(ev.event, StreamEventKind::snapshot);
+            watch_rows.push(ev.row);
+        }
+        assert_eq!(watch_rows, expected_rows);
+
+        // Surface 5: Fleet fixture (`lan/all ...` AND `lan/all global ...`)
+        match engine.execute_str(&format!("lan/all {full_cmd}")).unwrap() {
+            S2Response::FleetResult {
+                results, failures, ..
+            } => {
+                assert!(failures.is_empty());
+                assert_eq!(results.len(), 1);
+                match &results[0].response {
+                    S2Response::QueryResult { rows, .. } => assert_eq!(rows, &expected_rows),
+                    other => panic!("expected QueryResult from fleet peer, got {other:?}"),
+                }
+            }
+            other => panic!("expected FleetResult, got {other:?}"),
+        }
+
+        match engine
+            .execute_str(&format!("lan/all global {full_cmd}"))
+            .unwrap()
+        {
+            S2Response::FleetResult {
+                aggregation: Some(agg),
+                failures,
+                ..
+            } => {
+                assert!(failures.is_empty());
+                assert_eq!(agg.rows, expected_rows);
+            }
+            other => panic!("expected global FleetResult, got {other:?}"),
+        }
+
+        srv_handle.abort();
     }
 }

@@ -13,9 +13,9 @@ use linqr_stream::Feed;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery};
 use s2_spec::{
     AudioDirection, AudioSpectrumFrame, BindingState, CanonicalDomain, DeviceClass,
-    DisplayCaptureOptions, DisplayPreviewFrame, NamespaceKind, NamespacePath, NamespaceValue,
-    S2StreamEvent, ServiceStartMode, ServiceStatus, SocketProto, SocketState, SpectrumOptions,
-    StreamEventKind, SystemEventRecord,
+    DisplayCaptureOptions, DisplayPreviewFrame, NamespaceDescriptor, NamespacePath,
+    NamespaceValue, S2StreamEvent, ServiceStartMode, ServiceStatus, SocketProto, SocketState,
+    SpectrumOptions, StreamEventKind, SystemEventRecord, TrustRing,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -400,7 +400,9 @@ where
 {
     let mut effective = WireQuery {
         filter: query.filter.clone(),
+        order_by: query.order_by.clone(),
         select: query.select.clone(),
+        skip: query.skip,
         ..WireQuery::default()
     };
 
@@ -419,10 +421,16 @@ where
         injected_key = true;
     }
 
-    let values = effective
-        .execute_async(Feed::replay(rows), None, WATCH_LIMITS)
-        .await
-        .map_err(|e| map_wire_exec_err(domain, e))?;
+    let values = if !effective.order_by.is_empty() || effective.skip.is_some() {
+        effective
+            .execute_sync(rows.as_slice(), None, WATCH_LIMITS)
+            .map_err(|e| map_wire_exec_err(domain, e))?
+    } else {
+        effective
+            .execute_async(Feed::replay(rows), None, WATCH_LIMITS)
+            .await
+            .map_err(|e| map_wire_exec_err(domain, e))?
+    };
 
     let mut keyed = Vec::with_capacity(values.len());
     for mut val in values {
@@ -548,23 +556,11 @@ async fn fetch_and_eval_tick(
             eval_feed_snapshot(filtered, &spec.wire_query, domain_name).await
         }
         CanonicalDomain::Capabilities => {
-            let policy = engine.policy();
+            let eng = Arc::clone(engine);
             let rows: Vec<s2_spec::NamespaceCapabilityRow> = tokio::task::spawn_blocking(move || {
-                adapter
-                    .namespace_capabilities()
+                eng.reconciled_capabilities(TrustRing::Local, false)
                     .iter()
-                    .map(|desc| {
-                        let mut row = desc.to_capability_row();
-                        if row.exposure.is_empty() {
-                            row.exposure = policy.effective_exposure_summary(
-                                &desc.namespace,
-                                desc.access,
-                                desc.kind == NamespaceKind::Stream,
-                                false,
-                            );
-                        }
-                        row
-                    })
+                    .map(NamespaceDescriptor::to_capability_row)
                     .collect()
             })
             .await

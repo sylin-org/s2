@@ -499,6 +499,97 @@ pub struct ItemPropertySpec {
     pub description: String,
 }
 
+/// Reconciled runtime availability state for a host capability namespace.
+///
+/// Distinguishes implementation support, backing hardware presence, interactive session
+/// availability, and caller permission so `describe`, `capabilities`, `setup --check`,
+/// and `MachineCard` agree on why a capability is usable or blocked.
+#[derive(Queryable, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[linqr(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityStatus {
+    #[default]
+    Available,
+    PermissionDenied,
+    SessionUnavailable,
+    HardwareAbsent,
+    Unsupported,
+}
+
+impl CapabilityStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::PermissionDenied => "permission_denied",
+            Self::SessionUnavailable => "session_unavailable",
+            Self::HardwareAbsent => "hardware_absent",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+fn default_cap_true() -> bool {
+    true
+}
+
+/// Structured availability breakdown reconciled against host hardware, desktop session,
+/// capability policy, and `s2 setup --check` prerequisites (never auto-applying setup).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityAvailability {
+    #[serde(default)]
+    pub status: CapabilityStatus,
+    #[serde(default = "default_cap_true")]
+    pub implemented: bool,
+    #[serde(default = "default_cap_true")]
+    pub hardware_present: bool,
+    #[serde(default = "default_cap_true")]
+    pub session_available: bool,
+    #[serde(default = "default_cap_true")]
+    pub caller_permitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+impl Default for CapabilityAvailability {
+    fn default() -> Self {
+        Self::available()
+    }
+}
+
+impl CapabilityAvailability {
+    pub fn available() -> Self {
+        Self {
+            status: CapabilityStatus::Available,
+            implemented: true,
+            hardware_present: true,
+            session_available: true,
+            caller_permitted: true,
+            setup_item_id: None,
+            unavailable_reason: None,
+        }
+    }
+
+    /// Recomputes `status` from the four orthogonal capability axes in precedence order:
+    /// `!implemented -> Unsupported`, `!hardware_present -> HardwareAbsent`,
+    /// `!session_available -> SessionUnavailable`, `!caller_permitted -> PermissionDenied`,
+    /// otherwise `Available`.
+    pub fn recompute_status(&mut self) {
+        self.status = if !self.implemented {
+            CapabilityStatus::Unsupported
+        } else if !self.hardware_present {
+            CapabilityStatus::HardwareAbsent
+        } else if !self.session_available {
+            CapabilityStatus::SessionUnavailable
+        } else if !self.caller_permitted {
+            CapabilityStatus::PermissionDenied
+        } else {
+            CapabilityStatus::Available
+        };
+    }
+}
+
 /// Flat `LinqR`-queryable row representation of a [`NamespaceDescriptor`] backing `s2 capabilities`.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceCapabilityRow {
@@ -510,6 +601,20 @@ pub struct NamespaceCapabilityRow {
     pub sensitivity: NamespaceSensitivity,
     #[serde(default)]
     pub exposure: String,
+    #[serde(default)]
+    pub status: CapabilityStatus,
+    #[serde(default = "default_cap_true")]
+    pub implemented: bool,
+    #[serde(default = "default_cap_true")]
+    pub hardware_present: bool,
+    #[serde(default = "default_cap_true")]
+    pub session_available: bool,
+    #[serde(default = "default_cap_true")]
+    pub caller_permitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
     pub value_type: String,
     pub backend: String,
     pub summary: String,
@@ -527,6 +632,8 @@ pub struct NamespaceDescriptor {
     pub sensitivity: NamespaceSensitivity,
     #[serde(default)]
     pub exposure: String,
+    #[serde(flatten, default)]
+    pub availability: CapabilityAvailability,
     pub value_type: String,
     pub backend: String,
     pub summary: String,
@@ -548,6 +655,13 @@ impl NamespaceDescriptor {
             access: self.access,
             sensitivity: self.sensitivity,
             exposure: self.exposure.clone(),
+            status: self.availability.status,
+            implemented: self.availability.implemented,
+            hardware_present: self.availability.hardware_present,
+            session_available: self.availability.session_available,
+            caller_permitted: self.availability.caller_permitted,
+            setup_item_id: self.availability.setup_item_id.clone(),
+            unavailable_reason: self.availability.unavailable_reason.clone(),
             value_type: self.value_type.clone(),
             backend: self.backend.clone(),
             summary: self.summary.clone(),
@@ -1161,6 +1275,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Subtree.label(),
             backend: audio_backend.into(),
             summary: "Default audio volume, mute state, and playback/recording device endpoints.".into(),
@@ -1176,6 +1291,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Float { min: 0.0, max: 1.0 }.label(),
             backend: audio_backend.into(),
             summary: "Master volume level of the default playback endpoint (0.0..=1.0).".into(),
@@ -1198,6 +1314,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Bool.label(),
             backend: audio_backend.into(),
             summary: "Mute state of the default playback endpoint.".into(),
@@ -1220,6 +1337,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Collection {
                 record_type: "AudioDeviceRecord".into(),
             }
@@ -1238,6 +1356,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Collection {
                 record_type: "AudioDeviceRecord".into(),
             }
@@ -1256,6 +1375,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Collection {
                 record_type: "AudioDeviceRecord".into(),
             }
@@ -1274,6 +1394,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Ref {
                 collection: "system.audio.devices.playback".into(),
             }
@@ -1301,6 +1422,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Ref {
                 collection: "system.audio.devices.recording".into(),
             }
@@ -1328,6 +1450,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Stream {
                 record_type: "AudioSpectrumFrame".into(),
             }
@@ -1381,6 +1504,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Subtree.label(),
             backend: appearance_backend.into(),
             summary: "Desktop color theme, wallpaper image, background color, and foreground/accent color.".into(),
@@ -1396,6 +1520,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Enum {
                 values: vec!["dark".into(), "light".into()],
             }
@@ -1423,6 +1548,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Path.label(),
             backend: appearance_backend.into(),
             summary: "Desktop wallpaper image path with optional fit mode (default: `cover`).".into(),
@@ -1455,6 +1581,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Color.label(),
             backend: appearance_backend.into(),
             summary: "Desktop solid background color (shell-safe hex or CSS name normalized to `#rrggbb`).".into(),
@@ -1477,6 +1604,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Control,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Color.label(),
             backend: appearance_backend.into(),
             summary: "Desktop foreground/accent color (shell-safe hex or CSS name normalized to `#rrggbb`).".into(),
@@ -1500,6 +1628,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Subtree.label(),
             backend: clock_backend.into(),
             summary: "Host UTC/local timestamps, timezone, and NTP synchronization status.".into(),
@@ -1515,6 +1644,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::DateTime.label(),
             backend: clock_backend.into(),
             summary: "Current host wall-clock time in ISO-8601 UTC.".into(),
@@ -1530,6 +1660,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::DateTime.label(),
             backend: clock_backend.into(),
             summary: "Current host local wall-clock time with timezone offset.".into(),
@@ -1545,6 +1676,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Privileged,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::String.label(),
             backend: clock_backend.into(),
             summary: "Configured host timezone identifier (IANA or OS timezone name).".into(),
@@ -1567,6 +1699,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Bool.label(),
             backend: clock_backend.into(),
             summary: "Whether the host clock is currently synchronized with an NTP source.".into(),
@@ -1582,6 +1715,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::String.label(),
             backend: clock_backend.into(),
             summary: "Configured or active upstream NTP peer server.".into(),
@@ -1597,6 +1731,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Exec,
             sensitivity: NamespaceSensitivity::Privileged,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Action.label(),
             backend: clock_backend.into(),
             summary: "Trigger an immediate NTP clock resynchronization (optionally against a specific server).".into(),
@@ -1620,6 +1755,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Rw,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::MimeBlob.label(),
             backend: clipboard_backend.into(),
             summary: "MIME-agnostic host clipboard payload (text, HTML, PNG/images, files, or binary blobs).".into(),
@@ -1652,6 +1788,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::MimeList.label(),
             backend: clipboard_backend.into(),
             summary: "Available MIME formats currently offered by the host clipboard.".into(),
@@ -1667,6 +1804,7 @@ pub fn wave1_namespace_descriptors(
             access: NamespaceAccess::Exec,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Action.label(),
             backend: clipboard_backend.into(),
             summary: "Clear all formats currently stored on the host clipboard.".into(),
@@ -1707,6 +1845,7 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Subtree.label(),
             backend: backend.into(),
             summary: "Connected display monitors, screen capture, and thumbnail preview telemetry.".into(),
@@ -1722,6 +1861,7 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Public,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::Collection {
                 record_type: "DisplayMonitorRecord".into(),
             }
@@ -1740,6 +1880,7 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::MimeBlob.label(),
             backend: backend.into(),
             summary: "Capture an image of the primary display or a keyed monitor (`screen.capture/<id>`) — or stream frames with motion/luma physics via watch.".into(),
@@ -1777,6 +1918,7 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
             access: NamespaceAccess::Ro,
             sensitivity: NamespaceSensitivity::Secret,
             exposure: String::new(),
+            availability: CapabilityAvailability::available(),
             value_type: ValueType::MimeBlob.label(),
             backend: backend.into(),
             summary: "Color thumbnail alias for system.display.capture width=320 mode=rgb.".into(),
@@ -1806,6 +1948,7 @@ pub fn system_events_descriptor(backend: &str) -> NamespaceDescriptor {
         access: NamespaceAccess::Ro,
         sensitivity: NamespaceSensitivity::Public,
         exposure: String::new(),
+        availability: CapabilityAvailability::available(),
         value_type: ValueType::Stream {
             record_type: "SystemEventRecord".into(),
         }

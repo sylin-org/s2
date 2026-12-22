@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod domains;
+pub mod fleet_query;
 pub mod impact;
 pub mod namespace;
 pub mod observation;
@@ -10,6 +11,7 @@ pub mod schema;
 pub mod setup;
 
 pub use domains::*;
+pub use fleet_query::*;
 pub use impact::*;
 pub use namespace::*;
 pub use observation::*;

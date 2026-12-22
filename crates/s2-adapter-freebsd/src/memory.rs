@@ -1,7 +1,9 @@
 use crate::cmd::{CMD_TIMEOUT, run_cmd_capture};
 use crate::host::parse_sysctl_kv;
 use s2_engine::S2Error;
-use s2_spec::{MemoryMedium, MemoryPool, RawMemoryPoolAtom};
+use s2_spec::{
+    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
+};
 
 const MEMORY_SYSCTL_ARGS: &[&str] = &[
     "-i",
@@ -99,15 +101,29 @@ pub fn memory_pools_from_sysctl(raw: &FreeBsdMemorySysctl) -> Vec<MemoryPool> {
     let available_mb = (available_bytes / MIB).min(total_mb);
     let used_mb = total_mb.saturating_sub(available_mb);
 
-    let dram_pool = MemoryPool::from_atom(RawMemoryPoolAtom {
-        id: "dram-system".to_owned(),
-        name: "System Physical DRAM".to_owned(),
-        medium: MemoryMedium::dram,
-        adapter: "system".to_owned(),
-        total_mb,
-        used_mb,
-        available_mb,
-    });
+    let dram_source = if raw.arc_size.is_some() {
+        "freebsd:sysctl_vm_zfs_arc"
+    } else {
+        "freebsd:sysctl_vm"
+    };
+    let dram_pool = MemoryPool::from_measured(
+        RawMemoryPoolAtom {
+            id: "dram-system".to_owned(),
+            name: "System Physical DRAM".to_owned(),
+            medium: MemoryMedium::dram,
+            adapter: "system".to_owned(),
+            total_mb,
+            used_mb,
+            available_mb,
+        },
+        MemoryEvidence {
+            measurement_kind: MemoryMeasurementKind::direct_free,
+            measurement_source: dram_source.to_owned(),
+            reported_free_mb: Some(available_mb),
+            reserved_mb: None,
+            os_budget_mb: None,
+        },
+    );
 
     let swap_total_mb = raw.swap_total / MIB;
     let swap_reserved_mb = raw.swap_reserved / MIB;
@@ -115,15 +131,24 @@ pub fn memory_pools_from_sysctl(raw: &FreeBsdMemorySysctl) -> Vec<MemoryPool> {
     let commit_used_mb = used_mb.saturating_add(swap_reserved_mb).min(commit_total_mb);
     let commit_available_mb = commit_total_mb.saturating_sub(commit_used_mb);
 
-    let commit_pool = MemoryPool::from_atom(RawMemoryPoolAtom {
-        id: "commit-system".to_owned(),
-        name: "Kernel Virtual Memory Commit".to_owned(),
-        medium: MemoryMedium::commit,
-        adapter: "system".to_owned(),
-        total_mb: commit_total_mb,
-        used_mb: commit_used_mb,
-        available_mb: commit_available_mb,
-    });
+    let commit_pool = MemoryPool::from_measured(
+        RawMemoryPoolAtom {
+            id: "commit-system".to_owned(),
+            name: "Kernel Virtual Memory Commit".to_owned(),
+            medium: MemoryMedium::commit,
+            adapter: "system".to_owned(),
+            total_mb: commit_total_mb,
+            used_mb: commit_used_mb,
+            available_mb: commit_available_mb,
+        },
+        MemoryEvidence {
+            measurement_kind: MemoryMeasurementKind::computed_from_usage,
+            measurement_source: "freebsd:sysctl_vm_swap".to_owned(),
+            reported_free_mb: None,
+            reserved_mb: None,
+            os_budget_mb: None,
+        },
+    );
 
     vec![dram_pool, commit_pool]
 }
@@ -215,6 +240,10 @@ vm.swap_reserved: 0
         assert_eq!(dram.available_mb, 6_120);
         assert_eq!(dram.used_mb, 1_672);
         assert_eq!(dram.pressure, PressureLevel::ok);
+        assert_eq!(dram.measurement_kind, MemoryMeasurementKind::direct_free);
+        assert_eq!(dram.measurement_source, "freebsd:sysctl_vm_zfs_arc");
+        assert_eq!(dram.reported_free_mb, Some(6_120));
+        assert!(dram.available_measured);
 
         let commit = &pools[1];
         assert_eq!(commit.id, "commit-system");
@@ -222,6 +251,13 @@ vm.swap_reserved: 0
         assert_eq!(commit.total_mb, 7_792 + 2_048);
         assert_eq!(commit.used_mb, 1_672 + 256);
         assert_eq!(commit.used_mb + commit.available_mb, commit.total_mb);
+        assert_eq!(
+            commit.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(commit.measurement_source, "freebsd:sysctl_vm_swap");
+        assert_eq!(commit.reported_free_mb, None);
+        assert!(commit.available_measured);
     }
 
     #[test]
@@ -238,10 +274,21 @@ vm.swap_reserved: 0
         assert_eq!(dram.available_mb, 2_560); // (524288 + 131072) * 4096 / MiB
         assert_eq!(dram.used_mb, 1_536);
         assert_eq!(dram.used_mb + dram.available_mb, dram.total_mb);
+        assert_eq!(dram.measurement_kind, MemoryMeasurementKind::direct_free);
+        assert_eq!(dram.measurement_source, "freebsd:sysctl_vm");
+        assert_eq!(dram.reported_free_mb, Some(2_560));
+        assert!(dram.available_measured);
 
         let commit = &pools[1];
         assert_eq!(commit.total_mb, 5_120);
         assert_eq!(commit.used_mb, 1_536);
         assert_eq!(commit.available_mb, 3_584);
+        assert_eq!(
+            commit.measurement_kind,
+            MemoryMeasurementKind::computed_from_usage
+        );
+        assert_eq!(commit.measurement_source, "freebsd:sysctl_vm_swap");
+        assert_eq!(commit.reported_free_mb, None);
+        assert!(commit.available_measured);
     }
 }

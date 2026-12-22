@@ -8,8 +8,11 @@ pub use advertise::MdnsAdvertiser;
 pub use koi::{KoiBridge, KoiRegistrar, KoiSpaceContext, PeerSignals, TransportAssurance};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use s2_engine::{FleetProvider, S2Command, S2Error, S2Response, parse_command_str, tokenize_command_str};
-use s2_spec::{CardTrust, KoiSpaceSummary, MachineCard};
+use s2_engine::{
+    FleetProvider, S2Command, S2Error, S2Response, parse_command_str, parse_fleet_scope_prefix,
+    tokenize_command_str,
+};
+use s2_spec::{CardTrust, FleetFailureKind, KoiSpaceSummary, MachineCard, VersionedWireQuery};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -76,7 +79,10 @@ fn command_is_mutating(cmd: &S2Command) -> bool {
         | S2Command::NamespaceRun { dry_run, .. } => !dry_run,
         S2Command::Snapshot { path } => path.is_some(),
         S2Command::Batch { clauses, .. } => clauses.iter().any(command_is_mutating),
-        S2Command::FleetExec { inner_cmd, .. } => is_mutating_remote_cmd(inner_cmd),
+        S2Command::FleetExec { inner_cmd, .. } => {
+            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
+            is_mutating_remote_cmd(stripped)
+        }
         S2Command::Help
         | S2Command::DescribeOverview
         | S2Command::DescribeDomain(_)
@@ -124,6 +130,15 @@ fn single_clause_is_mutating(clause: &[String]) -> bool {
         if slice.is_empty() {
             return false;
         }
+        if matches!(
+            slice[0].to_ascii_lowercase().as_str(),
+            "global" | "scope=global" | "per_host" | "scope=per_host"
+        ) {
+            slice = &slice[1..];
+            if slice.is_empty() {
+                return false;
+            }
+        }
     }
 
     if slice
@@ -147,7 +162,8 @@ fn single_clause_is_mutating(clause: &[String]) -> bool {
     }
 }
 
-/// Injectable verified HTTPS transport for executing S² remote commands over Koi's authenticated MeshHttps routes.
+/// Injectable verified HTTPS transport for executing S² remote commands and structured queries
+/// over Koi's authenticated MeshHttps routes.
 pub trait VerifiedHttpsTransport: Send + Sync + 'static {
     fn post_exec_verified(
         &self,
@@ -156,6 +172,23 @@ pub trait VerifiedHttpsTransport: Send + Sync + 'static {
         connect_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<S2Response, S2Error>;
+
+    /// Executes a versioned structured [`VersionedWireQuery`] over verified HTTPS (`POST /api/exec`),
+    /// returning explicit [`FleetFailureKind`] classifications on error.
+    fn post_wire_query_verified(
+        &self,
+        https_url: &str,
+        _req: &VersionedWireQuery,
+        _connect_timeout: Duration,
+        _read_timeout: Duration,
+    ) -> Result<S2Response, (FleetFailureKind, String)> {
+        Err((
+            FleetFailureKind::TransportError,
+            format!(
+                "verified HTTPS transport for `{https_url}` does not support structured wire_query execution"
+            ),
+        ))
+    }
 }
 
 struct CachedWebRoot {
@@ -219,24 +252,20 @@ impl KoiVerifiedTransport {
         });
         Ok(path)
     }
-}
-
-impl VerifiedHttpsTransport for KoiVerifiedTransport {
-    fn post_exec_verified(
+    fn post_json_verified_classified(
         &self,
         https_url: &str,
-        cmd: &str,
+        payload: &[u8],
         connect_timeout: Duration,
         read_timeout: Duration,
-    ) -> Result<S2Response, S2Error> {
-        let normalized_base = normalize_https_base_url(https_url)?;
-        let pem_path = self.ensure_ca_pem_path()?;
+    ) -> Result<S2Response, (FleetFailureKind, String)> {
+        let normalized_base = normalize_https_base_url(https_url)
+            .map_err(|e| (FleetFailureKind::TransportError, e.to_string()))?;
+        let pem_path = self
+            .ensure_ca_pem_path()
+            .map_err(|e| (FleetFailureKind::TransportError, e.to_string()))?;
 
         let exec_url = format!("{normalized_base}/api/exec");
-        let payload = serde_json::to_vec(&ExecRequest { cmd }).map_err(|e| {
-            S2Error::Adapter(format!("failed to serialize verified exec request JSON: {e}"))
-        })?;
-
         let connect_secs = format!("{:.3}", connect_timeout.as_secs_f64().max(0.1));
         let max_secs = format!(
             "{:.3}",
@@ -273,23 +302,30 @@ impl VerifiedHttpsTransport for KoiVerifiedTransport {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
-                S2Error::Adapter(format!(
-                    "failed to invoke `{curl_bin}` for verified Koi HTTPS transport to `{normalized_base}`: {e}"
-                ))
+                (
+                    FleetFailureKind::TransportError,
+                    format!(
+                        "failed to invoke `{curl_bin}` for verified Koi HTTPS transport to `{normalized_base}`: {e}"
+                    ),
+                )
             })?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload).map_err(|e| {
-                S2Error::Adapter(format!(
-                    "failed to write verified exec payload to `{curl_bin}`: {e}"
-                ))
+            stdin.write_all(payload).map_err(|e| {
+                (
+                    http_client::classify_io_error(&e),
+                    format!("failed to write verified exec payload to `{curl_bin}`: {e}"),
+                )
             })?;
         }
 
         let output = child.wait_with_output().map_err(|e| {
-            S2Error::Adapter(format!(
-                "failed awaiting `{curl_bin}` verified HTTPS response from `{normalized_base}`: {e}"
-            ))
+            (
+                http_client::classify_io_error(&e),
+                format!(
+                    "failed awaiting `{curl_bin}` verified HTTPS response from `{normalized_base}`: {e}"
+                ),
+            )
         })?;
 
         if !output.status.success() {
@@ -300,29 +336,76 @@ impl VerifiedHttpsTransport for KoiVerifiedTransport {
             } else {
                 detail.to_owned()
             };
-            return Err(S2Error::Adapter(format!(
-                "verified Koi HTTPS request to `{normalized_base}` failed: {reason}"
-            )));
+            let kind = match output.status.code() {
+                Some(28) => FleetFailureKind::Timeout,
+                Some(6 | 7) => FleetFailureKind::Unreachable,
+                _ => FleetFailureKind::TransportError,
+            };
+            return Err((
+                kind,
+                format!("verified Koi HTTPS request to `{normalized_base}` failed: {reason}"),
+            ));
         }
 
         let (body_bytes, status) = split_curl_status_trailer(&output.stdout).ok_or_else(|| {
-            S2Error::Adapter(format!(
-                "verified Koi HTTPS endpoint `{normalized_base}` returned no HTTP status code"
-            ))
+            (
+                FleetFailureKind::InvalidResponse,
+                format!(
+                    "verified Koi HTTPS endpoint `{normalized_base}` returned no HTTP status code"
+                ),
+            )
         })?;
 
         if !(200..300).contains(&status) {
-            let detail = http_client::extract_error_detail(body_bytes);
-            return Err(S2Error::Adapter(format!(
-                "verified Koi HTTPS endpoint `{normalized_base}` returned HTTP {status}: {detail}"
-            )));
+            let (kind, detail) = http_client::classify_http_error(status, body_bytes);
+            return Err((
+                kind,
+                format!(
+                    "verified Koi HTTPS endpoint `{normalized_base}` returned HTTP {status}: {detail}"
+                ),
+            ));
         }
 
         serde_json::from_slice(body_bytes).map_err(|e| {
-            S2Error::Adapter(format!(
-                "invalid JSON response from verified Koi HTTPS endpoint `{normalized_base}`: {e}"
-            ))
+            (
+                FleetFailureKind::InvalidResponse,
+                format!(
+                    "invalid JSON response from verified Koi HTTPS endpoint `{normalized_base}`: {e}"
+                ),
+            )
         })
+    }
+}
+
+impl VerifiedHttpsTransport for KoiVerifiedTransport {
+    fn post_exec_verified(
+        &self,
+        https_url: &str,
+        cmd: &str,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<S2Response, S2Error> {
+        let payload = serde_json::to_vec(&ExecRequest { cmd }).map_err(|e| {
+            S2Error::Adapter(format!("failed to serialize verified exec request JSON: {e}"))
+        })?;
+        self.post_json_verified_classified(https_url, &payload, connect_timeout, read_timeout)
+            .map_err(|(_, msg)| S2Error::Adapter(msg))
+    }
+
+    fn post_wire_query_verified(
+        &self,
+        https_url: &str,
+        req: &VersionedWireQuery,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<S2Response, (FleetFailureKind, String)> {
+        let payload = serde_json::to_vec(req).map_err(|e| {
+            (
+                FleetFailureKind::QueryError,
+                format!("failed to serialize verified wire_query request JSON: {e}"),
+            )
+        })?;
+        self.post_json_verified_classified(https_url, &payload, connect_timeout, read_timeout)
     }
 }
 
@@ -416,6 +499,8 @@ pub struct MdnsFleetProvider {
     static_peers: Vec<String>,
     koi: KoiBridge,
     transport: TransportSlot,
+    exec_connect_timeout: Duration,
+    exec_read_timeout: Duration,
 }
 
 impl fmt::Debug for MdnsFleetProvider {
@@ -467,7 +552,16 @@ impl MdnsFleetProvider {
             static_peers,
             koi,
             transport,
+            exec_connect_timeout: REMOTE_EXEC_CONNECT_TIMEOUT,
+            exec_read_timeout: REMOTE_EXEC_READ_TIMEOUT,
         }
+    }
+
+    /// Overrides the remote execution connect and read timeouts used by `remote_exec` and `remote_wire_query`.
+    pub fn with_exec_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.exec_connect_timeout = connect_timeout;
+        self.exec_read_timeout = read_timeout;
+        self
     }
 
     /// Overrides the opportunistic Koi runtime bridge URL (`None` disables Koi probing).
@@ -590,8 +684,8 @@ impl MdnsFleetProvider {
             .post_exec_verified(
                 &https_url,
                 cmd,
-                REMOTE_EXEC_CONNECT_TIMEOUT,
-                REMOTE_EXEC_READ_TIMEOUT,
+                self.exec_connect_timeout,
+                self.exec_read_timeout,
             )
             .map_err(|err| {
                 let msg = err.to_string();
@@ -602,6 +696,47 @@ impl MdnsFleetProvider {
                         "verified Koi HTTPS transport unavailable for `{}`: {msg}",
                         peer.id
                     ))
+                }
+            })
+    }
+
+    fn wire_query_verified(
+        &self,
+        peer: &MachineCard,
+        req: &VersionedWireQuery,
+    ) -> Result<S2Response, (FleetFailureKind, String)> {
+        let https_url = self
+            .resolve_verified_https_route(peer)
+            .map_err(|err| (FleetFailureKind::TransportError, err.to_string()))?;
+
+        let Some(transport) = self.transport.as_transport() else {
+            return Err((
+                FleetFailureKind::TransportError,
+                format!(
+                    "verified Koi HTTPS transport unavailable for `{}`: no verified HTTPS transport configured (no downgrade to ambient HTTP)",
+                    peer.id
+                ),
+            ));
+        };
+
+        transport
+            .post_wire_query_verified(
+                &https_url,
+                req,
+                self.exec_connect_timeout,
+                self.exec_read_timeout,
+            )
+            .map_err(|(kind, msg)| {
+                if msg.contains("verified Koi HTTPS") {
+                    (kind, msg)
+                } else {
+                    (
+                        kind,
+                        format!(
+                            "verified Koi HTTPS transport unavailable for `{}`: {msg}",
+                            peer.id
+                        ),
+                    )
                 }
             })
     }
@@ -714,8 +849,54 @@ impl FleetProvider for MdnsFleetProvider {
             port,
             "/api/exec",
             &ExecRequest { cmd },
-            REMOTE_EXEC_CONNECT_TIMEOUT,
-            REMOTE_EXEC_READ_TIMEOUT,
+            self.exec_connect_timeout,
+            self.exec_read_timeout,
+        )
+    }
+
+    fn supports_wire_query(&self) -> bool {
+        true
+    }
+
+    fn remote_wire_query(
+        &self,
+        peer: &MachineCard,
+        req: &VersionedWireQuery,
+    ) -> Result<S2Response, (FleetFailureKind, String)> {
+        // Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
+        if peer.trust == CardTrust::Verified {
+            return self.wire_query_verified(peer, req);
+        }
+
+        // Ambient/standalone read-only telemetry executes over ambient HTTP cleanly without Koi.
+        let host = peer.address.trim();
+        if host.is_empty() {
+            return Err((
+                FleetFailureKind::Unreachable,
+                format!("peer `{}` has an empty network address", peer.id),
+            ));
+        }
+
+        let port = u16::try_from(peer.port).map_err(|_| {
+            (
+                FleetFailureKind::Unreachable,
+                format!("peer `{}` has invalid TCP port {}", peer.id, peer.port),
+            )
+        })?;
+        if port == 0 {
+            return Err((
+                FleetFailureKind::Unreachable,
+                format!("peer `{}` has port 0 and cannot be contacted over HTTP", peer.id),
+            ));
+        }
+
+        http_client::http_post_json_classified(
+            host,
+            port,
+            "/api/exec",
+            req,
+            self.exec_connect_timeout,
+            self.exec_read_timeout,
         )
     }
 
@@ -1637,6 +1818,257 @@ mod tests {
         assert!(
             ca_err.to_string().contains("web-root CA"),
             "unexpected CA error: {ca_err}"
+        );
+    }
+
+    #[test]
+    fn s2_04_structured_wire_query_transport_and_failure_classification() {
+        let server = CountingHttpServer::start(|req| {
+            let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let parsed: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let version = parsed.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+            let domain = parsed.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+
+            if version != u64::from(s2_spec::WIRE_QUERY_PROTOCOL_VERSION) {
+                return (
+                    426,
+                    serde_json::json!({
+                        "kind": "unsupported_version",
+                        "error": format!("unsupported wire query protocol version {version}"),
+                        "hint": "use version 1"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                );
+            }
+
+            match domain {
+                "empty_ok" => (
+                    200,
+                    serde_json::to_vec(&S2Response::QueryResult {
+                        domain: "memory".into(),
+                        archetype: "Pool & Claims".into(),
+                        count: 0,
+                        total_unfiltered: 2,
+                        rows: Vec::new(),
+                        details: false,
+                        applied_wire_query: Default::default(),
+                    })
+                    .unwrap(),
+                ),
+                "memory" => (
+                    200,
+                    serde_json::to_vec(&S2Response::QueryResult {
+                        domain: "memory".into(),
+                        archetype: "Pool & Claims".into(),
+                        count: 1,
+                        total_unfiltered: 1,
+                        rows: vec![serde_json::json!({"id": "vram-0", "medium": "vram"})],
+                        details: false,
+                        applied_wire_query: Default::default(),
+                    })
+                    .unwrap(),
+                ),
+                "policy_denied" => (
+                    403,
+                    serde_json::json!({
+                        "kind": "policy_denied",
+                        "error": "caller in lan ring is not permitted"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "cap_unavail" => (
+                    501,
+                    serde_json::json!({
+                        "kind": "capability_unavailable",
+                        "error": "display capture unavailable"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "bad_query" => (
+                    400,
+                    serde_json::json!({
+                        "kind": "query",
+                        "error": "unknown field bogus"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "malformed_json" => (200, b"{not valid json".to_vec()),
+                _ => (404, b"{}".to_vec()),
+            }
+        });
+
+        let mut peer = sample_card("wire-peer", 0);
+        peer.address = "127.0.0.1".into();
+        peer.port = u64::from(server.port);
+        peer.trust = CardTrust::Ambient;
+
+        let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(None)
+            .with_exec_timeouts(Duration::from_secs(3), Duration::from_millis(150));
+        assert!(provider.supports_wire_query());
+
+        // 1. Valid version 1 query -> Ok(QueryResult)
+        let ok_req = VersionedWireQuery::new("memory", None, Default::default(), false);
+        let ok_resp = provider
+            .remote_wire_query(&peer, &ok_req)
+            .expect("v1 wire query should succeed");
+        assert!(matches!(ok_resp, S2Response::QueryResult { count: 1, .. }));
+
+        // 2. Successful empty result (`rows: []`) -> Ok(QueryResult { rows: [] }), NEVER a failure!
+        let empty_req = VersionedWireQuery::new("empty_ok", None, Default::default(), false);
+        let empty_resp = provider
+            .remote_wire_query(&peer, &empty_req)
+            .expect("empty QueryResult must succeed, never fail");
+        assert!(matches!(
+            empty_resp,
+            S2Response::QueryResult { rows, count: 0, .. } if rows.is_empty()
+        ));
+
+        // 3. Unsupported version (99) -> HTTP 426 -> FleetFailureKind::UnsupportedVersion
+        let mut bad_ver = VersionedWireQuery::new("memory", None, Default::default(), false);
+        bad_ver.version = 99;
+        let (kind, _) = provider
+            .remote_wire_query(&peer, &bad_ver)
+            .expect_err("version 99 must fail");
+        assert_eq!(kind, FleetFailureKind::UnsupportedVersion);
+
+        // 4. HTTP 403 -> FleetFailureKind::PolicyDenied
+        let denied_req = VersionedWireQuery::new("policy_denied", None, Default::default(), false);
+        let (kind, _) = provider
+            .remote_wire_query(&peer, &denied_req)
+            .expect_err("403 must fail");
+        assert_eq!(kind, FleetFailureKind::PolicyDenied);
+
+        // 5. HTTP 501 -> FleetFailureKind::CapabilityUnavailable
+        let cap_req = VersionedWireQuery::new("cap_unavail", None, Default::default(), false);
+        let (kind, _) = provider
+            .remote_wire_query(&peer, &cap_req)
+            .expect_err("501 must fail");
+        assert_eq!(kind, FleetFailureKind::CapabilityUnavailable);
+
+        // 6. HTTP 400 -> FleetFailureKind::QueryError
+        let q_req = VersionedWireQuery::new("bad_query", None, Default::default(), false);
+        let (kind, _) = provider
+            .remote_wire_query(&peer, &q_req)
+            .expect_err("400 must fail");
+        assert_eq!(kind, FleetFailureKind::QueryError);
+
+        // 7. Malformed JSON -> FleetFailureKind::InvalidResponse
+        let bad_json_req =
+            VersionedWireQuery::new("malformed_json", None, Default::default(), false);
+        let (kind, _) = provider
+            .remote_wire_query(&peer, &bad_json_req)
+            .expect_err("malformed json must fail");
+        assert_eq!(kind, FleetFailureKind::InvalidResponse);
+
+        // 8. Timeout against stalled local TCP listener -> FleetFailureKind::Timeout
+        let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let stall_thread = thread::spawn(move || {
+            if let Ok((_stream, _)) = stall_listener.accept() {
+                thread::sleep(Duration::from_millis(600));
+            }
+        });
+        let mut stall_peer = peer.clone();
+        stall_peer.port = u64::from(stall_port);
+        let (kind, _) = provider
+            .remote_wire_query(&stall_peer, &ok_req)
+            .expect_err("stalled peer must time out");
+        assert_eq!(kind, FleetFailureKind::Timeout);
+        let _ = stall_thread.join();
+
+        // 9. Unreachable closed port -> FleetFailureKind::Unreachable
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let mut dead_peer = peer.clone();
+        dead_peer.port = u64::from(closed_port);
+        let (kind, _) = provider
+            .remote_wire_query(&dead_peer, &ok_req)
+            .expect_err("closed port must fail");
+        assert_eq!(kind, FleetFailureKind::Unreachable);
+    }
+
+    #[test]
+    fn s2_04_verified_peer_wire_query_uses_verified_https_without_downgrade() {
+        struct WireVerifiedTransport {
+            calls: Mutex<Vec<(String, VersionedWireQuery)>>,
+        }
+
+        impl VerifiedHttpsTransport for WireVerifiedTransport {
+            fn post_exec_verified(
+                &self,
+                _https_url: &str,
+                _cmd: &str,
+                _connect_timeout: Duration,
+                _read_timeout: Duration,
+            ) -> Result<S2Response, S2Error> {
+                unreachable!("should call post_wire_query_verified")
+            }
+
+            fn post_wire_query_verified(
+                &self,
+                https_url: &str,
+                req: &VersionedWireQuery,
+                _connect_timeout: Duration,
+                _read_timeout: Duration,
+            ) -> Result<S2Response, (FleetFailureKind, String)> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((https_url.to_owned(), req.clone()));
+                Ok(S2Response::ScalarCount {
+                    domain: req.domain.clone(),
+                    count: 2,
+                })
+            }
+        }
+
+        let ambient_server = CountingHttpServer::start(|_| {
+            (
+                200,
+                serde_json::to_vec(&S2Response::ScalarCount {
+                    domain: "ambient".into(),
+                    count: 99,
+                })
+                .unwrap(),
+            )
+        });
+
+        let mut peer = sample_card("verified-wire-peer", 0);
+        peer.address = "127.0.0.1".into();
+        peer.port = u64::from(ambient_server.port);
+        peer.trust = CardTrust::Verified;
+        peer.https_url = "https://s2.verified-wire-peer.internal".into();
+
+        let transport = Arc::new(WireVerifiedTransport {
+            calls: Mutex::new(Vec::new()),
+        });
+        let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(None)
+            .with_verified_transport(Some(Arc::clone(&transport) as Arc<dyn VerifiedHttpsTransport>));
+
+        let req = VersionedWireQuery::new("memory", None, Default::default(), false);
+        let resp = provider
+            .remote_wire_query(&peer, &req)
+            .expect("verified wire_query should succeed over verified HTTPS");
+        assert_eq!(
+            resp,
+            S2Response::ScalarCount {
+                domain: "memory".into(),
+                count: 2,
+            }
+        );
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            ambient_server.hit_count(),
+            0,
+            "verified wire_query must NEVER touch ambient HTTP"
         );
     }
 }

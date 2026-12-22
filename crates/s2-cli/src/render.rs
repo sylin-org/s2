@@ -4,7 +4,8 @@ use s2_engine::{
 };
 use s2_spec::{
     AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, CoverageState,
-    DoctorReport, DomainDescriptor, ExplainReport, HostDiff, HostSnapshot, MachineCard,
+    DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation,
+    FleetOrderScope, FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, MachineCard,
     MutationReceipt, NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue,
     ReceiptOutcome, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
     ThisRollup,
@@ -32,11 +33,23 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::Diff(diff) => render_diff(diff),
         S2Response::FleetResult {
             target,
+            scope,
             queried_hosts,
             skipped_hosts,
             failures,
             results,
-        } => render_fleet_result(target, queried_hosts, skipped_hosts, failures, results),
+            peer_outcomes,
+            aggregation,
+        } => render_fleet_result(
+            target,
+            *scope,
+            queried_hosts,
+            skipped_hosts,
+            failures,
+            results,
+            peer_outcomes,
+            aggregation.as_ref(),
+        ),
         S2Response::QueryResult {
             domain,
             archetype,
@@ -1052,12 +1065,16 @@ fn render_diff(diff: &HostDiff) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_fleet_result(
     target: &str,
+    scope: FleetOrderScope,
     queried_hosts: &[String],
     skipped_hosts: &[String],
     failures: &[FleetHostFailure],
     results: &[FleetHostResponse],
+    peer_outcomes: &[FleetPeerOutcome],
+    aggregation: Option<&FleetAggregation>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -1067,6 +1084,9 @@ fn render_fleet_result(
         skipped_hosts.len(),
         failures.len()
     );
+    if scope != FleetOrderScope::PerHost {
+        let _ = writeln!(out, "  scope   : {}", scope.as_str());
+    }
 
     if !skipped_hosts.is_empty() {
         let _ = writeln!(
@@ -1074,6 +1094,50 @@ fn render_fleet_result(
             "  skipped : {} (pruned by capability card)",
             skipped_hosts.join(", ")
         );
+        for outcome in peer_outcomes
+            .iter()
+            .filter(|o| o.status == FleetPeerStatus::SkippedByCapability)
+        {
+            if let Some(ref reason) = outcome.skip_reason {
+                let _ = writeln!(out, "    - {}: {reason}", outcome.host);
+            }
+        }
+    }
+
+    if let Some(agg) = aggregation {
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "GLOBAL AGGREGATION (scope={}, returned: {}, total: {}):",
+            agg.scope.as_str(),
+            agg.returned_rows,
+            agg.total_rows
+        );
+        if let Some(count) = agg.count {
+            let _ = writeln!(out, "  count  : {count}");
+        }
+        if let Some(exists) = agg.exists {
+            let _ = writeln!(out, "  exists : {exists}");
+        }
+        if !agg.rows.is_empty() {
+            let domain_hint = results
+                .iter()
+                .find_map(|r| match &r.response {
+                    S2Response::QueryResult { domain, .. } => Some(domain.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("fleet");
+            out.push_str(&render_query_result(
+                domain_hint,
+                "Global Fleet Aggregation",
+                agg.returned_rows,
+                agg.total_rows,
+                &agg.rows,
+                false,
+                None,
+            ));
+            out.push('\n');
+        }
     }
 
     if results.is_empty() && failures.is_empty() {
@@ -1090,7 +1154,7 @@ fn render_fleet_result(
     if !failures.is_empty() {
         let _ = writeln!(out, "FAILURES ({}):", failures.len());
         for f in failures {
-            let _ = writeln!(out, "  - {}: {}", f.host, f.error);
+            let _ = writeln!(out, "  - {}: {} [{}]", f.host, f.error, f.kind.as_str());
         }
     }
 
@@ -1692,6 +1756,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "monikers",
             "kind",
             "access",
+            "status",
             "exposure",
             "value_type",
             "backend",
@@ -1734,6 +1799,16 @@ fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
     );
     if !desc.monikers.is_empty() {
         let _ = writeln!(out, "  monikers  : {}", desc.monikers);
+    }
+    let _ = writeln!(out, "  status    : {}", desc.availability.status.as_str());
+    if !desc.exposure.is_empty() {
+        let _ = writeln!(out, "  exposure  : {}", desc.exposure);
+    }
+    if let Some(ref item_id) = desc.availability.setup_item_id {
+        let _ = writeln!(out, "  setup     : {item_id}");
+    }
+    if let Some(ref reason) = desc.availability.unavailable_reason {
+        let _ = writeln!(out, "  reason    : {reason}");
     }
     let _ = writeln!(out, "  type      : {}", desc.value_type);
     let _ = writeln!(out, "  elevation : {}", yes_no(desc.elevation_required));
@@ -2929,10 +3004,12 @@ mod tests {
 
         let fleet_resp = S2Response::FleetResult {
             target: "all".into(),
+            scope: FleetOrderScope::PerHost,
             queried_hosts: vec!["gpu-rig-01".into(), "dead-box".into()],
             skipped_hosts: vec!["pi-zero".into()],
             failures: vec![FleetHostFailure {
                 host: "dead-box".into(),
+                kind: s2_spec::FleetFailureKind::Unreachable,
                 error: "connection refused".into(),
             }],
             results: vec![FleetHostResponse {
@@ -2942,6 +3019,8 @@ mod tests {
                     count: 2,
                 },
             }],
+            peer_outcomes: Vec::new(),
+            aggregation: None,
         };
         let fleet_text = render_response(&fleet_resp);
         assert!(fleet_text.contains("FLEET RESULT: lan/all (queried: 2, skipped: 1, failures: 1)"));
@@ -3392,5 +3471,68 @@ mod tests {
             av_summary,
             "WATCH PIPELINE: screen.capture + audio (as: video/mp4, within: 5000ms)"
         );
+    }
+
+    #[test]
+    fn s2_04_renders_fleet_failure_kind_skip_reason_and_global_aggregation() {
+        let resp = S2Response::FleetResult {
+            target: "all".into(),
+            scope: FleetOrderScope::Global,
+            queried_hosts: vec!["gpu-rig-01".into(), "timeout-box".into()],
+            skipped_hosts: vec!["cpu-only".into()],
+            failures: vec![FleetHostFailure {
+                host: "timeout-box".into(),
+                kind: s2_spec::FleetFailureKind::Timeout,
+                error: "read timed out".into(),
+            }],
+            results: vec![FleetHostResponse {
+                host: "gpu-rig-01".into(),
+                response: S2Response::ScalarCount {
+                    domain: "memory".into(),
+                    count: 2,
+                },
+            }],
+            peer_outcomes: vec![
+                FleetPeerOutcome {
+                    host: "gpu-rig-01".into(),
+                    status: FleetPeerStatus::Queried,
+                    skip_reason: None,
+                    failure_kind: None,
+                    error: None,
+                    row_count: Some(2),
+                },
+                FleetPeerOutcome {
+                    host: "cpu-only".into(),
+                    status: FleetPeerStatus::SkippedByCapability,
+                    skip_reason: Some("confirmed no dedicated VRAM".into()),
+                    failure_kind: None,
+                    error: None,
+                    row_count: None,
+                },
+                FleetPeerOutcome {
+                    host: "timeout-box".into(),
+                    status: FleetPeerStatus::Failed,
+                    skip_reason: None,
+                    failure_kind: Some(s2_spec::FleetFailureKind::Timeout),
+                    error: Some("read timed out".into()),
+                    row_count: None,
+                },
+            ],
+            aggregation: Some(FleetAggregation {
+                scope: FleetOrderScope::Global,
+                total_rows: 2,
+                returned_rows: 2,
+                count: Some(2),
+                exists: None,
+                rows: Vec::new(),
+            }),
+        };
+
+        let text = render_response(&resp);
+        assert!(text.contains("scope   : global"), "text:\n{text}");
+        assert!(text.contains("- cpu-only: confirmed no dedicated VRAM"), "text:\n{text}");
+        assert!(text.contains("GLOBAL AGGREGATION (scope=global"), "text:\n{text}");
+        assert!(text.contains("count  : 2"), "text:\n{text}");
+        assert!(text.contains("- timeout-box: read timed out [timeout]"), "text:\n{text}");
     }
 }
