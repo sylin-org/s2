@@ -2390,19 +2390,15 @@ fn probe_auto_update_signals(init: InitSystem, managers: &[PackageManagerInfo]) 
                 sig.apt_upgrade_stamp_ms =
                     file_mtime_epoch_ms(Path::new("/var/lib/apt/periodic/upgrade-stamp"));
             }
-            Some("rpm-ostree") => {
-                if init == InitSystem::Systemd {
-                    let (en, last) = probe_systemd_timer("rpm-ostreed-automatic.timer");
-                    sig.rpm_ostree_timer_enabled = en;
-                    sig.rpm_ostree_last_run_ms = last;
-                }
+            Some("rpm-ostree") if init == InitSystem::Systemd => {
+                let (en, last) = probe_systemd_timer("rpm-ostreed-automatic.timer");
+                sig.rpm_ostree_timer_enabled = en;
+                sig.rpm_ostree_last_run_ms = last;
             }
-            Some("nix") => {
-                if init == InitSystem::Systemd {
-                    let (en, last) = probe_systemd_timer("nixos-upgrade.timer");
-                    sig.nixos_upgrade_timer_enabled = en;
-                    sig.nixos_upgrade_last_run_ms = last;
-                }
+            Some("nix") if init == InitSystem::Systemd => {
+                let (en, last) = probe_systemd_timer("nixos-upgrade.timer");
+                sig.nixos_upgrade_timer_enabled = en;
+                sig.nixos_upgrade_last_run_ms = last;
             }
             _ => {}
         }
