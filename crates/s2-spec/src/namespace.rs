@@ -1942,6 +1942,41 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
     ]
 }
 
+/// Builds the `system.display.virtual` descriptor representing demand-activated headless
+/// virtual display capability (0% idle load; Local-only by default).
+pub fn virtual_display_descriptor(
+    backend: &str,
+    implemented: bool,
+    available: bool,
+    setup_item_id: Option<&str>,
+    unavailable_reason: Option<&str>,
+) -> NamespaceDescriptor {
+    let mut availability = CapabilityAvailability::available();
+    availability.implemented = implemented;
+    if !available {
+        availability.session_available = false;
+        availability.setup_item_id = setup_item_id.map(ToOwned::to_owned);
+        availability.unavailable_reason = unavailable_reason.map(ToOwned::to_owned);
+    }
+    availability.recompute_status();
+    NamespaceDescriptor {
+        namespace: "system.display.virtual".into(),
+        monikers: "display.virtual,screen.virtual".into(),
+        kind: NamespaceKind::Property,
+        access: NamespaceAccess::Ro,
+        sensitivity: NamespaceSensitivity::Secret,
+        exposure: String::new(),
+        availability,
+        value_type: "virtual_display_status".into(),
+        backend: backend.into(),
+        summary: "Demand-activated headless graphical virtual display status and backend readiness (0% idle load; local-only by default).".into(),
+        elevation_required: false,
+        example: "s2 get display.virtual".into(),
+        params: Vec::new(),
+        item_properties: Vec::new(),
+    }
+}
+
 /// Builds the canonical `system.console` and `system.console.vts` capability descriptors.
 ///
 /// Reflects honest runtime readability (`readable`: true when the caller can read `/dev/vcsa*`,

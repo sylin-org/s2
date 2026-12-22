@@ -533,6 +533,14 @@ pub fn namespace_capabilities(cache: &Mutex<Option<CachedProbe>>) -> Vec<Namespa
             console_probe.reason.as_deref(),
         ));
     }
+    let vd_probe = crate::desktop::probe_live_virtual_display_runtimes();
+    caps.push(s2_spec::virtual_display_descriptor(
+        &vd_probe.backend,
+        true,
+        vd_probe.available,
+        Some(crate::desktop::VIRTUAL_DISPLAY_SETUP_ITEM_ID),
+        vd_probe.reason.as_deref(),
+    ));
     caps
 }
 
@@ -594,6 +602,13 @@ pub fn namespace_get(
     if path.canonical == "system.clipboard" || path.canonical.starts_with("system.clipboard.") {
         return get_clipboard_namespace(&probe, host, path, mime_hint);
     }
+    if path.canonical == "system.display.virtual" {
+        let vd_probe = crate::desktop::probe_live_virtual_display_runtimes();
+        return Ok(get_virtual_display_namespace_from(
+            &vd_probe,
+            std::path::Path::new("/sys"),
+        ));
+    }
     if path.canonical == "system.console"
         || path.canonical.starts_with("system.console.")
         || matches!(
@@ -652,6 +667,13 @@ pub fn namespace_set(
     }
     if path.canonical == "system.clipboard" || path.canonical.starts_with("system.clipboard.") {
         return set_clipboard_namespace(&probe, host, path, args, blob, dry_run);
+    }
+    if path.canonical == "system.display.virtual" {
+        return Err(S2Error::Query {
+            domain: path.canonical.clone(),
+            message: "capability `system.display.virtual` is read-only (`access=ro`)".into(),
+            hint: "Read it with `s2 get display.virtual`.".into(),
+        });
     }
 
     Err(capability_unavailable(
@@ -3813,6 +3835,61 @@ fn get_clipboard_namespace(
     }
 }
 
+/// Builds the read-only `system.display.virtual` status report from a passive
+/// [`crate::desktop::VirtualDisplayProbe`] and `<sys_root>` DRM snapshot (0% idle load).
+pub fn get_virtual_display_namespace_from(
+    vd_probe: &crate::desktop::VirtualDisplayProbe,
+    sys_root: &std::path::Path,
+) -> NamespaceReadReport {
+    let drm = crate::desktop::probe_drm_display_power(sys_root);
+    let note = if let Some(sleep_hint) = drm.sleep_hint() {
+        if vd_probe.available {
+            format!(
+                "Demand-activated virtual display runtime detected (0% idle load; inactive until started). {sleep_hint}"
+            )
+        } else {
+            format!(
+                "{}. {sleep_hint}",
+                vd_probe
+                    .reason
+                    .as_deref()
+                    .unwrap_or("No headless virtual display runtime installed")
+            )
+        }
+    } else if vd_probe.available {
+        "Demand-activated headless virtual display runtime detected (0% idle load; inactive until started).".to_owned()
+    } else {
+        vd_probe
+            .reason
+            .clone()
+            .unwrap_or_else(|| {
+                "No headless virtual display runtime installed; inspect `s2 setup --check` (`media-virtual-display`).".to_owned()
+            })
+    };
+
+    let mut entries = BTreeMap::new();
+    entries.insert("active".into(), json!(false));
+    entries.insert("demand_activated".into(), json!(true));
+    entries.insert("available".into(), json!(vd_probe.available));
+    entries.insert("backend".into(), json!(vd_probe.backend));
+    entries.insert("detected_runtimes".into(), json!(vd_probe.detected_runtimes));
+    entries.insert(
+        "drm_connected_outputs".into(),
+        json!(drm.connected_outputs),
+    );
+    entries.insert("drm_dpms_sleeping".into(), json!(drm.dpms_sleeping));
+    entries.insert("note".into(), json!(note));
+
+    NamespaceReadReport {
+        namespace: "system.display.virtual".into(),
+        kind: NamespaceKind::Property,
+        access: NamespaceAccess::Ro,
+        sensitivity: NamespaceSensitivity::Secret,
+        backend: vd_probe.backend.clone(),
+        value: NamespaceValue::Subtree { entries },
+    }
+}
+
 fn get_console_namespace_from(
     probe: &LinuxNamespaceProbe,
     host: &str,
@@ -5140,6 +5217,89 @@ server -4 time.nist.gov iburst
             }
             other => panic!("expected Subtree, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn virtual_display_namespace_report_and_capabilities_are_zero_idle_and_read_only() {
+        let root = std::env::temp_dir().join(format!(
+            "s2-linux-ns-vd-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let hdmi = root.join("class/drm/card0-HDMI-A-2");
+        fs::create_dir_all(&hdmi).unwrap();
+        fs::write(hdmi.join("status"), "connected\n").unwrap();
+        fs::write(hdmi.join("dpms"), "Off\n").unwrap();
+
+        let available_probe = crate::desktop::probe_virtual_display_runtimes(&["weston", "Xvfb"]);
+        let rep = get_virtual_display_namespace_from(&available_probe, &root);
+        assert_eq!(rep.namespace, "system.display.virtual");
+        assert_eq!(rep.backend, "linux/virtual-weston-headless");
+        assert_eq!(rep.access, NamespaceAccess::Ro);
+        match rep.value {
+            NamespaceValue::Subtree { entries } => {
+                assert_eq!(entries.get("active"), Some(&json!(false)));
+                assert_eq!(entries.get("demand_activated"), Some(&json!(true)));
+                assert_eq!(entries.get("available"), Some(&json!(true)));
+                assert_eq!(
+                    entries.get("backend"),
+                    Some(&json!("linux/virtual-weston-headless"))
+                );
+                assert_eq!(
+                    entries.get("detected_runtimes"),
+                    Some(&json!(["weston", "Xvfb"]))
+                );
+                assert_eq!(
+                    entries.get("drm_connected_outputs"),
+                    Some(&json!(["HDMI-A-2"]))
+                );
+                assert_eq!(
+                    entries.get("drm_dpms_sleeping"),
+                    Some(&json!(["HDMI-A-2"]))
+                );
+                assert!(
+                    entries
+                        .get("note")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .contains("HDMI-A-2")
+                );
+            }
+            other => panic!("expected Subtree, got {other:?}"),
+        }
+
+        let unavail_probe = crate::desktop::probe_virtual_display_runtimes(&[]);
+        let unavail_rep = get_virtual_display_namespace_from(&unavail_probe, &root);
+        match unavail_rep.value {
+            NamespaceValue::Subtree { entries } => {
+                assert_eq!(entries.get("active"), Some(&json!(false)));
+                assert_eq!(entries.get("available"), Some(&json!(false)));
+                assert_eq!(entries.get("detected_runtimes"), Some(&json!([])));
+            }
+            other => panic!("expected Subtree, got {other:?}"),
+        }
+
+        // Adapter-level integration: advertised in capabilities, readable via `display.virtual`, read-only on set.
+        let headless = LinuxAdapter::with_namespace_probe(
+            InitSystem::Systemd,
+            LinuxNamespaceProbe::headless_stone(),
+        );
+        let caps = headless.namespace_capabilities();
+        let vd_desc = caps
+            .iter()
+            .find(|d| d.namespace == "system.display.virtual")
+            .expect("system.display.virtual descriptor");
+        assert_eq!(vd_desc.access, NamespaceAccess::Ro);
+
+        let vd_path = NamespacePath::parse("display.virtual").unwrap();
+        let live_rep = headless.namespace_get(&vd_path, None).unwrap();
+        assert_eq!(live_rep.namespace, "system.display.virtual");
+        let set_err = headless
+            .namespace_set(&vd_path, &["on".into()], None, true)
+            .unwrap_err();
+        assert!(matches!(set_err, S2Error::Query { .. }));
 
         let _ = fs::remove_dir_all(&root);
     }

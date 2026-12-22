@@ -89,6 +89,14 @@ pub fn namespace_capabilities() -> Vec<NamespaceDescriptor> {
         CLIPBOARD_BACKEND,
     );
     caps.extend(display_namespace_descriptors(DISPLAY_BACKEND));
+    let vd = crate::display::probe_virtual_display_status();
+    caps.push(s2_spec::virtual_display_descriptor(
+        vd.backend,
+        true,
+        vd.available,
+        Some(crate::display::VIRTUAL_DISPLAY_SETUP_ITEM_ID),
+        vd.reason.as_deref(),
+    ));
     caps.push(system_events_descriptor(EVENTS_BACKEND));
     caps
 }
@@ -152,6 +160,11 @@ pub fn namespace_get(
         // ---- system.clipboard ----
         "system.clipboard" => clipboard::get_clipboard_report(mime_hint),
         "system.clipboard.mime" => clipboard::get_clipboard_mime_report(),
+
+        // ---- system.display.virtual ----
+        "system.display.virtual" => Ok(build_virtual_display_read_report(
+            &crate::display::probe_virtual_display_status(),
+        )),
 
         other => Err(S2Error::CapabilityUnavailable {
             namespace: other.to_owned(),
@@ -219,6 +232,7 @@ pub fn namespace_set(
         | "system.display.monitors"
         | "system.display.capture"
         | "system.display.preview"
+        | "system.display.virtual"
         | "system.events" => Err(S2Error::Query {
             domain: path.canonical.clone(),
             message: format!("capability `{}` is read-only (`access=ro`)", path.canonical),
@@ -490,6 +504,33 @@ fn broadcast_setting_change(section: &str) {
 
 fn elapsed_ms(t0: Instant) -> u64 {
     t0.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+pub(crate) fn build_virtual_display_read_report(
+    status: &crate::display::WindowsVirtualDisplayStatus,
+) -> NamespaceReadReport {
+    let mut entries = BTreeMap::new();
+    entries.insert("active".into(), serde_json::json!(status.active));
+    entries.insert("demand_activated".into(), serde_json::json!(true));
+    entries.insert("available".into(), serde_json::json!(status.available));
+    entries.insert(
+        "physical_monitors".into(),
+        serde_json::json!(status.physical_monitors),
+    );
+    entries.insert(
+        "virtual_drivers".into(),
+        serde_json::json!(status.virtual_drivers),
+    );
+    entries.insert("backend".into(), serde_json::json!(status.backend));
+
+    NamespaceReadReport {
+        namespace: "system.display.virtual".into(),
+        kind: NamespaceKind::Property,
+        access: NamespaceAccess::Ro,
+        sensitivity: NamespaceSensitivity::Secret,
+        backend: status.backend.to_owned(),
+        value: NamespaceValue::Subtree { entries },
+    }
 }
 
 // ============================================================================
@@ -3756,5 +3797,56 @@ Source: Local CMOS Clock
             AUDCLNT_E_ENDPOINT_CREATE_FAILED
         ));
         assert!(!audio::is_wasapi_device_invalidated(HRESULT(0)));
+    }
+
+    #[test]
+    fn virtual_display_namespace_capabilities_and_read_report() {
+        let caps = namespace_capabilities();
+        let vd_desc = caps
+            .iter()
+            .find(|d| d.namespace == "system.display.virtual")
+            .expect("system.display.virtual descriptor");
+        assert_eq!(vd_desc.backend, "windows/wddm-idd");
+        assert_eq!(vd_desc.access, NamespaceAccess::Ro);
+
+        let synth = crate::display::WindowsVirtualDisplayStatus {
+            backend: crate::display::VIRTUAL_DISPLAY_BACKEND,
+            available: true,
+            active: true,
+            physical_monitors: 1,
+            virtual_drivers: vec!["Parsec Virtual Display Adapter".into()],
+            reason: None,
+        };
+        let report = build_virtual_display_read_report(&synth);
+        assert_eq!(report.namespace, "system.display.virtual");
+        assert_eq!(report.backend, "windows/wddm-idd");
+        match report.value {
+            NamespaceValue::Subtree { entries } => {
+                assert_eq!(entries.get("active"), Some(&serde_json::json!(true)));
+                assert_eq!(
+                    entries.get("demand_activated"),
+                    Some(&serde_json::json!(true))
+                );
+                assert_eq!(
+                    entries.get("physical_monitors"),
+                    Some(&serde_json::json!(1))
+                );
+                assert_eq!(
+                    entries.get("virtual_drivers"),
+                    Some(&serde_json::json!(["Parsec Virtual Display Adapter"]))
+                );
+                assert_eq!(
+                    entries.get("backend"),
+                    Some(&serde_json::json!("windows/wddm-idd"))
+                );
+            }
+            other => panic!("expected Subtree, got {other:?}"),
+        }
+
+        let path = NamespacePath::parse("display.virtual").unwrap();
+        let live = namespace_get(&path, None).expect("get display.virtual");
+        assert_eq!(live.namespace, "system.display.virtual");
+        let set_err = namespace_set(&path, &["on".into()], None, true).unwrap_err();
+        assert!(matches!(set_err, S2Error::Query { .. }));
     }
 }

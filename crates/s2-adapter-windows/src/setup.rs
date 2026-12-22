@@ -50,6 +50,8 @@ pub struct WindowsSetupProbe {
     pub daemon_autostart_configured: bool,
     /// Optional human-readable observation for the daemon autostart check.
     pub daemon_detail: Option<String>,
+    /// True if at least one active physical monitor or WDDM Indirect Display (IDD) virtual driver is detected.
+    pub has_display_or_virtual_driver: bool,
 }
 
 /// Parses `netsh advfirewall show allprofiles state` output and returns `true`
@@ -316,6 +318,23 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
         auto_applicable: false,
     });
 
+    if !probe.has_display_or_virtual_driver {
+        items.push(SetupCheckItem {
+            id: "media-virtual-display".into(),
+            category: SetupCategory::media_desktop,
+            title: "Install WDDM Indirect Display (IDD) virtual display driver".into(),
+            status: SetupItemStatus::optional,
+            requires_elevation: true,
+            elevation_tool: "uac".into(),
+            impact_without: "All host telemetry, Win32 services, audio, and CLI/MCP queries work normally without a display.".into(),
+            unlocks: "Headless Windows display capture (`system.display.virtual`) via a signed WDDM Indirect Display driver (e.g. Virtual Display Driver / Parsec VDD).".into(),
+            detected_detail: "No active physical monitor or Windows WDDM Indirect Display (IDD) virtual display driver was detected.".into(),
+            native_commands: Vec::new(),
+            config_snippet: None,
+            auto_applicable: false,
+        });
+    }
+
     // 4. Daemon & Autostart: Scheduled Task `S2Daemon` or Startup entry
     let daemon_item = if probe.daemon_autostart_configured {
         SetupCheckItem {
@@ -474,6 +493,11 @@ pub fn collect_windows_setup(info: &AdapterInfo, facts: &HostFacts) -> SetupRepo
 
     let (daemon_autostart_configured, daemon_detail) = probe_daemon_autostart();
 
+    #[cfg(windows)]
+    let has_display_or_virtual_driver = crate::display::probe_virtual_display_status().available;
+    #[cfg(not(windows))]
+    let has_display_or_virtual_driver = true;
+
     let probe = WindowsSetupProbe {
         host: facts.hostname.clone(),
         os_version: facts.os_version.clone(),
@@ -487,6 +511,7 @@ pub fn collect_windows_setup(info: &AdapterInfo, facts: &HostFacts) -> SetupRepo
         mdns_5353_allowed,
         daemon_autostart_configured,
         daemon_detail,
+        has_display_or_virtual_driver,
     };
 
     synthesize_windows_setup(&probe)
@@ -671,6 +696,7 @@ mod tests {
             mdns_5353_allowed: false,
             daemon_autostart_configured: false,
             daemon_detail: None,
+            has_display_or_virtual_driver: true,
         }
     }
 
@@ -985,5 +1011,29 @@ Action:                               Allow
         assert!(is_s2_startup_filename("S2 Agent.lnk"));
         assert!(!is_s2_startup_filename("s2000-utility.lnk"));
         assert!(!is_s2_startup_filename("desktop.ini"));
+    }
+
+    #[test]
+    fn synthesize_headless_windows_emits_readonly_virtual_display_hint() {
+        let mut headless = base_probe();
+        headless.has_display_or_virtual_driver = false;
+        let report = synthesize_windows_setup(&headless);
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.id == "media-virtual-display")
+            .expect("media-virtual-display item");
+        assert_eq!(item.category, SetupCategory::media_desktop);
+        assert_eq!(item.status, SetupItemStatus::optional);
+        assert!(!item.auto_applicable);
+
+        // Omitted when a physical monitor or WDDM IDD virtual driver is present.
+        let with_display = synthesize_windows_setup(&base_probe());
+        assert!(
+            !with_display
+                .items
+                .iter()
+                .any(|i| i.id == "media-virtual-display")
+        );
     }
 }

@@ -268,6 +268,15 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
         },
     );
     overrides.insert(
+        "system.display.virtual".into(),
+        NamespaceRule {
+            read: Some(TrustRing::Local),
+            stream: Some(TrustRing::Local),
+            write: Some(TrustRing::Local),
+            run: Some(TrustRing::Local),
+        },
+    );
+    overrides.insert(
         "system.file.read".into(),
         NamespaceRule {
             read: Some(TrustRing::Local),

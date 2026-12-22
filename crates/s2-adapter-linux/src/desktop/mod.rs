@@ -22,7 +22,7 @@ use s2_engine::display::{EncodedDisplayImage, RawDisplayImage, resize_rgb_aspect
 use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -587,6 +587,244 @@ pub fn has_graphical_session() -> bool {
     wayland.is_some() || x11.is_some()
 }
 
+/// Setup check item ID linking `system.display.virtual` to `s2 setup --check`.
+pub const VIRTUAL_DISPLAY_SETUP_ITEM_ID: &str = "media-virtual-display";
+
+/// Passive DRM connector power snapshot read from `/sys/class/drm/card*-*/{status,dpms}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrmDisplayPower {
+    pub connected_outputs: Vec<String>,
+    pub dpms_on: Vec<String>,
+    pub dpms_sleeping: Vec<String>,
+}
+
+impl DrmDisplayPower {
+    /// Returns `true` when at least one DRM display is connected, none are DPMS `On`,
+    /// and at least one connected output is in DPMS `Off`/`Standby`/`Suspend`.
+    pub fn all_sleeping(&self) -> bool {
+        !self.connected_outputs.is_empty()
+            && self.dpms_on.is_empty()
+            && !self.dpms_sleeping.is_empty()
+    }
+
+    /// Returns a crisp diagnostic hint naming sleeping DRM outputs when `all_sleeping()` is true.
+    pub fn sleep_hint(&self) -> Option<String> {
+        if !self.all_sleeping() {
+            return None;
+        }
+        Some(format!(
+            "display output(s) [{}] are in DPMS Off/Standby power-save mode — compositor halted frame presentation; wake the display or disable idle screen-off",
+            self.dpms_sleeping.join(", ")
+        ))
+    }
+}
+
+fn parse_drm_connector_name(dir_name: &str) -> Option<&str> {
+    let rest = dir_name.strip_prefix("card")?;
+    let (card_digits, connector) = rest.split_once('-')?;
+    if card_digits.is_empty()
+        || !card_digits.bytes().all(|b| b.is_ascii_digit())
+        || connector.is_empty()
+    {
+        return None;
+    }
+    Some(connector)
+}
+
+/// Scans `<sys_root>/class/drm/card*-*` (skipping bare `card0`/`renderD128`) and classifies
+/// connected DRM outputs by DPMS power state (`On` vs `Off`/`Standby`/`Suspend`).
+pub fn probe_drm_display_power(sys_root: &Path) -> DrmDisplayPower {
+    let mut power = DrmDisplayPower::default();
+    let drm_dir = sys_root.join("class").join("drm");
+    let Ok(entries) = fs::read_dir(&drm_dir) else {
+        return power;
+    };
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let Some(connector) = parse_drm_connector_name(name_str) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(status) = fs::read_to_string(path.join("status")) else {
+            continue;
+        };
+        if !status.trim().eq_ignore_ascii_case("connected") {
+            continue;
+        }
+
+        let conn_owned = connector.to_owned();
+        power.connected_outputs.push(conn_owned.clone());
+
+        if let Ok(dpms) = fs::read_to_string(path.join("dpms")) {
+            let trimmed = dpms.trim();
+            if trimmed.eq_ignore_ascii_case("on") {
+                power.dpms_on.push(conn_owned);
+            } else if trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("standby")
+                || trimmed.eq_ignore_ascii_case("suspend")
+            {
+                power.dpms_sleeping.push(conn_owned);
+            }
+        }
+    }
+
+    power.connected_outputs.sort();
+    power.connected_outputs.dedup();
+    power.dpms_on.sort();
+    power.dpms_on.dedup();
+    power.dpms_sleeping.sort();
+    power.dpms_sleeping.dedup();
+    power
+}
+
+/// Parses `loginctl show-session <id> -p LockedHint --value` output (`yes`/`true`/`1`).
+pub fn parse_locked_hint(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+}
+
+fn is_graphical_session_locked() -> bool {
+    let Some(session_id) = non_empty_env("XDG_SESSION_ID") else {
+        return false;
+    };
+    if !command_in_path("loginctl") {
+        return false;
+    }
+    let Ok(out) = run_cmd_capture_bounded_with_env(
+        "loginctl",
+        &[
+            "show-session",
+            &session_id,
+            "-p",
+            "LockedHint",
+            "--value",
+        ],
+        &[],
+        Duration::from_millis(1_000),
+        4 * 1024,
+    ) else {
+        return false;
+    };
+    out.success && parse_locked_hint(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn format_display_capture_diagnosis(
+    sys_root: &Path,
+    raw_error: &str,
+    session_locked: bool,
+) -> String {
+    let mut hints = Vec::new();
+    let power = probe_drm_display_power(sys_root);
+    if let Some(sleep_hint) = power.sleep_hint()
+        && !raw_error.contains(&sleep_hint)
+    {
+        hints.push(sleep_hint);
+    }
+    if session_locked && !raw_error.contains("LockedHint=yes") {
+        hints.push("graphical session is locked (LockedHint=yes)".to_owned());
+    }
+    if hints.is_empty() {
+        raw_error.to_owned()
+    } else if raw_error.trim().is_empty() {
+        hints.join("; ")
+    } else {
+        format!("{raw_error} — {}", hints.join("; "))
+    }
+}
+
+/// Enriches a Linux display capture failure message with passive DRM DPMS power-save
+/// and optional `loginctl` session-lock (`LockedHint`) diagnostics.
+pub fn diagnose_display_capture_failure(sys_root: &Path, raw_error: &str) -> String {
+    format_display_capture_diagnosis(sys_root, raw_error, is_graphical_session_locked())
+}
+
+fn enrich_capture_error_with_diagnostics(err: S2Error) -> S2Error {
+    let sys_root = Path::new("/sys");
+    match err {
+        S2Error::Adapter(msg) => {
+            S2Error::Adapter(diagnose_display_capture_failure(sys_root, &msg))
+        }
+        S2Error::CapabilityUnavailable {
+            namespace,
+            host,
+            reason,
+            siblings,
+        } => S2Error::CapabilityUnavailable {
+            namespace,
+            host,
+            reason: diagnose_display_capture_failure(sys_root, &reason),
+            siblings,
+        },
+        other => other,
+    }
+}
+
+/// Passive probe result for demand-activated headless virtual display runtimes (0% idle load).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDisplayProbe {
+    pub backend: String,
+    pub available: bool,
+    pub detected_runtimes: Vec<String>,
+    pub reason: Option<String>,
+}
+
+const VIRTUAL_DISPLAY_RUNTIMES: &[(&str, &str)] = &[
+    ("weston", "linux/virtual-weston-headless"),
+    ("cage", "linux/virtual-cage-headless"),
+    ("sway", "linux/virtual-sway-headless"),
+    ("Xvfb", "linux/virtual-xvfb"),
+];
+
+/// Classifies installed headless virtual display runtimes in native-first priority order:
+/// `weston` > `cage` > `sway` > `Xvfb`. Pure and unit-testable (never spawns any process).
+pub fn probe_virtual_display_runtimes(path_bins: &[&str]) -> VirtualDisplayProbe {
+    let mut detected_runtimes = Vec::new();
+    let mut selected_backend: Option<&str> = None;
+
+    for &(bin, backend) in VIRTUAL_DISPLAY_RUNTIMES {
+        if path_bins.contains(&bin) {
+            if selected_backend.is_none() {
+                selected_backend = Some(backend);
+            }
+            detected_runtimes.push(bin.to_owned());
+        }
+    }
+
+    if let Some(backend) = selected_backend {
+        VirtualDisplayProbe {
+            backend: backend.to_owned(),
+            available: true,
+            detected_runtimes,
+            reason: None,
+        }
+    } else {
+        VirtualDisplayProbe {
+            backend: "linux/virtual-none".to_owned(),
+            available: false,
+            detected_runtimes,
+            reason: Some(
+                "no headless virtual display runtime (`weston`, `cage`, `sway`, or `Xvfb`) found in PATH"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// Passively probes `PATH` for headless virtual display runtimes (`weston`, `cage`, `sway`, `Xvfb`)
+/// with strictly 0% idle load (never spawns any compositor or X server).
+pub fn probe_live_virtual_display_runtimes() -> VirtualDisplayProbe {
+    let mut found = Vec::with_capacity(VIRTUAL_DISPLAY_RUNTIMES.len());
+    for &(bin, _) in VIRTUAL_DISPLAY_RUNTIMES {
+        if command_in_path(bin) {
+            found.push(bin);
+        }
+    }
+    probe_virtual_display_runtimes(&found)
+}
+
 /// Returns the advertised `system.display.*` backend label for `probe`, or `None` on headless hosts.
 pub fn display_backend_for_probe(probe: &LinuxNamespaceProbe) -> Option<&'static str> {
     if !probe.graphical {
@@ -1068,15 +1306,16 @@ pub fn capture_display_screenshot(
     }
 
     if let Some(err) = combined_err {
-        return Err(err);
+        return Err(enrich_capture_error_with_diagnostics(err));
     }
 
-    let reason = if probe.wayland {
+    let raw_reason = if probe.wayland {
         "Wayland screenshot capture requires `cosmic-screenshot` (COSMIC), `grim` (wlroots/Hyprland/Sway), `spectacle` (KDE Plasma), or a reachable D-Bus session bus (`xdg-desktop-portal`)"
     } else {
         "X11 screenshot capture requires `import` (ImageMagick) or `ffmpeg` in PATH (install e.g. `sudo apt install imagemagick` or `sudo apt install ffmpeg`)"
     };
-    Err(capability_unavailable(&probe, host, &namespace, reason))
+    let diagnosed = diagnose_display_capture_failure(Path::new("/sys"), raw_reason);
+    Err(capability_unavailable(&probe, host, &namespace, diagnosed))
 }
 
 // ============================================================================
@@ -2065,5 +2304,117 @@ mod tests {
             desktop_process_rank("plasmashell").unwrap()
                 < desktop_process_rank("dbus-run-session").unwrap()
         );
+    }
+
+    #[test]
+    fn probe_drm_display_power_classifies_sleeping_awake_and_disconnected_outputs() {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "s2-drm-dpms-test-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let drm = root.join("class").join("drm");
+
+        // Bare card0 / renderD128 must be skipped cleanly.
+        fs::create_dir_all(drm.join("card0")).unwrap();
+        fs::create_dir_all(drm.join("renderD128")).unwrap();
+
+        // Connected output in DPMS Off.
+        let hdmi = drm.join("card0-HDMI-A-2");
+        fs::create_dir_all(&hdmi).unwrap();
+        fs::write(hdmi.join("status"), "connected\n").unwrap();
+        fs::write(hdmi.join("dpms"), "Off\n").unwrap();
+
+        // Disconnected output must be ignored even if dpms says Off/On.
+        let vga = drm.join("card0-VGA-1");
+        fs::create_dir_all(&vga).unwrap();
+        fs::write(vga.join("status"), "disconnected\n").unwrap();
+        fs::write(vga.join("dpms"), "On\n").unwrap();
+
+        let sleeping = probe_drm_display_power(&root);
+        assert_eq!(sleeping.connected_outputs, vec!["HDMI-A-2"]);
+        assert!(sleeping.dpms_on.is_empty());
+        assert_eq!(sleeping.dpms_sleeping, vec!["HDMI-A-2"]);
+        assert!(sleeping.all_sleeping());
+        assert_eq!(
+            sleeping.sleep_hint().as_deref(),
+            Some(
+                "display output(s) [HDMI-A-2] are in DPMS Off/Standby power-save mode — compositor halted frame presentation; wake the display or disable idle screen-off"
+            )
+        );
+
+        // `diagnose_display_capture_failure` enriches timeout errors with DPMS sleep hint.
+        let enriched = diagnose_display_capture_failure(
+            &root,
+            "`cosmic-screenshot` timed out after 10000ms",
+        );
+        assert!(
+            enriched.contains("`cosmic-screenshot` timed out after 10000ms"),
+            "missing raw error: {enriched}"
+        );
+        assert!(
+            enriched.contains("display output(s) [HDMI-A-2] are in DPMS Off/Standby power-save mode"),
+            "missing DPMS hint: {enriched}"
+        );
+
+        // Session-lock helper & formatting.
+        assert!(parse_locked_hint("yes\n"));
+        assert!(parse_locked_hint("TRUE"));
+        assert!(parse_locked_hint("1"));
+        assert!(!parse_locked_hint("no\n"));
+        assert!(!parse_locked_hint(""));
+        let locked_diag = format_display_capture_diagnosis(&root, "capture timeout", true);
+        assert!(locked_diag.contains("HDMI-A-2"));
+        assert!(locked_diag.contains("graphical session is locked (LockedHint=yes)"));
+
+        // Adding an awake connected output (DP-1 On) clears `all_sleeping()`.
+        let dp1 = drm.join("card1-DP-1");
+        fs::create_dir_all(&dp1).unwrap();
+        fs::write(dp1.join("status"), "connected\n").unwrap();
+        fs::write(dp1.join("dpms"), "On\n").unwrap();
+
+        let mixed = probe_drm_display_power(&root);
+        assert_eq!(mixed.connected_outputs, vec!["DP-1", "HDMI-A-2"]);
+        assert_eq!(mixed.dpms_on, vec!["DP-1"]);
+        assert_eq!(mixed.dpms_sleeping, vec!["HDMI-A-2"]);
+        assert!(!mixed.all_sleeping());
+        assert!(mixed.sleep_hint().is_none());
+
+        let unchanged = format_display_capture_diagnosis(&root, "capture failed", false);
+        assert_eq!(unchanged, "capture failed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_virtual_display_runtimes_follows_native_first_priority() {
+        let all = probe_virtual_display_runtimes(&["Xvfb", "sway", "cage", "weston"]);
+        assert!(all.available);
+        assert_eq!(all.backend, "linux/virtual-weston-headless");
+        assert_eq!(all.detected_runtimes, vec!["weston", "cage", "sway", "Xvfb"]);
+        assert!(all.reason.is_none());
+
+        let cage = probe_virtual_display_runtimes(&["Xvfb", "cage", "sway"]);
+        assert!(cage.available);
+        assert_eq!(cage.backend, "linux/virtual-cage-headless");
+        assert_eq!(cage.detected_runtimes, vec!["cage", "sway", "Xvfb"]);
+
+        let sway = probe_virtual_display_runtimes(&["sway", "Xvfb"]);
+        assert!(sway.available);
+        assert_eq!(sway.backend, "linux/virtual-sway-headless");
+        assert_eq!(sway.detected_runtimes, vec!["sway", "Xvfb"]);
+
+        let xvfb = probe_virtual_display_runtimes(&["Xvfb"]);
+        assert!(xvfb.available);
+        assert_eq!(xvfb.backend, "linux/virtual-xvfb");
+        assert_eq!(xvfb.detected_runtimes, vec!["Xvfb"]);
+
+        let none = probe_virtual_display_runtimes(&["bash", "ffmpeg"]);
+        assert!(!none.available);
+        assert_eq!(none.backend, "linux/virtual-none");
+        assert!(none.detected_runtimes.is_empty());
+        assert!(none.reason.as_deref().unwrap_or("").contains("weston"));
     }
 }

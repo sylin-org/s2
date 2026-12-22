@@ -409,6 +409,133 @@ fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
     finalize_monitors(raw)
 }
 
+/// Backend identifier for Windows WDDM Indirect Display / virtual display status.
+pub const VIRTUAL_DISPLAY_BACKEND: &str = "windows/wddm-idd";
+/// Setup check item ID linking `system.display.virtual` to `s2 setup --check`.
+pub const VIRTUAL_DISPLAY_SETUP_ITEM_ID: &str = "media-virtual-display";
+
+/// Passive snapshot of Windows physical display and WDDM Indirect Display (IDD) virtual driver readiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsVirtualDisplayStatus {
+    pub backend: &'static str,
+    pub available: bool,
+    pub active: bool,
+    pub physical_monitors: usize,
+    pub virtual_drivers: Vec<String>,
+    pub reason: Option<String>,
+}
+
+/// Recognizes common Windows WDDM Indirect Display (IDD) and virtual display adapters
+/// from display adapter / device description strings without fabricating any synthetic state.
+pub fn detect_virtual_display_drivers(adapter_names: &[&str]) -> Vec<String> {
+    const PATTERNS: &[&str] = &[
+        "virtual display",
+        "indirect display",
+        "iddsampledriver",
+        "parsec virtual display",
+        "chrome remote desktop",
+        "displaylink",
+        "sudomaker",
+    ];
+
+    let mut detected: Vec<String> = Vec::new();
+    for &raw in adapter_names {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if PATTERNS.iter().any(|pat| low.contains(pat))
+            && !detected
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            detected.push(trimmed.to_owned());
+        }
+    }
+    detected
+}
+
+fn push_unique_ci(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Passively enumerates installed Windows display adapter description strings via
+/// `EnumDisplayDevicesW` and DXGI `EnumAdapters1` (zero subprocesses, 0% idle load).
+pub fn enumerate_display_adapter_names() -> Vec<String> {
+    let mut names = Vec::new();
+
+    for dev_num in 0u32..64 {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `PCWSTR::null()` enumerates all installed display adapters; `dd.cb` is initialized.
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_num, &mut dd, 0) };
+        if !ok.as_bool() {
+            break;
+        }
+        let desc = from_wide_slice(&dd.DeviceString);
+        push_unique_ci(&mut names, &desc);
+    }
+
+    // SAFETY: Standard read-only DXGI 1.1 factory enumeration.
+    if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        let mut adapter_idx = 0u32;
+        loop {
+            // SAFETY: Enumerates DXGI adapters sequentially until `DXGI_ERROR_NOT_FOUND`.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+                break;
+            };
+            // SAFETY: `GetDesc1` populates `DXGI_ADAPTER_DESC1` for the adapter.
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                let adapter_desc = from_wide_slice(&desc.Description);
+                push_unique_ci(&mut names, &adapter_desc);
+            }
+            adapter_idx += 1;
+        }
+    }
+
+    names
+}
+
+/// Passively probes Windows active monitors and installed WDDM Indirect Display (IDD)
+/// virtual display drivers (0% idle load — never creates or starts virtual displays).
+pub fn probe_virtual_display_status() -> WindowsVirtualDisplayStatus {
+    let monitors = enumerate_monitors();
+    let adapter_names = enumerate_display_adapter_names();
+    let name_refs: Vec<&str> = adapter_names.iter().map(String::as_str).collect();
+    let virtual_drivers = detect_virtual_display_drivers(&name_refs);
+
+    let physical_monitors = monitors.len();
+    let has_virtual = !virtual_drivers.is_empty();
+    let available = physical_monitors > 0 || has_virtual;
+    let active = has_virtual;
+    let reason = if available {
+        None
+    } else {
+        Some(
+            "no active physical display or Windows WDDM Indirect Display (IDD) virtual display driver detected"
+                .to_owned(),
+        )
+    };
+
+    WindowsVirtualDisplayStatus {
+        backend: VIRTUAL_DISPLAY_BACKEND,
+        available,
+        active,
+        physical_monitors,
+        virtual_drivers,
+        reason,
+    }
+}
+
 /// Enumerates all active Windows display monitors via Win32 GDI.
 ///
 /// Returns an empty `Vec` cleanly in headless / Session-0 contexts with no active displays.
@@ -2604,5 +2731,44 @@ mod tests {
             "JPEG bottom-right pixel mismatch: {:?}",
             &dec_jpg.rgb[br_idx..br_idx + 3]
         );
+    }
+
+    #[test]
+    fn detect_virtual_display_drivers_recognizes_wddm_idd_and_ignores_physical_gpus() {
+        let adapters = [
+            "AMD Radeon RX 7900 XTX",
+            "NVIDIA GeForce RTX 4090",
+            "Intel(R) UHD Graphics 770",
+            "Microsoft Basic Display Adapter",
+            "Parsec Virtual Display Adapter",
+            "Chrome Remote Desktop Display Driver",
+            "IddSampleDriver Device HDR",
+            "SudoMaker Virtual Display",
+            "DisplayLink USB Device",
+            "Virtual Display Driver (WDDM Indirect Display)",
+            "parsec virtual display adapter", // case-insensitive duplicate must be deduplicated
+            "   ",
+        ];
+
+        let detected = detect_virtual_display_drivers(&adapters);
+        assert_eq!(
+            detected,
+            vec![
+                "Parsec Virtual Display Adapter",
+                "Chrome Remote Desktop Display Driver",
+                "IddSampleDriver Device HDR",
+                "SudoMaker Virtual Display",
+                "DisplayLink USB Device",
+                "Virtual Display Driver (WDDM Indirect Display)",
+            ]
+        );
+
+        let physical_only = [
+            "AMD Radeon RX 7900 XTX",
+            "NVIDIA GeForce RTX 4090",
+            "Intel(R) Arc(TM) A770 Graphics",
+        ];
+        assert!(detect_virtual_display_drivers(&physical_only).is_empty());
+        assert!(detect_virtual_display_drivers(&[]).is_empty());
     }
 }

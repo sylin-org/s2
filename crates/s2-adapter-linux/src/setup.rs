@@ -57,6 +57,8 @@ pub struct LinuxSetupProbe {
     pub has_wl_clipboard: bool,
     pub has_xclip: bool,
     pub has_xsel: bool,
+    pub has_virtual_display_runtime: bool,
+    pub virtual_display_runtimes: Vec<String>,
 
     // Daemon / persistence signals
     pub daemon_service_path: Option<String>,
@@ -97,6 +99,8 @@ pub fn synthesize_linux_setup(probe: &LinuxSetupProbe) -> SetupReport {
     items.push(build_ffmpeg_item(probe, &elev));
     if probe.graphical_session {
         items.push(build_clipboard_item(probe, &elev));
+    } else if !probe.has_virtual_display_runtime {
+        items.push(build_virtual_display_item(probe, &elev));
     }
 
     // 4. Daemon & Autostart
@@ -265,6 +269,10 @@ pub fn collect_linux_setup(
         (false, false, false)
     };
 
+    let vd_probe = crate::desktop::probe_live_virtual_display_runtimes();
+    let has_virtual_display_runtime = vd_probe.available;
+    let virtual_display_runtimes = vd_probe.detected_runtimes;
+
     // Daemon / autostart service unit presence
     let daemon_service_path = detect_daemon_service_path();
 
@@ -305,6 +313,8 @@ pub fn collect_linux_setup(
         has_wl_clipboard,
         has_xclip,
         has_xsel,
+        has_virtual_display_runtime,
+        virtual_display_runtimes,
         daemon_service_path,
     };
 
@@ -820,6 +830,79 @@ fn build_clipboard_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
         detected_detail: format!(
             "{session_label} graphical session detected, but neither `wl-copy`/`wl-paste` nor `xclip` is installed."
         ),
+        native_commands,
+        config_snippet,
+        auto_applicable: false,
+    }
+}
+
+fn build_virtual_display_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
+    let impact_without = "All host telemetry, CLI queries, and text-mode virtual consoles (`system.console`) work normally on headless hosts.".to_owned();
+    let unlocks = "Demand-activated headless graphical virtual display (`system.display.virtual`, 0% idle load) via `weston`, `cage`, `sway`, or `Xvfb`.".to_owned();
+
+    let (requires_elevation, native_commands, config_snippet) = match classify_distro(probe) {
+        DistroFamily::NixOs => (
+            true,
+            vec![elevated_cmd(elev, "nixos-rebuild switch")],
+            Some(
+                "\
+# /etc/nixos/configuration.nix
+environment.systemPackages = [ pkgs.weston ]; # lightweight headless Wayland (or pkgs.xorg.xorgserver for Xvfb)"
+                    .to_owned(),
+            ),
+        ),
+        DistroFamily::Alpine => (
+            true,
+            vec![elevated_cmd(elev, "apk add weston")],
+            Some("# Alternative lightweight X11 headless runtime: apk add xvfb-run".to_owned()),
+        ),
+        DistroFamily::DebianUbuntu => (
+            true,
+            vec![elevated_cmd(elev, "apt install -y weston")],
+            Some("# Alternative lightweight X11 headless runtime: apt install -y xvfb".to_owned()),
+        ),
+        DistroFamily::Arch => (
+            true,
+            vec![elevated_cmd(elev, "pacman -S --noconfirm weston")],
+            Some("# Alternative lightweight X11 headless runtime: pacman -S --noconfirm xorg-server-xvfb".to_owned()),
+        ),
+        DistroFamily::FedoraOstree => (
+            true,
+            vec![elevated_cmd(elev, "rpm-ostree install weston")],
+            Some("# Alternative lightweight X11 headless runtime: rpm-ostree install xorg-x11-server-Xvfb".to_owned()),
+        ),
+        DistroFamily::FedoraRhel => (
+            true,
+            vec![elevated_cmd(elev, "dnf install -y weston")],
+            Some("# Alternative lightweight X11 headless runtime: dnf install -y xorg-x11-server-Xvfb".to_owned()),
+        ),
+        DistroFamily::OpenSuse => (
+            true,
+            vec![elevated_cmd(elev, "zypper install -y weston")],
+            Some("# Alternative lightweight X11 headless runtime: zypper install -y xorg-x11-server-extra".to_owned()),
+        ),
+        DistroFamily::Void => (
+            true,
+            vec![elevated_cmd(elev, "xbps-install -Sy weston")],
+            Some("# Alternative lightweight X11 headless runtime: xbps-install -Sy xorg-server-xvfb".to_owned()),
+        ),
+        DistroFamily::Unknown => (false, Vec::new(), None),
+    };
+
+    SetupCheckItem {
+        id: crate::desktop::VIRTUAL_DISPLAY_SETUP_ITEM_ID.to_owned(),
+        category: SetupCategory::media_desktop,
+        title: "Install headless virtual display runtime (weston / Xvfb)".to_owned(),
+        status: SetupItemStatus::optional,
+        requires_elevation,
+        elevation_tool: if requires_elevation {
+            elev.to_owned()
+        } else {
+            String::new()
+        },
+        impact_without,
+        unlocks,
+        detected_detail: "Host is headless (no active Wayland/X11 session) and no virtual display runtime (`weston`, `cage`, `sway`, `Xvfb`) was found in PATH.".to_owned(),
         native_commands,
         config_snippet,
         auto_applicable: false,
@@ -1726,6 +1809,7 @@ mod tests {
             elevation_tool: String::new(),
             has_cap_dac_read_search: true,
             has_ffmpeg: true,
+            has_virtual_display_runtime: true,
             daemon_service_path: Some("/etc/systemd/system/s2.service".to_owned()),
             ..base_probe()
         };
@@ -2067,5 +2151,76 @@ To                         Action      From
         assert!(parse_tty_group_membership(status_in_tty, etc_group));
         assert!(!parse_tty_group_membership(status_not_in_tty, etc_group));
         assert!(!parse_tty_group_membership(status_in_tty, "root:x:0:\n"));
+    }
+
+    #[test]
+    fn media_virtual_display_setup_item_only_emitted_when_headless_without_runtime() {
+        // Headless Ubuntu with no virtual display runtime -> emits read-only optional item.
+        let headless_ubuntu = LinuxSetupProbe {
+            graphical_session: false,
+            has_virtual_display_runtime: false,
+            ..base_probe()
+        };
+        let report = synthesize_linux_setup(&headless_ubuntu);
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.id == "media-virtual-display")
+            .expect("media-virtual-display item");
+        assert_eq!(item.category, SetupCategory::media_desktop);
+        assert_eq!(item.status, SetupItemStatus::optional);
+        assert!(!item.auto_applicable);
+        assert_eq!(item.native_commands, vec!["sudo apt install -y weston"]);
+
+        // Headless NixOS -> declarative configuration snippet, never auto-applied.
+        let headless_nix = LinuxSetupProbe {
+            distro: "NixOS 26.11".to_owned(),
+            os_release_id: "nixos".to_owned(),
+            is_nixos: true,
+            graphical_session: false,
+            has_virtual_display_runtime: false,
+            ..base_probe()
+        };
+        let nix_report = synthesize_linux_setup(&headless_nix);
+        let nix_item = nix_report
+            .items
+            .iter()
+            .find(|i| i.id == "media-virtual-display")
+            .expect("nixos media-virtual-display");
+        assert!(!nix_item.auto_applicable);
+        assert!(
+            nix_item
+                .config_snippet
+                .as_deref()
+                .unwrap_or("")
+                .contains("pkgs.weston")
+        );
+
+        // Omitted when graphical session is active OR virtual display runtime is installed.
+        let desktop_probe = LinuxSetupProbe {
+            graphical_session: true,
+            wayland: true,
+            has_virtual_display_runtime: false,
+            ..base_probe()
+        };
+        assert!(
+            !synthesize_linux_setup(&desktop_probe)
+                .items
+                .iter()
+                .any(|i| i.id == "media-virtual-display")
+        );
+
+        let installed_probe = LinuxSetupProbe {
+            graphical_session: false,
+            has_virtual_display_runtime: true,
+            virtual_display_runtimes: vec!["weston".to_owned()],
+            ..base_probe()
+        };
+        assert!(
+            !synthesize_linux_setup(&installed_probe)
+                .items
+                .iter()
+                .any(|i| i.id == "media-virtual-display")
+        );
     }
 }
