@@ -1623,7 +1623,7 @@ mod tests {
 
         let peer1_card = verified_peer_card.clone();
         let peer1_server = MockKoiServer::start(move |req| {
-            if req.method == "GET" && req.path == "/api/this/card" {
+            if req.method == "GET" && req.path == "/api/v1/s2?c=card" {
                 (
                     200,
                     serde_json::to_string(&S2Response::Card(peer1_card.clone())).unwrap(),
@@ -1635,7 +1635,7 @@ mod tests {
 
         let peer2_card = ambient_peer_card.clone();
         let peer2_server = MockKoiServer::start(move |req| {
-            if req.method == "GET" && req.path == "/api/this/card" {
+            if req.method == "GET" && req.path == "/api/v1/s2?c=card" {
                 (
                     200,
                     serde_json::to_string(&S2Response::Card(peer2_card.clone())).unwrap(),

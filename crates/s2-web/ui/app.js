@@ -649,21 +649,23 @@
 
   function buildConsoleReadUrl(vtId) {
     const clean = String(vtId || "").trim();
-    if (!clean || clean === "active") return "/api/this/ns/console";
-    return `/api/this/ns/console/${encodeURIComponent(clean)}`;
+    const cmd = (!clean || clean === "active") ? "console" : `console/${clean}`;
+    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function buildConsolePngUrl(vtId) {
-    return `${buildConsoleReadUrl(vtId)}?mime=image/png&format=raw`;
+    const clean = String(vtId || "").trim();
+    const cmd = (!clean || clean === "active")
+      ? "get console as image/png"
+      : `get console/${clean} as image/png`;
+    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function buildConsoleWatchUrl(vtId, cadence = "250ms") {
     const clean = String(vtId || "").trim();
-    const base = (!clean || clean === "active")
-      ? "/api/watch/console"
-      : `/api/watch/console/${encodeURIComponent(clean)}`;
-    const qs = cadence ? `?every=${encodeURIComponent(cadence)}` : "";
-    return `${base}${qs}`;
+    const target = (!clean || clean === "active") ? "console" : `console/${clean}`;
+    const cmd = cadence ? `watch ${target} every ${cadence}` : `watch ${target}`;
+    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function classifyConsoleError(err) {
@@ -1347,14 +1349,14 @@
   async function bootstrap() {
     const results = await Promise.allSettled([
       apiJson("/", { headers: { Accept: "application/json" } }),
-      apiJson("/api/describe"),
-      apiJson("/api/this"),
-      apiJson("/api/this/card"),
-      apiJson("/api/this/doctor"),
-      apiJson("/api/lan/cards"),
-      apiJson("/api/koi"),
-      apiJson("/api/policy"),
-      apiJson("/api/describe/codec")
+      s2Get("describe"),
+      s2Get("this"),
+      s2Get("card"),
+      s2Get("doctor"),
+      s2Get("fleet"),
+      apiJson("/api/v1/koi"),
+      apiJson("/api/v1/policy"),
+      apiJson("/api/v1/codec")
     ]);
 
     if (results[0].status === "fulfilled") state.manifest = results[0].value;
@@ -1930,11 +1932,7 @@
     entry.doctorLoading = true;
     entry.doctorError = null;
     try {
-      const resp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cmd: "doctor" })
-      });
+      const resp = await s2Get(`fleet/${peerId} doctor`);
       const first = resp?.kind === "fleet_result" && Array.isArray(resp.results)
         ? resp.results[0]?.response
         : resp;
@@ -1967,7 +1965,7 @@
     }
     if (machineKey === "this") {
       try {
-        const resp = await apiJson(`/api/this/${encodeURIComponent(lens)}`);
+        const resp = await s2Get(lens);
         state.thisLenses.set(lens, { data: resp, error: null });
       } catch (e) {
         state.thisLenses.set(lens, { data: null, error: e?.error || "Failed to load lens" });
@@ -1979,11 +1977,7 @@
       const peerId = machineKey.slice(5);
       const entry = getPeerEntry(peerId);
       try {
-        const resp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: lens })
-        });
+        const resp = await s2Get(`fleet/${peerId} ${lens}`);
         const inner = resp?.kind === "fleet_result" && Array.isArray(resp.results)
           ? resp.results[0]?.response
           : resp;
@@ -2007,21 +2001,13 @@
     try {
       let resp;
       if (machineKey === "this") {
-        resp = await apiJson("/api/exec", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: action })
-        });
+        resp = await s2Post(action);
         if (action === "snapshot") state.thisSnapshot = resp;
         else state.thisDiff = resp;
       } else {
         const peerId = machineKey.slice(5);
         const entry = getPeerEntry(peerId);
-        const raw = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: action })
-        });
+        const raw = await s2Post(`fleet/${peerId} ${action}`);
         resp = raw?.kind === "fleet_result" && Array.isArray(raw.results)
           ? raw.results[0]?.response || raw
           : raw;
@@ -2357,21 +2343,16 @@
       try {
         let receipt = null;
         if (isThis) {
-          const resp = await apiJson("/api/this/ns/system.name", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ value: nextName, dry_run: dryRun })
-          });
-          receipt = resp?.kind === "namespace_receipt" ? resp : resp;
-        } else {
           const cmd = dryRun
             ? `set system.name ${nextName} --dry-run`
             : `set system.name ${nextName}`;
-          const resp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ cmd })
-          });
+          const resp = dryRun ? await s2Get(cmd) : await s2Post(cmd);
+          receipt = resp?.kind === "namespace_receipt" ? resp : resp;
+        } else {
+          const cmd = dryRun
+            ? `fleet/${peerId} set system.name ${nextName} --dry-run`
+            : `fleet/${peerId} set system.name ${nextName}`;
+          const resp = dryRun ? await s2Get(cmd) : await s2Post(cmd);
           if (resp?.kind === "fleet_result") {
             const fail = (resp.failures || [])[0];
             if (fail) {
@@ -3135,11 +3116,7 @@
       }
       const cmd = vtId && vtId !== "active" ? `console/${vtId}` : "console";
       try {
-        const resp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd })
-        });
+        const resp = await s2Get(`fleet/${peerId} ${cmd}`);
         const inner = unwrapFleetResponse(resp);
         if (inner?.value?.type === "console_screen") {
           slot.buffer = normalizeConsoleBuffer(inner.value);
@@ -3167,7 +3144,7 @@
       if (!cs.vtsLoaded || force) {
         cs.vtsLoading = true;
         try {
-          const vtsResp = await apiJson("/api/this/ns/console.vts");
+          const vtsResp = await s2Get("console.vts");
           cs.vts = Array.isArray(vtsResp?.rows) ? vtsResp.rows : [];
         } catch (_) {
           cs.vts = [];
@@ -3189,11 +3166,7 @@
       const slot = getPeerConsoleSlot(peerId);
       if (!slot.vtsLoaded || force) {
         try {
-          const vtsResp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ cmd: "console.vts" })
-          });
+          const vtsResp = await s2Get(`fleet/${peerId} console.vts`);
           const innerVts = unwrapFleetResponse(vtsResp);
           slot.vts = Array.isArray(innerVts?.rows) ? innerVts.rows : [];
         } catch (_) {
@@ -3320,7 +3293,7 @@
       if (cs.loading && !cs.buffer && !cs.errorInfo) {
         termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
           el("div", { class: "console-callout-title", text: "Reading virtual console…" }),
-          el("p", { class: "console-callout-body", text: "Fetching one-shot snapshot from GET /api/this/ns/console." })
+          el("p", { class: "console-callout-body", text: "Fetching one-shot snapshot from GET /api/v1/s2?c=console." })
         ));
       } else if (cs.errorInfo) {
         termHostEl.appendChild(buildConsoleCalloutNode(cs.errorInfo, { allowPolicyLink: true }));
@@ -3336,7 +3309,7 @@
       const statusBarEl = el("div", { class: "console-statusbar" });
       renderConsoleStatusBar(statusBarEl, cs.buffer, {
         diffsTotal: cs.diffsTotal,
-        idleText: cs.errorInfo ? cs.errorInfo.title : "Idle (0% load) · GET /api/this/ns/console"
+        idleText: cs.errorInfo ? cs.errorInfo.title : "Idle (0% load) · GET /api/v1/s2?c=console"
       });
 
       const frame = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
@@ -3354,7 +3327,7 @@
       return;
     }
 
-    // Remote peer console lens via POST /api/lan/{host}/exec
+    // Remote peer console lens via GET /api/v1/s2?c=fleet/{host} console
     const peerId = machineKey.slice(5);
     const slot = getPeerConsoleSlot(peerId);
     const statusLabel = slot.loading
@@ -3416,7 +3389,7 @@
     if (slot.loading && !slot.buffer && !slot.errorInfo) {
       termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
         el("div", { class: "console-callout-title", text: `Querying ${peerId} console…` }),
-        el("p", { class: "console-callout-body", text: `POST /api/lan/${peerId}/exec {"cmd":"console"}` })
+        el("p", { class: "console-callout-body", text: `GET /api/v1/s2?c=fleet/${peerId} console` })
       ));
     } else if (slot.errorInfo) {
       termHostEl.appendChild(buildConsoleCalloutNode(slot.errorInfo, { allowPolicyLink: false }));
@@ -3433,7 +3406,7 @@
     renderConsoleStatusBar(statusBarEl, slot.buffer, {
       idleText: slot.errorInfo
         ? slot.errorInfo.title
-        : `POST /api/lan/${peerId}/exec {"cmd":"console"}`
+        : `GET /api/v1/s2?c=fleet/${peerId} console`
     });
 
     const frame = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
@@ -3521,6 +3494,7 @@
 
   function extractWolEntries(resp) {
     if (Array.isArray(resp)) return resp;
+    if (Array.isArray(resp?.value?.entries?.entries)) return resp.value.entries.entries;
     if (Array.isArray(resp?.entries)) return resp.entries;
     if (Array.isArray(resp?.rows)) return resp.rows;
     if (Array.isArray(resp?.hosts)) return resp.hosts;
@@ -3820,10 +3794,10 @@
     if (state.wolCacheLoaded && !force) return;
     state.wolCacheLoading = true;
     try {
-      const resp = await apiJson("/api/lan/wol");
+      const resp = await s2Get("get power.wol.cache");
       state.wolCache = extractWolEntries(resp);
     } catch {
-      // Keep existing cache cleanly if /api/lan/wol is unavailable
+      // Keep existing cache cleanly if get power.wol.cache is unavailable
     } finally {
       state.wolCacheLoading = false;
       state.wolCacheLoaded = true;
@@ -3847,27 +3821,23 @@
     const fetchLocalOrRemote = async () => {
       if (machineKey === "this") {
         return Promise.allSettled([
-          apiJson("/api/this/ns/system.power"),
-          apiJson("/api/this/ns/system.session"),
-          apiJson("/api/this/ns/system.substrate"),
-          apiJson("/api/lan/wol"),
+          s2Get("get system.power"),
+          s2Get("get system.session"),
+          s2Get("get system.substrate"),
+          s2Get("get power.wol.cache"),
           s2ExecForMachine("this", "get update", { method: "GET", timeoutMs: 25000 })
         ]);
       }
       const peerId = machineKey.slice(5);
       const execRemote = async (cmd) => {
-        const raw = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd })
-        });
+        const raw = await s2Get(`fleet/${peerId} ${cmd}`);
         return unwrapOpsFleetResponse(raw, peerId);
       };
       return Promise.allSettled([
         execRemote("get power"),
         execRemote("get session"),
         execRemote("get substrate"),
-        apiJson("/api/lan/wol"),
+        s2Get("get power.wol.cache"),
         s2ExecForMachine(machineKey, "get update", { method: "GET", timeoutMs: 25000 })
       ]);
     };
@@ -4372,21 +4342,9 @@
     }
 
     try {
-      let receipt;
-      if (isThis) {
-        receipt = await apiJson("/api/exec", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd })
-        });
-      } else {
-        const raw = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd })
-        });
-        receipt = unwrapOpsFleetResponse(raw, peerId);
-      }
+      const fullCmd = isThis ? cmd : `fleet/${peerId} ${cmd}`;
+      const raw = dryRun ? await s2Get(fullCmd) : await s2Post(fullCmd);
+      const receipt = isThis ? raw : unwrapOpsFleetResponse(raw, peerId);
 
       const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
       const message = receipt?.message || `${actionDef.label} completed`;
@@ -4427,11 +4385,10 @@
 
   async function sendWakePacket(targetHost, dryRun) {
     try {
-      const resp = await apiJson(`/api/lan/${encodeURIComponent(targetHost)}/wake`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: Boolean(dryRun) })
-      });
+      const safeTarget = quoteShellArg(targetHost);
+      const resp = dryRun
+        ? await s2Get(`run power.wake ${safeTarget} --dry-run`)
+        : await s2Post(`run power.wake ${safeTarget}`);
       const outcome = resp?.outcome || (dryRun ? "planned_dry_run" : "applied");
       const message = resp?.message || (dryRun
         ? `Would send Wake-on-LAN magic packet to ${targetHost}`
@@ -5507,14 +5464,10 @@
 
   async function fetchNamespaceForMachine(machineKey, nsPath) {
     if (machineKey === "this") {
-      return apiJson(`/api/this/ns/${nsPath}`);
+      return s2Get(`get ${nsPath}`);
     }
     const peerId = machineKey.slice(5);
-    const resp = await apiJson("/api/exec", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cmd: `lan/${peerId} ${nsPath}` })
-    });
+    const resp = await s2Get(`fleet/${peerId} get ${nsPath}`);
     return unwrapFleetResponse(resp);
   }
 
@@ -5531,12 +5484,8 @@
 
     try {
       const capResp = machineKey === "this"
-        ? await apiJson("/api/this/capabilities")
-        : unwrapFleetResponse(await apiJson("/api/exec", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ cmd: `lan/${machineKey.slice(5)} capabilities` })
-          }));
+        ? await s2Get("capabilities")
+        : unwrapFleetResponse(await s2Get(`fleet/${machineKey.slice(5)} capabilities`));
 
       const caps = Array.isArray(capResp?.rows) ? capResp.rows : [];
       slot.capabilities = caps;
@@ -5613,40 +5562,18 @@
     const dryRun = Boolean(isReadOnly);
 
     try {
-      let resp;
-      if (machineKey === "this") {
-        const qs = dryRun ? "?dry_run=true" : "";
-        if (verb === "set") {
-          const payload = { dry_run: dryRun };
-          if (value !== undefined) payload.value = value;
-          if (fit !== undefined && fit !== "") payload.fit = fit;
-          if (args.length > 0) payload.args = args;
-          resp = await apiJson(`/api/this/ns/${nsPath}${qs}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-        } else {
-          resp = await apiJson(`/api/this/ns/${nsPath}${qs}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ args, dry_run: dryRun })
-          });
-        }
-      } else {
-        const peerId = machineKey.slice(5);
-        const parts = [`lan/${peerId}`, verb, nsPath];
-        if (value !== undefined) parts.push(quoteShellArg(value));
-        if (fit !== undefined && fit !== "") parts.push(quoteShellArg(fit));
-        for (const a of args) parts.push(quoteShellArg(a));
-        if (dryRun) parts.push("--dry-run");
-        const raw = await apiJson("/api/exec", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: parts.join(" ") })
-        });
-        resp = unwrapFleetResponse(raw);
+      const parts = [];
+      if (machineKey !== "this") {
+        parts.push(`fleet/${machineKey.slice(5)}`);
       }
+      parts.push(verb, nsPath);
+      if (value !== undefined) parts.push(quoteShellArg(value));
+      if (fit !== undefined && fit !== "") parts.push(quoteShellArg(fit));
+      for (const a of args) parts.push(quoteShellArg(a));
+      if (dryRun) parts.push("--dry-run");
+      const cmd = parts.join(" ");
+      const raw = dryRun ? await s2Get(cmd) : await s2Post(cmd);
+      const resp = machineKey === "this" ? raw : unwrapFleetResponse(raw);
 
       slot.lastReceipt = resp;
       showToast(resp?.message || (dryRun ? `Dry-run planned for ${nsPath}` : `Updated ${nsPath}`));
@@ -5764,15 +5691,14 @@
     return svg;
   }
 
-  function encodeSpectrumWatchPath(devicePath) {
-    return String(devicePath || "audio.spectrum")
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
+  function buildSpectrumWatchCmd(devicePath, bins, layout) {
+    const target = quoteShellArg(String(devicePath || "audio.spectrum"));
+    return `watch ${target} bins=${bins} layout=${layout} every 33ms`;
   }
 
   function buildSpectrumSseUrl(absolute = false) {
-    const rel = `/api/watch/${encodeSpectrumWatchPath(spectrumState.devicePath)}?bins=${spectrumState.bins}&layout=${encodeURIComponent(spectrumState.layout)}&every=33ms`;
+    const cmd = buildSpectrumWatchCmd(spectrumState.devicePath, spectrumState.bins, spectrumState.layout);
+    const rel = `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
     if (!absolute) return rel;
     const koiBase = state.koi?.connected
       ? safeHttpUrl(state.koi.s2_https_url).replace(/\/+$/, "")
@@ -5836,7 +5762,7 @@
 
     if (!frame) {
       host.appendChild(el("span", {
-        text: `Connecting to /api/watch/${spectrumState.devicePath} · ${spectrumState.bins} bins · ${spectrumState.layout}`
+        text: `Connecting to watch ${spectrumState.devicePath} · ${spectrumState.bins} bins · ${spectrumState.layout}`
       }));
       host.appendChild(el("span", { class: "spectrum-readout-state", text: "waiting" }));
       return;
@@ -7008,7 +6934,7 @@
     );
     container.appendChild(facts);
 
-    // Offline / Uninstrumented Wake-on-LAN support (check local /api/lan/wol cache)
+    // Offline / Uninstrumented Wake-on-LAN support (check local get power.wol.cache)
     if (!state.wolCacheLoaded && !state.wolCacheLoading) {
       ensureWolCacheLoaded(false);
     }
@@ -7380,7 +7306,7 @@
       )
     ));
 
-    // Compact read-only Workload Suitability panel (GET /api/lan/suitable)
+    // Compact read-only Workload Suitability panel (GET /api/v1/s2?c=fleet/all suitable ...)
     container.appendChild(buildWorkloadSuitabilityPanel());
 
     // Fleet Control Plane Wall (demand-activated, auto-refresh OFF by default)
@@ -7465,16 +7391,14 @@
     state.workloadError = null;
     if (state.selectedMachine === "all") renderCardsPane();
 
-    const params = new URLSearchParams();
-    params.set("profile", state.workloadProfile || "inference");
-    params.set("target", "all");
+    const parts = ["fleet/all", "suitable", state.workloadProfile || "inference"];
     const vram = String(state.workloadVram || "").trim();
     const ram = String(state.workloadRam || "").trim();
-    if (vram) params.set("vram", vram);
-    if (ram) params.set("ram", ram);
+    if (vram) parts.push(`vram=${vram}`);
+    if (ram) parts.push(`ram=${ram}`);
 
     try {
-      const data = await apiJson(`/api/lan/suitable?${params.toString()}`);
+      const data = await s2Get(parts.join(" "));
       state.workloadReport = data;
       state.workloadError = null;
     } catch (e) {
@@ -7688,7 +7612,7 @@
       class: "fleet-bar",
       "aria-label": "Workload Suitability"
     },
-      el("span", { class: "kicker", text: "Workload Suitability (read-only · GET /api/lan/suitable)" }),
+      el("span", { class: "kicker", text: "Workload Suitability (read-only · GET /api/v1/s2)" }),
       form
     );
 
@@ -7707,11 +7631,7 @@
     state.fleetQueryError = null;
     const t0 = performance.now();
     try {
-      const data = await apiJson("/api/exec", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cmd: cleaned })
-      });
+      const data = await s2Post(cleaned);
       state.fleetQueryOutput = data;
       state.fleetQueryMeta = `${cleaned} · ${(performance.now() - t0).toFixed(1)} ms`;
     } catch (e) {
@@ -7974,7 +7894,7 @@
 
     await Promise.allSettled(targets.map(async (target) => {
       try {
-        const tile = await apiJson(`/api/lan/${encodeURIComponent(target.key)}/tile`, {
+        const tile = await apiJson(`/api/v1/tile/${encodeURIComponent(target.key)}`, {
           cache: "no-store",
           timeoutMs: 12000
         });
@@ -8053,7 +7973,7 @@
     },
       el("div", { class: "fleet-wall-head" },
         el("div", null,
-          el("span", { class: "kicker", text: "Fleet Control Plane Wall (read-only · GET /api/lan/{target}/tile)" }),
+          el("span", { class: "kicker", text: "Fleet Control Plane Wall (read-only · GET /api/v1/tile/{target})" }),
           el("div", { id: "fleet-wall-status", class: "fleet-wall-status", text: statusText })
         ),
         el("div", { class: "fleet-wall-controls" },
@@ -8074,7 +7994,7 @@
     if (expand) state.expandedDomain = domain;
     if (!state.domainSchemas.has(domain)) {
       try {
-        const desc = await apiJson(`/api/describe/${encodeURIComponent(domain)}`);
+        const desc = await s2Get(`describe ${domain}`);
         state.domainSchemas.set(domain, desc);
       } catch (_) {
         // Ignore transient schema lookup failures.
@@ -8199,15 +8119,13 @@
 
     const t0 = performance.now();
     try {
-      const payload = text.startsWith("{")
-        ? JSON.parse(text)
-        : { cmd: stripS2Prefix(text) };
-
-      const data = await apiJson("/api/exec", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+      const data = text.startsWith("{")
+        ? await apiJson("/api/v1/s2", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(JSON.parse(text))
+          })
+        : await s2Post(stripS2Prefix(text));
 
       const ms = (performance.now() - t0).toFixed(1);
       state.wbLastData = data;
@@ -8938,21 +8856,30 @@
     updateLampAndRibbon();
   }
 
+  function parseConsoleWatchTargetFromUrl(url) {
+    try {
+      const u = new URL(url, window.location.origin);
+      const cmd = (u.searchParams.get("c") || u.searchParams.get("cmd") || "").trim();
+      const m = cmd.match(/^watch\s+(?:system\.)?(?:console|tty)(?:\/([^\s]+))?(?:\s|$)/i);
+      if (m) return { isConsole: true, vt: m[1] || "" };
+    } catch (_) { /* ignore */ }
+    return { isConsole: false, vt: "" };
+  }
+
   function startSseFromControls() {
     const domain = $("watch-domain").value;
-    const params = new URLSearchParams();
     const filter = $("watch-filter").value.trim();
     const every = $("watch-every").value.trim();
     const take = $("watch-take").value.trim();
     const changesOnly = $("watch-changes-only").checked;
 
-    if (filter) params.set("q", filter);
-    if (every) params.set("every", every);
-    if (take) params.set("take", take);
-    if (changesOnly) params.set("changes_only", "true");
+    const parts = ["watch", domain];
+    if (filter) parts.push(filter);
+    if (every) parts.push("every", every);
+    if (take) parts.push("take", take);
+    if (changesOnly) parts.push("changes_only");
 
-    const qs = params.toString();
-    const url = `/api/watch/${encodeURIComponent(domain)}${qs ? `?${qs}` : ""}`;
+    const url = `/api/v1/s2?c=${encodeURIComponent(parts.join(" "))}`;
     startSseFromUrl(url);
   }
 
@@ -8970,7 +8897,8 @@
 
     const maxKeep = settingsCtrl ? settingsCtrl.streams().maxFramesNum : 200;
     let frameCount = 0;
-    const isConsoleWatch = /\/api\/watch\/(?:console|tty)(?:\/|\?|$)/i.test(url);
+    const consoleWatchInfo = parseConsoleWatchTargetFromUrl(url);
+    const isConsoleWatch = consoleWatchInfo.isConsole;
     let wbConsoleBuf = null;
     let wbConsoleTermHost = null;
     let wbConsoleStatusBar = null;
@@ -9093,8 +9021,7 @@
       if (state.sseSource !== es) return;
       stopSse(`Stream closed (${url})`);
       if (isConsoleWatch && wbConsoleDiffs === 0) {
-        const vtMatch = url.match(/\/api\/watch\/(?:console|tty)\/([^/?#]+)/i);
-        const probeVt = vtMatch ? decodeURIComponent(vtMatch[1]) : "";
+        const probeVt = consoleWatchInfo.vt;
         apiJson(buildConsoleReadUrl(probeVt)).catch((err) => {
           ensureWbConsolePanel();
           clearNode(wbConsoleTermHost);
@@ -9259,14 +9186,14 @@
         facts: [
           ["Base URL", origin],
           ["Manifest", `GET ${origin}/ (Accept: application/json)`],
-          ["Streaming", `GET ${origin}/api/watch/{domain}`]
+          ["Unified API", `GET ${origin}/api/v1/s2?c={cmd} · POST ${origin}/api/v1/s2`]
         ],
         snippetLabel: "curl examples",
         snippet: [
-          `curl -s ${origin}/api/this/card`,
-          `curl -s "${origin}/api/lan/cards?where=dram_mb%20lt%208192"`,
-          `curl -s -X POST ${origin}/api/exec -H "Content-Type: application/json" -d '{"cmd":"devices where bus.bottlenecked"}'`,
-          `curl -N "${origin}/api/watch/services?changes_only=true&every=1s"`
+          `curl -s "${origin}/api/v1/s2?c=card"`,
+          `curl -s "${origin}/api/v1/s2?c=fleet%20where%20dram_mb%20lt%208192"`,
+          `curl -s -X POST ${origin}/api/v1/s2 -H "Content-Type: application/json" -d '{"c":"devices where bus.bottlenecked"}'`,
+          `curl -N "${origin}/api/v1/s2?c=watch%20services%20every%201s%20changes_only"`
         ].join("\n")
       },
       {
@@ -9450,7 +9377,7 @@
     state.codecLoading = true;
     renderCodecSettings();
     try {
-      const data = await apiJson("/api/describe/codec");
+      const data = await apiJson("/api/v1/codec");
       if (data && typeof data === "object") {
         state.codecInfo = data;
         state.codecError = null;
@@ -9528,7 +9455,7 @@
     host.appendChild(el("div", { class: "codec-panel-head" },
       el("div", { class: "codec-panel-title" },
         el("h3", { text: "Hot Query Codec" }),
-        el("span", { class: "codec-panel-sub", text: "linqr-codec · GET /api/describe/codec" })
+        el("span", { class: "codec-panel-sub", text: "linqr-codec · GET /api/v1/codec" })
       ),
       refreshBtn
     ));
@@ -9645,7 +9572,7 @@
       el("span", { class: "settings-acts" })
     ));
 
-    const protoPath = "/api/describe/proto/processes";
+    const protoPath = "/api/v1/proto/processes";
     const protoFullUrl = buildLiveFullUrl(protoPath);
     const examples = [
       {
@@ -9863,7 +9790,7 @@
     state.lockBusy = true;
     updateLampAndRibbon();
     try {
-      const resp = await apiJson("/api/policy", {
+      const resp = await apiJson("/api/v1/policy", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ locked: nextLocked })
@@ -9952,7 +9879,7 @@
 
   async function loadPolicyState() {
     try {
-      const resp = await apiJson("/api/policy");
+      const resp = await apiJson("/api/v1/policy");
       applyPolicyResponse(resp);
       state.policyError = null;
     } catch (e) {
@@ -9966,13 +9893,13 @@
     state.policyBusy = true;
     renderSettingsPolicy();
     try {
-      let resp = await apiJson("/api/policy", {
+      let resp = await apiJson("/api/v1/policy", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
       for (const extra of extraPayloads) {
-        resp = await apiJson("/api/policy", {
+        resp = await apiJson("/api/v1/policy", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(extra)
@@ -9993,7 +9920,7 @@
       } else if (state.selectedMachine === "this" && state.activeSublens === "operations") {
         loadOperationsData("this", true);
       }
-      apiJson("/api/this").then((rollup) => {
+      s2Get("this").then((rollup) => {
         state.thisRollup = rollup;
         renderAboutFacts();
       }).catch(() => { /* ignore background refresh failure */ });
@@ -10264,7 +10191,7 @@
     }
 
     try {
-      const resp = await apiJson(`/api/ask?q=${encodeURIComponent(trimmed)}`);
+      const resp = await s2Get(`ask ${trimmed}`);
       const matches = Array.isArray(resp?.matches) ? resp.matches : [];
       if (!matches.length) {
         container.appendChild(el("p", {
@@ -11006,7 +10933,8 @@
   // ---- Panel 1 & 2: Audio Output (Copper) & Audio Input / Mic (Emerald) ----
 
   function buildLiveAudioRelUrl(ch) {
-    return `/api/watch/${encodeSpectrumWatchPath(ch.devicePath)}?bins=${ch.bins}&layout=${encodeURIComponent(ch.layout)}&every=33ms`;
+    const cmd = buildSpectrumWatchCmd(ch.devicePath, ch.bins, ch.layout);
+    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function resetLiveAudioBuffers(ch) {
@@ -11483,9 +11411,9 @@
 
     try {
       const results = await Promise.allSettled([
-        apiJson("/api/this/ns/system.audio.devices.playback"),
-        apiJson("/api/this/ns/system.audio.devices.recording"),
-        apiJson("/api/this/capabilities")
+        s2Get("system.audio.devices.playback"),
+        s2Get("system.audio.devices.recording"),
+        s2Get("capabilities")
       ]);
 
       if (results[0].status === "fulfilled" && Array.isArray(results[0].value?.rows)) {
@@ -11534,7 +11462,7 @@
     }
 
     try {
-      const res = await apiJson("/api/this/ns/display.monitors");
+      const res = await s2Get("display.monitors");
       if (Array.isArray(res?.rows)) {
         liveState.monitors = res.rows;
         liveState.monitorsPolicyDenied = false;
@@ -11563,10 +11491,11 @@
     }
   }
 
-  // ---- Panel 3: Host Metrics Sparklines (/api/watch/metrics) ----
+  // ---- Panel 3: Host Metrics Sparklines (watch metrics) ----
 
   function buildLiveMetricsRelUrl() {
-    return `/api/watch/metrics?every=${encodeURIComponent(liveState.metrics.cadence)}`;
+    const cmd = `watch metrics every ${liveState.metrics.cadence}`;
+    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function cadenceToMs(cadence) {
@@ -11779,7 +11708,7 @@
     }
 
     host.appendChild(el("span", {
-      text: storagePart || `Streaming /api/watch/metrics · every ${m.cadence}`
+      text: storagePart || `Streaming watch metrics · every ${m.cadence}`
     }));
     host.appendChild(el("span", {
       class: "live-foot-rate",
@@ -12031,7 +11960,7 @@
     return panelEl;
   }
 
-  // ---- Panel 4: Live OS Events (unified /api/watch/system.events) ----
+  // ---- Panel 4: Live OS Events (unified watch system.events) ----
 
   function getEnabledLiveEventCategories() {
     return LIVE_EVENT_CATEGORIES.filter((cat) => Boolean(liveState.events.enabledCategories[cat]));
@@ -12039,12 +11968,10 @@
 
   function buildLiveEventsRelUrl() {
     const selected = getEnabledLiveEventCategories();
-    if (selected.length === 0 || selected.length === LIVE_EVENT_CATEGORIES.length) {
-      return "/api/watch/system.events?every=1s";
-    }
-    const predicate = `where category in (${selected.join(",")})`;
-    const encodedQ = encodeURIComponent(predicate).replace(/%2C/g, ",");
-    return `/api/watch/system.events?every=1s&q=${encodedQ}`;
+    const cmd = (selected.length === 0 || selected.length === LIVE_EVENT_CATEGORIES.length)
+      ? "watch system.events every 1s"
+      : `watch system.events where category in (${selected.join(",")}) every 1s`;
+    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function classifyLiveEventTone(eventName) {
@@ -12148,7 +12075,7 @@
     } else {
       list.appendChild(el("div", {
         class: "live-events-empty",
-        text: "Idle — select event categories and click Start to stream /api/watch/system.events."
+        text: "Idle — select event categories and click Start to stream watch system.events."
       }));
     }
   }
@@ -12871,41 +12798,46 @@
         }
         cmdParts.push("as mp4");
       }
-      return `/api/watch/pipeline?q=${encodeURIComponent(cmdParts.join(" "))}`;
+      return `/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`;
     }
 
-    const parts = [];
-    if (s.monitorId) {
-      parts.push(`monitor=${encodeURIComponent(s.monitorId)}`);
-    }
+    const target = s.monitorId
+      ? quoteShellArg(`display.capture/${s.monitorId}`)
+      : "display.capture";
+
     if (s.wire === "mp4") {
-      parts.push(
-        `width=${encodeURIComponent(String(s.width))}`,
-        `every=${encodeURIComponent(s.cadence)}`,
-        `hw=${encodeURIComponent(s.hw || "auto")}`
-      );
+      const cmdParts = [
+        "watch",
+        target,
+        `width=${s.width}`,
+        `every ${s.cadence}`,
+        `hw=${s.hw || "auto"}`
+      ];
       if (s.bitrate) {
-        parts.push(`bitrate=${encodeURIComponent(s.bitrate)}`);
+        cmdParts.push(`bitrate=${s.bitrate}`);
       }
       if (s.withAudio) {
-        parts.push("audio=playback");
+        cmdParts.push("+ audio/playback");
       }
-      parts.push("as=mp4");
-      return `/api/watch/display.capture?${parts.join("&")}`;
+      cmdParts.push("as mp4");
+      return `/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`;
     }
-    parts.push(
-      `width=${encodeURIComponent(String(s.width))}`,
-      `mode=${encodeURIComponent(s.mode)}`,
-      `compression=${encodeURIComponent(s.compression || "auto")}`,
-      `every=${encodeURIComponent(s.cadence)}`
-    );
+
+    const cmdParts = [
+      "watch",
+      target,
+      `width=${s.width}`,
+      `mode=${s.mode}`,
+      `compression=${s.compression || "auto"}`,
+      `every ${s.cadence}`
+    ];
     if (s.motionGate) {
-      parts.push(`q=${encodeURIComponent("where motion gt 0.01")}`);
+      cmdParts.push("where motion gt 0.01");
     }
     if (s.wire === "multipart") {
-      parts.push("as=multipart/x-mixed-replace");
+      cmdParts.push("as mjpeg");
     }
-    return `/api/watch/display.capture?${parts.join("&")}`;
+    return `/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`;
   }
 
   function selectedLiveScreenMonitorLabel() {
@@ -14949,7 +14881,7 @@
     if (liveState.consoleVtsLoaded && !force) return;
     liveState.consoleVtsLoading = true;
     try {
-      const resp = await apiJson("/api/this/ns/console.vts");
+      const resp = await s2Get("console.vts");
       liveState.consoleVts = Array.isArray(resp?.rows) ? resp.rows : [];
       liveState.consoleVtsError = null;
     } catch (err) {
@@ -15026,7 +14958,7 @@
         el("div", { class: "console-callout-title", text: "Idle (0% load)" }),
         el("p", {
           class: "console-callout-body",
-          text: "Click Start to stream incremental SSE diffs from /api/watch/console, or click Snapshot for a one-shot capture."
+          text: "Click Start to stream incremental SSE diffs from watch console, or click Snapshot for a one-shot capture."
         })
       ));
     }
@@ -15035,7 +14967,7 @@
       renderConsoleStatusBar(c.statusBarEl, c.buffer, {
         diffsTotal: c.diffsTotal,
         fpsText: c.active ? `${c.fps.toFixed(1)} diffs/s` : "",
-        idleText: c.errorInfo ? c.errorInfo.title : "Idle · 0% load · /api/watch/console"
+        idleText: c.errorInfo ? c.errorInfo.title : "Idle · 0% load · watch console"
       });
     }
   }
@@ -15117,7 +15049,7 @@
         c.errorInfo = null;
         if (!c.active) c.statusLabel = "IDLE";
       } else {
-        c.errorInfo = classifyConsoleError({ error: "Unexpected response from /api/this/ns/console" });
+        c.errorInfo = classifyConsoleError({ error: "Unexpected response from console snapshot" });
       }
     } catch (err) {
       c.errorInfo = classifyConsoleError(err);

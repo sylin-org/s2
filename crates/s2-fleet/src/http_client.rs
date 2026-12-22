@@ -911,14 +911,14 @@ mod tests {
         let parsed: S2Response = http_get_json(
             "127.0.0.1",
             port,
-            "/api/this/card",
+            "/api/v1/s2?c=card",
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
-        .expect("GET /api/this/card should succeed");
+        .expect("GET /api/v1/s2?c=card should succeed");
 
         let received_req = handle.join().expect("server thread");
-        assert!(received_req.starts_with("GET /api/this/card HTTP/1.1\r\n"));
+        assert!(received_req.starts_with("GET /api/v1/s2?c=card HTTP/1.1\r\n"));
         assert_eq!(parsed, S2Response::Card(card));
     }
 
@@ -951,17 +951,17 @@ mod tests {
         let got: S2Response = http_post_json(
             "127.0.0.1",
             port,
-            "/api/exec",
+            "/api/v1/s2",
             &ExecBody {
                 cmd: "this services count",
             },
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
-        .expect("POST /api/exec chunked response should succeed");
+        .expect("POST /api/v1/s2 chunked response should succeed");
 
         let received_req = handle.join().expect("server thread");
-        assert!(received_req.starts_with("POST /api/exec HTTP/1.1\r\n"));
+        assert!(received_req.starts_with("POST /api/v1/s2 HTTP/1.1\r\n"));
         assert!(received_req.contains("\"cmd\":\"this services count\""));
         assert_eq!(got, expected);
     }
@@ -980,7 +980,7 @@ mod tests {
         let err_403 = http_get_json::<S2Response>(
             "127.0.0.1",
             port_403,
-            "/api/this/card",
+            "/api/v1/s2?c=card",
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
@@ -1005,7 +1005,7 @@ mod tests {
         let err_500 = http_get_json::<S2Response>(
             "127.0.0.1",
             port_500,
-            "/api/this/card",
+            "/api/v1/s2?c=card",
             Duration::from_secs(2),
             Duration::from_secs(2),
         )

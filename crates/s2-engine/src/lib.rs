@@ -2451,6 +2451,7 @@ impl S2Engine {
         if path.canonical == "system.power"
             || path.canonical == "system.power.reboot_required"
             || path.canonical == "system.power.wol"
+            || path.canonical == "system.power.wol.cache"
         {
             return self.execute_power_get(path);
         }
@@ -2634,6 +2635,20 @@ impl S2Engine {
                     access: NamespaceAccess::Ro,
                     sensitivity: NamespaceSensitivity::Public,
                     backend,
+                    value: NamespaceValue::Subtree { entries },
+                }))
+            }
+            "system.power.wol.cache" => {
+                let cached = self.wol_cache.list();
+                let mut entries = std::collections::BTreeMap::new();
+                entries.insert("entries".into(), serde_json::json!(cached));
+                entries.insert("count".into(), serde_json::json!(cached.len()));
+                Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                    namespace: path.canonical.clone(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Public,
+                    backend: "s2/wol-cache".into(),
                     value: NamespaceValue::Subtree { entries },
                 }))
             }

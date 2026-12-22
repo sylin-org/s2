@@ -174,7 +174,7 @@ pub trait VerifiedHttpsTransport: Send + Sync + 'static {
         read_timeout: Duration,
     ) -> Result<S2Response, S2Error>;
 
-    /// Executes a versioned structured [`VersionedWireQuery`] over verified HTTPS (`POST /api/exec`),
+    /// Executes a versioned structured [`VersionedWireQuery`] over verified HTTPS (`POST /api/v1/s2`),
     /// returning explicit [`FleetFailureKind`] classifications on error.
     fn post_wire_query_verified(
         &self,
@@ -266,7 +266,7 @@ impl KoiVerifiedTransport {
             .ensure_ca_pem_path()
             .map_err(|e| (FleetFailureKind::TransportError, e.to_string()))?;
 
-        let exec_url = format!("{normalized_base}/api/exec");
+        let exec_url = format!("{normalized_base}/api/v1/s2");
         let connect_secs = format!("{:.3}", connect_timeout.as_secs_f64().max(0.1));
         let max_secs = format!(
             "{:.3}",
@@ -776,7 +776,7 @@ impl FleetProvider for MdnsFleetProvider {
                 continue;
             }
 
-            let card_path = format!("{}/api/this/card", parsed.base_path);
+            let card_path = format!("{}/api/v1/s2?c=card", parsed.base_path);
             let Ok(resp) = http_client::http_get_json::<S2Response>(
                 &parsed.host,
                 parsed.port,
@@ -856,7 +856,7 @@ impl FleetProvider for MdnsFleetProvider {
         http_client::http_post_json(
             host,
             port,
-            "/api/exec",
+            "/api/v1/s2",
             &ExecRequest { cmd },
             self.exec_connect_timeout,
             self.exec_read_timeout,
@@ -902,7 +902,7 @@ impl FleetProvider for MdnsFleetProvider {
         http_client::http_post_json_classified(
             host,
             port,
-            "/api/exec",
+            "/api/v1/s2",
             req,
             self.exec_connect_timeout,
             self.exec_read_timeout,
@@ -1143,12 +1143,12 @@ mod tests {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let req = read_http_request(&mut stream);
 
-                let (status_line, body_bytes) = if req.starts_with("GET /api/this/card ") {
+                let (status_line, body_bytes) = if req.starts_with("GET /api/v1/s2?c=card ") {
                     (
                         "HTTP/1.1 200 OK",
                         serde_json::to_vec(&S2Response::Card(card_for_server.clone())).unwrap(),
                     )
-                } else if req.starts_with("POST /api/exec ") {
+                } else if req.starts_with("POST /api/v1/s2 ") {
                     assert!(
                         req.contains("\"cmd\":\"this memory count\""),
                         "unexpected exec payload: {req}"
@@ -1687,12 +1687,12 @@ mod tests {
         let card_for_server = peer_card.clone();
 
         let ambient_server = CountingHttpServer::start(move |req| {
-            if req.starts_with("GET /api/this/card ") {
+            if req.starts_with("GET /api/v1/s2?c=card ") {
                 (
                     200,
                     serde_json::to_vec(&S2Response::Card(card_for_server.clone())).unwrap(),
                 )
-            } else if req.starts_with("POST /api/exec ") {
+            } else if req.starts_with("POST /api/v1/s2 ") {
                 (
                     200,
                     serde_json::to_vec(&S2Response::ScalarCount {
@@ -1833,6 +1833,9 @@ mod tests {
     #[test]
     fn s2_04_structured_wire_query_transport_and_failure_classification() {
         let server = CountingHttpServer::start(|req| {
+            if !req.starts_with("POST /api/v1/s2 ") {
+                return (404, b"{}".to_vec());
+            }
             let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
             let parsed: serde_json::Value =
                 serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
