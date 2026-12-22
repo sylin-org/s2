@@ -2360,8 +2360,10 @@
           }, 500);
         }
       } catch (err) {
-        const msg = err?.message || String(err);
-        setStatus("error", "Rename request declined or failed", msg);
+        const kind = err?.kind ? ` (${err.kind})` : "";
+        const msg = err?.error || err?.message || err?.detail || (typeof err === "string" ? err : JSON.stringify(err));
+        const hint = err?.hint || "";
+        setStatus("error", `Rename request declined or failed${kind}`, msg, hint);
       } finally {
         previewBtn.disabled = false;
         applyBtn.disabled = readOnly;
