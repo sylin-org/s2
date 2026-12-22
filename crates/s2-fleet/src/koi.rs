@@ -1,12 +1,15 @@
 use crate::http_client::{self, ParsedPeerUrl};
 use s2_engine::S2Error;
-use s2_spec::{CardHealth, KoiPeerStub, KoiRouteInfo, KoiSpaceSummary, MachineCard};
+use s2_spec::{
+    CardHealth, CardTrust, CoverageState, KoiPeerStub, KoiRouteInfo, KoiSpaceSummary, MachineCard,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default local Koi HTTP control-plane URL when `S2_KOI_URL` is unset.
 pub const DEFAULT_KOI_URL: &str = "http://127.0.0.1:5641";
@@ -16,6 +19,123 @@ const KOI_READ_TIMEOUT: Duration = Duration::from_millis(2_500);
 const KOI_ROUTE_PREFIX: &str = "s2";
 const KOI_OFFER_OWNER: &str = "s2";
 const KOI_READINESS_TTL_MS: u64 = 90_000;
+
+/// Transport assurance level for reaching a peer or executing a remote operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportAssurance {
+    Local,
+    KoiVerified,
+    AmbientHttp,
+    Unavailable,
+}
+
+impl TransportAssurance {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::KoiVerified => "koi_verified",
+            Self::AmbientHttp => "ambient_http",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl fmt::Display for TransportAssurance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Decoupled discovery, identity, transport assurance, endpoint readiness, and host health signals for a peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSignals {
+    pub discovered_address: String,
+    pub verified_identity: Option<String>,
+    pub https_url: Option<String>,
+    pub endpoint_ready: Option<bool>,
+    pub host_health: CardHealth,
+    pub coverage: CoverageState,
+    pub trust_expired: bool,
+    pub assurance: TransportAssurance,
+}
+
+impl PeerSignals {
+    /// Derives decoupled peer signals from a discovered [`MachineCard`] and optional live [`KoiSpaceContext`].
+    pub fn from_card_and_koi(card: &MachineCard, koi_ctx: Option<&KoiSpaceContext>) -> Self {
+        let addr = card.address.trim();
+        let discovered_address = if !addr.is_empty() && card.port > 0 {
+            format!("{addr}:{}", card.port)
+        } else {
+            addr.to_owned()
+        };
+
+        let key = card.id.trim().to_ascii_lowercase();
+        let trust_expired = koi_ctx.is_some_and(|ctx| {
+            ctx.expired_or_revoked_set.contains(&key)
+                || (ctx.roster_stale && card.trust == CardTrust::Verified)
+        });
+
+        let verified_identity = if trust_expired {
+            None
+        } else if let Some(ctx) = koi_ctx {
+            ctx.verified_identities.get(&key).cloned()
+        } else if card.trust == CardTrust::Verified && !card.id.trim().is_empty() {
+            Some(card.id.trim().to_owned())
+        } else {
+            None
+        };
+
+        let https_url = if trust_expired {
+            None
+        } else if let Some(ctx) = koi_ctx {
+            if ctx.verified_set.contains(&key) {
+                ctx.mesh_s2_urls.get(&key).cloned()
+            } else {
+                None
+            }
+        } else {
+            let trimmed = card.https_url.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+
+        let endpoint_ready = koi_ctx.and_then(|ctx| ctx.endpoint_readiness.get(&key).copied());
+
+        let has_https = https_url
+            .as_deref()
+            .is_some_and(|u| u.len() > 8 && u[..8].eq_ignore_ascii_case("https://"));
+
+        let assurance = if card.trust == CardTrust::Local {
+            TransportAssurance::Local
+        } else if trust_expired {
+            TransportAssurance::Unavailable
+        } else if verified_identity.is_some() && has_https {
+            TransportAssurance::KoiVerified
+        } else if card.trust == CardTrust::Verified {
+            // Verified peer without a valid verified HTTPS route must never silently downgrade.
+            TransportAssurance::Unavailable
+        } else if !addr.is_empty() && card.port > 0 {
+            TransportAssurance::AmbientHttp
+        } else {
+            TransportAssurance::Unavailable
+        };
+
+        Self {
+            discovered_address,
+            verified_identity,
+            https_url,
+            endpoint_ready,
+            host_health: card.health,
+            coverage: card.coverage,
+            trust_expired,
+            assurance,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct KoiEndpoint {
@@ -28,7 +148,11 @@ struct KoiEndpoint {
 pub struct KoiSpaceContext {
     pub summary: KoiSpaceSummary,
     pub verified_set: HashSet<String>,
+    pub verified_identities: BTreeMap<String, String>,
+    pub expired_or_revoked_set: HashSet<String>,
     pub mesh_s2_urls: BTreeMap<String, String>,
+    pub endpoint_readiness: BTreeMap<String, bool>,
+    pub roster_stale: bool,
 }
 
 /// Pure-HTTP, zero-Koi-crate-dependency client for opportunistic Koi runtime integration.
@@ -97,19 +221,34 @@ impl KoiBridge {
     }
 
     /// Queries the local Koi daemon's warm memory for space metadata, signed certmesh roster,
-    /// warm `_s2._tcp` mDNS records, local routes, MeshHttps S² URLs, and offer counts.
+    /// warm `_s2._tcp` mDNS records, local routes, MeshHttps S² URLs, endpoint readiness evidence,
+    /// and offer counts.
     ///
     /// Returns `None` immediately when Koi is disabled or unreachable.
     pub fn fetch_space_context(&self) -> Option<KoiSpaceContext> {
+        self.fetch_space_context_at(current_unix_ms())
+    }
+
+    pub(crate) fn fetch_space_context_at(&self, now_unix_ms: u64) -> Option<KoiSpaceContext> {
         let endpoint = self.endpoint.as_ref()?;
         let status = self.get_status()?;
+        let now_unix_secs = now_unix_ms / 1_000;
 
         let https_info = self.get_https_info().unwrap_or_default();
-        let machines = self.query_source::<KoiMachineRow>("machines").unwrap_or_default();
+        let (machines, machines_coverage) = self
+            .query_source_with_coverage::<KoiMachineRow>("machines")
+            .unwrap_or((Vec::new(), None));
         let mdns_records = self
             .query_source::<KoiMdnsRecordRow>("mdns_records")
             .unwrap_or_default();
         let offers = self.query_source::<KoiOfferRow>("offers").unwrap_or_default();
+        let evidence = self
+            .query_source::<KoiEvidenceRow>("evidence")
+            .unwrap_or_default();
+
+        let roster_stale = machines_coverage
+            .as_ref()
+            .is_some_and(|cov| !cov.is_available());
 
         let machine_name = if !https_info.machine_name.trim().is_empty() {
             https_info.machine_name.trim().to_owned()
@@ -144,14 +283,21 @@ impl KoiBridge {
 
         let mut mesh_s2_urls: BTreeMap<String, String> = BTreeMap::new();
         let mut mesh_peer_info: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut expired_or_revoked_set: HashSet<String> = HashSet::new();
 
         for mr in &https_info.mesh_routes {
             let m_lower = mr.machine.trim().to_ascii_lowercase();
             if m_lower.is_empty() {
                 continue;
             }
-            if mr.prefix.eq_ignore_ascii_case(KOI_ROUTE_PREFIX) && !mr.url.trim().is_empty() {
-                mesh_s2_urls.insert(m_lower.clone(), mr.url.trim().to_owned());
+            if mr.prefix.eq_ignore_ascii_case(KOI_ROUTE_PREFIX) {
+                if is_route_expired(mr, now_unix_secs) {
+                    expired_or_revoked_set.insert(m_lower.clone());
+                    continue;
+                }
+                if !mr.url.trim().is_empty() {
+                    mesh_s2_urls.insert(m_lower.clone(), mr.url.trim().to_owned());
+                }
             }
 
             let entry = mesh_peer_info.entry(m_lower).or_default();
@@ -208,21 +354,34 @@ impl KoiBridge {
             if trimmed_name.is_empty() {
                 continue;
             }
-            if m.state.eq_ignore_ascii_case("revoked") || m.state.eq_ignore_ascii_case("removed") {
+            let m_lower = trimmed_name.to_ascii_lowercase();
+            if roster_stale || is_machine_trust_invalid(m, now_unix_secs) {
+                expired_or_revoked_set.insert(m_lower);
                 continue;
             }
-            verified_by_lower
-                .entry(trimmed_name.to_ascii_lowercase())
-                .or_insert(m);
+            verified_by_lower.entry(m_lower).or_insert(m);
+        }
+
+        // Never retain mesh HTTPS URLs or verified status for expired/revoked peers.
+        for expired_key in &expired_or_revoked_set {
+            verified_by_lower.remove(expired_key);
+            mesh_s2_urls.remove(expired_key);
         }
 
         let mut verified_set: HashSet<String> = HashSet::with_capacity(verified_by_lower.len());
+        let mut verified_identities: BTreeMap<String, String> = BTreeMap::new();
         let mut verified_machines: Vec<String> = Vec::with_capacity(verified_by_lower.len());
         let mut uninstrumented_machines: Vec<KoiPeerStub> = Vec::new();
 
         for (m_lower, row) in &verified_by_lower {
             let display_name = row.name.trim().to_owned();
+            let identity = if !row.machine_key_id.trim().is_empty() {
+                row.machine_key_id.trim().to_owned()
+            } else {
+                display_name.clone()
+            };
             verified_set.insert(m_lower.clone());
+            verified_identities.insert(m_lower.clone(), identity);
             verified_machines.push(display_name.clone());
 
             let has_s2_mdns = s2_mdns_instances.contains(m_lower);
@@ -258,6 +417,32 @@ impl KoiBridge {
             }
         }
 
+        // Collect fresh `s2.endpoint` readiness evidence (explicitly excluding expired evidence).
+        let mut endpoint_readiness_with_ts: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+        for ev in &evidence {
+            if !ev.observer.eq_ignore_ascii_case("s2.endpoint")
+                || !ev.kind.eq_ignore_ascii_case("http")
+            {
+                continue;
+            }
+            if ev.expires_at_ms > 0 && ev.expires_at_ms <= now_unix_ms {
+                continue;
+            }
+            let Some(host_key) = extract_generation_host(&ev.generation) else {
+                continue;
+            };
+            let replace = endpoint_readiness_with_ts
+                .get(&host_key)
+                .is_none_or(|(prev_ts, _)| ev.observed_at_ms >= *prev_ts);
+            if replace {
+                endpoint_readiness_with_ts.insert(host_key, (ev.observed_at_ms, ev.ok));
+            }
+        }
+        let endpoint_readiness: BTreeMap<String, bool> = endpoint_readiness_with_ts
+            .into_iter()
+            .map(|(k, (_, ok))| (k, ok))
+            .collect();
+
         let summary = KoiSpaceSummary {
             connected: true,
             koi_url: endpoint.raw_url.clone(),
@@ -275,8 +460,38 @@ impl KoiBridge {
         Some(KoiSpaceContext {
             summary,
             verified_set,
+            verified_identities,
+            expired_or_revoked_set,
             mesh_s2_urls,
+            endpoint_readiness,
+            roster_stale,
         })
+    }
+
+    /// Fetches Koi's live Certmesh Web Root CA certificate PEM (`GET /v1/certmesh/web-root`).
+    pub fn fetch_web_root_pem(&self) -> Result<String, S2Error> {
+        let Some((parsed, full_path)) = self.full_path("/v1/certmesh/web-root") else {
+            return Err(S2Error::Adapter("Koi bridge is disabled".to_owned()));
+        };
+        let bytes = http_client::http_get_bytes(
+            &parsed.host,
+            parsed.port,
+            &full_path,
+            KOI_CONNECT_TIMEOUT,
+            KOI_READ_TIMEOUT,
+        )?;
+        let pem = String::from_utf8(bytes).map_err(|e| {
+            S2Error::Adapter(format!("Koi certmesh web-root CA is not valid UTF-8: {e}"))
+        })?;
+        let trimmed = pem.trim();
+        if !trimmed.contains("-----BEGIN CERTIFICATE-----")
+            || !trimmed.contains("-----END CERTIFICATE-----")
+        {
+            return Err(S2Error::Adapter(
+                "Koi certmesh web-root CA PEM is empty or malformed".to_owned(),
+            ));
+        }
+        Ok(format!("{trimmed}\n"))
     }
 
     /// Queries `GET /v1/explain/{percent_encoded_target}` on the local Koi daemon.
@@ -298,10 +513,17 @@ impl KoiBridge {
     }
 
     fn query_source<T: DeserializeOwned>(&self, source: &str) -> Option<Vec<T>> {
+        self.query_source_with_coverage(source).map(|(rows, _)| rows)
+    }
+
+    fn query_source_with_coverage<T: DeserializeOwned>(
+        &self,
+        source: &str,
+    ) -> Option<(Vec<T>, Option<KoiQueryCoverage>)> {
         let resp: KoiQueryResponse<T> = self
             .post_json("/v1/query", &KoiQueryRequest { source })
             .ok()?;
-        Some(resp.value)
+        Some((resp.value, resp.coverage))
     }
 
     fn full_path(&self, path: &str) -> Option<(&ParsedPeerUrl, String)> {
@@ -516,33 +738,24 @@ impl KoiRegistrar {
         &self.space_name
     }
 
-    /// Pushes current `s2.doctor` readiness evidence for the registered S² endpoint to Koi.
-    pub fn update_health(&self, card: &MachineCard) {
+    /// Reports S² HTTP endpoint liveness/readiness independently from host doctor health.
+    ///
+    /// Posts `observer: "s2.endpoint", kind: "http"` evidence to `/v1/evidence/readiness`.
+    pub fn update_endpoint_readiness(&self, ready: bool, detail: &str) {
         if self.shut_down.load(Ordering::Acquire) {
             return;
         }
-        let ok = card.anomalies == 0 && card.health == CardHealth::Ok;
-        let detail = if ok {
-            format!(
-                "{} healthy (0 anomalies, mode={})",
-                card.id,
-                card.mode.as_str()
-            )
-        } else {
-            format!(
-                "{} attention ({} anomalies, mode={})",
-                card.id,
-                card.anomalies,
-                card.mode.as_str()
-            )
-        };
+        self.post_endpoint_readiness(ready, detail);
+    }
+
+    fn post_endpoint_readiness(&self, ready: bool, detail: &str) {
         let req = KoiReadinessEvidenceRequest {
             endpoint_id: format!("ep:s2:s2-web:127.0.0.1:{}", self.port),
             generation: format!("{}:{}", self.host, self.port),
-            observer: "s2.doctor",
-            kind: "doctor",
-            ok,
-            detail,
+            observer: "s2.endpoint",
+            kind: "http",
+            ok: ready,
+            detail: detail.to_owned(),
             ttl_ms: KOI_READINESS_TTL_MS,
         };
         let _ = self
@@ -550,11 +763,74 @@ impl KoiRegistrar {
             .post_json::<_, Value>("/v1/evidence/readiness", &req);
     }
 
-    /// Removes the `s2` route and clears session offers on Koi (idempotent; also invoked on `Drop`).
+    /// Refreshes decoupled S² endpoint readiness (`s2.endpoint`) and host health (`s2.doctor`) evidence.
+    ///
+    /// 1. Keeps `s2.endpoint` alive and ready (`ok: true`) while the S² HTTP listener is serving,
+    ///    even when host hardware or peripherals have unrelated warnings.
+    /// 2. Reports `s2.doctor` independently (`ok: card.health == CardHealth::Ok && card.coverage.is_complete()`),
+    ///    distinguishing `ok`, `attention`, and `indeterminate` along with explicit `coverage=<state>`.
+    pub fn update_health(&self, card: &MachineCard) {
+        if self.shut_down.load(Ordering::Acquire) {
+            return;
+        }
+
+        let endpoint_detail = format!(
+            "{} s2 endpoint ready (mode={}, health={}, coverage={}, anomalies={})",
+            card.id,
+            card.mode.as_str(),
+            card.health.as_str(),
+            card.coverage.as_str(),
+            card.anomalies
+        );
+        self.post_endpoint_readiness(true, &endpoint_detail);
+
+        let doctor_ok = card.health == CardHealth::Ok && card.coverage.is_complete();
+        let doctor_detail = if doctor_ok {
+            format!(
+                "{} ok (0 anomalies, coverage={}, mode={})",
+                card.id,
+                card.coverage.as_str(),
+                card.mode.as_str()
+            )
+        } else {
+            match card.health {
+                CardHealth::Attention => format!(
+                    "{} attention ({} anomalies, coverage={}, mode={})",
+                    card.id,
+                    card.anomalies,
+                    card.coverage.as_str(),
+                    card.mode.as_str()
+                ),
+                CardHealth::Indeterminate | CardHealth::Ok => format!(
+                    "{} indeterminate ({} anomalies, coverage={}, mode={})",
+                    card.id,
+                    card.anomalies,
+                    card.coverage.as_str(),
+                    card.mode.as_str()
+                ),
+            }
+        };
+        let doctor_req = KoiReadinessEvidenceRequest {
+            endpoint_id: format!("ep:s2:s2-web:127.0.0.1:{}", self.port),
+            generation: format!("{}:{}", self.host, self.port),
+            observer: "s2.doctor",
+            kind: "doctor",
+            ok: doctor_ok,
+            detail: doctor_detail,
+            ttl_ms: KOI_READINESS_TTL_MS,
+        };
+        let _ = self
+            .bridge
+            .post_json::<_, Value>("/v1/evidence/readiness", &doctor_req);
+    }
+
+    /// Marks the S² endpoint unavailable, removes the `s2` route, and clears session offers on Koi
+    /// (idempotent; also invoked on `Drop`).
     pub fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.post_endpoint_readiness(false, &format!("{} s2 endpoint shutting down", self.host));
         let _ = self
             .bridge
             .delete(&format!("/v1/routes/{KOI_ROUTE_PREFIX}"));
@@ -626,6 +902,12 @@ struct KoiMeshRouteRow {
     url: String,
     #[serde(default)]
     address: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    expires_at: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -633,14 +915,30 @@ struct KoiQueryRequest<'a> {
     source: &'a str,
 }
 
+#[derive(Deserialize, Default)]
+struct KoiQueryCoverage {
+    #[serde(default)]
+    state: String,
+}
+
+impl KoiQueryCoverage {
+    fn is_available(&self) -> bool {
+        self.state.trim().is_empty() || self.state.trim().eq_ignore_ascii_case("available")
+    }
+}
+
 #[derive(Deserialize)]
 struct KoiQueryResponse<T> {
     #[serde(default = "Vec::new")]
     value: Vec<T>,
+    #[serde(default)]
+    coverage: Option<KoiQueryCoverage>,
 }
 
 #[derive(Deserialize, Default)]
 struct KoiMachineRow {
+    #[serde(default)]
+    machine_key_id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -648,9 +946,31 @@ struct KoiMachineRow {
     #[serde(default)]
     state: String,
     #[serde(default)]
+    web_root_status: String,
+    #[serde(default)]
+    expired: bool,
+    #[serde(default)]
+    expires_at: Option<Value>,
+    #[serde(default)]
     address: Option<String>,
     #[serde(default)]
     ip: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct KoiEvidenceRow {
+    #[serde(default)]
+    generation: String,
+    #[serde(default)]
+    observer: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    observed_at_ms: u64,
+    #[serde(default)]
+    expires_at_ms: u64,
 }
 
 #[derive(Deserialize, Default)]
@@ -789,6 +1109,155 @@ fn host_matches_local(offer_host: &str, machine_name_lower: &str, suffix_lower: 
         }
     }
     false
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn is_machine_trust_invalid(row: &KoiMachineRow, now_unix_secs: u64) -> bool {
+    if row.expired {
+        return true;
+    }
+    let state = row.state.trim().to_ascii_lowercase();
+    if matches!(
+        state.as_str(),
+        "revoked" | "removed" | "expired" | "suspended" | "untrusted" | "denied"
+    ) {
+        return true;
+    }
+    let web_root = row.web_root_status.trim().to_ascii_lowercase();
+    if matches!(web_root.as_str(), "revoked" | "expired") {
+        return true;
+    }
+    if let Some(ref exp_val) = row.expires_at
+        && let Some(exp_secs) = parse_expiry_unix_secs(exp_val)
+        && exp_secs <= now_unix_secs
+    {
+        return true;
+    }
+    false
+}
+
+fn is_route_expired(route: &KoiMeshRouteRow, now_unix_secs: u64) -> bool {
+    if route.expired {
+        return true;
+    }
+    let state = route.state.trim().to_ascii_lowercase();
+    if matches!(state.as_str(), "revoked" | "removed" | "expired" | "stale") {
+        return true;
+    }
+    if let Some(ref exp_val) = route.expires_at
+        && let Some(exp_secs) = parse_expiry_unix_secs(exp_val)
+        && exp_secs <= now_unix_secs
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_generation_host(generation: &str) -> Option<String> {
+    let trimmed = generation.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = match trimmed.rsplit_once(':') {
+        Some((h, port)) if !h.trim().is_empty() && port.trim().parse::<u16>().is_ok() => h.trim(),
+        _ => trimmed,
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn parse_expiry_unix_secs(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(normalize_epoch_secs(n));
+    }
+    if let Some(n) = val.as_i64() {
+        return if n <= 0 {
+            Some(0)
+        } else {
+            Some(normalize_epoch_secs(n as u64))
+        };
+    }
+    let s = val.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(normalize_epoch_secs(n));
+    }
+    parse_rfc3339_utc_secs(s)
+}
+
+fn normalize_epoch_secs(raw: u64) -> u64 {
+    if raw >= 1_000_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
+fn parse_rfc3339_utc_secs(input: &str) -> Option<u64> {
+    let (date_part, time_tz) = input.split_once('T').or_else(|| input.split_once('t'))?;
+    let mut date_iter = date_part.split('-');
+    let year: i64 = date_iter.next()?.parse().ok()?;
+    let month: u32 = date_iter.next()?.parse().ok()?;
+    let day: u32 = date_iter.next()?.parse().ok()?;
+    if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (time_part, offset_secs): (&str, i64) =
+        if let Some(stripped) = time_tz.strip_suffix('Z').or_else(|| time_tz.strip_suffix('z')) {
+            (stripped, 0)
+        } else if let Some(pos) = time_tz.rfind(['+', '-']) {
+            let sign = if time_tz.as_bytes()[pos] == b'-' { -1 } else { 1 };
+            let (hh, mm) = time_tz[pos + 1..].split_once(':')?;
+            let oh: i64 = hh.parse().ok()?;
+            let om: i64 = mm.parse().ok()?;
+            (&time_tz[..pos], sign * (oh * 3600 + om * 60))
+        } else {
+            (time_tz, 0)
+        };
+
+    let core_time = time_part.split('.').next()?;
+    let mut time_iter = core_time.split(':');
+    let hour: i64 = time_iter.next()?.parse().ok()?;
+    let min: i64 = time_iter.next()?.parse().ok()?;
+    let sec: i64 = time_iter.next()?.parse().ok()?;
+    if time_iter.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let total = days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs;
+    if total < 0 {
+        Some(0)
+    } else {
+        Some(total as u64)
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn percent_encode_path_segment(input: &str) -> String {
@@ -1359,17 +1828,53 @@ mod tests {
             .iter()
             .filter(|r| r.method == "POST" && r.path == "/v1/evidence/readiness")
             .collect();
-        assert_eq!(readiness_reqs.len(), 2);
-        let first_ev: Value = serde_json::from_str(&readiness_reqs[0].body).unwrap();
-        assert_eq!(first_ev["endpoint_id"], "ep:s2:s2-web:127.0.0.1:7722");
-        assert_eq!(first_ev["generation"], "leo-desktop-01:7722");
-        assert_eq!(first_ev["observer"], "s2.doctor");
-        assert_eq!(first_ev["kind"], "doctor");
-        assert_eq!(first_ev["ok"], true);
-        assert_eq!(first_ev["ttl_ms"], 90_000);
+        // register -> (s2.endpoint ok=true, s2.doctor ok=true)
+        // update_health(attention_card) -> (s2.endpoint ok=true, s2.doctor ok=false)
+        // shutdown -> (s2.endpoint ok=false)
+        assert_eq!(readiness_reqs.len(), 5);
 
-        let second_ev: Value = serde_json::from_str(&readiness_reqs[1].body).unwrap();
-        assert_eq!(second_ev["ok"], false);
+        let parsed_evs: Vec<Value> = readiness_reqs
+            .iter()
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+
+        // 1. Register: endpoint ready + doctor ok
+        assert_eq!(parsed_evs[0]["endpoint_id"], "ep:s2:s2-web:127.0.0.1:7722");
+        assert_eq!(parsed_evs[0]["generation"], "leo-desktop-01:7722");
+        assert_eq!(parsed_evs[0]["observer"], "s2.endpoint");
+        assert_eq!(parsed_evs[0]["kind"], "http");
+        assert_eq!(parsed_evs[0]["ok"], true);
+        assert_eq!(parsed_evs[0]["ttl_ms"], 90_000);
+
+        assert_eq!(parsed_evs[1]["observer"], "s2.doctor");
+        assert_eq!(parsed_evs[1]["kind"], "doctor");
+        assert_eq!(parsed_evs[1]["ok"], true);
+        assert!(
+            parsed_evs[1]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("coverage=available")
+        );
+
+        // 2. Attention card (2 anomalies): endpoint stays READY, doctor reports ok=false!
+        assert_eq!(parsed_evs[2]["observer"], "s2.endpoint");
+        assert_eq!(parsed_evs[2]["kind"], "http");
+        assert_eq!(parsed_evs[2]["ok"], true);
+
+        assert_eq!(parsed_evs[3]["observer"], "s2.doctor");
+        assert_eq!(parsed_evs[3]["kind"], "doctor");
+        assert_eq!(parsed_evs[3]["ok"], false);
+        let attention_detail = parsed_evs[3]["detail"].as_str().unwrap();
+        assert!(attention_detail.contains("attention"), "got: {attention_detail}");
+        assert!(
+            attention_detail.contains("coverage=available"),
+            "got: {attention_detail}"
+        );
+
+        // 3. Shutdown: endpoint marked unavailable exactly once.
+        assert_eq!(parsed_evs[4]["observer"], "s2.endpoint");
+        assert_eq!(parsed_evs[4]["kind"], "http");
+        assert_eq!(parsed_evs[4]["ok"], false);
 
         let delete_routes: Vec<&RecordedRequest> = reqs
             .iter()
@@ -1383,5 +1888,240 @@ mod tests {
 
         // Silent None when Koi is unreachable.
         assert!(KoiRegistrar::register(Some("http://127.0.0.1:1"), &healthy_card, 7722).is_none());
+    }
+
+    #[test]
+    fn koi_registrar_decouples_endpoint_readiness_from_attention_and_indeterminate_health() {
+        let server = MockKoiServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/status") => (200, r#"{"version":"0.1.0-dev.0"}"#.to_owned()),
+            ("PUT", "/v1/routes") => (200, r#"{"ok":true}"#.to_owned()),
+            ("GET", "/v1/certmesh/https-info") => (200, r#"{"active":false}"#.to_owned()),
+            ("PUT", "/v1/offers") => (200, r#"{"ok":true}"#.to_owned()),
+            ("POST", "/v1/evidence/readiness") => (200, r#"{"ok":true}"#.to_owned()),
+            ("DELETE", "/v1/routes/s2") => (204, String::new()),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+
+        let mut attention_card = sample_card("workstation-01", 1);
+        attention_card.health = CardHealth::Attention;
+        attention_card.coverage = CoverageState::Available;
+
+        let registrar = KoiRegistrar::register(Some(&server.url), &attention_card, 7722)
+            .expect("registrar should connect");
+
+        // Indeterminate host health (e.g., partial observation coverage) still keeps endpoint ready.
+        let mut indeterminate_card = sample_card("workstation-01", 0);
+        indeterminate_card.health = CardHealth::Indeterminate;
+        indeterminate_card.coverage = CoverageState::Partial;
+        registrar.update_health(&indeterminate_card);
+
+        // Explicit listener error can mark the endpoint unready independently.
+        registrar.update_endpoint_readiness(false, "listener error: bind reset");
+
+        registrar.shutdown();
+
+        let readiness_evs: Vec<Value> = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/evidence/readiness")
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+
+        // Expected sequence:
+        // [0] register -> s2.endpoint ok=true
+        // [1] register -> s2.doctor ok=false (attention)
+        // [2] update_health(indeterminate) -> s2.endpoint ok=true
+        // [3] update_health(indeterminate) -> s2.doctor ok=false (indeterminate, coverage=partial)
+        // [4] update_endpoint_readiness(false) -> s2.endpoint ok=false (listener error)
+        // [5] shutdown -> s2.endpoint ok=false
+        assert_eq!(readiness_evs.len(), 6);
+
+        assert_eq!(readiness_evs[0]["observer"], "s2.endpoint");
+        assert_eq!(readiness_evs[0]["ok"], true);
+
+        assert_eq!(readiness_evs[1]["observer"], "s2.doctor");
+        assert_eq!(readiness_evs[1]["ok"], false);
+        assert!(readiness_evs[1]["detail"].as_str().unwrap().contains("attention"));
+
+        assert_eq!(readiness_evs[2]["observer"], "s2.endpoint");
+        assert_eq!(readiness_evs[2]["ok"], true);
+
+        assert_eq!(readiness_evs[3]["observer"], "s2.doctor");
+        assert_eq!(readiness_evs[3]["ok"], false);
+        let indet_detail = readiness_evs[3]["detail"].as_str().unwrap();
+        assert!(indet_detail.contains("indeterminate"), "got: {indet_detail}");
+        assert!(indet_detail.contains("coverage=partial"), "got: {indet_detail}");
+
+        assert_eq!(readiness_evs[4]["observer"], "s2.endpoint");
+        assert_eq!(readiness_evs[4]["ok"], false);
+        assert!(
+            readiness_evs[4]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("listener error")
+        );
+
+        assert_eq!(readiness_evs[5]["observer"], "s2.endpoint");
+        assert_eq!(readiness_evs[5]["ok"], false);
+    }
+
+    #[test]
+    fn koi_bridge_rejects_expired_revoked_machines_and_expired_evidence() {
+        let server = MockKoiServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/status") => (200, r#"{"version":"0.1.0-dev.0"}"#.to_owned()),
+            ("GET", "/v1/certmesh/https-info") => (
+                200,
+                r#"{
+                    "active": true,
+                    "space_name": "lab",
+                    "suffix": "internal",
+                    "machine_name": "ctrl-01",
+                    "routes": [],
+                    "mesh_routes": [
+                        {
+                            "prefix": "s2",
+                            "machine": "fresh-node",
+                            "url": "https://s2.fresh-node.internal",
+                            "address": "192.168.1.10"
+                        },
+                        {
+                            "prefix": "s2",
+                            "machine": "revoked-node",
+                            "url": "https://s2.revoked-node.internal",
+                            "address": "192.168.1.11"
+                        },
+                        {
+                            "prefix": "s2",
+                            "machine": "expired-cert-node",
+                            "url": "https://s2.expired-cert-node.internal",
+                            "address": "192.168.1.12"
+                        },
+                        {
+                            "prefix": "s2",
+                            "machine": "expired-route-node",
+                            "url": "https://s2.expired-route-node.internal",
+                            "address": "192.168.1.13",
+                            "expires_at": "2025-01-01T00:00:00Z"
+                        }
+                    ]
+                }"#
+                .to_owned(),
+            ),
+            ("POST", "/v1/query") => {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or_default();
+                match parsed.get("source").and_then(Value::as_str) {
+                    Some("machines") => (
+                        200,
+                        r#"{"value":[
+                            {"machine_key_id":"mk_fresh","name":"fresh-node","is_local":false,"state":"member","expires_at":"2030-01-01T00:00:00Z"},
+                            {"machine_key_id":"mk_revoked","name":"revoked-node","is_local":false,"state":"revoked"},
+                            {"machine_key_id":"mk_exp","name":"expired-cert-node","is_local":false,"state":"member","expires_at":"2024-06-01T00:00:00Z"},
+                            {"machine_key_id":"mk_exproute","name":"expired-route-node","is_local":false,"state":"member"}
+                        ]}"#
+                        .to_owned(),
+                    ),
+                    Some("evidence") => (
+                        200,
+                        r#"{"value":[
+                            {"generation":"fresh-node:7722","observer":"s2.endpoint","kind":"http","ok":true,"observed_at_ms":1760000000000,"expires_at_ms":1800000000000},
+                            {"generation":"expired-ev-node:7722","observer":"s2.endpoint","kind":"http","ok":true,"observed_at_ms":1700000000000,"expires_at_ms":1750000000000}
+                        ]}"#
+                        .to_owned(),
+                    ),
+                    _ => (200, r#"{"value":[]}"#.to_owned()),
+                }
+            }
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+
+        let bridge = KoiBridge::new(Some(server.url.clone()));
+        // Deterministic clock: 2026-06-01T00:00:00Z (~1_780_272_000_000 ms)
+        let now_ms = 1_780_272_000_000_u64;
+        let ctx = bridge
+            .fetch_space_context_at(now_ms)
+            .expect("space context should resolve");
+
+        assert!(ctx.verified_set.contains("fresh-node"));
+        assert_eq!(
+            ctx.verified_identities.get("fresh-node").map(String::as_str),
+            Some("mk_fresh")
+        );
+        assert_eq!(
+            ctx.mesh_s2_urls.get("fresh-node").map(String::as_str),
+            Some("https://s2.fresh-node.internal")
+        );
+        assert_eq!(ctx.endpoint_readiness.get("fresh-node"), Some(&true));
+
+        // Expired evidence must not be reported as live endpoint readiness.
+        assert_eq!(ctx.endpoint_readiness.get("expired-ev-node"), None);
+
+        // Revoked / expired cert / expired route must NEVER be verified or retain https_url.
+        for bad in ["revoked-node", "expired-cert-node", "expired-route-node"] {
+            assert!(
+                !ctx.verified_set.contains(bad),
+                "`{bad}` must not be in verified_set"
+            );
+            assert!(
+                ctx.expired_or_revoked_set.contains(bad),
+                "`{bad}` must be recorded in expired_or_revoked_set"
+            );
+            assert!(
+                !ctx.mesh_s2_urls.contains_key(bad),
+                "`{bad}` must not retain an https_url"
+            );
+        }
+
+        // Verify PeerSignals separates all signals cleanly.
+        let mut fresh_card = sample_card("fresh-node", 1);
+        fresh_card.address = "192.168.1.10".to_owned();
+        fresh_card.port = 7722;
+        fresh_card.trust = CardTrust::Verified;
+        fresh_card.https_url = "https://s2.fresh-node.internal".to_owned();
+
+        let fresh_signals = PeerSignals::from_card_and_koi(&fresh_card, Some(&ctx));
+        assert_eq!(fresh_signals.discovered_address, "192.168.1.10:7722");
+        assert_eq!(fresh_signals.verified_identity.as_deref(), Some("mk_fresh"));
+        assert_eq!(
+            fresh_signals.https_url.as_deref(),
+            Some("https://s2.fresh-node.internal")
+        );
+        assert_eq!(fresh_signals.endpoint_ready, Some(true));
+        assert_eq!(fresh_signals.host_health, CardHealth::Attention);
+        assert_eq!(fresh_signals.coverage, CoverageState::Available);
+        assert!(!fresh_signals.trust_expired);
+        assert_eq!(fresh_signals.assurance, TransportAssurance::KoiVerified);
+
+        let mut revoked_card = sample_card("revoked-node", 0);
+        revoked_card.address = "192.168.1.11".to_owned();
+        revoked_card.port = 7722;
+        revoked_card.trust = CardTrust::Verified;
+        revoked_card.https_url = "https://s2.revoked-node.internal".to_owned();
+
+        let revoked_signals = PeerSignals::from_card_and_koi(&revoked_card, Some(&ctx));
+        assert!(revoked_signals.trust_expired);
+        assert_eq!(revoked_signals.verified_identity, None);
+        assert_eq!(revoked_signals.https_url, None);
+        assert_eq!(revoked_signals.assurance, TransportAssurance::Unavailable);
+    }
+
+    #[test]
+    fn koi_bridge_fetches_and_validates_web_root_pem() {
+        let valid_pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkq\n-----END CERTIFICATE-----\n";
+        let server = MockKoiServer::start(move |req| match (req.method.as_str(), req.path.as_str())
+        {
+            ("GET", "/v1/certmesh/web-root") => (200, valid_pem.to_owned()),
+            _ => (404, r#"{"error":"not found"}"#.to_owned()),
+        });
+
+        let bridge = KoiBridge::new(Some(server.url.clone()));
+        let pem = bridge
+            .fetch_web_root_pem()
+            .expect("valid PEM should be returned");
+        assert!(pem.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(pem.contains("-----END CERTIFICATE-----"));
+
+        let bad_server = MockKoiServer::start(|_| (200, "not-a-cert".to_owned()));
+        let bad_bridge = KoiBridge::new(Some(bad_server.url.clone()));
+        assert!(bad_bridge.fetch_web_root_pem().is_err());
     }
 }

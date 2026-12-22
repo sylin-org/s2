@@ -292,6 +292,7 @@ s2 mcp
 
 ## Documentation
 
+- **[Engineering epic — Trustworthy observations and fleet workload recommendations](docs/epics/trustworthy-fleet-queries.md)** — Planned S², Koi and LinqR integration work, acceptance criteria and implementation status.
 - **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, Koi `explain`/trust filtering, and stdio + HTTP MCP setup.
 - **[Hot Query Codec & Binary Wire Outputs (`docs/CODEC.md`)](docs/CODEC.md)** — How to build your own load-once `linqr-codec` dialect, zero-`protoc` CBOR / Protobuf v3 / `.proto3` synthesis, hardware-first display compression ladder, and zero-JS `multipart/x-mixed-replace` streaming.
 - **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, S² × Koi Mesh HTTPS & `explain`, and embedding S² as a Rust `sysinfo` library.

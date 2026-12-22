@@ -5,14 +5,21 @@ pub mod http_client;
 pub mod koi;
 
 pub use advertise::MdnsAdvertiser;
-pub use koi::{KoiBridge, KoiRegistrar};
+pub use koi::{KoiBridge, KoiRegistrar, KoiSpaceContext, PeerSignals, TransportAssurance};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use s2_engine::{FleetProvider, S2Error, S2Response};
+use s2_engine::{FleetProvider, S2Command, S2Error, S2Response, parse_command_str, tokenize_command_str};
 use s2_spec::{CardTrust, KoiSpaceSummary, MachineCard};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Canonical mDNS service type advertised and browsed by S² LAN nodes.
@@ -26,13 +33,400 @@ const STATIC_CARD_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_EXEC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_EXEC_READ_TIMEOUT: Duration = Duration::from_secs(6);
 const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
+const KOI_CA_CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// mDNS (`_s2._tcp.local.`) Gear-1 peer discovery + lightweight HTTP/1.1 Gear-2 execution provider.
-#[derive(Clone, Debug)]
+static CA_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when `cmd` performs a live remote state mutation (not `--dry-run`).
+///
+/// Mutating commands include:
+/// - `service <id> start|stop|restart|enable|disable` (without `--dry-run`)
+/// - `set ...` (without `--dry-run`)
+/// - `run ...` (without `--dry-run`)
+/// - `snapshot <path>` (writes a file on the remote host)
+/// - Any `then` / `also` batch or nested `lan/...` command containing a live mutating clause.
+///
+/// Read-only queries (`this`, `doctor`, `card`, `memory`, `storage`, `devices`, `services`,
+/// `processes`, `sockets`, `metrics`, `setup`, `get ...`, `describe`, `help`, `ask`, and any
+/// command with `--dry-run`) return `false`.
+pub fn is_mutating_remote_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if let Ok(parsed) = parse_command_str(trimmed) {
+        return command_is_mutating(&parsed);
+    }
+
+    // Fallback token scan for commands that do not parse locally (e.g., remote-only namespaces).
+    let tokens = tokenize_command_str(trimmed).unwrap_or_else(|_| {
+        trimmed
+            .split_ascii_whitespace()
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    clauses_contain_live_mutation(&tokens)
+}
+
+fn command_is_mutating(cmd: &S2Command) -> bool {
+    match cmd {
+        S2Command::ServiceAction { dry_run, .. }
+        | S2Command::NamespaceSet { dry_run, .. }
+        | S2Command::NamespaceRun { dry_run, .. } => !dry_run,
+        S2Command::Snapshot { path } => path.is_some(),
+        S2Command::Batch { clauses, .. } => clauses.iter().any(command_is_mutating),
+        S2Command::FleetExec { inner_cmd, .. } => is_mutating_remote_cmd(inner_cmd),
+        S2Command::Help
+        | S2Command::DescribeOverview
+        | S2Command::DescribeDomain(_)
+        | S2Command::DescribeNamespace(_)
+        | S2Command::Ask(_)
+        | S2Command::HostRollup
+        | S2Command::Card
+        | S2Command::Doctor
+        | S2Command::Setup { .. }
+        | S2Command::Explain(_)
+        | S2Command::Diff { .. }
+        | S2Command::NamespaceGet { .. }
+        | S2Command::Watch(_)
+        | S2Command::Query(_) => false,
+    }
+}
+
+fn clauses_contain_live_mutation(tokens: &[String]) -> bool {
+    let mut start = 0_usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.eq_ignore_ascii_case("then") || tok.eq_ignore_ascii_case("also") {
+            if single_clause_is_mutating(&tokens[start..idx]) {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    single_clause_is_mutating(&tokens[start..])
+}
+
+fn single_clause_is_mutating(clause: &[String]) -> bool {
+    if clause.is_empty() {
+        return false;
+    }
+
+    let mut slice = clause;
+    if slice[0].eq_ignore_ascii_case("this") {
+        slice = &slice[1..];
+        if slice.is_empty() {
+            return false;
+        }
+    }
+    if slice[0].to_ascii_lowercase().starts_with("lan/") {
+        slice = &slice[1..];
+        if slice.is_empty() {
+            return false;
+        }
+    }
+
+    if slice
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("--dry-run") || t.eq_ignore_ascii_case("--dryrun"))
+    {
+        return false;
+    }
+
+    let head = slice[0].to_ascii_lowercase();
+    match head.as_str() {
+        "set" | "run" => true,
+        "service" => slice.iter().skip(1).any(|tok| {
+            matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "start" | "stop" | "restart" | "enable" | "disable"
+            )
+        }),
+        "snapshot" => slice.len() > 1,
+        _ => false,
+    }
+}
+
+/// Injectable verified HTTPS transport for executing S² remote commands over Koi's authenticated MeshHttps routes.
+pub trait VerifiedHttpsTransport: Send + Sync + 'static {
+    fn post_exec_verified(
+        &self,
+        https_url: &str,
+        cmd: &str,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<S2Response, S2Error>;
+}
+
+struct CachedWebRoot {
+    pem_path: PathBuf,
+    fetched_at: Instant,
+}
+
+impl Drop for CachedWebRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.pem_path);
+    }
+}
+
+/// Default [`VerifiedHttpsTransport`] backed by Koi's live Certmesh Web Root CA (`GET /v1/certmesh/web-root`)
+/// and verified TLS `curl` execution (never passing `-k` / `--insecure`, never downgrading to HTTP).
+pub struct KoiVerifiedTransport {
+    koi: KoiBridge,
+    cached_ca: Mutex<Option<CachedWebRoot>>,
+}
+
+impl fmt::Debug for KoiVerifiedTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KoiVerifiedTransport")
+            .field("koi", &self.koi)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KoiVerifiedTransport {
+    /// Creates a verified HTTPS transport sourcing its Certmesh Web Root CA from `koi`.
+    pub fn new(koi: KoiBridge) -> Self {
+        Self {
+            koi,
+            cached_ca: Mutex::new(None),
+        }
+    }
+
+    fn ensure_ca_pem_path(&self) -> Result<PathBuf, S2Error> {
+        let mut guard = self
+            .cached_ca
+            .lock()
+            .map_err(|_| S2Error::Adapter("Koi CA cache mutex poisoned".to_owned()))?;
+
+        if let Some(ref cached) = *guard
+            && cached.fetched_at.elapsed() < KOI_CA_CACHE_TTL
+            && cached.pem_path.is_file()
+        {
+            return Ok(cached.pem_path.clone());
+        }
+
+        let pem = self.koi.fetch_web_root_pem().map_err(|e| {
+            S2Error::Adapter(format!(
+                "failed to fetch Koi certmesh web-root CA: {e}"
+            ))
+        })?;
+
+        let path = write_private_temp_pem(&pem)?;
+        *guard = Some(CachedWebRoot {
+            pem_path: path.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok(path)
+    }
+}
+
+impl VerifiedHttpsTransport for KoiVerifiedTransport {
+    fn post_exec_verified(
+        &self,
+        https_url: &str,
+        cmd: &str,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<S2Response, S2Error> {
+        let normalized_base = normalize_https_base_url(https_url)?;
+        let pem_path = self.ensure_ca_pem_path()?;
+
+        let exec_url = format!("{normalized_base}/api/exec");
+        let payload = serde_json::to_vec(&ExecRequest { cmd }).map_err(|e| {
+            S2Error::Adapter(format!("failed to serialize verified exec request JSON: {e}"))
+        })?;
+
+        let connect_secs = format!("{:.3}", connect_timeout.as_secs_f64().max(0.1));
+        let max_secs = format!(
+            "{:.3}",
+            (connect_timeout + read_timeout).as_secs_f64().max(0.5)
+        );
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+
+        let mut child = Command::new(curl_bin)
+            .arg("--cacert")
+            .arg(&pem_path)
+            .arg("--silent")
+            .arg("--show-error")
+            .arg("--proto")
+            .arg("=https")
+            .arg("--proto-redir")
+            .arg("=https")
+            .arg("--connect-timeout")
+            .arg(&connect_secs)
+            .arg("--max-time")
+            .arg(&max_secs)
+            .arg("-H")
+            .arg("Content-Type: application/json")
+            .arg("-H")
+            .arg("Accept: application/json")
+            .arg("-X")
+            .arg("POST")
+            .arg("--data-binary")
+            .arg("@-")
+            .arg("-w")
+            .arg("\n%{http_code}")
+            .arg(&exec_url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                S2Error::Adapter(format!(
+                    "failed to invoke `{curl_bin}` for verified Koi HTTPS transport to `{normalized_base}`: {e}"
+                ))
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&payload).map_err(|e| {
+                S2Error::Adapter(format!(
+                    "failed to write verified exec payload to `{curl_bin}`: {e}"
+                ))
+            })?;
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            S2Error::Adapter(format!(
+                "failed awaiting `{curl_bin}` verified HTTPS response from `{normalized_base}`: {e}"
+            ))
+        })?;
+
+        if !output.status.success() {
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr_text.trim();
+            let reason = if detail.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                detail.to_owned()
+            };
+            return Err(S2Error::Adapter(format!(
+                "verified Koi HTTPS request to `{normalized_base}` failed: {reason}"
+            )));
+        }
+
+        let (body_bytes, status) = split_curl_status_trailer(&output.stdout).ok_or_else(|| {
+            S2Error::Adapter(format!(
+                "verified Koi HTTPS endpoint `{normalized_base}` returned no HTTP status code"
+            ))
+        })?;
+
+        if !(200..300).contains(&status) {
+            let detail = http_client::extract_error_detail(body_bytes);
+            return Err(S2Error::Adapter(format!(
+                "verified Koi HTTPS endpoint `{normalized_base}` returned HTTP {status}: {detail}"
+            )));
+        }
+
+        serde_json::from_slice(body_bytes).map_err(|e| {
+            S2Error::Adapter(format!(
+                "invalid JSON response from verified Koi HTTPS endpoint `{normalized_base}`: {e}"
+            ))
+        })
+    }
+}
+
+fn normalize_https_base_url(raw: &str) -> Result<String, S2Error> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err(S2Error::Adapter(format!(
+            "verified Koi HTTPS route `{raw}` must start with `https://`"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(S2Error::Adapter(format!(
+            "verified Koi HTTPS route `{raw}` contains invalid whitespace or control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn split_curl_status_trailer(raw: &[u8]) -> Option<(&[u8], u16)> {
+    let trimmed_end = if raw.ends_with(b"\r\n") {
+        &raw[..raw.len() - 2]
+    } else if raw.ends_with(b"\n") {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    let nl_pos = trimmed_end.iter().rposition(|&b| b == b'\n')?;
+    let code_str = std::str::from_utf8(&trimmed_end[nl_pos + 1..]).ok()?.trim();
+    let code = code_str.parse::<u16>().ok()?;
+    Some((&trimmed_end[..nl_pos], code))
+}
+
+fn write_private_temp_pem(pem: &str) -> Result<PathBuf, S2Error> {
+    let seq = CA_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("s2-koi-web-root-{pid}-{seq}.pem"));
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&path).map_err(|e| {
+        S2Error::Adapter(format!(
+            "failed to create Koi CA PEM cache file `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    file.write_all(pem.as_bytes()).map_err(|e| {
+        S2Error::Adapter(format!(
+            "failed to write Koi CA PEM cache file `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(path)
+}
+
+#[derive(Clone)]
+enum TransportSlot {
+    DefaultFromKoi(Option<Arc<dyn VerifiedHttpsTransport>>),
+    Custom(Option<Arc<dyn VerifiedHttpsTransport>>),
+}
+
+impl TransportSlot {
+    fn from_koi(koi: &KoiBridge) -> Self {
+        if koi.is_enabled() {
+            Self::DefaultFromKoi(Some(Arc::new(KoiVerifiedTransport::new(koi.clone()))))
+        } else {
+            Self::DefaultFromKoi(None)
+        }
+    }
+
+    fn as_transport(&self) -> Option<&Arc<dyn VerifiedHttpsTransport>> {
+        match self {
+            Self::DefaultFromKoi(t) | Self::Custom(t) => t.as_ref(),
+        }
+    }
+
+    const fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+}
+
+/// mDNS (`_s2._tcp.local.`) Gear-1 peer discovery + verified Koi HTTPS / ambient HTTP/1.1 Gear-2 execution provider.
+#[derive(Clone)]
 pub struct MdnsFleetProvider {
     browse_timeout: Duration,
     static_peers: Vec<String>,
     koi: KoiBridge,
+    transport: TransportSlot,
+}
+
+impl fmt::Debug for MdnsFleetProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MdnsFleetProvider")
+            .field("browse_timeout", &self.browse_timeout)
+            .field("static_peers", &self.static_peers)
+            .field("koi", &self.koi)
+            .field("has_verified_transport", &self.transport.as_transport().is_some())
+            .finish()
+    }
 }
 
 impl Default for MdnsFleetProvider {
@@ -66,17 +460,38 @@ impl MdnsFleetProvider {
 
     /// Constructs a provider with an explicit mDNS browse duration and optional static fallback peer URLs.
     pub fn with_config(browse_timeout: Duration, static_peers: Vec<String>) -> Self {
+        let koi = KoiBridge::from_env();
+        let transport = TransportSlot::from_koi(&koi);
         Self {
             browse_timeout,
             static_peers,
-            koi: KoiBridge::from_env(),
+            koi,
+            transport,
         }
     }
 
     /// Overrides the opportunistic Koi runtime bridge URL (`None` disables Koi probing).
     pub fn with_koi_url(mut self, url: Option<String>) -> Self {
         self.koi = KoiBridge::new(url);
+        if !self.transport.is_custom() {
+            self.transport = TransportSlot::from_koi(&self.koi);
+        }
         self
+    }
+
+    /// Injects an explicit [`VerifiedHttpsTransport`] implementation (or `None` to disable verified HTTPS transport).
+    pub fn with_verified_transport(
+        mut self,
+        transport: Option<Arc<dyn VerifiedHttpsTransport>>,
+    ) -> Self {
+        self.transport = TransportSlot::Custom(transport);
+        self
+    }
+
+    /// Derives decoupled identity, discovery, transport assurance, endpoint readiness, and host health signals for `peer`.
+    pub fn peer_signals(&self, peer: &MachineCard) -> PeerSignals {
+        let ctx = self.koi.fetch_space_context();
+        PeerSignals::from_card_and_koi(peer, ctx.as_ref())
     }
 
     /// Returns the configured mDNS browse window.
@@ -87,6 +502,108 @@ impl MdnsFleetProvider {
     /// Returns the configured static fallback peer URLs.
     pub fn static_peers(&self) -> &[String] {
         &self.static_peers
+    }
+
+    fn resolve_verified_https_route(&self, peer: &MachineCard) -> Result<String, S2Error> {
+        let key = peer.id.trim().to_ascii_lowercase();
+
+        if self.koi.is_enabled() {
+            match self.koi.fetch_space_context() {
+                Some(ctx) => {
+                    if ctx.roster_stale || ctx.expired_or_revoked_set.contains(&key) {
+                        return Err(S2Error::Adapter(format!(
+                            "verified Koi HTTPS transport unavailable for `{}`: Koi trust or route has expired or been revoked (no downgrade to ambient HTTP)",
+                            peer.id
+                        )));
+                    }
+                    if !ctx.verified_set.contains(&key) {
+                        return Err(S2Error::Adapter(format!(
+                            "verified Koi HTTPS transport unavailable for `{}`: peer is no longer verified in Koi certmesh (no downgrade to ambient HTTP)",
+                            peer.id
+                        )));
+                    }
+                    let Some(live_url) = ctx.mesh_s2_urls.get(&key) else {
+                        return Err(S2Error::Adapter(format!(
+                            "verified Koi HTTPS transport unavailable for `{}`: Koi MeshHttps `s2` route is unavailable or removed (no downgrade to ambient HTTP)",
+                            peer.id
+                        )));
+                    };
+                    return normalize_https_base_url(live_url).map_err(|e| {
+                        S2Error::Adapter(format!(
+                            "verified Koi HTTPS transport unavailable for `{}`: {e} (no downgrade to ambient HTTP)",
+                            peer.id
+                        ))
+                    });
+                }
+                None if !self.transport.is_custom() => {
+                    return Err(S2Error::Adapter(format!(
+                        "verified Koi HTTPS transport unavailable for `{}`: local Koi daemon is unreachable (no downgrade to ambient HTTP)",
+                        peer.id
+                    )));
+                }
+                None => {}
+            }
+        }
+
+        let candidate = peer.https_url.trim();
+        if candidate.is_empty() {
+            return Err(S2Error::Adapter(format!(
+                "verified Koi HTTPS transport unavailable for `{}`: missing `https://` route (no downgrade to ambient HTTP)",
+                peer.id
+            )));
+        }
+        normalize_https_base_url(candidate).map_err(|e| {
+            S2Error::Adapter(format!(
+                "verified Koi HTTPS transport unavailable for `{}`: {e} (no downgrade to ambient HTTP)",
+                peer.id
+            ))
+        })
+    }
+
+    fn exec_verified(&self, peer: &MachineCard, cmd: &str, mutating: bool) -> Result<S2Response, S2Error> {
+        let https_url = self.resolve_verified_https_route(peer).map_err(|err| {
+            if mutating {
+                S2Error::Adapter(format!(
+                    "refusing remote mutation on `{}`: requires verified Koi HTTPS identity and route ({err})",
+                    peer.id
+                ))
+            } else {
+                err
+            }
+        })?;
+
+        let Some(transport) = self.transport.as_transport() else {
+            return if mutating {
+                Err(S2Error::Adapter(format!(
+                    "refusing remote mutation on `{}`: requires verified Koi HTTPS identity and route (no downgrade to ambient HTTP)",
+                    peer.id
+                )))
+            } else {
+                Err(S2Error::Adapter(format!(
+                    "verified Koi HTTPS transport unavailable for `{}`: no verified HTTPS transport configured (no downgrade to ambient HTTP)",
+                    peer.id
+                )))
+            };
+        };
+
+        transport
+            .post_exec_verified(
+                &https_url,
+                cmd,
+                REMOTE_EXEC_CONNECT_TIMEOUT,
+                REMOTE_EXEC_READ_TIMEOUT,
+            )
+            .map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("verified Koi HTTPS") {
+                    err
+                } else {
+                    S2Error::Adapter(format!(
+                        "verified Koi HTTPS transport unavailable for `{}`: {msg}",
+                        peer.id
+                    ))
+                }
+            })
     }
 }
 
@@ -138,13 +655,12 @@ impl FleetProvider for MdnsFleetProvider {
         if let Some(ctx) = self.koi.fetch_space_context() {
             for card in cards.values_mut() {
                 let key = card.id.to_ascii_lowercase();
-                if ctx.verified_set.contains(&key) {
+                if ctx.verified_set.contains(&key) && !ctx.expired_or_revoked_set.contains(&key) {
                     card.trust = CardTrust::Verified;
+                    card.https_url = ctx.mesh_s2_urls.get(&key).cloned().unwrap_or_default();
                 } else {
                     card.trust = CardTrust::Ambient;
-                }
-                if let Some(https_url) = ctx.mesh_s2_urls.get(&key) {
-                    card.https_url = https_url.clone();
+                    card.https_url.clear();
                 }
             }
         }
@@ -153,6 +669,25 @@ impl FleetProvider for MdnsFleetProvider {
     }
 
     fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
+        let mutating = is_mutating_remote_cmd(cmd);
+
+        // Rule 1: Live remote mutations ALWAYS require verified Koi HTTPS identity + route.
+        if mutating {
+            if peer.trust != CardTrust::Verified {
+                return Err(S2Error::Adapter(format!(
+                    "refusing remote mutation on `{}`: requires verified Koi HTTPS identity and route (no downgrade to ambient HTTP)",
+                    peer.id
+                )));
+            }
+            return self.exec_verified(peer, cmd, true);
+        }
+
+        // Rule 2: Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
+        if peer.trust == CardTrust::Verified {
+            return self.exec_verified(peer, cmd, false);
+        }
+
+        // Rule 3: Ambient/standalone read-only telemetry executes over ambient HTTP cleanly without Koi.
         let host = peer.address.trim();
         if host.is_empty() {
             return Err(S2Error::Adapter(format!(
@@ -455,7 +990,8 @@ mod tests {
         });
 
         let mock_url = format!("http://127.0.0.1:{port}");
-        let provider = MdnsFleetProvider::with_config(Duration::from_millis(50), vec![mock_url]);
+        let provider = MdnsFleetProvider::with_config(Duration::from_millis(50), vec![mock_url])
+            .with_koi_url(None);
 
         let cards = provider
             .discover_cards()
@@ -539,5 +1075,568 @@ mod tests {
         assert_eq!(card.id, "bsd-box");
         assert_eq!(card.address, "192.0.2.42");
         assert_eq!(card.port, 7722);
+    }
+
+    struct CountingHttpServer {
+        port: u16,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl CountingHttpServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting server");
+            let port = listener.local_addr().expect("counting addr").port();
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking counting listener");
+
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hits_c = Arc::clone(&hits);
+            let stop_c = Arc::clone(&stop);
+
+            let handle = thread::spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let req = read_http_request(&mut stream);
+                            if req.is_empty() {
+                                continue;
+                            }
+                            hits_c.fetch_add(1, Ordering::AcqRel);
+                            let (status, body) = handler(&req);
+                            let reason = match status {
+                                200 => "OK",
+                                404 => "Not Found",
+                                _ => "Error",
+                            };
+                            let mut raw = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            raw.extend_from_slice(&body);
+                            let _ = stream.write_all(&raw);
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn hit_count(&self) -> usize {
+            self.hits.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for CountingHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct RecordingVerifiedTransport {
+        calls: Mutex<Vec<(String, String)>>,
+        fail_with: Option<String>,
+    }
+
+    impl RecordingVerifiedTransport {
+        fn succeeding() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail_with: None,
+            }
+        }
+
+        fn failing(msg: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail_with: Some(msg.to_owned()),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().expect("lock calls").clone()
+        }
+    }
+
+    impl VerifiedHttpsTransport for RecordingVerifiedTransport {
+        fn post_exec_verified(
+            &self,
+            https_url: &str,
+            cmd: &str,
+            _connect_timeout: Duration,
+            _read_timeout: Duration,
+        ) -> Result<S2Response, S2Error> {
+            self.calls
+                .lock()
+                .expect("lock calls")
+                .push((https_url.to_owned(), cmd.to_owned()));
+            if let Some(ref err) = self.fail_with {
+                return Err(S2Error::Adapter(err.clone()));
+            }
+            Ok(S2Response::ScalarCount {
+                domain: "verified_https".to_owned(),
+                count: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn is_mutating_remote_cmd_distinguishes_live_mutations_from_reads_and_dry_runs() {
+        // Live mutating commands -> true
+        assert!(is_mutating_remote_cmd("service sshd restart"));
+        assert!(is_mutating_remote_cmd("service sshd start"));
+        assert!(is_mutating_remote_cmd("service sshd stop"));
+        assert!(is_mutating_remote_cmd("service sshd enable"));
+        assert!(is_mutating_remote_cmd("service sshd disable"));
+        assert!(is_mutating_remote_cmd("this service sshd restart"));
+        assert!(is_mutating_remote_cmd("set system.audio.volume 50"));
+        assert!(is_mutating_remote_cmd("set custom.remote.flag on"));
+        assert!(is_mutating_remote_cmd("run system.power.reboot"));
+        assert!(is_mutating_remote_cmd("run custom.remote.action"));
+        assert!(is_mutating_remote_cmd("memory also service sshd restart"));
+        assert!(is_mutating_remote_cmd("doctor then set system.audio.volume 40"));
+
+        // Dry-run commands -> false
+        assert!(!is_mutating_remote_cmd("service sshd restart --dry-run"));
+        assert!(!is_mutating_remote_cmd("set system.audio.volume 50 --dry-run"));
+        assert!(!is_mutating_remote_cmd("set custom.remote.flag on --dry-run"));
+        assert!(!is_mutating_remote_cmd("run system.power.reboot --dry-run"));
+        assert!(!is_mutating_remote_cmd("run custom.remote.action --dry-run"));
+        assert!(!is_mutating_remote_cmd("service sshd restart --dry-run then memory"));
+
+        // Read-only queries -> false
+        for ro in [
+            "this",
+            "doctor",
+            "card",
+            "memory",
+            "this memory count",
+            "storage",
+            "devices",
+            "services",
+            "service sshd",
+            "processes",
+            "sockets",
+            "metrics",
+            "setup",
+            "get system.audio.volume",
+            "describe",
+            "describe memory",
+            "help",
+            "ask \"gpu vram\"",
+            "snapshot",
+        ] {
+            assert!(!is_mutating_remote_cmd(ro), "`{ro}` must be read-only");
+        }
+    }
+
+    #[test]
+    fn verified_peer_routes_strictly_through_verified_https_transport_without_ambient_http() {
+        let ambient_server = CountingHttpServer::start(|_| {
+            (
+                200,
+                serde_json::to_vec(&S2Response::ScalarCount {
+                    domain: "ambient_http".to_owned(),
+                    count: 99,
+                })
+                .unwrap(),
+            )
+        });
+
+        let mut peer = sample_card("gpu-rig-02", 0);
+        peer.address = "127.0.0.1".to_owned();
+        peer.port = u64::from(ambient_server.port);
+        peer.trust = CardTrust::Verified;
+        peer.https_url = "https://s2.gpu-rig-02.internal".to_owned();
+
+        let transport = Arc::new(RecordingVerifiedTransport::succeeding());
+        let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(None)
+            .with_verified_transport(Some(Arc::clone(&transport) as Arc<dyn VerifiedHttpsTransport>));
+
+        let read_resp = provider
+            .remote_exec(&peer, "memory")
+            .expect("verified read should succeed over verified HTTPS");
+        assert_eq!(
+            read_resp,
+            S2Response::ScalarCount {
+                domain: "verified_https".to_owned(),
+                count: 1,
+            }
+        );
+
+        let mut_resp = provider
+            .remote_exec(&peer, "service sshd restart")
+            .expect("verified mutation should succeed over verified HTTPS");
+        assert_eq!(
+            mut_resp,
+            S2Response::ScalarCount {
+                domain: "verified_https".to_owned(),
+                count: 1,
+            }
+        );
+
+        assert_eq!(
+            transport.recorded_calls(),
+            vec![
+                (
+                    "https://s2.gpu-rig-02.internal".to_owned(),
+                    "memory".to_owned()
+                ),
+                (
+                    "https://s2.gpu-rig-02.internal".to_owned(),
+                    "service sshd restart".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            ambient_server.hit_count(),
+            0,
+            "verified peer must NEVER touch ambient HTTP"
+        );
+    }
+
+    #[test]
+    fn verified_peer_transport_failure_never_silently_downgrades_to_ambient_http() {
+        let ambient_server = CountingHttpServer::start(|_| {
+            (
+                200,
+                serde_json::to_vec(&S2Response::ScalarCount {
+                    domain: "ambient_http".to_owned(),
+                    count: 99,
+                })
+                .unwrap(),
+            )
+        });
+
+        let mut peer = sample_card("gpu-rig-02", 0);
+        peer.address = "127.0.0.1".to_owned();
+        peer.port = u64::from(ambient_server.port);
+        peer.trust = CardTrust::Verified;
+        peer.https_url = "https://s2.gpu-rig-02.internal".to_owned();
+
+        // Case 1: TLS / connection failure on VerifiedHttpsTransport
+        let failing_transport = Arc::new(RecordingVerifiedTransport::failing(
+            "TLS certificate expired",
+        ));
+        let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(None)
+            .with_verified_transport(Some(
+                Arc::clone(&failing_transport) as Arc<dyn VerifiedHttpsTransport>
+            ));
+
+        let err = provider
+            .remote_exec(&peer, "memory")
+            .expect_err("failed verified HTTPS must return error, not downgrade");
+        assert!(
+            err.to_string().contains("verified Koi HTTPS transport unavailable"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("TLS certificate expired"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(failing_transport.recorded_calls().len(), 1);
+        assert_eq!(
+            ambient_server.hit_count(),
+            0,
+            "failed verified HTTPS must make ZERO ambient HTTP calls"
+        );
+
+        // Case 2: Verified peer with missing https_url
+        let mut missing_route_peer = peer.clone();
+        missing_route_peer.https_url.clear();
+        let err_missing = provider
+            .remote_exec(&missing_route_peer, "memory")
+            .expect_err("verified peer without https_url must fail explicitly");
+        assert!(
+            err_missing.to_string().contains("no downgrade to ambient HTTP"),
+            "unexpected error: {err_missing}"
+        );
+        assert_eq!(ambient_server.hit_count(), 0);
+
+        // Case 3: Absent/disabled Koi (no verified transport configured)
+        let no_koi_provider =
+            MdnsFleetProvider::with_config(Duration::ZERO, vec![]).with_koi_url(None);
+        let err_no_koi = no_koi_provider
+            .remote_exec(&peer, "memory")
+            .expect_err("verified peer with Koi disabled must not downgrade to ambient HTTP");
+        assert!(
+            err_no_koi.to_string().contains("no downgrade to ambient HTTP"),
+            "unexpected error: {err_no_koi}"
+        );
+        assert_eq!(ambient_server.hit_count(), 0);
+    }
+
+    #[test]
+    fn verified_peer_expired_trust_and_route_change_never_downgrade_to_ambient_http() {
+        let ambient_server = CountingHttpServer::start(|_| {
+            (
+                200,
+                serde_json::to_vec(&S2Response::ScalarCount {
+                    domain: "ambient_http".to_owned(),
+                    count: 99,
+                })
+                .unwrap(),
+            )
+        });
+
+        // Mutable Koi fixture state:
+        // 0 = verified with old route
+        // 1 = route changed to new https URL
+        // 2 = route removed
+        // 3 = machine trust revoked/expired
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mode_c = Arc::clone(&mode);
+
+        let koi_server = CountingHttpServer::start(move |req| {
+            let phase = mode_c.load(Ordering::Acquire);
+            if req.starts_with("GET /v1/status ") {
+                (200, br#"{"version":"0.1.0-dev.0"}"#.to_vec())
+            } else if req.starts_with("GET /v1/certmesh/https-info ") {
+                let body = match phase {
+                    0 => r#"{"active":true,"space_name":"lab","suffix":"internal","machine_name":"ctrl","routes":[],"mesh_routes":[{"prefix":"s2","machine":"gpu-rig-02","url":"https://s2.gpu-rig-02.internal","address":"192.168.1.180"}]}"#,
+                    1 => r#"{"active":true,"space_name":"lab","suffix":"internal","machine_name":"ctrl","routes":[],"mesh_routes":[{"prefix":"s2","machine":"gpu-rig-02","url":"https://s2.gpu-rig-02-v2.internal","address":"192.168.1.180"}]}"#,
+                    _ => r#"{"active":true,"space_name":"lab","suffix":"internal","machine_name":"ctrl","routes":[],"mesh_routes":[]}"#,
+                };
+                (200, body.as_bytes().to_vec())
+            } else if req.starts_with("POST /v1/query ") {
+                if req.contains("\"machines\"") {
+                    let body = if phase == 3 {
+                        r#"{"value":[{"machine_key_id":"mk_gpu2","name":"gpu-rig-02","is_local":false,"state":"expired"}]}"#
+                    } else {
+                        r#"{"value":[{"machine_key_id":"mk_gpu2","name":"gpu-rig-02","is_local":false,"state":"member"}]}"#
+                    };
+                    (200, body.as_bytes().to_vec())
+                } else {
+                    (200, br#"{"value":[]}"#.to_vec())
+                }
+            } else {
+                (404, br#"{"error":"not found"}"#.to_vec())
+            }
+        });
+
+        let mut peer = sample_card("gpu-rig-02", 0);
+        peer.address = "127.0.0.1".to_owned();
+        peer.port = u64::from(ambient_server.port);
+        peer.trust = CardTrust::Verified;
+        peer.https_url = "https://s2.gpu-rig-02.internal".to_owned();
+
+        let transport = Arc::new(RecordingVerifiedTransport::succeeding());
+        let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(Some(format!("http://127.0.0.1:{}", koi_server.port)))
+            .with_verified_transport(Some(Arc::clone(&transport) as Arc<dyn VerifiedHttpsTransport>));
+
+        // Phase 1: Route changed -> must follow the fresh verified HTTPS route, never ambient HTTP.
+        mode.store(1, Ordering::Release);
+        provider
+            .remote_exec(&peer, "doctor")
+            .expect("route change to new verified HTTPS URL should succeed");
+        assert_eq!(
+            transport.recorded_calls(),
+            vec![(
+                "https://s2.gpu-rig-02-v2.internal".to_owned(),
+                "doctor".to_owned()
+            )]
+        );
+
+        // Phase 2: Route removed -> must fail explicitly, ZERO transport or ambient calls.
+        mode.store(2, Ordering::Release);
+        let removed_err = provider
+            .remote_exec(&peer, "doctor")
+            .expect_err("removed route must fail explicitly");
+        assert!(
+            removed_err.to_string().contains("unavailable or removed"),
+            "unexpected error: {removed_err}"
+        );
+        assert_eq!(transport.recorded_calls().len(), 1);
+
+        // Phase 3: Trust expired -> must fail explicitly for both reads and mutations, ZERO ambient calls.
+        mode.store(3, Ordering::Release);
+        let expired_err = provider
+            .remote_exec(&peer, "service sshd restart")
+            .expect_err("expired trust must reject remote mutation");
+        assert!(
+            expired_err.to_string().contains("expired or been revoked"),
+            "unexpected error: {expired_err}"
+        );
+        assert_eq!(transport.recorded_calls().len(), 1);
+        assert_eq!(
+            ambient_server.hit_count(),
+            0,
+            "expired trust / route changes must NEVER downgrade to ambient HTTP"
+        );
+    }
+
+    #[test]
+    fn ambient_peer_rejects_live_mutations_but_allows_dry_run_and_read_only_without_koi() {
+        let peer_card = sample_card("standalone-box", 0);
+        let card_for_server = peer_card.clone();
+
+        let ambient_server = CountingHttpServer::start(move |req| {
+            if req.starts_with("GET /api/this/card ") {
+                (
+                    200,
+                    serde_json::to_vec(&S2Response::Card(card_for_server.clone())).unwrap(),
+                )
+            } else if req.starts_with("POST /api/exec ") {
+                (
+                    200,
+                    serde_json::to_vec(&S2Response::ScalarCount {
+                        domain: "ambient_ok".to_owned(),
+                        count: 7,
+                    })
+                    .unwrap(),
+                )
+            } else {
+                (404, br#"{"error":"not found"}"#.to_vec())
+            }
+        });
+
+        let static_url = format!("http://127.0.0.1:{}", ambient_server.port);
+        let provider =
+            MdnsFleetProvider::with_config(Duration::ZERO, vec![static_url]).with_koi_url(None);
+
+        let cards = provider
+            .discover_cards()
+            .expect("standalone discovery without Koi should succeed");
+        let peer = cards
+            .iter()
+            .find(|c| c.id == "standalone-box")
+            .expect("standalone peer discovered");
+        assert_eq!(peer.trust, CardTrust::Ambient);
+        assert!(peer.https_url.is_empty());
+
+        let hits_after_discover = ambient_server.hit_count();
+        assert_eq!(hits_after_discover, 1);
+
+        // Live mutation against Ambient peer MUST be rejected with ZERO HTTP requests sent!
+        for mut_cmd in [
+            "service sshd restart",
+            "set system.audio.volume 50",
+            "run system.power.reboot",
+        ] {
+            let err = provider
+                .remote_exec(peer, mut_cmd)
+                .expect_err("live mutation on ambient peer must be refused");
+            assert!(
+                err.to_string().contains("refusing remote mutation"),
+                "unexpected error for `{mut_cmd}`: {err}"
+            );
+            assert!(
+                err.to_string().contains("no downgrade to ambient HTTP"),
+                "unexpected error for `{mut_cmd}`: {err}"
+            );
+        }
+        assert_eq!(
+            ambient_server.hit_count(),
+            hits_after_discover,
+            "rejected ambient mutations must send ZERO HTTP calls"
+        );
+
+        // Dry-run and read-only queries against Ambient peer succeed cleanly without Koi.
+        let dry_resp = provider
+            .remote_exec(peer, "service sshd restart --dry-run")
+            .expect("dry-run on ambient peer should succeed");
+        assert_eq!(
+            dry_resp,
+            S2Response::ScalarCount {
+                domain: "ambient_ok".to_owned(),
+                count: 7,
+            }
+        );
+
+        let read_resp = provider
+            .remote_exec(peer, "memory")
+            .expect("read-only query on ambient peer should succeed");
+        assert_eq!(
+            read_resp,
+            S2Response::ScalarCount {
+                domain: "ambient_ok".to_owned(),
+                count: 7,
+            }
+        );
+        assert_eq!(ambient_server.hit_count(), hits_after_discover + 2);
+    }
+
+    #[test]
+    fn default_koi_verified_transport_reports_explicit_boundary_when_koi_ca_unavailable() {
+        let ambient_server = CountingHttpServer::start(|_| {
+            (
+                200,
+                serde_json::to_vec(&S2Response::ScalarCount {
+                    domain: "ambient_http".to_owned(),
+                    count: 99,
+                })
+                .unwrap(),
+            )
+        });
+
+        let mut peer = sample_card("gpu-rig-02", 0);
+        peer.address = "127.0.0.1".to_owned();
+        peer.port = u64::from(ambient_server.port);
+        peer.trust = CardTrust::Verified;
+        peer.https_url = "https://s2.gpu-rig-02.internal".to_owned();
+
+        // Point Koi to an unreachable port with the default KoiVerifiedTransport.
+        let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(Some("http://127.0.0.1:1".to_owned()));
+
+        let err = provider
+            .remote_exec(&peer, "memory")
+            .expect_err("unreachable Koi must fail explicitly for verified peer");
+        assert!(
+            err.to_string().contains("verified Koi HTTPS transport unavailable"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            ambient_server.hit_count(),
+            0,
+            "unreachable Koi must NEVER fall back to ambient HTTP for verified peer"
+        );
+
+        // Directly exercising KoiVerifiedTransport when Koi CA returns 503.
+        let no_ca_koi = CountingHttpServer::start(|_| {
+            (503, br#"{"error":"no Certmesh web root is active"}"#.to_vec())
+        });
+        let transport = KoiVerifiedTransport::new(KoiBridge::new(Some(format!(
+            "http://127.0.0.1:{}",
+            no_ca_koi.port
+        ))));
+        let ca_err = transport
+            .post_exec_verified(
+                "https://s2.gpu-rig-02.internal",
+                "memory",
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .expect_err("missing web-root CA must return explicit error");
+        assert!(
+            ca_err.to_string().contains("web-root CA"),
+            "unexpected CA error: {ca_err}"
+        );
     }
 }

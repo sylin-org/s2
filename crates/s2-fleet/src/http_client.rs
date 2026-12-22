@@ -94,6 +94,34 @@ pub fn parse_peer_url(raw: &str) -> Result<ParsedPeerUrl, S2Error> {
     })
 }
 
+/// Sends a lightweight HTTP/1.1 `GET` request and returns the raw response bytes after validating 2xx.
+pub fn http_get_bytes(
+    host: &str,
+    port: u16,
+    path: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Vec<u8>, S2Error> {
+    let resp = send_http_request(
+        "GET",
+        host,
+        port,
+        path,
+        None,
+        "application/x-x509-ca-cert, text/plain, */*",
+        connect_timeout,
+        read_timeout,
+    )?;
+    if !(200..300).contains(&resp.status) {
+        let detail = extract_error_detail(&resp.body);
+        return Err(S2Error::Adapter(format!(
+            "peer {host}:{port} returned HTTP {}: {detail}",
+            resp.status
+        )));
+    }
+    Ok(resp.body)
+}
+
 /// Sends a lightweight HTTP/1.1 `GET` request and deserializes the JSON response body into `T`.
 pub fn http_get_json<T: DeserializeOwned>(
     host: &str,
@@ -108,6 +136,7 @@ pub fn http_get_json<T: DeserializeOwned>(
         port,
         path,
         None,
+        "application/json",
         connect_timeout,
         read_timeout,
     )?;
@@ -131,6 +160,7 @@ pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
         port,
         path,
         Some(&payload),
+        "application/json",
         connect_timeout,
         read_timeout,
     )?;
@@ -154,6 +184,7 @@ pub fn http_put_json<Req: Serialize, Resp: DeserializeOwned>(
         port,
         path,
         Some(&payload),
+        "application/json",
         connect_timeout,
         read_timeout,
     )?;
@@ -174,6 +205,7 @@ pub fn http_delete(
         port,
         path,
         None,
+        "application/json",
         connect_timeout,
         read_timeout,
     )?;
@@ -213,7 +245,7 @@ fn decode_json_response<T: DeserializeOwned>(
     })
 }
 
-fn extract_error_detail(body: &[u8]) -> String {
+pub(crate) fn extract_error_detail(body: &[u8]) -> String {
     if body.is_empty() {
         return "empty error body".to_owned();
     }
@@ -243,12 +275,14 @@ fn extract_error_detail(body: &[u8]) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_http_request(
     method: &str,
     host: &str,
     port: u16,
     path: &str,
     body: Option<&[u8]>,
+    accept: &str,
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<HttpResponse, S2Error> {
@@ -270,11 +304,11 @@ fn send_http_request(
     let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
     let header_block = match body {
         Some(payload) => format!(
-            "{method} {normalized_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {normalized_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             payload.len()
         ),
         None => format!(
-            "{method} {normalized_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            "{method} {normalized_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
         ),
     };
     request.extend_from_slice(header_block.as_bytes());
@@ -886,5 +920,50 @@ mod tests {
         let received_del = del_handle.join().expect("delete server thread");
         assert!(received_del.starts_with("DELETE /v1/routes/s2 HTTP/1.1\r\n"));
         assert_eq!(del_out.status, 204);
+    }
+
+    #[test]
+    fn http_get_bytes_returns_pem_and_propagates_errors() {
+        let pem = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pem.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(pem);
+
+        let (port, handle) = spawn_single_response_server(resp);
+        let bytes = http_get_bytes(
+            "127.0.0.1",
+            port,
+            "/v1/certmesh/web-root",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("GET web-root bytes should succeed");
+        let req = handle.join().expect("pem server thread");
+        assert!(req.starts_with("GET /v1/certmesh/web-root HTTP/1.1\r\n"));
+        assert_eq!(bytes, pem);
+
+        let err_body = br#"{"error":"no Certmesh web root is active"}"#;
+        let mut err_resp = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            err_body.len()
+        )
+        .into_bytes();
+        err_resp.extend_from_slice(err_body);
+
+        let (err_port, err_handle) = spawn_single_response_server(err_resp);
+        let err = http_get_bytes(
+            "127.0.0.1",
+            err_port,
+            "/v1/certmesh/web-root",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect_err("503 should fail");
+        let _ = err_handle.join();
+        assert!(err.to_string().contains("HTTP 503"));
+        assert!(err.to_string().contains("no Certmesh web root is active"));
     }
 }

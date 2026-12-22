@@ -1356,6 +1356,28 @@ fn check_pipeline_policy(
     Ok(())
 }
 
+fn check_mutation_policy(
+    engine: &S2Engine,
+    namespace: &str,
+    verb: PolicyVerb,
+    caller_ring: TrustRing,
+) -> Result<(), S2Error> {
+    if caller_ring == TrustRing::Lan {
+        return Err(S2Error::PolicyDenied(Box::new(PolicyDenial {
+            namespace: namespace.to_owned(),
+            verb: verb.as_str().to_owned(),
+            required_ring: TrustRing::Mesh.as_str().to_owned(),
+            caller_ring: caller_ring.as_str().to_owned(),
+            message: format!(
+                "remote mutation `{verb}` on `{namespace}` requires verified Koi mesh identity and explicit authorization (unverified `lan` callers are rejected)"
+            ),
+            hint: "Authenticate through a verified Koi mesh HTTPS route and explicitly grant policy authorization for this namespace, or append `--dry-run` to preview."
+                .to_owned(),
+        })));
+    }
+    engine.check_policy(namespace, verb, caller_ring, false)
+}
+
 fn check_command_policy(
     engine: &S2Engine,
     cmd: &S2Command,
@@ -1370,14 +1392,28 @@ fn check_command_policy(
             if *dry_run {
                 engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
             } else {
-                engine.check_policy(&path.canonical, PolicyVerb::Write, caller_ring, false)
+                check_mutation_policy(engine, &path.canonical, PolicyVerb::Write, caller_ring)
             }
         }
         S2Command::NamespaceRun { path, dry_run, .. } => {
             if *dry_run {
                 engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
             } else {
-                engine.check_policy(&path.canonical, PolicyVerb::Run, caller_ring, false)
+                check_mutation_policy(engine, &path.canonical, PolicyVerb::Run, caller_ring)
+            }
+        }
+        S2Command::ServiceAction { dry_run, .. } => {
+            if *dry_run {
+                Ok(())
+            } else {
+                check_mutation_policy(engine, "system.services", PolicyVerb::Write, caller_ring)
+            }
+        }
+        S2Command::FleetExec { inner_cmd, .. } => {
+            if let Ok(inner) = parse_command_str(inner_cmd) {
+                check_command_policy(engine, &inner, caller_ring, read_only)
+            } else {
+                Ok(())
             }
         }
         S2Command::Watch(spec) => {
@@ -1674,11 +1710,11 @@ async fn namespace_put_handler(
                 state.opts.read_only,
             )?;
         } else {
-            state.engine.check_policy(
+            check_mutation_policy(
+                state.engine.as_ref(),
                 &parsed_path.canonical,
                 PolicyVerb::Write,
                 caller_ring,
-                false,
             )?;
             if state.opts.read_only {
                 return Err(ApiError::read_only());
@@ -1843,11 +1879,11 @@ async fn namespace_post_handler(
             state.opts.read_only,
         )?;
     } else {
-        state.engine.check_policy(
+        check_mutation_policy(
+            state.engine.as_ref(),
             &parsed_path.canonical,
             PolicyVerb::Run,
             caller_ring,
-            false,
         )?;
         if state.opts.read_only {
             return Err(ApiError::read_only());
@@ -2043,9 +2079,12 @@ struct LanExecPayload {
 
 async fn lan_exec_handler(
     State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
     Path(target): Path<String>,
     payload: Result<Json<LanExecPayload>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
     let Json(body) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
             rej,
@@ -2059,6 +2098,12 @@ async fn lan_exec_handler(
         format!("lan/{target} {}", body.cmd.trim())
     };
     let parsed = parse_command_str(&full_cmd)?;
+    check_command_policy(
+        state.engine.as_ref(),
+        &parsed,
+        caller_ring,
+        state.opts.read_only,
+    )?;
     if state.opts.read_only && command_contains_mutation(&parsed) {
         return Err(ApiError::read_only());
     }
@@ -7756,5 +7801,70 @@ mod tests {
         assert_eq!(mcp_r.status, 200, "body: {}", mcp_r.body);
         assert!(mcp_r.body.contains("indeterminate"));
         assert!(mcp_r.body.contains("dbus permission denied"));
+    }
+
+    #[tokio::test]
+    async fn remote_mutations_require_verified_identity_and_explicit_authorization() {
+        let srv = spawn_fixture_server().await;
+        let lan_headers = [
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "192.168.1.250"),
+        ];
+
+        // 1. Unverified LAN caller cannot mutate services via POST /api/exec
+        let live_stop = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &lan_headers,
+            Some(r#"{"cmd":"service Spooler stop"}"#),
+        )
+        .await;
+        assert_eq!(live_stop.status, 403, "body: {}", live_stop.body);
+        assert!(live_stop.body.contains("policy_denied"));
+
+        // 2. Dry-run planning remains allowed for non-mutating inspection
+        let dry_stop = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &lan_headers,
+            Some(r#"{"cmd":"service Spooler stop --dry-run"}"#),
+        )
+        .await;
+        assert_eq!(dry_stop.status, 200, "body: {}", dry_stop.body);
+
+        // 3. Unverified LAN caller cannot proxy remote mutations via POST /api/lan/{target}/exec
+        let lan_proxy = http_request(
+            srv.addr,
+            "POST",
+            "/api/lan/peer-a/exec",
+            &lan_headers,
+            Some(r#"{"cmd":"service Spooler stop"}"#),
+        )
+        .await;
+        assert_eq!(lan_proxy.status, 403, "body: {}", lan_proxy.body);
+        assert!(lan_proxy.body.contains("policy_denied"));
+
+        // 4. Even if policy sets `system.services` write=lan, unverified LAN callers stay blocked
+        let put_pol = http_request(
+            srv.addr,
+            "PUT",
+            "/api/policy",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"namespace":"system.services","write":"lan"}"#),
+        )
+        .await;
+        assert_eq!(put_pol.status, 200, "body: {}", put_pol.body);
+        let still_blocked = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &lan_headers,
+            Some(r#"{"cmd":"service Spooler stop"}"#),
+        )
+        .await;
+        assert_eq!(still_blocked.status, 403, "body: {}", still_blocked.body);
+        assert!(still_blocked.body.contains("verified Koi mesh identity"));
     }
 }
