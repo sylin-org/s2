@@ -2354,7 +2354,7 @@
           nativeAction
         );
         if (!dryRun) {
-          toast(`Rename requested for ${hostname} → ${nextName}`);
+          showToast(`Rename requested for ${hostname} → ${nextName}`);
           setTimeout(() => {
             if (typeof refreshOverview === "function") refreshOverview();
           }, 500);
