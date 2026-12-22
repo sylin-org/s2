@@ -9,10 +9,10 @@
 use crate::adapter::S2Error;
 use linqr_codec::{Codec, CodecError};
 use s2_spec::{
-    AudioDeviceRecord, AudioSpectrumFrame, ClipboardMimeEntry, DeviceExport, DeviceRecord,
-    DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool, MetricSample,
-    NamespaceCapabilityRow, ProcessRecord, ServiceDependency, ServiceRecord, SocketBinding,
-    StorageVolume, SystemEventRecord,
+    AudioDeviceRecord, AudioSpectrumFrame, ClipboardMimeEntry, ConsoleVtRecord, DeviceExport,
+    DeviceRecord, DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool,
+    MetricSample, NamespaceCapabilityRow, ProcessRecord, ServiceDependency, ServiceRecord,
+    SocketBinding, StorageVolume, SystemEventRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -65,6 +65,10 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
                     "screen.monitor",
                 ],
             )
+            .entity_with_aliases::<ConsoleVtRecord>(
+                "system.console.vts",
+                &["console.vts", "tty.vts"],
+            )
             .schema_with_aliases(
                 "audio.spectrum",
                 &["system.audio.spectrum"],
@@ -103,7 +107,7 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             .keyword("as", &["--as", "format"])
             .clause_doc(
                 "as",
-                "Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, image/png, image/jpeg, wav, aac, mp3, mp4).",
+                "Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, text/plain, text/x-ansi, image/png, image/jpeg, wav, aac, mp3, mp4).",
             )
             .clause_value_hint("as", "format|mime")
             .keyword("every", &["--every", "interval"])
@@ -172,6 +176,8 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum S2OutputFormat {
+    TextPlain,
+    TextAnsi,
     ImagePng,
     ImageJpeg,
     AudioWav,
@@ -191,6 +197,8 @@ impl S2OutputFormat {
             .trim()
             .to_ascii_lowercase();
         match base.as_str() {
+            "text/plain" | "text" | "plain" | "txt" => Ok(Self::TextPlain),
+            "text/x-ansi" | "ansi" => Ok(Self::TextAnsi),
             "png" | "image/png" => Ok(Self::ImagePng),
             "jpeg" | "jpg" | "image/jpeg" => Ok(Self::ImageJpeg),
             "wav" | "wave" | "audio/wav" | "audio/x-wav" => Ok(Self::AudioWav),
@@ -199,7 +207,7 @@ impl S2OutputFormat {
             "mp4" | "video/mp4" | "h264" | "fmp4" => Ok(Self::VideoMp4),
             _ => WireFormat::parse(&base).map(Self::Wire).ok_or_else(|| S2Error::Parse {
                 message: format!("unsupported output format `{raw}`"),
-                hint: "Supported `as` formats: json, ndjson, cbor, cbor-seq, protobuf (pb), proto, sse, multipart (mjpeg, multipart/x-mixed-replace), png (image/png), jpeg (image/jpeg), wav (audio/wav), aac (audio/aac), mp3 (audio/mpeg), mp4 (video/mp4, h264, fmp4)."
+                hint: "Supported `as` formats: json, ndjson, cbor, cbor-seq, protobuf (pb), proto, sse, multipart (mjpeg, multipart/x-mixed-replace), text/plain, text/x-ansi, png (image/png), jpeg (image/jpeg), wav (audio/wav), aac (audio/aac), mp3 (audio/mpeg), mp4 (video/mp4, h264, fmp4)."
                     .into(),
             }),
         }
@@ -208,6 +216,8 @@ impl S2OutputFormat {
     /// Returns the canonical HTTP `Content-Type` MIME string for this format.
     pub const fn as_mime(self) -> &'static str {
         match self {
+            Self::TextPlain => "text/plain; charset=utf-8",
+            Self::TextAnsi => "text/x-ansi; charset=utf-8",
             Self::ImagePng => "image/png",
             Self::ImageJpeg => "image/jpeg",
             Self::AudioWav => "audio/wav",
@@ -222,7 +232,9 @@ impl S2OutputFormat {
     pub const fn as_wire_format(self) -> Option<WireFormat> {
         match self {
             Self::Wire(w) => Some(w),
-            Self::ImagePng
+            Self::TextPlain
+            | Self::TextAnsi
+            | Self::ImagePng
             | Self::ImageJpeg
             | Self::AudioWav
             | Self::AudioAac

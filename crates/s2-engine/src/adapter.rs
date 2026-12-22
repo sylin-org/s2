@@ -8,7 +8,7 @@ use crate::S2Response;
 use s2_spec::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, AudioDeviceRecord, AudioDirection, BusFamily,
     CanonicalDomain, CapabilityPolicy, CapabilityStatus, CardHealth, CardMode, CardTrust,
-    ClipboardMimeEntry, CoverageState, DependencyRelation, DeviceClass, DeviceExport,
+    ClipboardMimeEntry, ConsoleScreen, ConsoleVtRecord, CoverageState, DependencyRelation, DeviceClass, DeviceExport,
     DeviceRecord, DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord, DoctorReport,
     ElevationLevel, FleetFailureKind, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium,
     MemoryPool, MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
@@ -19,8 +19,9 @@ use s2_spec::{
     ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SetupCategory,
     SetupCheckItem, SetupItemStatus, SetupReport, SocketBinding, SocketProto, SocketState,
     SourceObservation, StorageVolume, ThisRollup, TrustRing, VersionedWireQuery,
-    WIRE_QUERY_PROTOCOL_VERSION, display_namespace_descriptors, normalize_color_token,
-    plan_service_impact, round_ratio, system_events_descriptor, wave1_namespace_descriptors,
+    WIRE_QUERY_PROTOCOL_VERSION, console_descriptors, display_namespace_descriptors,
+    normalize_color_token, plan_service_impact, round_ratio, system_events_descriptor,
+    wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -327,6 +328,31 @@ pub trait PlatformAdapter: Send + Sync + 'static {
             namespace: "system.display.monitors".into(),
             host: self.info().adapter_id,
             reason: "display monitor enumeration is not supported by this host adapter".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Lists discovered kernel virtual consoles backing `system.console.vts`.
+    fn namespace_console_vts(&self) -> Result<Vec<ConsoleVtRecord>, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.console.vts".into(),
+            host: self.info().adapter_id,
+            reason: "kernel virtual consoles are not supported on this host OS".into(),
+            siblings: Vec::new(),
+        })
+    }
+
+    /// Reads the live text-mode screen buffer of the active virtual console (`vt_key == None`)
+    /// or a specific VT such as `"tty1"` / `"1"` (`system.console` / `system.console/<id>`).
+    fn namespace_console_screen(&self, vt_key: Option<&str>) -> Result<ConsoleScreen, S2Error> {
+        let ns = match vt_key {
+            Some(k) => format!("system.console/{k}"),
+            None => "system.console".to_owned(),
+        };
+        Err(S2Error::CapabilityUnavailable {
+            namespace: ns,
+            host: self.info().adapter_id,
+            reason: "kernel virtual console screen capture is not supported on this host OS".into(),
             siblings: Vec::new(),
         })
     }
@@ -1333,6 +1359,12 @@ fn setup_item_matches_descriptor(desc: &NamespaceDescriptor, item: &SetupCheckIt
     let title_low = item.title.to_ascii_lowercase();
     let unlocks_low = item.unlocks.to_ascii_lowercase();
 
+    let is_console_item = id_low == "priv-tty-console"
+        || id_low.contains("tty")
+        || id_low.contains("console")
+        || title_low.contains("console")
+        || title_low.contains("vcsa")
+        || unlocks_low.contains("system.console");
     let is_clipboard_item = id_low.contains("clipboard") || title_low.contains("clipboard");
     let is_audio_item = id_low.starts_with("audio")
         || id_low.contains("audio")
@@ -1351,18 +1383,23 @@ fn setup_item_matches_descriptor(desc: &NamespaceDescriptor, item: &SetupCheckIt
         || id_low.contains("desktop")
         || item.category == SetupCategory::media_desktop)
         && !is_clipboard_item
+        && !is_console_item
         && !(id_low.starts_with("audio")
             || id_low.contains("pipewire")
             || id_low.contains("pulse")
             || id_low.contains("oss"));
-    let is_priv_item = item.category == SetupCategory::privileges
+    let is_priv_item = (item.category == SetupCategory::privileges
         || id_low.starts_with("priv")
         || id_low.contains("sudo")
         || id_low.contains("doas")
         || id_low.contains("polkit")
         || id_low.contains("elevation")
-        || id_low.contains("uac");
+        || id_low.contains("uac"))
+        && !is_console_item;
 
+    if ns_low.starts_with("system.console") && is_console_item {
+        return true;
+    }
     if ns_low.starts_with("system.clipboard") && is_clipboard_item {
         return true;
     }
@@ -2211,8 +2248,91 @@ impl PlatformAdapter for FixtureAdapter {
             "fixture/win32-clipboard",
         );
         caps.extend(display_namespace_descriptors("fixture/display"));
+        caps.extend(console_descriptors("fixture/vcsa+vcsu", true, None, None));
         caps.push(system_events_descriptor("fixture/events"));
         caps
+    }
+
+    fn namespace_console_vts(&self) -> Result<Vec<ConsoleVtRecord>, S2Error> {
+        Ok(vec![
+            ConsoleVtRecord {
+                id: "tty1".into(),
+                index: 1,
+                active: true,
+                cols: 80,
+                rows: 25,
+                cursor_x: 17,
+                cursor_y: 4,
+                unicode: true,
+                readable: true,
+                device_path: "/dev/vcsa1".into(),
+            },
+            ConsoleVtRecord {
+                id: "tty2".into(),
+                index: 2,
+                active: false,
+                cols: 80,
+                rows: 25,
+                cursor_x: 0,
+                cursor_y: 1,
+                unicode: true,
+                readable: true,
+                device_path: "/dev/vcsa2".into(),
+            },
+        ])
+    }
+
+    fn namespace_console_screen(&self, vt_key: Option<&str>) -> Result<ConsoleScreen, S2Error> {
+        let target = vt_key.map(|k| k.trim().to_ascii_lowercase());
+        match target.as_deref() {
+            None | Some("tty1") | Some("1") => Ok(ConsoleScreen {
+                id: "tty1".into(),
+                index: 1,
+                active: true,
+                cols: 80,
+                rows: 25,
+                cursor_x: 17,
+                cursor_y: 4,
+                unicode: true,
+                has_color: true,
+                lines: vec![
+                    "┌────────────────────────────────────────────────────────────┐".into(),
+                    "│  node-zero • S² Semantic Substrate Console (tty1)          │".into(),
+                    "└────────────────────────────────────────────────────────────┘".into(),
+                    "[ OK ] Started s2d.service — Semantic Substrate Daemon.".into(),
+                    "node-zero login: ".into(),
+                ],
+                ansi_lines: vec![
+                    "\x1b[96;40m┌────────────────────────────────────────────────────────────┐\x1b[0m".into(),
+                    "\x1b[96;40m│\x1b[0m  node-zero • S² Semantic Substrate Console (tty1)          \x1b[96;40m│\x1b[0m".into(),
+                    "\x1b[96;40m└────────────────────────────────────────────────────────────┘\x1b[0m".into(),
+                    "[\x1b[92;40m OK \x1b[0m] Started s2d.service — Semantic Substrate Daemon.".into(),
+                    "\x1b[97;40mnode-zero login: \x1b[0m".into(),
+                ],
+                observed_at_ms: now_epoch_ms(),
+            }),
+            Some("tty2") | Some("2") => Ok(ConsoleScreen {
+                id: "tty2".into(),
+                index: 2,
+                active: false,
+                cols: 80,
+                rows: 25,
+                cursor_x: 0,
+                cursor_y: 1,
+                unicode: true,
+                has_color: false,
+                lines: vec![
+                    "node-zero tty2 — idle getty".into(),
+                    String::new(),
+                ],
+                ansi_lines: Vec::new(),
+                observed_at_ms: now_epoch_ms(),
+            }),
+            Some(_) => Err(S2Error::NotFound {
+                domain: "system.console.vts".into(),
+                id: vt_key.unwrap_or("").to_owned(),
+            }),
+        }
     }
 
     fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
@@ -2481,7 +2601,34 @@ impl PlatformAdapter for FixtureAdapter {
             };
         }
 
+        // Slash-keyed virtual consoles: `system.console/<vt_key>`
+        if path.collection.as_deref() == Some("system.console")
+            && path.member.is_none()
+            && let Some(vt_key) = path.item_key.as_deref()
+        {
+            let screen = self.namespace_console_screen(Some(vt_key))?;
+            return Ok(NamespaceReadReport {
+                namespace: path.canonical.clone(),
+                kind: NamespaceKind::Property,
+                access: NamespaceAccess::Ro,
+                sensitivity: NamespaceSensitivity::Secret,
+                backend: "fixture/vcsa+vcsu".into(),
+                value: NamespaceValue::ConsoleScreen(screen),
+            });
+        }
+
         match path.canonical.as_str() {
+            "system.console" => {
+                let screen = self.namespace_console_screen(None)?;
+                Ok(NamespaceReadReport {
+                    namespace: "system.console".into(),
+                    kind: NamespaceKind::Property,
+                    access: NamespaceAccess::Ro,
+                    sensitivity: NamespaceSensitivity::Secret,
+                    backend: "fixture/vcsa+vcsu".into(),
+                    value: NamespaceValue::ConsoleScreen(screen),
+                })
+            }
             "system.audio" => {
                 let mut entries = BTreeMap::new();
                 entries.insert("volume".into(), serde_json::json!(0.72));

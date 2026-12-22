@@ -12,10 +12,10 @@ use linqr::entity::Queryable;
 use linqr_stream::Feed;
 use linqr_wire::{WireError, WireExecError, WireLimits, WireQuery};
 use s2_spec::{
-    AudioDirection, AudioSpectrumFrame, BindingState, CanonicalDomain, DeviceClass,
-    DisplayCaptureOptions, DisplayPreviewFrame, NamespaceDescriptor, NamespacePath,
-    NamespaceValue, S2StreamEvent, ServiceStartMode, ServiceStatus, SocketProto, SocketState,
-    SpectrumOptions, StreamEventKind, SystemEventRecord, TrustRing,
+    AudioDirection, AudioSpectrumFrame, BindingState, CanonicalDomain, ConsoleDiffEvent,
+    ConsoleScreen, DeviceClass, DisplayCaptureOptions, DisplayPreviewFrame, NamespaceDescriptor,
+    NamespacePath, NamespaceValue, S2StreamEvent, ServiceStartMode, ServiceStatus, SocketProto,
+    SocketState, SpectrumOptions, StreamEventKind, SystemEventRecord, TrustRing,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -44,6 +44,10 @@ pub fn default_display_watch_interval() -> Duration {
 
 pub fn default_system_events_interval() -> Duration {
     Duration::from_secs(1)
+}
+
+pub fn default_console_watch_interval() -> Duration {
+    Duration::from_millis(500)
 }
 
 pub(crate) mod serde_domain {
@@ -138,6 +142,23 @@ impl DisplayWatchTarget {
     }
 }
 
+/// Target virtual console for `watch console` / `watch console/tty1` incremental diff streams.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleWatchTarget {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub vt_key: Option<String>,
+}
+
+impl ConsoleWatchTarget {
+    /// Returns the canonical policy namespace evaluated for this console watch target.
+    pub fn policy_namespace(&self) -> String {
+        match &self.vt_key {
+            Some(id) => format!("system.console/{id}"),
+            None => "system.console".into(),
+        }
+    }
+}
+
 /// Target Tier-0 capability namespace for reactive OS-pushed state/topology watch streams
 /// (`system.audio.devices`, `system.display.monitors`, `system.appearance`, `system.clipboard`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +202,7 @@ impl NamespaceWatchTarget {
             "system.audio.devices.playback" => Some("system.audio.devices.playback"),
             "system.audio.devices.recording" => Some("system.audio.devices.recording"),
             "system.display.monitors" => Some("system.display.monitors"),
+            "system.console.vts" => Some("system.console.vts"),
             "system.clipboard" | "system.clipboard.mime" => Some("system.clipboard.mime"),
             _ => None,
         }
@@ -211,6 +233,8 @@ pub struct WatchSpec {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub namespace: Option<NamespaceWatchTarget>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub console: Option<ConsoleWatchTarget>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pipeline: Option<PipelineSpec>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub output_format: Option<S2OutputFormat>,
@@ -229,6 +253,7 @@ impl WatchSpec {
             spectrum: None,
             display: None,
             namespace: None,
+            console: None,
             pipeline: None,
             output_format: None,
         }
@@ -246,6 +271,7 @@ impl WatchSpec {
             spectrum: Some(target),
             display: None,
             namespace: None,
+            console: None,
             pipeline: None,
             output_format: None,
         }
@@ -263,6 +289,7 @@ impl WatchSpec {
             spectrum: None,
             display: Some(target),
             namespace: None,
+            console: None,
             pipeline: None,
             output_format: None,
         }
@@ -285,6 +312,25 @@ impl WatchSpec {
             spectrum: None,
             display: None,
             namespace: Some(target),
+            console: None,
+            pipeline: None,
+            output_format: None,
+        }
+    }
+
+    pub fn for_console(target: ConsoleWatchTarget) -> Self {
+        Self {
+            domain: CanonicalDomain::Capabilities,
+            point_key: None,
+            wire_query: WireQuery::default(),
+            take: None,
+            within: None,
+            interval: default_console_watch_interval(),
+            no_initial: false,
+            spectrum: None,
+            display: None,
+            namespace: None,
+            console: Some(target),
             pipeline: None,
             output_format: None,
         }
@@ -305,6 +351,7 @@ impl WatchSpec {
             spectrum: None,
             display: None,
             namespace: None,
+            console: None,
             pipeline: Some(pipeline),
             output_format,
         }
@@ -2010,6 +2057,126 @@ pub fn stream_namespace_events(
     }))
 }
 
+struct ConsoleWatchState {
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+    vt_key: Option<String>,
+    interval: Duration,
+    prev: Option<ConsoleScreen>,
+    seq: u64,
+    emitted: usize,
+    deadline: Option<tokio::time::Instant>,
+    done: bool,
+}
+
+/// Starts a demand-activated incremental virtual console diff stream (`system.console`).
+///
+/// Zero background threads and 0% idle load when dropped. Polls
+/// [`PlatformAdapter::namespace_console_screen`] at `spec.interval` (default `500ms`,
+/// clamped to a `100ms` floor), emits an initial `full: true` [`ConsoleDiffEvent`] (unless
+/// `spec.no_initial` is set), and subsequently emits **only** when [`ConsoleScreen::diff_from`]
+/// detects changed rows, dimensions, active state, or cursor movement.
+pub fn watch_console_stream(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<ConsoleDiffEvent, S2Error>> + Send>> {
+    let Some(target) = spec.console.clone() else {
+        return Box::pin(stream::once(async {
+            Err(S2Error::Parse {
+                message: "missing console target in watch specification".into(),
+                hint: "Try `s2 watch console` or `s2 watch console/tty1`.".into(),
+            })
+        }));
+    };
+
+    let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
+    let interval = spec.interval.max(Duration::from_millis(100));
+
+    let init = ConsoleWatchState {
+        engine,
+        spec,
+        vt_key: target.vt_key,
+        interval,
+        prev: None,
+        seq: 0,
+        emitted: 0,
+        deadline,
+        done: false,
+    };
+
+    Box::pin(stream::unfold(init, |mut st| async move {
+        if st.done {
+            return None;
+        }
+
+        loop {
+            if st.spec.take.is_some_and(|max| st.emitted >= max) {
+                return None;
+            }
+            if let Some(dl) = st.deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return None;
+            }
+
+            if st.prev.is_some() {
+                let mut wait_dur = st.interval;
+                if let Some(dl) = st.deadline {
+                    let now = tokio::time::Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    wait_dur = wait_dur.min(dl.saturating_duration_since(now));
+                }
+                tokio::time::sleep(wait_dur).await;
+                if let Some(dl) = st.deadline
+                    && tokio::time::Instant::now() >= dl
+                {
+                    return None;
+                }
+            }
+
+            let adapter = Arc::clone(st.engine.adapter());
+            let vt_key = st.vt_key.clone();
+            let read_res = tokio::task::spawn_blocking(move || {
+                adapter.namespace_console_screen(vt_key.as_deref())
+            })
+            .await;
+
+            let screen = match read_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    st.done = true;
+                    return Some((Err(e), st));
+                }
+                Err(e) => {
+                    st.done = true;
+                    return Some((
+                        Err(S2Error::Adapter(format!("console watch task join error: {e}"))),
+                        st,
+                    ));
+                }
+            };
+
+            let ts = now_epoch_ms();
+            let is_initial = st.prev.is_none();
+            let next_seq = st.seq + 1;
+            let diff = screen.diff_from(st.prev.as_ref(), next_seq, ts);
+            st.prev = Some(screen);
+
+            if is_initial && st.spec.no_initial {
+                continue;
+            }
+
+            if let Some(ev) = diff {
+                st.seq = next_seq;
+                st.emitted += 1;
+                return Some((Ok(ev), st));
+            }
+        }
+    }))
+}
+
 /// Starts a reactive stream over `spec.domain`, filtering each snapshot through `linqr_stream::Feed`
 /// and diffing keyed rows across ticks to emit `snapshot`, `added`, `changed`, and `removed` events.
 pub fn stream_watch(
@@ -2027,6 +2194,31 @@ pub fn stream_watch(
                     "media pipeline targeting `{mime}` emits binary media frames and cannot be streamed as JSON `S2StreamEvent`s"
                 ),
                 hint: "Use `S2Engine::subscribe_media_pipeline(spec)` (or the binary media streaming endpoint).".into(),
+            })
+        }));
+    }
+    if spec.console.is_some() {
+        let diff_stream = watch_console_stream(engine, spec);
+        return Box::pin(diff_stream.map(|res| {
+            res.map(|diff| {
+                let kind = if diff.full {
+                    StreamEventKind::snapshot
+                } else {
+                    StreamEventKind::changed
+                };
+                let key = diff.id.clone();
+                let seq = diff.seq;
+                let timestamp_ms = diff.timestamp_ms;
+                let row = serde_json::to_value(&diff).unwrap_or(Value::Null);
+                S2StreamEvent {
+                    seq,
+                    timestamp_ms,
+                    domain: "system.console".to_owned(),
+                    event: kind,
+                    key,
+                    changed_fields: Vec::new(),
+                    row,
+                }
             })
         }));
     }

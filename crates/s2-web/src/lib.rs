@@ -14,10 +14,11 @@ use s2_engine::{
     ActiveTapSummary, CodecDescriptor, DisplayWatchTarget, HardwareAccel, HotCodecStats,
     MediaPipelineSubscription, PipelineSource, PipelineSpec, S2Command, S2Engine, S2Error,
     S2OutputFormat, S2Response, WatchSpec, WireFormat, default_pipeline_audio_gain,
-    default_pipeline_video_interval, parse_command_str, parse_display_watch_query_str,
-    parse_domain_query_str, parse_duration, parse_fleet_scope_prefix,
-    parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
-    parse_watch_query_str, parse_workload_bool, parse_workload_max_age_secs, s2_codec,
+    default_pipeline_video_interval, parse_command_str, parse_console_watch_query_str,
+    parse_display_watch_query_str, parse_domain_query_str, parse_duration,
+    parse_fleet_scope_prefix, parse_namespace_watch_query_str, parse_pipeline_query_str,
+    parse_spectrum_watch_query_str, parse_watch_query_str, parse_workload_bool,
+    parse_workload_max_age_secs, s2_codec,
 };
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
@@ -284,6 +285,8 @@ impl ApiError {
             sp.policy_namespace()
         } else if let Some(ref disp) = spec.display {
             disp.policy_namespace()
+        } else if let Some(ref con) = spec.console {
+            con.policy_namespace()
         } else if let Some(ref ns) = spec.namespace {
             ns.policy_namespace().to_owned()
         } else {
@@ -417,6 +420,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "List active Tier-0 system.* capability descriptors on this host (supports ?q=<shell-linq>)",
         ),
         (
+            "GET /api/this/ns/console",
+            "Read live text-mode virtual console screen buffer (aliases: tty, console/tty1; supports Accept: text/plain, text/x-ansi, image/png or ?mime=...&format=raw with Cache-Control: no-store; local-only by default)",
+        ),
+        (
             "GET /api/this/ns/display.monitors",
             "List connected display monitors (resolution, bounds, refresh_hz, scale, primary; supports ?q=<shell-linq>)",
         ),
@@ -495,6 +502,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         (
             "GET /api/watch/audio.spectrum",
             "Live FFT audio spectrum stream (?bins=3|8|16|24|32&layout=mono|stereo|quad|5.1|7.1|native&every=33ms&as=sse|cbor-seq|protobuf&q=...; honors Accept: binary negotiation; enforces Stream capability policy)",
+        ),
+        (
+            "GET /api/watch/console",
+            "Live incremental virtual console diff stream over SSE (event: console_diff; aliases: tty, console/tty1; supports ?every=&within=&take=&no_initial=; enforces Stream policy, local-only by default)",
         ),
         (
             "GET /api/watch/display.capture?width=640&every=30hz&as=mp4",
@@ -588,6 +599,14 @@ fn build_watch_url(spec: &WatchSpec) -> String {
             (Some(id), true) => format!("display.preview/{id}"),
             (None, false) => "display.capture".into(),
             (None, true) => "display.preview".into(),
+        }
+    } else if let Some(ref con) = spec.console {
+        if spec.interval != s2_engine::default_console_watch_interval() {
+            parts.push(format!("every={}ms", spec.interval.as_millis()));
+        }
+        match &con.vt_key {
+            Some(id) => format!("console/{id}"),
+            None => "console".into(),
         }
     } else if let Some(ref ns) = spec.namespace {
         let default_iv = if ns.canonical == "system.events" {
@@ -1007,7 +1026,10 @@ impl NamespaceGetParams {
     fn raw_override(&self) -> Option<bool> {
         if let Some(ref fmt) = self.format {
             let low = fmt.trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "raw" | "png" | "jpeg" | "jpg" | "image" | "binary") {
+            if matches!(
+                low.as_str(),
+                "raw" | "png" | "jpeg" | "jpg" | "image" | "binary" | "text" | "plain" | "ansi"
+            ) {
                 return Some(true);
             }
             if low == "json" {
@@ -1355,6 +1377,8 @@ fn watch_policy_target(spec: &WatchSpec) -> String {
         sp.policy_namespace()
     } else if let Some(ref disp) = spec.display {
         disp.policy_namespace()
+    } else if let Some(ref con) = spec.console {
+        con.policy_namespace()
     } else if let Some(ref ns) = spec.namespace {
         ns.policy_namespace().to_owned()
     } else {
@@ -1593,7 +1617,9 @@ async fn namespace_get_handler(
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let raw_override = match parsed_as {
         Some(
-            S2OutputFormat::ImagePng
+            S2OutputFormat::TextPlain
+            | S2OutputFormat::TextAnsi
+            | S2OutputFormat::ImagePng
             | S2OutputFormat::ImageJpeg
             | S2OutputFormat::AudioWav
             | S2OutputFormat::AudioAac
@@ -1607,6 +1633,8 @@ async fn namespace_get_handler(
         negotiate_namespace_mime(accept, params.mime.as_deref(), raw_override);
 
     let mime_hint = match parsed_as {
+        Some(S2OutputFormat::TextPlain) => Some("text/plain".to_owned()),
+        Some(S2OutputFormat::TextAnsi) => Some("text/x-ansi".to_owned()),
         Some(S2OutputFormat::ImageJpeg) => Some("image/jpeg".to_owned()),
         Some(S2OutputFormat::ImagePng) => Some("image/png".to_owned()),
         _ => negotiated_mime,
@@ -1614,6 +1642,18 @@ async fn namespace_get_handler(
 
     let output_format = if let Some(fmt) = parsed_as {
         Some(fmt)
+    } else if wants_raw
+        && mime_hint
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("text/plain"))
+    {
+        Some(S2OutputFormat::TextPlain)
+    } else if wants_raw
+        && mime_hint
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("text/x-ansi"))
+    {
+        Some(S2OutputFormat::TextAnsi)
     } else if wants_raw
         && mime_hint
             .as_deref()
@@ -1670,7 +1710,7 @@ async fn namespace_get_handler(
         if let Ok(ct) = header::HeaderValue::from_str(mime) {
             http_resp.headers_mut().insert(header::CONTENT_TYPE, ct);
         }
-        if mime.starts_with("image/") {
+        if mime.starts_with("image/") || report.namespace.starts_with("system.console") {
             http_resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 header::HeaderValue::from_static("no-store"),
@@ -3338,6 +3378,13 @@ fn watch_codec_entity(spec: &WatchSpec) -> Option<&'static str> {
     }
 }
 
+fn is_console_watch_path(path: &NamespacePath) -> bool {
+    (path.item_key.is_none() && path.canonical == "system.console")
+        || (path.collection.as_deref() == Some("system.console")
+            && path.member.is_none()
+            && path.item_key.is_some())
+}
+
 fn is_spectrum_watch_path(path: &NamespacePath) -> bool {
     if path.item_key.is_none() && path.canonical == "system.audio.spectrum" {
         return true;
@@ -3993,6 +4040,9 @@ async fn watch_handler(
 
                 s
             }
+            Ok(ns_path) if is_console_watch_path(&ns_path) => {
+                parse_console_watch_query_str(target_raw, &base_q)?
+            }
             Ok(ns_path) if is_spectrum_watch_path(&ns_path) => {
                 let mut s = parse_spectrum_watch_query_str(target_raw, &base_q)?;
                 if let Some(ref mut sp) = s.spectrum {
@@ -4127,6 +4177,46 @@ async fn watch_handler(
             return proto_schema_response(state.engine.as_ref(), entity);
         }
         None | Some(WireFormat::Sse | WireFormat::Json) => {}
+    }
+
+    if spec.console.is_some() {
+        let diff_stream = state.engine.watch_console(spec);
+        let sse_stream = diff_stream
+            .map(|item| -> Result<Event, Infallible> {
+                match item {
+                    Ok(diff) => {
+                        let data = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".into());
+                        Ok(Event::default()
+                            .event("console_diff")
+                            .id(diff.seq.to_string())
+                            .data(data))
+                    }
+                    Err(err) => {
+                        let api_err = ApiError::from_s2(err);
+                        let data =
+                            serde_json::to_string(&api_err.body).unwrap_or_else(|_| "{}".into());
+                        Ok(Event::default().event("s2_error").data(data))
+                    }
+                }
+            })
+            .chain(futures_util::stream::once(async {
+                Ok(Event::default()
+                    .event("done")
+                    .data(r#"{"reason":"complete"}"#))
+            }));
+
+        let mut response = Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+            .into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        );
+        response.headers_mut().insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            header::HeaderValue::from_static("no"),
+        );
+        return Ok(response);
     }
 
     let raw_stream = state.engine.watch(spec);
@@ -8701,5 +8791,211 @@ mod tests {
         assert_eq!(root_res.status, 200);
         let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
         assert!(manifest["endpoints"].get("GET /api/lan/suitable").is_some());
+    }
+
+    #[tokio::test]
+    async fn web_console_get_formats_sse_watch_and_local_privacy_ring() {
+        let srv = spawn_fixture_server().await;
+
+        // 0. Endpoint map advertises console GET + SSE watch
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"].get("GET /api/this/ns/console").is_some());
+        assert!(manifest["endpoints"].get("GET /api/watch/console").is_some());
+
+        // 1. Default JSON read on GET /api/this/ns/console
+        let json_res = http_request(srv.addr, "GET", "/api/this/ns/console", &[], None).await;
+        assert_eq!(json_res.status, 200, "body: {}", json_res.body);
+        let json_val: Value = serde_json::from_str(&json_res.body).unwrap();
+        assert_eq!(json_val["kind"], "property");
+        assert_eq!(json_val["sensitivity"], "secret");
+        assert_eq!(json_val["namespace"], "system.console");
+        assert_eq!(json_val["value"]["type"], "console_screen");
+        assert_eq!(json_val["value"]["id"], "tty1");
+
+        // 2. Accept: text/plain -> raw plain UTF-8 text + Cache-Control: no-store
+        let plain_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/console",
+            &[("Accept", "text/plain")],
+            None,
+        )
+        .await;
+        assert_eq!(plain_res.status, 200, "body: {}", plain_res.body);
+        assert!(
+            plain_res
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("text/plain")),
+            "headers: {:?}",
+            plain_res.headers
+        );
+        assert_eq!(
+            plain_res.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert!(plain_res.body.contains("node-zero login:"));
+        assert!(!plain_res.body.contains("\x1b["));
+
+        // 3. Accept: text/x-ansi -> raw ANSI text + Cache-Control: no-store
+        let ansi_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/console",
+            &[("Accept", "text/x-ansi")],
+            None,
+        )
+        .await;
+        assert_eq!(ansi_res.status, 200, "body: {}", ansi_res.body);
+        assert!(
+            ansi_res
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("text/x-ansi")),
+            "headers: {:?}",
+            ansi_res.headers
+        );
+        assert_eq!(
+            ansi_res.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert!(ansi_res.body.contains("\x1b[92;40m"));
+
+        // 4. Accept: image/png -> raw PNG bytes with valid PNG magic + Cache-Control: no-store
+        let png_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/console",
+            &[("Accept", "image/png")],
+            None,
+        )
+        .await;
+        assert_eq!(png_res.status, 200);
+        assert_eq!(
+            png_res.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            png_res.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert!(
+            png_res
+                .body_bytes
+                .starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "expected valid PNG magic header"
+        );
+
+        // 5. ?mime=image/png&format=raw also streams raw PNG
+        let query_png = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/console?mime=image/png&format=raw",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(query_png.status, 200);
+        assert_eq!(
+            query_png.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert!(
+            query_png
+                .body_bytes
+                .starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        );
+
+        // 6. Slash-keyed VT and LinqR console.vts collection
+        let tty2_res = http_request(srv.addr, "GET", "/api/this/ns/console/tty2", &[], None).await;
+        assert_eq!(tty2_res.status, 200, "body: {}", tty2_res.body);
+        let tty2_val: Value = serde_json::from_str(&tty2_res.body).unwrap();
+        assert_eq!(tty2_val["value"]["id"], "tty2");
+
+        let vts_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/this/ns/console.vts?q=where%20active=true",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(vts_res.status, 200, "body: {}", vts_res.body);
+        let vts_val: Value = serde_json::from_str(&vts_res.body).unwrap();
+        assert_eq!(vts_val["count"], 1);
+        assert_eq!(vts_val["rows"][0]["id"], "tty1");
+
+        // 7. GET /api/watch/console SSE stream emits `event: console_diff`
+        let sse_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/console?every=100ms&within=250ms",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(sse_res.status, 200, "body: {}", sse_res.body);
+        assert!(
+            sse_res
+                .headers
+                .get("content-type")
+                .is_some_and(|ct| ct.contains("text/event-stream")),
+            "headers: {:?}",
+            sse_res.headers
+        );
+        assert!(
+            sse_res.body.contains("event: console_diff"),
+            "expected console_diff SSE event:\n{}",
+            sse_res.body
+        );
+        assert!(sse_res.body.contains("\"full\":true"));
+        assert!(sse_res.body.contains("\"id\":\"tty1\""));
+        assert!(sse_res.body.contains("event: done"));
+
+        // 8. GET /api/watch/console/tty2 SSE stream targets tty2
+        let sse_tty2 = http_request(
+            srv.addr,
+            "GET",
+            "/api/watch/console/tty2?every=100ms&within=250ms",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(sse_tty2.status, 200, "body: {}", sse_tty2.body);
+        assert!(sse_tty2.body.contains("event: console_diff"));
+        assert!(sse_tty2.body.contains("\"id\":\"tty2\""));
+
+        // 9. Remote LAN caller (`X-Forwarded-For`) gets 403 policy_denied on BOTH read and watch!
+        for path in [
+            "/api/this/ns/console",
+            "/api/this/ns/console/tty1",
+            "/api/watch/console",
+            "/api/watch/console/tty1",
+        ] {
+            let denied = http_request(
+                srv.addr,
+                "GET",
+                path,
+                &[("X-Forwarded-For", "192.168.1.55")],
+                None,
+            )
+            .await;
+            assert_eq!(
+                denied.status, 403,
+                "expected 403 policy_denied for remote LAN caller on `{path}`, got {} ({})",
+                denied.status, denied.body
+            );
+            let err_val: Value = serde_json::from_str(&denied.body).unwrap();
+            assert_eq!(err_val["kind"], "policy_denied");
+        }
     }
 }

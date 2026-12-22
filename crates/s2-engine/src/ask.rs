@@ -462,6 +462,17 @@ const CATALOG: &[CatalogEntry] = &[
         ],
     },
     CatalogEntry {
+        domain: "capabilities",
+        requires_elevation: false,
+        intent: "Inspect or watch a live text-mode virtual console (`tty1..ttyN`) as Unicode/ANSI text or PNG",
+        cli: "s2 console",
+        web: "GET /api/this/ns/console",
+        keywords: &[
+            "console", "tty", "tty1", "vt", "vts", "vcsa", "vcsu", "text", "terminal",
+            "framebuffer", "headless", "login", "screen", "watch",
+        ],
+    },
+    CatalogEntry {
         domain: "services",
         requires_elevation: false,
         intent: "Stream live reactive events as services, processes, or sockets change state",
@@ -495,6 +506,7 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
             &["doctor", "degraded", "crashed", "anomaly"]
         }
         "follow" | "tail" | "subscribe" | "sse" => &["watch", "stream", "live"],
+        "tty" | "vt" | "console" | "vcsa" | "vcsu" => &["console", "tty", "vts", "screen", "watch"],
         "machines" | "hosts" | "fleet" | "peers" | "nodes" | "cluster" => {
             &["lan", "cards", "fleet", "peers", "machines"]
         }

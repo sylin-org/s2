@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod console;
 pub mod domains;
 pub mod fleet_query;
 pub mod impact;
@@ -11,6 +12,7 @@ pub mod schema;
 pub mod setup;
 pub mod workload;
 
+pub use console::*;
 pub use domains::*;
 pub use fleet_query::*;
 pub use impact::*;

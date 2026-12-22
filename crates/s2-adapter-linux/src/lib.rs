@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod console;
 pub mod desktop;
 pub mod devices;
 pub mod events;
@@ -27,12 +28,13 @@ use s2_engine::{
     S2Error, VideoEncodeOptions, VideoEncoderSession,
 };
 use s2_spec::{
-    AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DeviceExport, DeviceRecord,
-    DisplayCaptureOptions, DisplayMonitorRecord, MemoryPool, MetricSample, MutationReceipt,
-    NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt, ProcessRecord,
-    ServiceDependency, ServiceRecord, ServiceVerb, SetupReport, SocketBinding, StorageVolume,
-    SystemEventRecord,
+    AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, ConsoleScreen,
+    ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayMonitorRecord,
+    MemoryPool, MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath,
+    NamespaceReadReport, NamespaceReceipt, ProcessRecord, ServiceDependency, ServiceRecord,
+    ServiceVerb, SetupReport, SocketBinding, StorageVolume, SystemEventRecord,
 };
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -236,6 +238,18 @@ impl PlatformAdapter for LinuxAdapter {
 
     fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
         desktop::namespace_display_monitors(&self.ns_cache)
+    }
+
+    fn namespace_console_vts(&self) -> Result<Vec<ConsoleVtRecord>, S2Error> {
+        let host = self.host_label();
+        console::list_console_vts_from(Path::new("/dev"), Path::new("/sys"))
+            .map_err(|e| console::attach_host(e, &host))
+    }
+
+    fn namespace_console_screen(&self, vt_key: Option<&str>) -> Result<ConsoleScreen, S2Error> {
+        let host = self.host_label();
+        console::read_console_screen_from(Path::new("/dev"), Path::new("/sys"), vt_key)
+            .map_err(|e| console::attach_host(e, &host))
     }
 
     fn capture_display_screenshot(

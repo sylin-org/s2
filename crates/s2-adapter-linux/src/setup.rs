@@ -45,6 +45,9 @@ pub struct LinuxSetupProbe {
     pub has_cap_dac_read_search: bool,
     pub has_setcap: bool,
     pub exe_path: String,
+    pub console_vcsa_present: bool,
+    pub console_vcsa_readable: bool,
+    pub caller_in_tty_group: bool,
 
     // Media & desktop signals
     pub has_ffmpeg: bool,
@@ -86,6 +89,9 @@ pub fn synthesize_linux_setup(probe: &LinuxSetupProbe) -> SetupReport {
     // 2. Privileges & Deep Visibility
     items.push(build_service_control_item(probe, &elev));
     items.push(build_socket_pids_item(probe, &elev, &exe_path));
+    if probe.console_vcsa_present {
+        items.push(build_tty_console_item(probe, &elev));
+    }
 
     // 3. Media & Desktop Enhancements
     items.push(build_ffmpeg_item(probe, &elev));
@@ -136,6 +142,12 @@ pub fn collect_linux_setup(
     let proc_status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let has_cap_dac_read_search =
         parse_proc_status_cap_eff(&proc_status).is_some_and(has_cap_dac_read_search_bit);
+    let etc_group = fs::read_to_string("/etc/group").unwrap_or_default();
+    let caller_in_tty_group = parse_tty_group_membership(&proc_status, &etc_group);
+    let console_probe =
+        crate::console::probe_console_availability(Path::new("/dev"), Path::new("/sys"));
+    let console_vcsa_present = console_probe.present;
+    let console_vcsa_readable = console_probe.readable;
 
     let has_setcap = command_in_path("setcap")
         || Path::new("/sbin/setcap").is_file()
@@ -283,6 +295,9 @@ pub fn collect_linux_setup(
         has_cap_dac_read_search,
         has_setcap,
         exe_path,
+        console_vcsa_present,
+        console_vcsa_readable,
+        caller_in_tty_group,
         has_ffmpeg,
         graphical_session,
         wayland,
@@ -605,6 +620,97 @@ security.wrappers.s2 = {
         native_commands: vec![setcap_cmd],
         config_snippet,
         auto_applicable,
+    }
+}
+
+fn build_tty_console_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
+    let impact_without = "All host telemetry, services, and `s2 console.vts` discovery work; reading live virtual console text via `s2 console` returns permission_denied.".to_owned();
+    let unlocks = "Live text-mode virtual console capture (`s2 console`, `s2 console/tty1`, `s2 watch console`) with Unicode and 16-color ANSI output.".to_owned();
+
+    if probe.caller_elevated || probe.console_vcsa_readable || probe.caller_in_tty_group {
+        let detail = if probe.caller_elevated {
+            "Running elevated; `/dev/vcsa*` virtual console buffers are readable.".to_owned()
+        } else if probe.console_vcsa_readable {
+            "Caller can read `/dev/vcsa*` virtual console buffers.".to_owned()
+        } else {
+            "Caller belongs to the `tty` group for `/dev/vcsa*` virtual console access.".to_owned()
+        };
+        return SetupCheckItem {
+            id: crate::console::CONSOLE_SETUP_ITEM_ID.to_owned(),
+            category: SetupCategory::privileges,
+            title: "Read kernel virtual console buffers (/dev/vcsa*, /dev/vcsu*)".to_owned(),
+            status: SetupItemStatus::satisfied,
+            requires_elevation: false,
+            elevation_tool: String::new(),
+            impact_without,
+            unlocks,
+            detected_detail: detail,
+            native_commands: Vec::new(),
+            config_snippet: None,
+            auto_applicable: false,
+        };
+    }
+
+    let user = if probe.caller.trim().is_empty() {
+        "$USER"
+    } else {
+        probe.caller.trim()
+    };
+
+    match classify_distro(probe) {
+        DistroFamily::NixOs => {
+            let snippet = format!(
+                "# /etc/nixos/configuration.nix\nusers.users.{user}.extraGroups = [ \"tty\" ];"
+            );
+            SetupCheckItem {
+                id: crate::console::CONSOLE_SETUP_ITEM_ID.to_owned(),
+                category: SetupCategory::privileges,
+                title: "Read kernel virtual console buffers (/dev/vcsa*, /dev/vcsu*)".to_owned(),
+                status: SetupItemStatus::manual_declarative,
+                requires_elevation: true,
+                elevation_tool: elev.to_owned(),
+                impact_without,
+                unlocks,
+                detected_detail: format!(
+                    "Kernel virtual consoles (`/dev/vcsa*`) are present, but `{user}` lacks `tty` group read permission."
+                ),
+                native_commands: vec![elevated_cmd(elev, "nixos-rebuild switch")],
+                config_snippet: Some(snippet),
+                auto_applicable: false,
+            }
+        }
+        DistroFamily::Alpine => SetupCheckItem {
+            id: crate::console::CONSOLE_SETUP_ITEM_ID.to_owned(),
+            category: SetupCategory::privileges,
+            title: "Read kernel virtual console buffers (/dev/vcsa*, /dev/vcsu*)".to_owned(),
+            status: SetupItemStatus::action_needed,
+            requires_elevation: true,
+            elevation_tool: elev.to_owned(),
+            impact_without,
+            unlocks,
+            detected_detail: format!(
+                "Kernel virtual consoles (`/dev/vcsa*`) are present, but `{user}` lacks `tty` group read permission (re-login or restart `s2` after adding)."
+            ),
+            native_commands: vec![elevated_cmd(elev, &format!("addgroup {user} tty"))],
+            config_snippet: None,
+            auto_applicable: false,
+        },
+        _ => SetupCheckItem {
+            id: crate::console::CONSOLE_SETUP_ITEM_ID.to_owned(),
+            category: SetupCategory::privileges,
+            title: "Read kernel virtual console buffers (/dev/vcsa*, /dev/vcsu*)".to_owned(),
+            status: SetupItemStatus::action_needed,
+            requires_elevation: true,
+            elevation_tool: elev.to_owned(),
+            impact_without,
+            unlocks,
+            detected_detail: format!(
+                "Kernel virtual consoles (`/dev/vcsa*`) are present, but `{user}` lacks `tty` group read permission (re-login or restart `s2` after adding)."
+            ),
+            native_commands: vec![elevated_cmd(elev, &format!("usermod -aG tty {user}"))],
+            config_snippet: None,
+            auto_applicable: false,
+        },
     }
 }
 
@@ -1041,6 +1147,38 @@ pub fn parse_proc_status_cap_eff(status_text: &str) -> Option<u64> {
 /// Returns `true` when Linux capability bit 2 (`CAP_DAC_READ_SEARCH`, `0x4`) is set in `CapEff`.
 pub const fn has_cap_dac_read_search_bit(cap_eff: u64) -> bool {
     (cap_eff & 0x4) != 0
+}
+
+/// Returns `true` when the `tty` group's GID (from `/etc/group`) appears in the current process's
+/// `Gid:` or `Groups:` lines in `/proc/self/status`.
+pub fn parse_tty_group_membership(proc_status: &str, etc_group: &str) -> bool {
+    let tty_gid = etc_group.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?.trim();
+        if name != "tty" {
+            return None;
+        }
+        let _passwd = fields.next()?;
+        fields.next()?.trim().parse::<u32>().ok()
+    });
+    let Some(tty_gid) = tty_gid else {
+        return false;
+    };
+
+    for line in proc_status.lines() {
+        let rest = line
+            .strip_prefix("Groups:")
+            .or_else(|| line.strip_prefix("Gid:"));
+        if let Some(values) = rest
+            && values
+                .split_whitespace()
+                .filter_map(|tok| tok.parse::<u32>().ok())
+                .any(|gid| gid == tty_gid)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parses `ID` and `ID_LIKE` from `/etc/os-release`.
@@ -1803,5 +1941,131 @@ To                         Action      From
             .expect("daemon.service satisfied");
         assert_eq!(installed_daemon.status, SetupItemStatus::satisfied);
         assert!(installed_daemon.detected_detail.contains("/var/service/s2"));
+    }
+
+    #[test]
+    fn priv_tty_console_setup_probe_covers_satisfied_missing_group_alpine_and_nixos() {
+        // Absent /dev/vcsa* omits priv-tty-console cleanly.
+        let absent_report = synthesize_linux_setup(&base_probe());
+        assert!(
+            !absent_report
+                .items
+                .iter()
+                .any(|i| i.id == "priv-tty-console")
+        );
+
+        // Satisfied when readable, elevated, or in tty group.
+        for satisfied_probe in [
+            LinuxSetupProbe {
+                console_vcsa_present: true,
+                console_vcsa_readable: true,
+                ..base_probe()
+            },
+            LinuxSetupProbe {
+                console_vcsa_present: true,
+                caller_elevated: true,
+                caller: "root".to_owned(),
+                ..base_probe()
+            },
+            LinuxSetupProbe {
+                console_vcsa_present: true,
+                caller_in_tty_group: true,
+                ..base_probe()
+            },
+        ] {
+            let report = synthesize_linux_setup(&satisfied_probe);
+            let item = report
+                .items
+                .iter()
+                .find(|i| i.id == "priv-tty-console")
+                .expect("priv-tty-console item");
+            assert_eq!(item.category, SetupCategory::privileges);
+            assert_eq!(item.status, SetupItemStatus::satisfied);
+            assert!(!item.auto_applicable);
+            assert!(item.native_commands.is_empty());
+        }
+
+        // Missing tty group on systemd/Ubuntu -> action_needed + `sudo usermod -aG tty operator`
+        let ubuntu_missing = LinuxSetupProbe {
+            console_vcsa_present: true,
+            console_vcsa_readable: false,
+            caller_in_tty_group: false,
+            ..base_probe()
+        };
+        let ubuntu_report = synthesize_linux_setup(&ubuntu_missing);
+        let ubuntu_item = ubuntu_report
+            .items
+            .iter()
+            .find(|i| i.id == "priv-tty-console")
+            .expect("ubuntu priv-tty-console");
+        assert_eq!(ubuntu_item.category, SetupCategory::privileges);
+        assert_eq!(ubuntu_item.status, SetupItemStatus::action_needed);
+        assert!(!ubuntu_item.auto_applicable);
+        assert_eq!(
+            ubuntu_item.native_commands,
+            vec!["sudo usermod -aG tty operator"]
+        );
+        assert!(ubuntu_item.config_snippet.is_none());
+
+        // Missing tty group on Alpine with doas -> `doas addgroup admin tty`
+        let alpine_missing = LinuxSetupProbe {
+            distro: "Alpine Linux v3.21".to_owned(),
+            os_release_id: "alpine".to_owned(),
+            os_release_id_like: String::new(),
+            init_system: "openrc".to_owned(),
+            caller: "admin".to_owned(),
+            elevation_tool: "doas".to_owned(),
+            console_vcsa_present: true,
+            console_vcsa_readable: false,
+            ..base_probe()
+        };
+        let alpine_report = synthesize_linux_setup(&alpine_missing);
+        let alpine_item = alpine_report
+            .items
+            .iter()
+            .find(|i| i.id == "priv-tty-console")
+            .expect("alpine priv-tty-console");
+        assert_eq!(alpine_item.status, SetupItemStatus::action_needed);
+        assert!(!alpine_item.auto_applicable);
+        assert_eq!(alpine_item.native_commands, vec!["doas addgroup admin tty"]);
+
+        // Missing tty group on NixOS -> manual_declarative + extraGroups snippet
+        let nixos_missing = LinuxSetupProbe {
+            distro: "NixOS 26.11 (Vicuna)".to_owned(),
+            os_release_id: "nixos".to_owned(),
+            os_release_id_like: String::new(),
+            is_nixos: true,
+            caller: "leo".to_owned(),
+            elevation_tool: "sudo".to_owned(),
+            console_vcsa_present: true,
+            console_vcsa_readable: false,
+            ..base_probe()
+        };
+        let nixos_report = synthesize_linux_setup(&nixos_missing);
+        let nixos_item = nixos_report
+            .items
+            .iter()
+            .find(|i| i.id == "priv-tty-console")
+            .expect("nixos priv-tty-console");
+        assert_eq!(nixos_item.category, SetupCategory::privileges);
+        assert_eq!(nixos_item.status, SetupItemStatus::manual_declarative);
+        assert!(!nixos_item.auto_applicable);
+        assert_eq!(
+            nixos_item.native_commands,
+            vec!["sudo nixos-rebuild switch"]
+        );
+        let snippet = nixos_item
+            .config_snippet
+            .as_deref()
+            .expect("nixos tty extraGroups snippet");
+        assert!(snippet.contains("users.users.leo.extraGroups = [ \"tty\" ];"));
+
+        // Pure `/proc/self/status` + `/etc/group` tty membership parser.
+        let etc_group = "root:x:0:\ntty:x:5:\nwheel:x:10:leo\n";
+        let status_in_tty = "Name:\ts2\nGid:\t1000\t1000\t1000\t1000\nGroups:\t5 10 1000 \n";
+        let status_not_in_tty = "Name:\ts2\nGid:\t1000\t1000\t1000\t1000\nGroups:\t10 1000 \n";
+        assert!(parse_tty_group_membership(status_in_tty, etc_group));
+        assert!(!parse_tty_group_membership(status_not_in_tty, etc_group));
+        assert!(!parse_tty_group_membership(status_in_tty, "root:x:0:\n"));
     }
 }

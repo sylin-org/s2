@@ -520,7 +520,20 @@ pub(crate) fn capability_unavailable(
 
 pub fn namespace_capabilities(cache: &Mutex<Option<CachedProbe>>) -> Vec<NamespaceDescriptor> {
     let probe = resolve_probe(cache);
-    build_capabilities(&probe)
+    let mut caps = build_capabilities(&probe);
+    let console_probe = crate::console::probe_console_availability(
+        std::path::Path::new("/dev"),
+        std::path::Path::new("/sys"),
+    );
+    if console_probe.present {
+        caps.extend(s2_spec::console_descriptors(
+            crate::console::CONSOLE_BACKEND,
+            console_probe.readable,
+            Some(crate::console::CONSOLE_SETUP_ITEM_ID),
+            console_probe.reason.as_deref(),
+        ));
+    }
+    caps
 }
 
 pub fn namespace_audio_devices(
@@ -580,6 +593,22 @@ pub fn namespace_get(
     }
     if path.canonical == "system.clipboard" || path.canonical.starts_with("system.clipboard.") {
         return get_clipboard_namespace(&probe, host, path, mime_hint);
+    }
+    if path.canonical == "system.console"
+        || path.canonical.starts_with("system.console.")
+        || matches!(
+            path.collection.as_deref(),
+            Some("system.console") | Some("system.console.vts")
+        )
+    {
+        return get_console_namespace_from(
+            &probe,
+            host,
+            path,
+            mime_hint,
+            std::path::Path::new("/dev"),
+            std::path::Path::new("/sys"),
+        );
     }
 
     Err(capability_unavailable(
@@ -3784,6 +3813,96 @@ fn get_clipboard_namespace(
     }
 }
 
+fn get_console_namespace_from(
+    probe: &LinuxNamespaceProbe,
+    host: &str,
+    path: &NamespacePath,
+    mime_hint: Option<&str>,
+    dev_root: &std::path::Path,
+    sys_root: &std::path::Path,
+) -> Result<NamespaceReadReport, S2Error> {
+    if (path.canonical == "system.console" && path.item_key.is_none())
+        || (path.collection.as_deref() == Some("system.console")
+            && path.item_key.is_some()
+            && path.member.is_none())
+    {
+        let screen =
+            crate::console::read_console_screen_from(dev_root, sys_root, path.item_key.as_deref())
+                .map_err(|e| crate::console::attach_host(e, host))?;
+        return Ok(crate::console::console_screen_to_read_report(
+            path, screen, mime_hint,
+        ));
+    }
+
+    if path.canonical == "system.console.vts" && path.item_key.is_none() {
+        let vts = crate::console::list_console_vts_from(dev_root, sys_root)
+            .map_err(|e| crate::console::attach_host(e, host))?;
+        let active_id = vts
+            .iter()
+            .find(|v| v.active)
+            .map(|v| v.id.clone())
+            .unwrap_or_default();
+        let mut entries = BTreeMap::new();
+        entries.insert("count".into(), json!(vts.len()));
+        entries.insert("active".into(), json!(active_id));
+        entries.insert("vts".into(), json!(vts));
+        return Ok(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            backend: crate::console::CONSOLE_BACKEND.to_owned(),
+            value: NamespaceValue::Subtree { entries },
+        });
+    }
+
+    if path.collection.as_deref() == Some("system.console.vts")
+        && let Some(key) = path.item_key.as_deref()
+        && path.member.is_none()
+    {
+        let vts = crate::console::list_console_vts_from(dev_root, sys_root)
+            .map_err(|e| crate::console::attach_host(e, host))?;
+        let target_idx = crate::console::parse_vt_key(key);
+        let Some(vt) = vts.into_iter().find(|v| {
+            v.id.eq_ignore_ascii_case(key) || target_idx.is_some_and(|idx| v.index == idx)
+        }) else {
+            return Err(S2Error::NotFound {
+                domain: "console".to_owned(),
+                id: key.to_owned(),
+            });
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert("id".into(), json!(vt.id));
+        entries.insert("index".into(), json!(vt.index));
+        entries.insert("active".into(), json!(vt.active));
+        entries.insert("cols".into(), json!(vt.cols));
+        entries.insert("rows".into(), json!(vt.rows));
+        entries.insert("cursor_x".into(), json!(vt.cursor_x));
+        entries.insert("cursor_y".into(), json!(vt.cursor_y));
+        entries.insert("unicode".into(), json!(vt.unicode));
+        entries.insert("readable".into(), json!(vt.readable));
+        entries.insert("device_path".into(), json!(vt.device_path));
+        return Ok(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            backend: crate::console::CONSOLE_BACKEND.to_owned(),
+            value: NamespaceValue::Subtree { entries },
+        });
+    }
+
+    Err(capability_unavailable(
+        probe,
+        host,
+        &path.canonical,
+        format!(
+            "console capability `{}` is not registered on this host",
+            path.canonical
+        ),
+    ))
+}
+
 fn set_clipboard_namespace(
     probe: &LinuxNamespaceProbe,
     host: &str,
@@ -4927,5 +5046,101 @@ server -4 time.nist.gov iburst
                 server: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn get_console_namespace_from_handles_screen_mime_hints_and_vts_collection() {
+        let root = std::env::temp_dir().join(format!(
+            "s2-linux-ns-console-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dev_root = root.join("dev");
+        let sys_root = root.join("sys");
+        fs::create_dir_all(&dev_root).unwrap();
+        fs::create_dir_all(sys_root.join("class/tty/tty0")).unwrap();
+        fs::write(sys_root.join("class/tty/tty0/active"), "tty1\n").unwrap();
+
+        // 1x4 screen: "OK! " with green 'O','K', default '!',' '
+        let vcsa1: Vec<u8> = vec![
+            1, 4, 2, 0, // rows=1, cols=4, cursor=(2,0)
+            b'O', 0x0A, b'K', 0x0A, b'!', 0x07, b' ', 0x07,
+        ];
+        fs::write(dev_root.join("vcsa1"), &vcsa1).unwrap();
+
+        let probe = LinuxNamespaceProbe::headless_stone();
+
+        let screen_path = NamespacePath::parse("console").unwrap();
+        let rep = get_console_namespace_from(&probe, "stone", &screen_path, None, &dev_root, &sys_root)
+            .expect("get system.console");
+        assert_eq!(rep.namespace, "system.console");
+        assert_eq!(rep.backend, "linux/vcsa+vcsu");
+        match rep.value {
+            NamespaceValue::ConsoleScreen(s) => {
+                assert_eq!(s.id, "tty1");
+                assert_eq!(s.lines, vec!["OK!"]);
+            }
+            other => panic!("expected ConsoleScreen, got {other:?}"),
+        }
+
+        let keyed_path = NamespacePath::parse("console/tty1").unwrap();
+        let plain_rep = get_console_namespace_from(
+            &probe,
+            "stone",
+            &keyed_path,
+            Some("text/plain"),
+            &dev_root,
+            &sys_root,
+        )
+        .expect("get console/tty1 as text/plain");
+        match plain_rep.value {
+            NamespaceValue::Blob { mime, raw_bytes, .. } => {
+                assert_eq!(mime, "text/plain");
+                assert_eq!(raw_bytes, b"OK!");
+            }
+            other => panic!("expected Blob, got {other:?}"),
+        }
+
+        let ansi_rep = get_console_namespace_from(
+            &probe,
+            "stone",
+            &keyed_path,
+            Some("text/x-ansi"),
+            &dev_root,
+            &sys_root,
+        )
+        .expect("get console/tty1 as text/x-ansi");
+        match ansi_rep.value {
+            NamespaceValue::Blob { mime, text, .. } => {
+                assert_eq!(mime, "text/x-ansi");
+                assert!(text.unwrap_or_default().contains("\x1b[92;40mOK"));
+            }
+            other => panic!("expected Blob, got {other:?}"),
+        }
+
+        let vts_path = NamespacePath::parse("console.vts").unwrap();
+        let vts_rep = get_console_namespace_from(&probe, "stone", &vts_path, None, &dev_root, &sys_root)
+            .expect("get console.vts");
+        assert_eq!(vts_rep.kind, NamespaceKind::Collection);
+        match vts_rep.value {
+            NamespaceValue::Subtree { entries } => {
+                assert_eq!(entries.get("count"), Some(&json!(1)));
+                assert_eq!(entries.get("active"), Some(&json!("tty1")));
+            }
+            other => panic!("expected Subtree, got {other:?}"),
+        }
+
+        let vt1_path = NamespacePath::parse("console.vts/tty1").unwrap();
+        let vt1_rep = get_console_namespace_from(&probe, "stone", &vt1_path, None, &dev_root, &sys_root)
+            .expect("get console.vts/tty1");
+        match vt1_rep.value {
+            NamespaceValue::Subtree { entries } => {
+                assert_eq!(entries.get("id"), Some(&json!("tty1")));
+                assert_eq!(entries.get("readable"), Some(&json!(true)));
+            }
+            other => panic!("expected Subtree, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

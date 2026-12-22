@@ -575,12 +575,14 @@ pub fn validate_pipeline_slots(spec: &PipelineSpec) -> Result<(), S2Error> {
                 Ok(())
             }
         }
-        S2OutputFormat::Wire(_) => Err(S2Error::Parse {
-            message: format!(
-                "pipeline slot mismatch: structured wire format `{mime}` is not a compatible media sink for {provided}"
-            ),
-            hint,
-        }),
+        S2OutputFormat::Wire(_) | S2OutputFormat::TextPlain | S2OutputFormat::TextAnsi => {
+            Err(S2Error::Parse {
+                message: format!(
+                    "pipeline slot mismatch: format `{mime}` is not a compatible media sink for {provided}"
+                ),
+                hint,
+            })
+        }
     }
 }
 
@@ -2178,7 +2180,7 @@ impl MediaPipelineHub {
                 worker_tx,
                 Arc::clone(&stop),
             )?,
-            S2OutputFormat::Wire(_) => {
+            S2OutputFormat::Wire(_) | S2OutputFormat::TextPlain | S2OutputFormat::TextAnsi => {
                 return Err(S2Error::Parse {
                     message: format!("unsupported media pipeline output `{}`", spec.output.as_mime()),
                     hint: "Use `as wav`, `as aac`, `as mp3`, `as mp4`, `as mjpeg`, `as png`, or `as jpeg`.".into(),

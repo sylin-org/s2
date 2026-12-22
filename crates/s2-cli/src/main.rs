@@ -1185,6 +1185,8 @@ fn wire_extension(fmt: WireFormat) -> &'static str {
 
 fn media_output_extension(fmt: S2OutputFormat) -> &'static str {
     match fmt {
+        S2OutputFormat::TextPlain => "txt",
+        S2OutputFormat::TextAnsi => "ans",
         S2OutputFormat::AudioWav => "wav",
         S2OutputFormat::AudioAac => "aac",
         S2OutputFormat::AudioMp3 => "mp3",
@@ -1196,7 +1198,9 @@ fn media_output_extension(fmt: S2OutputFormat) -> &'static str {
 }
 
 fn watch_entity_name(spec: &WatchSpec) -> &'static str {
-    if spec.display.is_some() {
+    if spec.console.is_some() {
+        "system.console"
+    } else if spec.display.is_some() {
         "display.capture"
     } else if spec.spectrum.is_some() {
         "audio.spectrum"
@@ -1711,6 +1715,10 @@ async fn stream_watch<W: Write, E: Write>(
         }
     }
 
+    if spec.console.is_some() {
+        return stream_watch_console(engine, spec, opts, stdout, stderr).await;
+    }
+
     match spec.output_format {
         Some(S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)) => {
             stream_watch_multipart(engine, spec, opts, stdout, stderr).await
@@ -1727,7 +1735,9 @@ async fn stream_watch<W: Write, E: Write>(
         None
         | Some(S2OutputFormat::Wire(WireFormat::Sse | WireFormat::Ndjson | WireFormat::Json))
         | Some(
-            S2OutputFormat::ImagePng
+            S2OutputFormat::TextPlain
+                | S2OutputFormat::TextAnsi
+                | S2OutputFormat::ImagePng
                 | S2OutputFormat::ImageJpeg
                 | S2OutputFormat::AudioWav
                 | S2OutputFormat::AudioAac
@@ -2211,6 +2221,41 @@ async fn stream_watch_binary<W: Write, E: Write>(
         let _ = write_and_flush(stdout, &receipt);
     }
 
+    ExitCode::SUCCESS
+}
+
+async fn stream_watch_console<W: Write, E: Write>(
+    engine: &Arc<S2Engine>,
+    spec: WatchSpec,
+    opts: &CliOptions,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let as_ndjson = opts.json
+        || matches!(
+            spec.output_format,
+            Some(S2OutputFormat::Wire(WireFormat::Ndjson | WireFormat::Json))
+        );
+    let mut stream = engine.watch_console(spec);
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(diff) => {
+                let out = if as_ndjson {
+                    render::render_console_diff_ndjson(&diff)
+                } else {
+                    render::render_console_diff_human(&diff)
+                };
+                if !write_and_flush(stdout, &out) {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(err) => {
+                let formatted = render::render_error(&err, opts.json, opts.compact);
+                let _ = writeln!(stderr, "{formatted}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -3438,5 +3483,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn cli_console_render_png_and_watch_stream() {
+        let engine = fixture_engine();
+
+        // 1. Human-readable `s2 console` bordered header + screen lines
+        let (opts, action) = parse_cli_args(&args(&["console"])).unwrap();
+        let CliAction::Execute { tokens } = action else {
+            panic!("expected Execute action");
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(&engine, &tokens, opts, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.contains("CONSOLE: tty1 (80x25, cursor=17,4, unicode, color)"),
+            "expected bordered console header, got:\n{rendered}"
+        );
+        assert!(rendered.contains("node-zero login:"));
+
+        // 2. `s2 console as image/png --raw` emits valid PNG bytes
+        let (opts, action) = parse_cli_args(&args(&["console", "as", "image/png", "--raw"])).unwrap();
+        let CliAction::Execute { tokens } = action else {
+            panic!("expected Execute action");
+        };
+        let mut png_out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(&engine, &tokens, opts, &mut png_out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            png_out.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "expected valid PNG magic header"
+        );
+
+        // 3. `s2 watch console --json every 100ms within 250ms` emits NDJSON ConsoleDiffEvent
+        let (opts, action) = parse_cli_args(&args(&[
+            "--json",
+            "watch",
+            "console",
+            "every",
+            "100ms",
+            "within",
+            "250ms",
+        ]))
+        .unwrap();
+        let CliAction::Execute { tokens } = action else {
+            panic!("expected Execute action");
+        };
+        let mut watch_out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(&engine, &tokens, opts, &mut watch_out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(watch_out).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "expected 1 initial full diff line, got:\n{text}");
+        let ev: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(ev["id"], "tty1");
+        assert_eq!(ev["full"], true);
+        assert_eq!(ev["seq"], 1);
     }
 }

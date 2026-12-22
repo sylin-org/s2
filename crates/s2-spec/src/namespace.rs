@@ -25,6 +25,8 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("notify", "system.notify"),
     ("events", "system.events"),
     ("event", "system.events"),
+    ("console", "system.console"),
+    ("tty", "system.console"),
 ];
 
 /// Expands a Tier-0 moniker head token (e.g. `"audio"`, `"clip"`, `"time"`) into its
@@ -127,7 +129,7 @@ fn normalize_namespace_segments(raw_ns: &str) -> Result<String, String> {
         }
     } else {
         return Err(format!(
-            "unknown namespace root `{}` in `{raw_ns}` (expected `system.*` or a Tier-0 moniker: audio, appearance, clock/time, clipboard/clip, power, display/displays/screen/screens, network/net, notify, events/event)",
+            "unknown namespace root `{}` in `{raw_ns}` (expected `system.*` or a Tier-0 moniker: audio, appearance, clock/time, clipboard/clip, power, display/displays/screen/screens, console/tty, network/net, notify, events/event)",
             lowered[0]
         ));
     };
@@ -1192,6 +1194,7 @@ pub enum NamespaceValue {
     Subtree {
         entries: BTreeMap<String, serde_json::Value>,
     },
+    ConsoleScreen(crate::console::ConsoleScreen),
     Null,
 }
 
@@ -1934,6 +1937,63 @@ pub fn display_namespace_descriptors(backend: &str) -> Vec<NamespaceDescriptor> 
                 default: Some("rgb".into()),
                 description: "Output PNG color mode (rgb | gray, default rgb)".into(),
             }],
+            item_properties: Vec::new(),
+        },
+    ]
+}
+
+/// Builds the canonical `system.console` and `system.console.vts` capability descriptors.
+///
+/// Reflects honest runtime readability (`readable`: true when the caller can read `/dev/vcsa*`,
+/// false when `PermissionDenied` due to missing `tty` group membership, linking `setup_item_id`).
+pub fn console_descriptors(
+    backend: &str,
+    readable: bool,
+    setup_item_id: Option<&str>,
+    unavailable_reason: Option<&str>,
+) -> Vec<NamespaceDescriptor> {
+    let mut screen_avail = CapabilityAvailability::available();
+    if !readable {
+        screen_avail.caller_permitted = false;
+        screen_avail.setup_item_id = setup_item_id.map(ToOwned::to_owned);
+        screen_avail.unavailable_reason = unavailable_reason.map(ToOwned::to_owned);
+        screen_avail.recompute_status();
+    }
+
+    vec![
+        NamespaceDescriptor {
+            namespace: "system.console".into(),
+            monikers: "console,tty".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            exposure: String::new(),
+            availability: screen_avail,
+            value_type: "console_screen".into(),
+            backend: backend.into(),
+            summary: "Live text-mode virtual console screen buffer (Unicode + 16-color ANSI + cursor; supports `console/tty1`, `as text/plain`, `as text/x-ansi`, `as image/png`, and `watch console`).".into(),
+            elevation_required: false,
+            example: "s2 console".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.console.vts".into(),
+            monikers: "console.vts,tty.vts".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection {
+                record_type: "ConsoleVtRecord".into(),
+            }
+            .label(),
+            backend: backend.into(),
+            summary: "Discovered kernel virtual consoles (`tty1..ttyN`) with active VT indicator, dimensions, Unicode support, and readability.".into(),
+            elevation_required: false,
+            example: "s2 console.vts where active=true".into(),
+            params: Vec::new(),
             item_properties: Vec::new(),
         },
     ]

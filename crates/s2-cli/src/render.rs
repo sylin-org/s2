@@ -3,8 +3,8 @@ use s2_engine::{
     S2Error, S2Response, WatchSpec, namespace_collection_schema, schema_for_domain,
 };
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, CoverageState,
-    DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation,
+    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, ConsoleDiffEvent,
+    CoverageState, DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation,
     FleetOrderScope, FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, MachineCard,
     MutationReceipt, NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue,
     ReceiptOutcome, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
@@ -91,6 +91,38 @@ pub fn render_json(resp: &S2Response, compact: bool) -> String {
 /// Serializes a single [`S2StreamEvent`] as 1-line NDJSON.
 pub fn render_stream_event_ndjson(event: &S2StreamEvent) -> String {
     serde_json::to_string(event).unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
+}
+
+/// Serializes a single [`ConsoleDiffEvent`] as 1-line NDJSON.
+pub fn render_console_diff_ndjson(diff: &ConsoleDiffEvent) -> String {
+    serde_json::to_string(diff).unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
+}
+
+/// Formats a [`ConsoleDiffEvent`] into crisp, readable diff lines for CLI watch stdout.
+pub fn render_console_diff_human(diff: &ConsoleDiffEvent) -> String {
+    let mut out = String::new();
+    let mode = if diff.full { "full" } else { "diff" };
+    let _ = writeln!(
+        out,
+        "[seq={}] CONSOLE: {} ({}x{}, cursor={},{}, {mode}, {} line{})",
+        diff.seq,
+        diff.id,
+        diff.cols,
+        diff.rows,
+        diff.cursor_x,
+        diff.cursor_y,
+        diff.changed_lines.len(),
+        if diff.changed_lines.len() == 1 { "" } else { "s" }
+    );
+    for change in &diff.changed_lines {
+        let display_line = if !change.ansi.is_empty() {
+            change.ansi.as_str()
+        } else {
+            change.text.as_str()
+        };
+        let _ = writeln!(out, "  {:02} | {display_line}", change.row);
+    }
+    trim_trailing_newline(out)
 }
 
 /// Formats an [`S2Error`] for stderr output (either plain text or structured JSON).
@@ -1782,9 +1814,13 @@ fn render_watch_summary(spec: &WatchSpec) -> String {
     if let Some(fmt) = spec.output_format {
         parts.push(format!("as: {}", fmt.as_mime()));
     }
-    let target = match &spec.point_key {
-        Some(k) => format!("{}/{k}", spec.domain.name()),
-        None => spec.domain.name().to_owned(),
+    let target = if let Some(ref console) = spec.console {
+        console.policy_namespace()
+    } else {
+        match &spec.point_key {
+            Some(k) => format!("{}/{k}", spec.domain.name()),
+            None => spec.domain.name().to_owned(),
+        }
     };
     format!("WATCH: {target} ({})", parts.join(", "))
 }
@@ -1905,6 +1941,16 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "muted",
         ]),
         "system.clipboard.mime" => Some(&["mime", "kind", "bytes"]),
+        "system.console.vts" => Some(&[
+            "id",
+            "index",
+            "active",
+            "cols",
+            "rows",
+            "unicode",
+            "readable",
+            "device_path",
+        ]),
         _ => None,
     }
 }
@@ -2220,6 +2266,37 @@ fn render_namespace_read(report: &NamespaceReadReport) -> String {
                 }
             }
             format_next(&[&desc_cmd, "s2 capabilities"])
+        }
+        NamespaceValue::ConsoleScreen(screen) => {
+            let enc = if screen.unicode { "unicode" } else { "ascii" };
+            let col_mode = if screen.has_color { "color" } else { "mono" };
+            let header = format!(
+                "CONSOLE: {} ({}x{}, cursor={},{}, {enc}, {col_mode})",
+                screen.id, screen.cols, screen.rows, screen.cursor_x, screen.cursor_y
+            );
+            let border = "─".repeat(header.chars().count().max(48));
+            let _ = writeln!(out, "{border}");
+            let _ = writeln!(out, "{header}");
+            let _ = writeln!(out, "{border}");
+            let rows: &[String] = if screen.has_color && !screen.ansi_lines.is_empty() {
+                &screen.ansi_lines
+            } else {
+                &screen.lines
+            };
+            for line in rows {
+                let _ = writeln!(out, "{line}");
+            }
+            let _ = writeln!(out, "{border}");
+            let watch_cmd = if screen.active {
+                "s2 watch console".to_owned()
+            } else {
+                format!("s2 watch console/{}", screen.id)
+            };
+            format_next(&[
+                &watch_cmd,
+                "s2 console.vts",
+                "s2 console as image/png --out console.png",
+            ])
         }
         NamespaceValue::Null => {
             let _ = writeln!(out, "  value : null");

@@ -5,19 +5,20 @@ use crate::pipeline::{
     default_pipeline_video_interval, validate_pipeline_slots,
 };
 use crate::watch::{
-    DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
-    default_display_watch_interval, default_spectrum_interval, default_system_events_interval,
-    default_watch_interval, serde_domain,
+    ConsoleWatchTarget, DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
+    default_console_watch_interval, default_display_watch_interval, default_spectrum_interval,
+    default_system_events_interval, default_watch_interval, serde_domain,
 };
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr_wire::{WireFilter, WireOp, WireQuery};
 use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, AudioSpectrumFrame, CanonicalDomain,
-    ClipboardMimeEntry, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayColorMode,
-    DisplayCompression, DisplayMonitorRecord, DisplayPreviewFrame, MachineCard, MemoryPool,
-    MetricSample, NamespaceCapabilityRow, NamespacePath, ProcessRecord, ServiceDependency,
-    ServiceRecord, ServiceVerb, SetupCategory, SocketBinding, SpectrumOptions, StorageVolume,
-    SystemEventRecord, WorkloadProfile, WorkloadSpec, is_namespace_moniker, parse_capacity_mb,
+    ClipboardMimeEntry, ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions,
+    DisplayColorMode, DisplayCompression, DisplayMonitorRecord, DisplayPreviewFrame, MachineCard,
+    MemoryPool, MetricSample, NamespaceCapabilityRow, NamespacePath, ProcessRecord,
+    ServiceDependency, ServiceRecord, ServiceVerb, SetupCategory, SocketBinding, SpectrumOptions,
+    StorageVolume, SystemEventRecord, WorkloadProfile, WorkloadSpec, is_namespace_moniker,
+    parse_capacity_mb,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -142,6 +143,7 @@ pub fn namespace_collection_schema(canonical: &str) -> Option<&'static Schema> {
         | "system.audio.devices.recording" => Some(AudioDeviceRecord::schema()),
         "system.clipboard.mime" => Some(ClipboardMimeEntry::schema()),
         "system.display.monitors" => Some(DisplayMonitorRecord::schema()),
+        "system.console.vts" => Some(ConsoleVtRecord::schema()),
         _ => None,
     }
 }
@@ -607,6 +609,10 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
                 return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
                     .map(S2Command::Watch);
             }
+            if let Some(console_target) = resolve_console_watch_target(&path) {
+                return parse_console_watch_clauses(console_target, &tail[1..])
+                    .map(S2Command::Watch);
+            }
             if let Some(ns_target) = resolve_namespace_watch_target(&path) {
                 return parse_namespace_watch_clauses(ns_target, &tail[1..])
                     .map(S2Command::Watch);
@@ -809,6 +815,10 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
             return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
                 .map(S2Command::Watch);
         }
+        if let Some(console_target) = resolve_console_watch_target(&ns_path) {
+            return parse_console_watch_clauses(console_target, &tail[1..])
+                .map(S2Command::Watch);
+        }
         if let Some(ns_target) = resolve_namespace_watch_target(&ns_path) {
             return parse_namespace_watch_clauses(ns_target, &tail[1..])
                 .map(S2Command::Watch);
@@ -816,7 +826,7 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
         return Err(S2Error::Query {
             domain: ns_path.canonical.clone(),
             message: format!("namespace `{}` does not support `watch` streams", ns_path.canonical),
-            hint: "Streamable namespaces: `events` (`system.events`), `audio.devices`, `audio.spectrum`, `display.monitors`, `screen.capture` (`display.capture`), `screen.preview` (`display.preview`), `appearance`, `clipboard`.".into(),
+            hint: "Streamable namespaces: `events` (`system.events`), `console` (`system.console`, `console/tty1`), `audio.devices`, `audio.spectrum`, `display.monitors`, `screen.capture` (`display.capture`), `screen.preview` (`display.preview`), `appearance`, `clipboard`.".into(),
         });
     }
     let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
@@ -969,7 +979,13 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             let fmt = S2OutputFormat::parse(val)?;
             output_format = Some(fmt);
             if mime_hint.is_none()
-                && matches!(fmt, S2OutputFormat::ImagePng | S2OutputFormat::ImageJpeg)
+                && matches!(
+                    fmt,
+                    S2OutputFormat::ImagePng
+                        | S2OutputFormat::ImageJpeg
+                        | S2OutputFormat::TextPlain
+                        | S2OutputFormat::TextAnsi
+                )
             {
                 mime_hint = Some(fmt.as_mime().to_owned());
             }
@@ -982,7 +998,13 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             let fmt = S2OutputFormat::parse(val)?;
             output_format = Some(fmt);
             if mime_hint.is_none()
-                && matches!(fmt, S2OutputFormat::ImagePng | S2OutputFormat::ImageJpeg)
+                && matches!(
+                    fmt,
+                    S2OutputFormat::ImagePng
+                        | S2OutputFormat::ImageJpeg
+                        | S2OutputFormat::TextPlain
+                        | S2OutputFormat::TextAnsi
+                )
             {
                 mime_hint = Some(fmt.as_mime().to_owned());
             }
@@ -1297,6 +1319,7 @@ fn parse_spectrum_watch_clauses(
         }),
         display: None,
         namespace: None,
+        console: None,
         pipeline: None,
         output_format,
     })
@@ -1418,6 +1441,160 @@ fn parse_display_watch_clauses(
             options,
         }),
         namespace: None,
+        console: None,
+        pipeline: None,
+        output_format,
+    })
+}
+
+/// Parses a watch query string for a virtual console target (`console`, `tty`, `console/tty1`,
+/// `system.console`, `system.console/tty1`), e.g. from Web `/api/watch/console`.
+pub fn parse_console_watch_query_str(
+    target_path: &str,
+    query_str: &str,
+) -> Result<WatchSpec, S2Error> {
+    let ns_path = parse_namespace_path(target_path)?;
+    let Some(console_target) = resolve_console_watch_target(&ns_path) else {
+        return Err(S2Error::Query {
+            domain: ns_path.canonical,
+            message: "target namespace is not a virtual console stream".into(),
+            hint: "Use `console`, `tty`, `console/tty1`, or `system.console/<id>`.".into(),
+        });
+    };
+    let tokens = tokenize_command_str(query_str)?;
+    parse_console_watch_clauses(console_target, &tokens)
+}
+
+fn resolve_console_watch_target(path: &NamespacePath) -> Option<ConsoleWatchTarget> {
+    if path.item_key.is_none() && path.canonical == "system.console" {
+        return Some(ConsoleWatchTarget { vt_key: None });
+    }
+    if path.collection.as_deref() == Some("system.console")
+        && path.member.is_none()
+        && let Some(ref key) = path.item_key
+    {
+        return Some(ConsoleWatchTarget {
+            vt_key: Some(key.clone()),
+        });
+    }
+    None
+}
+
+fn parse_console_watch_clauses(
+    target: ConsoleWatchTarget,
+    tokens: &[String],
+) -> Result<WatchSpec, S2Error> {
+    let mut interval = default_console_watch_interval();
+    let mut within: Option<Duration> = None;
+    let mut take: Option<usize> = None;
+    let mut no_initial = false;
+    let mut output_format: Option<S2OutputFormat> = None;
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let low = tok.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "changes_only"
+                | "--changes-only"
+                | "changes-only"
+                | "no_initial"
+                | "--no-initial"
+                | "no-initial"
+        ) {
+            no_initial = true;
+            idx += 1;
+        } else if matches!(low.as_str(), "every" | "--every" | "interval") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a duration value"),
+                hint: "Example: `every 500ms` or `every 200ms`.".into(),
+            })?;
+            interval = parse_duration(val)?;
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("every=")
+            .or_else(|| tok.strip_prefix("--every="))
+            .or_else(|| tok.strip_prefix("interval="))
+        {
+            interval = parse_duration(val)?;
+            idx += 1;
+        } else if matches!(low.as_str(), "within" | "--within" | "timeout" | "for") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires a duration value"),
+                hint: "Example: `within 10s`.".into(),
+            })?;
+            within = Some(parse_duration(val)?);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("within=")
+            .or_else(|| tok.strip_prefix("--within="))
+            .or_else(|| tok.strip_prefix("timeout="))
+        {
+            within = Some(parse_duration(val)?);
+            idx += 1;
+        } else if matches!(low.as_str(), "take" | "limit" | "top") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an integer frame limit"),
+                hint: "Example: `take 5`.".into(),
+            })?;
+            let parsed = val.trim().parse::<usize>().map_err(|_| S2Error::Parse {
+                message: format!("invalid `take` value `{val}`"),
+                hint: "Specify a non-negative integer frame limit (e.g. `take 5`).".into(),
+            })?;
+            take = Some(parsed);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("take=")
+            .or_else(|| tok.strip_prefix("limit="))
+        {
+            let parsed = val.trim().parse::<usize>().map_err(|_| S2Error::Parse {
+                message: format!("invalid `take` value `{val}`"),
+                hint: "Specify a non-negative integer frame limit (e.g. `take 5`).".into(),
+            })?;
+            take = Some(parsed);
+            idx += 1;
+        } else if matches!(low.as_str(), "as" | "--as" | "format") {
+            idx += 1;
+            let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
+                message: format!("`{tok}` requires an output format"),
+                hint: "Example: `as sse`, `as ndjson`, or `as cbor-seq`.".into(),
+            })?;
+            output_format = Some(S2OutputFormat::parse(val)?);
+            idx += 1;
+        } else if let Some(val) = tok
+            .strip_prefix("as=")
+            .or_else(|| tok.strip_prefix("--as="))
+            .or_else(|| tok.strip_prefix("format="))
+        {
+            output_format = Some(S2OutputFormat::parse(val)?);
+            idx += 1;
+        } else {
+            return Err(S2Error::Parse {
+                message: format!(
+                    "unexpected token `{tok}` for `watch {}`",
+                    target.policy_namespace()
+                ),
+                hint: "Supported watch clauses: `every`, `within`, `take`, `changes_only`, `as <format>`.".into(),
+            });
+        }
+    }
+
+    Ok(WatchSpec {
+        domain: CanonicalDomain::Capabilities,
+        point_key: None,
+        wire_query: WireQuery::default(),
+        take,
+        within,
+        interval,
+        no_initial,
+        spectrum: None,
+        display: None,
+        namespace: None,
+        console: Some(target),
         pipeline: None,
         output_format,
     })
@@ -1454,6 +1631,7 @@ fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<NamespaceWatch
         "system.display" | "system.display.monitor" | "system.display.monitors" => {
             "system.display.monitors"
         }
+        "system.console.vts" => "system.console.vts",
         "system.appearance" => "system.appearance",
         "system.clipboard" => "system.clipboard",
         "system.clipboard.mime" => "system.clipboard.mime",
@@ -1502,6 +1680,7 @@ fn parse_namespace_watch_clauses(
             spectrum: None,
             display: None,
             namespace: Some(target),
+            console: None,
             pipeline: None,
             output_format,
         });
@@ -1651,6 +1830,7 @@ fn parse_namespace_watch_clauses(
         spectrum: None,
         display: None,
         namespace: Some(target),
+        console: None,
         pipeline: None,
         output_format,
     })
@@ -1705,6 +1885,7 @@ fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<Wat
         spectrum: None,
         display: None,
         namespace: None,
+        console: None,
         pipeline: None,
         output_format,
     })

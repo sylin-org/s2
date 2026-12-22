@@ -44,10 +44,11 @@ pub use fmp4::{
 pub use linq_parser::{
     BatchMode, DomainQuery, HavingClause, S2Command, is_file_image_token,
     looks_like_namespace_token, namespace_collection_schema, parse_command_str,
-    parse_display_watch_query_str, parse_domain_query_str, parse_duration,
-    parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
-    parse_tokens, parse_watch_query_str, parse_workload_bool, parse_workload_max_age_secs,
-    resolve_schema_column, schema_for_domain, tokenize_command_str, valid_fields_hint,
+    parse_console_watch_query_str, parse_display_watch_query_str, parse_domain_query_str,
+    parse_duration, parse_namespace_watch_query_str, parse_pipeline_query_str,
+    parse_spectrum_watch_query_str, parse_tokens, parse_watch_query_str, parse_workload_bool,
+    parse_workload_max_age_secs, resolve_schema_column, schema_for_domain, tokenize_command_str,
+    valid_fields_hint,
 };
 pub use s2_spec::{
     PeerWorkloadEvidence, WorkloadCandidateEvaluation, WorkloadDecision, WorkloadProfile,
@@ -61,10 +62,11 @@ pub use pipeline::{
     stream_file_image_raw, validate_pipeline_slots,
 };
 pub use watch::{
-    DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
-    default_display_watch_interval, default_spectrum_interval, default_system_events_interval,
-    default_watch_interval, stream_audio_spectrum, stream_display_capture, stream_display_raw,
-    stream_namespace_events, stream_system_events, stream_watch,
+    ConsoleWatchTarget, DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
+    default_console_watch_interval, default_display_watch_interval, default_spectrum_interval,
+    default_system_events_interval, default_watch_interval, stream_audio_spectrum,
+    stream_display_capture, stream_display_raw, stream_namespace_events, stream_system_events,
+    stream_watch, watch_console_stream,
 };
 
 use futures_core::Stream;
@@ -691,6 +693,14 @@ impl S2Engine {
         spec: WatchSpec,
     ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
         stream_display_raw(Arc::clone(self), spec)
+    }
+
+    /// Starts a demand-activated incremental virtual console diff stream (`system.console`).
+    pub fn watch_console(
+        self: &Arc<Self>,
+        spec: WatchSpec,
+    ) -> Pin<Box<dyn Stream<Item = Result<s2_spec::ConsoleDiffEvent, S2Error>> + Send>> {
+        watch_console_stream(Arc::clone(self), spec)
     }
 
     fn execute_batch(
@@ -2254,8 +2264,30 @@ impl S2Engine {
                         output_format,
                     );
                 }
+                "system.console.vts" => {
+                    let rows = self
+                        .adapter
+                        .namespace_console_vts()
+                        .map_err(|e| self.enrich_capability_unavailable(e))?;
+                    return finish_typed_wire_query(
+                        &path.canonical,
+                        "Capability Collection",
+                        s2_spec::ConsoleVtRecord::schema(),
+                        &rows,
+                        query.unwrap_or_default(),
+                        details,
+                    );
+                }
+                "system.console" => {
+                    return self.execute_console_read(path, None, mime_hint, output_format);
+                }
                 _ => {}
             }
+        } else if path.collection.as_deref() == Some("system.console")
+            && path.member.is_none()
+            && let Some(vt_key) = path.item_key.as_deref()
+        {
+            return self.execute_console_read(path, Some(vt_key), mime_hint, output_format);
         } else if path.collection.as_deref() == Some("system.display.capture")
             && path.member.is_none()
             && let Some(item_key) = path.item_key.as_deref()
@@ -2352,6 +2384,87 @@ impl S2Engine {
             .namespace_get(path, mime_hint)
             .map(S2Response::NamespaceRead)
             .map_err(|e| self.enrich_capability_unavailable(e))
+    }
+
+    fn execute_console_read(
+        &self,
+        path: &NamespacePath,
+        vt_key: Option<&str>,
+        mime_hint: Option<&str>,
+        output_format: Option<S2OutputFormat>,
+    ) -> Result<S2Response, S2Error> {
+        let screen = self
+            .adapter
+            .namespace_console_screen(vt_key)
+            .map_err(|e| self.enrich_capability_unavailable(e))?;
+
+        let backend = self
+            .adapter
+            .namespace_capabilities()
+            .into_iter()
+            .find(|d| d.namespace == "system.console")
+            .map(|d| d.backend)
+            .unwrap_or_else(|| self.adapter.info().adapter_id);
+
+        let norm_hint = mime_hint
+            .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase());
+
+        let value = if output_format == Some(S2OutputFormat::ImagePng)
+            || norm_hint.as_deref() == Some("image/png")
+        {
+            let (w, h, rgb) = s2_spec::rasterize_console_rgb(&screen);
+            let png = crate::display::encode_png_deflate_rgb(w, h, &rgb);
+            let bytes = png.len() as u64;
+            NamespaceValue::Blob {
+                mime: "image/png".into(),
+                bytes,
+                text: None,
+                preview: format!(
+                    "console {} ({}x{} cells -> {}x{} px PNG)",
+                    screen.id, screen.cols, screen.rows, w, h
+                ),
+                raw_bytes: png,
+            }
+        } else if output_format == Some(S2OutputFormat::TextAnsi)
+            || norm_hint.as_deref() == Some("text/x-ansi")
+        {
+            let ansi = screen.ansi_text();
+            let raw_bytes = ansi.as_bytes().to_vec();
+            let bytes = raw_bytes.len() as u64;
+            let preview = ansi.lines().next().unwrap_or("").to_owned();
+            NamespaceValue::Blob {
+                mime: "text/x-ansi; charset=utf-8".into(),
+                bytes,
+                text: Some(ansi),
+                preview,
+                raw_bytes,
+            }
+        } else if output_format == Some(S2OutputFormat::TextPlain)
+            || norm_hint.as_deref() == Some("text/plain")
+        {
+            let plain = screen.plain_text();
+            let raw_bytes = plain.as_bytes().to_vec();
+            let bytes = raw_bytes.len() as u64;
+            let preview = plain.lines().next().unwrap_or("").to_owned();
+            NamespaceValue::Blob {
+                mime: "text/plain; charset=utf-8".into(),
+                bytes,
+                text: Some(plain),
+                preview,
+                raw_bytes,
+            }
+        } else {
+            NamespaceValue::ConsoleScreen(screen)
+        };
+
+        Ok(S2Response::NamespaceRead(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Secret,
+            backend,
+            value,
+        }))
     }
 
     fn execute_display_capture(
@@ -3509,6 +3622,7 @@ mod tests {
             spectrum: None,
             display: None,
             namespace: None,
+            console: None,
             pipeline: None,
             output_format: None,
         };
@@ -3663,6 +3777,7 @@ mod tests {
             spectrum: None,
             display: None,
             namespace: None,
+            console: None,
             pipeline: None,
             output_format: None,
         };
@@ -4753,7 +4868,7 @@ mod tests {
         match engine.execute_str("this capabilities where sensitivity=secret count").unwrap() {
             S2Response::ScalarCount { domain, count } => {
                 assert_eq!(domain, "capabilities");
-                assert_eq!(count, 5);
+                assert_eq!(count, 6);
             }
             other => panic!("expected ScalarCount, got {other:?}"),
         }
@@ -4765,6 +4880,7 @@ mod tests {
                 assert!(card.caps.contains("system.appearance"));
                 assert!(card.caps.contains("system.clock"));
                 assert!(card.caps.contains("system.clipboard"));
+                assert!(card.caps.contains("system.console"));
                 assert!(card.caps.contains("system.display"));
                 let txt = card.to_mdns_txt();
                 let encoded_bytes: usize = txt.iter().map(|(k, v)| 1 + k.len() + 1 + v.len()).sum();
@@ -7597,5 +7713,294 @@ mod tests {
         );
         let ask_vram = engine.ask("gpu vram");
         assert_eq!(ask_vram.matches[0].cli, "s2 memory where medium=vram");
+    }
+
+    #[tokio::test]
+    async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+
+        // 1. Bare moniker `console`, `tty`, and slash-keyed `console/tty1` / `console/tty2`
+        for cmd in ["console", "tty", "console/tty1"] {
+            match engine.execute_str(cmd).unwrap() {
+                S2Response::NamespaceRead(rep) => {
+                    assert_eq!(rep.sensitivity, NamespaceSensitivity::Secret);
+                    match rep.value {
+                        NamespaceValue::ConsoleScreen(screen) => {
+                            assert_eq!(screen.id, "tty1");
+                            assert_eq!(screen.cols, 80);
+                            assert_eq!(screen.rows, 25);
+                            assert!(screen.unicode);
+                            assert!(screen.has_color);
+                            assert!(screen.plain_text().contains("node-zero login:"));
+                            assert!(screen.ansi_text().contains("\x1b["));
+                        }
+                        other => panic!("expected ConsoleScreen for `{cmd}`, got {other:?}"),
+                    }
+                }
+                other => panic!("expected NamespaceRead for `{cmd}`, got {other:?}"),
+            }
+        }
+
+        match engine.execute_str("console/tty2").unwrap() {
+            S2Response::NamespaceRead(rep) => {
+                assert_eq!(rep.namespace, "system.console/tty2");
+                match rep.value {
+                    NamespaceValue::ConsoleScreen(screen) => {
+                        assert_eq!(screen.id, "tty2");
+                        assert!(!screen.active);
+                    }
+                    other => panic!("expected ConsoleScreen for tty2, got {other:?}"),
+                }
+            }
+            other => panic!("expected NamespaceRead for tty2, got {other:?}"),
+        }
+
+        // 2. LinqR collection query on `console.vts`
+        match engine
+            .execute_str("console.vts where active=true select id,cols,rows,unicode,readable")
+            .unwrap()
+        {
+            S2Response::QueryResult {
+                domain,
+                count,
+                rows,
+                ..
+            } => {
+                assert_eq!(domain, "system.console.vts");
+                assert_eq!(count, 1);
+                assert_eq!(rows[0]["id"], "tty1");
+                assert_eq!(rows[0]["cols"], 80);
+                assert_eq!(rows[0]["rows"], 25);
+                assert_eq!(rows[0]["unicode"], true);
+                assert_eq!(rows[0]["readable"], true);
+            }
+            other => panic!("expected QueryResult for console.vts, got {other:?}"),
+        }
+
+        // 3. Format negotiation: `as text/plain`, `as text/x-ansi`, `as image/png`
+        match engine.execute_str("console as text/plain").unwrap() {
+            S2Response::NamespaceRead(rep) => match rep.value {
+                NamespaceValue::Blob {
+                    mime,
+                    text,
+                    raw_bytes,
+                    ..
+                } => {
+                    assert_eq!(mime, "text/plain; charset=utf-8");
+                    let body = text.expect("plain text");
+                    assert!(body.contains("node-zero login:"));
+                    assert!(!body.contains("\x1b["));
+                    assert_eq!(raw_bytes, body.as_bytes());
+                }
+                other => panic!("expected text/plain Blob, got {other:?}"),
+            },
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        match engine.execute_str("console as text/x-ansi").unwrap() {
+            S2Response::NamespaceRead(rep) => match rep.value {
+                NamespaceValue::Blob {
+                    mime,
+                    text,
+                    raw_bytes,
+                    ..
+                } => {
+                    assert_eq!(mime, "text/x-ansi; charset=utf-8");
+                    let body = text.expect("ansi text");
+                    assert!(body.contains("\x1b[92;40m"));
+                    assert_eq!(raw_bytes, body.as_bytes());
+                }
+                other => panic!("expected text/x-ansi Blob, got {other:?}"),
+            },
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        match engine.execute_str("console as image/png").unwrap() {
+            S2Response::NamespaceRead(rep) => match rep.value {
+                NamespaceValue::Blob {
+                    mime,
+                    preview,
+                    raw_bytes,
+                    ..
+                } => {
+                    assert_eq!(mime, "image/png");
+                    assert!(preview.contains("console tty1"));
+                    assert!(
+                        raw_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                        "expected valid PNG magic header"
+                    );
+                }
+                other => panic!("expected image/png Blob, got {other:?}"),
+            },
+            other => panic!("expected NamespaceRead, got {other:?}"),
+        }
+
+        // 4. `reconcile_namespace_descriptors` links `priv-tty-console` setup item to `system.console`
+        let setup_item = s2_spec::SetupCheckItem {
+            id: "priv-tty-console".into(),
+            category: SetupCategory::privileges,
+            title: "TTY virtual console read access (/dev/vcsa*)".into(),
+            status: s2_spec::SetupItemStatus::action_needed,
+            auto_applicable: true,
+            requires_elevation: true,
+            elevation_tool: "sudo".into(),
+            detected_detail: "caller not in tty group".into(),
+            impact_without: "cannot read /dev/vcsa*".into(),
+            unlocks: "system.console".into(),
+            native_commands: vec!["sudo usermod -aG tty user".into()],
+            config_snippet: None,
+        };
+        let setup_report = SetupReport::from_items(
+            "linux-box".into(),
+            "linux".into(),
+            "Linux".into(),
+            "systemd".into(),
+            "linux/procfs".into(),
+            "alice".into(),
+            false,
+            vec![setup_item],
+        );
+        let reconciled = reconcile_namespace_descriptors(
+            s2_spec::console_descriptors("linux/vcsa+vcsu", true, None, None),
+            &CapabilityPolicy::default(),
+            Some(&setup_report),
+            TrustRing::Local,
+            false,
+        );
+        let console_desc = reconciled
+            .iter()
+            .find(|d| d.namespace == "system.console")
+            .expect("system.console descriptor");
+        assert_eq!(
+            console_desc.availability.setup_item_id.as_deref(),
+            Some("priv-tty-console")
+        );
+
+        // 5. `ask` resolves virtual console intent
+        let ask_console = engine.ask("linux tty console text screen");
+        assert!(
+            ask_console.matches.iter().any(|m| m.cli == "s2 console"),
+            "expected s2 console in ask matches: {:?}",
+            ask_console.matches
+        );
+
+        // 6. `watch_console_stream`: initial full frame + zero duplicate frames on idle console
+        let cmd = parse_command_str("watch console every 100ms within 320ms").unwrap();
+        let spec = match cmd {
+            S2Command::Watch(s) => s,
+            other => panic!("expected Watch command, got {other:?}"),
+        };
+        assert_eq!(
+            spec.console.as_ref().map(|c| c.policy_namespace()),
+            Some("system.console".to_owned())
+        );
+        let diffs: Vec<_> = watch_console_stream(Arc::clone(&engine), spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            diffs.len(),
+            1,
+            "idle console must emit exactly 1 initial full frame and 0 duplicates"
+        );
+        assert!(diffs[0].full);
+        assert_eq!(diffs[0].seq, 1);
+        assert_eq!(diffs[0].id, "tty1");
+
+        // 7. Stateful mutating console emits initial full frame, skips identical tick, then emits incremental diff
+        struct ChangingConsoleAdapter {
+            polls: AtomicUsize,
+        }
+        impl PlatformAdapter for ChangingConsoleAdapter {
+            fn info(&self) -> AdapterInfo {
+                FixtureAdapter.info()
+            }
+            fn host_facts(&self) -> Result<HostFacts, S2Error> {
+                FixtureAdapter.host_facts()
+            }
+            fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+                FixtureAdapter.memory_pools()
+            }
+            fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+                FixtureAdapter.storage_volumes()
+            }
+            fn devices(&self) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+                FixtureAdapter.devices()
+            }
+            fn services(&self, pk: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+                FixtureAdapter.services(pk)
+            }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+                FixtureAdapter.processes()
+            }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+                FixtureAdapter.sockets()
+            }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+                FixtureAdapter.metrics()
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                verb: s2_spec::ServiceVerb,
+                dry_run: bool,
+            ) -> Result<MutationReceipt, S2Error> {
+                FixtureAdapter.service_verb(id, verb, dry_run)
+            }
+            fn namespace_console_screen(
+                &self,
+                _vt_key: Option<&str>,
+            ) -> Result<s2_spec::ConsoleScreen, S2Error> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                let line1 = if n < 2 {
+                    "booting...".to_owned()
+                } else {
+                    "ready!".to_owned()
+                };
+                Ok(s2_spec::ConsoleScreen {
+                    id: "tty1".into(),
+                    index: 1,
+                    active: true,
+                    cols: 40,
+                    rows: 2,
+                    cursor_x: 0,
+                    cursor_y: 1,
+                    unicode: true,
+                    has_color: false,
+                    lines: vec!["header".into(), line1],
+                    ansi_lines: Vec::new(),
+                    observed_at_ms: 1000 + n as u64 * 100,
+                })
+            }
+        }
+
+        let changing_engine = Arc::new(S2Engine::new(Arc::new(ChangingConsoleAdapter {
+            polls: AtomicUsize::new(0),
+        })));
+        let mut change_spec = WatchSpec::for_console(ConsoleWatchTarget {
+            vt_key: Some("tty1".into()),
+        });
+        change_spec.interval = Duration::from_millis(100);
+        change_spec.take = Some(2);
+        change_spec.within = Some(Duration::from_secs(2));
+        let changed_diffs: Vec<_> = watch_console_stream(changing_engine, change_spec)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(changed_diffs.len(), 2);
+        assert!(changed_diffs[0].full);
+        assert_eq!(changed_diffs[0].changed_lines.len(), 2);
+        assert!(!changed_diffs[1].full);
+        assert_eq!(changed_diffs[1].changed_lines.len(), 1);
+        assert_eq!(changed_diffs[1].changed_lines[0].row, 1);
+        assert_eq!(changed_diffs[1].changed_lines[0].text, "ready!");
     }
 }
