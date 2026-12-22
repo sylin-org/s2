@@ -9594,4 +9594,62 @@ mod tests {
             "crates/s2-web/ui/app.js must never use .innerHTML"
         );
     }
+
+    #[test]
+    fn web_ui_console_renderer_presets_and_zero_innerhtml_invariants() {
+        // 1. Strict safety guardrails: zero `.innerHTML` and zero external CDN links in UI assets
+        assert!(!APP_JS.contains(".innerHTML"));
+        assert!(!INDEX_HTML.contains(".innerHTML"));
+        assert!(!INDEX_HTML.contains("cdn."));
+        assert!(!INDEX_HTML.contains("unpkg.com"));
+        assert!(!INDEX_HTML.contains("jsdelivr.net"));
+
+        // 2. HTML presets, watch option, and 6-channel Live aggregate label
+        assert!(INDEX_HTML.contains("data-cmd=\"console\""));
+        assert!(INDEX_HTML.contains("data-cmd=\"console.vts\""));
+        assert!(INDEX_HTML.contains("<option value=\"console\">console</option>"));
+        assert!(INDEX_HTML.contains("0 / 6 active"));
+
+        // 3. CSS terminal, toolbar, statusbar, cursor, and 16-color VGA ANSI classes
+        for cls in [
+            ".console-terminal",
+            ".console-toolbar",
+            ".console-statusbar",
+            ".console-cursor",
+            ".ansi-bold",
+            ".ansi-fg-30",
+            ".ansi-fg-37",
+            ".ansi-fg-90",
+            ".ansi-fg-97",
+            ".ansi-bg-40",
+            ".ansi-bg-47",
+            ".ansi-bg-100",
+            ".ansi-bg-107",
+        ] {
+            assert!(
+                STYLES_CSS.contains(cls),
+                "styles.css missing required console class `{cls}`"
+            );
+        }
+
+        // 4. JS pure-DOM ANSI renderer, diff patcher, Live 6th panel, Cards lens, and Workbench watch
+        for sym in [
+            "function renderAnsiConsoleTerminal(",
+            "function applyConsoleDiff(",
+            "function buildLiveConsolePanel(",
+            "function renderConsoleSublens(",
+            "function stopCardsConsoleStream(",
+            "console_screen",
+            "console_diff",
+            "priv-tty-console",
+            "/api/watch/console",
+            "/api/this/ns/console.vts",
+            "mime=image/png&format=raw",
+        ] {
+            assert!(
+                APP_JS.contains(sym),
+                "app.js missing required console symbol/endpoint `{sym}`"
+            );
+        }
+    }
 }

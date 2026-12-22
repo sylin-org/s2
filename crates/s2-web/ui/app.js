@@ -13,6 +13,7 @@
   const SUBLENSES = [
     { id: "overview", label: "Overview" },
     { id: "controls", label: "Controls", domain: "capabilities" },
+    { id: "console", label: "Console", domain: "console" },
     { id: "devices", label: "Devices", domain: "devices" },
     { id: "services", label: "Services", domain: "services" },
     { id: "processes", label: "Processes", domain: "processes" },
@@ -593,6 +594,521 @@
     toggleBtn: null
   };
 
+  // Demand-activated Cards Console Lens SSE state (0% idle load)
+  const cardsConsoleState = {
+    es: null,
+    active: false,
+    vtId: "",
+    diffsTotal: 0,
+    buffer: null,
+    vts: [],
+    vtsLoaded: false,
+    vtsLoading: false,
+    loading: false,
+    loaded: false,
+    errorInfo: null,
+    statusLabel: "IDLE",
+    termHostEl: null,
+    statusBarEl: null,
+    dotEl: null,
+    statusBadgeEl: null,
+    toggleBtn: null,
+    pngLink: null,
+    copyBtn: null
+  };
+
+  // ---------------------------- Shared ANSI 16-Color Console Renderer ------
+
+  function buildConsoleReadUrl(vtId) {
+    const clean = String(vtId || "").trim();
+    if (!clean || clean === "active") return "/api/this/ns/console";
+    return `/api/this/ns/console/${encodeURIComponent(clean)}`;
+  }
+
+  function buildConsolePngUrl(vtId) {
+    return `${buildConsoleReadUrl(vtId)}?mime=image/png&format=raw`;
+  }
+
+  function buildConsoleWatchUrl(vtId, cadence = "250ms") {
+    const clean = String(vtId || "").trim();
+    const base = (!clean || clean === "active")
+      ? "/api/watch/console"
+      : `/api/watch/console/${encodeURIComponent(clean)}`;
+    const qs = cadence ? `?every=${encodeURIComponent(cadence)}` : "";
+    return `${base}${qs}`;
+  }
+
+  function classifyConsoleError(err) {
+    const kind = String(err?.kind || err?.code || "").toLowerCase();
+    const msg = String(err?.error || err?.message || (typeof err === "string" ? err : "") || "").trim();
+    const hint = String(err?.hint || "").trim();
+    const combined = `${kind} ${msg} ${hint}`.toLowerCase();
+
+    if (kind === "policy_denied" || isPolicyDenialError(msg, kind)) {
+      return {
+        category: "policy",
+        statusLabel: "LOCAL-ONLY",
+        title: "Local-only privacy ring (policy_denied)",
+        message: "system.console defaults to TrustRing::Local to protect local login and terminal sessions.",
+        detail: msg || hint
+      };
+    }
+
+    if (
+      combined.includes("priv-tty-console") ||
+      combined.includes("tty group") ||
+      combined.includes("usermod") ||
+      combined.includes("permission denied") ||
+      combined.includes("eacces") ||
+      (combined.includes("tty") && combined.includes("privilege")) ||
+      (combined.includes("/dev/vcs") && (combined.includes("denied") || combined.includes("readable") || combined.includes("permission") || combined.includes("group")))
+    ) {
+      return {
+        category: "permission",
+        statusLabel: "PERMISSION NEEDED",
+        title: "TTY console privilege needed (priv-tty-console)",
+        message: "Add your user to the `tty` group (or inspect privileges with s2 setup) to read Linux virtual consoles (/dev/vcsa + /dev/vcsu).",
+        detail: msg || hint,
+        commands: [
+          "s2 setup --check --category privileges",
+          "sudo usermod -aG tty $USER"
+        ]
+      };
+    }
+
+    if (
+      kind === "capability_unavailable" ||
+      combined.includes("no kernel virtual console") ||
+      combined.includes("not supported") ||
+      combined.includes("unsupported") ||
+      combined.includes("windows") ||
+      combined.includes("freebsd") ||
+      combined.includes("vt(4)") ||
+      combined.includes("unavailable")
+    ) {
+      return {
+        category: "unsupported",
+        statusLabel: "UNSUPPORTED",
+        title: "Text-mode virtual consoles unavailable",
+        message: "No kernel virtual consoles on this OS (available on Linux hosts via /dev/vcsa+/dev/vcsu).",
+        detail: msg || hint
+      };
+    }
+
+    return {
+      category: "error",
+      statusLabel: "ERROR",
+      title: "Console read failed",
+      message: msg || "Unable to read text-mode console.",
+      detail: hint
+    };
+  }
+
+  function normalizeConsoleBuffer(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const lines = Array.isArray(src.lines) ? src.lines.map((l) => String(l ?? "")) : [];
+    const ansiLines = Array.isArray(src.ansi_lines) ? src.ansi_lines.map((l) => String(l ?? "")) : [];
+    const rowCount = Math.max(Number(src.rows || 0), lines.length, ansiLines.length);
+    while (lines.length < rowCount) lines.push("");
+    while (ansiLines.length < rowCount) ansiLines.push(lines[ansiLines.length] || "");
+
+    return {
+      id: String(src.id || "tty1"),
+      index: Number(src.index || 0),
+      active: src.active !== false,
+      cols: Number(src.cols || 80),
+      rows: rowCount,
+      cursor_x: Math.max(0, Number(src.cursor_x ?? 0)),
+      cursor_y: Math.max(0, Number(src.cursor_y ?? 0)),
+      unicode: Boolean(src.unicode),
+      has_color: Boolean(src.has_color) || ansiLines.some((l) => l.includes("\x1b[")),
+      lines,
+      ansi_lines: ansiLines,
+      observed_at_ms: Number(src.observed_at_ms || 0),
+      seq: Number(src.seq || 0)
+    };
+  }
+
+  function applyConsoleDiff(existingState, diffEvent) {
+    const ev = diffEvent && typeof diffEvent === "object" ? diffEvent : {};
+    const buf = existingState
+      ? existingState
+      : normalizeConsoleBuffer({
+          id: ev.id || "tty1",
+          cols: ev.cols || 80,
+          rows: ev.rows || 0,
+          cursor_x: ev.cursor_x ?? 0,
+          cursor_y: ev.cursor_y ?? 0,
+          unicode: true,
+          has_color: false,
+          lines: [],
+          ansi_lines: [],
+          observed_at_ms: ev.timestamp_ms || Date.now()
+        });
+
+    const prevId = buf.id;
+    const prevRows = buf.rows;
+    const prevCursorX = buf.cursor_x;
+    const prevCursorY = buf.cursor_y;
+
+    if (ev.id) buf.id = String(ev.id);
+    if (Number.isFinite(Number(ev.cols)) && Number(ev.cols) > 0) buf.cols = Number(ev.cols);
+    const nextRows = Number.isFinite(Number(ev.rows)) && Number(ev.rows) > 0
+      ? Number(ev.rows)
+      : buf.rows;
+    buf.cursor_x = Math.max(0, Number(ev.cursor_x ?? buf.cursor_x ?? 0));
+    buf.cursor_y = Math.max(0, Number(ev.cursor_y ?? buf.cursor_y ?? 0));
+    buf.observed_at_ms = Number(ev.timestamp_ms || Date.now());
+    buf.seq = Number(ev.seq ?? (buf.seq + 1));
+
+    const changed = Array.isArray(ev.changed_lines) ? ev.changed_lines : [];
+    const needFull = Boolean(ev.full) || !existingState || prevRows !== nextRows || prevId !== buf.id;
+
+    if (needFull) {
+      let maxRow = nextRows;
+      for (const item of changed) {
+        const r = Number(item?.row);
+        if (Number.isInteger(r) && r + 1 > maxRow) maxRow = r + 1;
+      }
+      buf.rows = maxRow;
+      buf.lines = new Array(maxRow).fill("");
+      buf.ansi_lines = new Array(maxRow).fill("");
+      buf.has_color = false;
+      for (const item of changed) {
+        const r = Number(item?.row);
+        if (!Number.isInteger(r) || r < 0) continue;
+        const text = typeof item.text === "string" ? item.text : "";
+        const ansi = typeof item.ansi === "string" ? item.ansi : text;
+        buf.lines[r] = text;
+        buf.ansi_lines[r] = ansi;
+        if (ansi.includes("\x1b[")) buf.has_color = true;
+      }
+      return { state: buf, full: true, dirtyRows: null };
+    }
+
+    const dirtyRows = new Set();
+    if (prevCursorX !== buf.cursor_x || prevCursorY !== buf.cursor_y) {
+      if (prevCursorY >= 0 && prevCursorY < buf.rows) dirtyRows.add(prevCursorY);
+      if (buf.cursor_y >= 0 && buf.cursor_y < buf.rows) dirtyRows.add(buf.cursor_y);
+    }
+
+    for (const item of changed) {
+      const r = Number(item?.row);
+      if (!Number.isInteger(r) || r < 0) continue;
+      while (buf.lines.length <= r) buf.lines.push("");
+      while (buf.ansi_lines.length <= r) buf.ansi_lines.push("");
+      if (r + 1 > buf.rows) buf.rows = r + 1;
+      const text = typeof item.text === "string" ? item.text : "";
+      const ansi = typeof item.ansi === "string" ? item.ansi : text;
+      buf.lines[r] = text;
+      buf.ansi_lines[r] = ansi;
+      if (ansi.includes("\x1b[")) buf.has_color = true;
+      dirtyRows.add(r);
+    }
+
+    return { state: buf, full: false, dirtyRows };
+  }
+
+  function parseAnsiLineSegments(ansiLine, plainLine) {
+    const raw = typeof ansiLine === "string" && ansiLine.length > 0
+      ? ansiLine
+      : String(plainLine ?? "");
+    if (!raw) return [];
+
+    // Safe SGR parser: splits on ANSI CSI escape sequences without ever touching innerHTML.
+    const csiRe = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+    const segments = [];
+    let fg = null;
+    let bg = null;
+    let bold = false;
+    let lastIndex = 0;
+    let match;
+
+    while ((match = csiRe.exec(raw)) !== null) {
+      if (match.index > lastIndex) {
+        segments.push({ text: raw.slice(lastIndex, match.index), fg, bg, bold });
+      }
+      if (match[2] === "m") {
+        const paramStr = match[1];
+        const codes = paramStr === "" ? [0] : paramStr.split(";").map((s) => Number(s || 0));
+        for (const code of codes) {
+          if (code === 0) {
+            fg = null;
+            bg = null;
+            bold = false;
+          } else if (code === 1) {
+            bold = true;
+          } else if (code === 22) {
+            bold = false;
+          } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+            fg = code;
+          } else if (code === 39) {
+            fg = null;
+          } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+            bg = code;
+          } else if (code === 49) {
+            bg = null;
+          }
+        }
+      }
+      lastIndex = csiRe.lastIndex;
+    }
+
+    if (lastIndex < raw.length) {
+      segments.push({ text: raw.slice(lastIndex), fg, bg, bold });
+    }
+    return segments;
+  }
+
+  function ansiSegmentClassName(seg) {
+    const cls = [];
+    if (seg.bold) cls.push("ansi-bold");
+    if (seg.fg !== null) cls.push(`ansi-fg-${seg.fg}`);
+    if (seg.bg !== null) cls.push(`ansi-bg-${seg.bg}`);
+    return cls.join(" ");
+  }
+
+  function appendAnsiSpan(parent, text, cls) {
+    if (!text) return;
+    if (cls) {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = text;
+      parent.appendChild(span);
+    } else {
+      parent.appendChild(document.createTextNode(text));
+    }
+  }
+
+  function buildAnsiTerminalLineNode(rowIndex, ansiLine, plainLine, cursorX, cursorY, cols, showCursor) {
+    const lineEl = document.createElement("div");
+    lineEl.className = "console-term-line";
+    lineEl.setAttribute("data-row", String(rowIndex));
+
+    const segments = parseAnsiLineSegments(ansiLine, plainLine);
+    const hasCursor = Boolean(showCursor) && rowIndex === cursorY;
+    const clampedCursorX = Math.max(0, Math.min(Number(cursorX || 0), Math.max(Number(cols || 80), 256)));
+
+    if (!hasCursor) {
+      if (segments.length === 0) {
+        lineEl.textContent = "\u00a0";
+        return lineEl;
+      }
+      let hasAnyText = false;
+      for (const seg of segments) {
+        if (!seg.text) continue;
+        hasAnyText = true;
+        appendAnsiSpan(lineEl, seg.text, ansiSegmentClassName(seg));
+      }
+      if (!hasAnyText) lineEl.textContent = "\u00a0";
+      return lineEl;
+    }
+
+    // Cursor is on this line — split by Unicode code points so cursor lands on exact cell
+    let col = 0;
+    let cursorPlaced = false;
+    for (const seg of segments) {
+      if (!seg.text) continue;
+      const chars = Array.from(seg.text);
+      const segStart = col;
+      const segEnd = col + chars.length;
+      const cls = ansiSegmentClassName(seg);
+
+      if (!cursorPlaced && clampedCursorX >= segStart && clampedCursorX < segEnd) {
+        const rel = clampedCursorX - segStart;
+        const before = chars.slice(0, rel).join("");
+        const ch = chars[rel] || " ";
+        const after = chars.slice(rel + 1).join("");
+        appendAnsiSpan(lineEl, before, cls);
+        const curSpan = document.createElement("span");
+        curSpan.className = cls ? `console-cursor ${cls}` : "console-cursor";
+        curSpan.textContent = ch;
+        lineEl.appendChild(curSpan);
+        appendAnsiSpan(lineEl, after, cls);
+        cursorPlaced = true;
+      } else {
+        appendAnsiSpan(lineEl, seg.text, cls);
+      }
+      col = segEnd;
+    }
+
+    if (!cursorPlaced) {
+      if (clampedCursorX > col) {
+        lineEl.appendChild(document.createTextNode(" ".repeat(clampedCursorX - col)));
+      }
+      const curSpan = document.createElement("span");
+      curSpan.className = "console-cursor";
+      curSpan.textContent = " ";
+      lineEl.appendChild(curSpan);
+    }
+
+    return lineEl;
+  }
+
+  function renderAnsiConsoleTerminal(container, consoleState, opts = {}) {
+    if (!container) return null;
+    const buf = consoleState ? consoleState : normalizeConsoleBuffer({});
+    const compact = Boolean(opts.compact);
+    const showCursor = opts.showCursor !== false;
+    const rowCount = Math.max(buf.rows || 0, (buf.lines || []).length, (buf.ansi_lines || []).length);
+    const patchRows = opts.patchRows instanceof Set ? opts.patchRows : null;
+
+    const existing = container._consoleTermMeta;
+    if (
+      patchRows &&
+      existing &&
+      existing.root &&
+      existing.root.parentNode === container &&
+      existing.rowNodes.length === rowCount &&
+      existing.compact === compact
+    ) {
+      for (const r of patchRows) {
+        if (r < 0 || r >= rowCount) continue;
+        const nextLine = buildAnsiTerminalLineNode(
+          r,
+          buf.ansi_lines ? buf.ansi_lines[r] : "",
+          buf.lines ? buf.lines[r] : "",
+          buf.cursor_x,
+          buf.cursor_y,
+          buf.cols,
+          showCursor
+        );
+        const prevNode = existing.rowNodes[r];
+        if (prevNode && prevNode.parentNode === existing.root) {
+          existing.root.replaceChild(nextLine, prevNode);
+        }
+        existing.rowNodes[r] = nextLine;
+      }
+      return existing.root;
+    }
+
+    const prevScrollTop = existing?.root?.parentNode === container ? existing.root.scrollTop : 0;
+    const prevScrollLeft = existing?.root?.parentNode === container ? existing.root.scrollLeft : 0;
+
+    clearNode(container);
+    const term = document.createElement("div");
+    term.className = compact ? "console-terminal compact" : "console-terminal";
+    term.setAttribute("role", "region");
+    term.setAttribute("aria-label", `Virtual console ${buf.id || "tty"}`);
+
+    const rowNodes = [];
+    if (rowCount === 0) {
+      const emptyLine = document.createElement("div");
+      emptyLine.className = "console-term-line";
+      emptyLine.textContent = "(empty console buffer)";
+      term.appendChild(emptyLine);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (let r = 0; r < rowCount; r += 1) {
+        const lineNode = buildAnsiTerminalLineNode(
+          r,
+          buf.ansi_lines ? buf.ansi_lines[r] : "",
+          buf.lines ? buf.lines[r] : "",
+          buf.cursor_x,
+          buf.cursor_y,
+          buf.cols,
+          showCursor
+        );
+        rowNodes.push(lineNode);
+        frag.appendChild(lineNode);
+      }
+      term.appendChild(frag);
+    }
+
+    container.appendChild(term);
+    if (prevScrollTop) term.scrollTop = prevScrollTop;
+    if (prevScrollLeft) term.scrollLeft = prevScrollLeft;
+    container._consoleTermMeta = { root: term, rowNodes, compact };
+    return term;
+  }
+
+  function getConsolePlainText(consoleState) {
+    if (!consoleState || !Array.isArray(consoleState.lines)) return "";
+    return consoleState.lines.join("\n");
+  }
+
+  function renderConsoleStatusBar(statusBarEl, consoleState, extra = {}) {
+    if (!statusBarEl) return;
+    clearNode(statusBarEl);
+    if (!consoleState) {
+      statusBarEl.appendChild(el("span", { text: extra.idleText || "No console frame captured yet" }));
+      return;
+    }
+    const left = el("span", { class: "console-statusbar-group" },
+      el("span", null, "VT ", el("strong", { text: consoleState.id || "tty1" })),
+      el("span", { text: `${consoleState.cols || 0}×${consoleState.rows || 0}` }),
+      el("span", { text: `cursor (${consoleState.cursor_x ?? 0}, ${consoleState.cursor_y ?? 0})` }),
+      el("span", { text: consoleState.has_color ? "16-color ANSI" : "plain text" }),
+      consoleState.unicode ? el("span", { text: "UTF-8" }) : null
+    );
+
+    const rightItems = [];
+    if (typeof extra.diffsTotal === "number" && extra.diffsTotal > 0) {
+      rightItems.push(el("span", { text: `${extra.diffsTotal} ${extra.diffsTotal === 1 ? "diff" : "diffs"}` }));
+    }
+    if (extra.fpsText) {
+      rightItems.push(el("span", { text: extra.fpsText }));
+    }
+    if (consoleState.observed_at_ms > 0) {
+      rightItems.push(el("span", { text: formatClockHms(new Date(consoleState.observed_at_ms)) }));
+    }
+    const right = el("span", { class: "console-statusbar-group" }, rightItems);
+    statusBarEl.appendChild(left);
+    statusBarEl.appendChild(right);
+  }
+
+  function buildConsoleCalloutNode(errInfo, opts = {}) {
+    const info = errInfo && errInfo.category ? errInfo : classifyConsoleError(errInfo);
+    const toneClass = info.category === "permission" || info.category === "policy"
+      ? "is-amber"
+      : info.category === "unsupported"
+        ? "is-muted"
+        : "is-error";
+
+    const box = el("div", { class: `console-callout ${toneClass}` },
+      el("div", { class: "console-callout-title", text: info.title }),
+      el("p", { class: "console-callout-body", text: info.message })
+    );
+
+    if (Array.isArray(info.commands) && info.commands.length > 0) {
+      const cmdRow = el("div", { class: "console-callout-cmds" });
+      for (const cmd of info.commands) {
+        cmdRow.appendChild(el("span", { class: "console-callout-cmd" },
+          el("code", { text: cmd }),
+          el("button", {
+            class: "link-button",
+            type: "button",
+            text: "Copy",
+            on: { click: () => copyText(cmd, "Copied command") }
+          })
+        ));
+      }
+      box.appendChild(cmdRow);
+    }
+
+    if (info.category === "policy" && opts.allowPolicyLink) {
+      box.appendChild(el("div", { class: "console-callout-cmds" },
+        el("button", {
+          class: "link-button",
+          type: "button",
+          text: "Open Settings → Policy",
+          on: {
+            click: () => {
+              navigate("settings");
+              switchSettingsSection("policy");
+            }
+          }
+        })
+      ));
+    }
+
+    if (info.detail && info.detail !== info.message) {
+      box.appendChild(el("div", { class: "console-callout-detail", text: info.detail }));
+    }
+
+    return box;
+  }
+
   // ---------------------------- Toast & Clipboard --------------------------
 
   function showToast(message, isError = false) {
@@ -647,7 +1163,7 @@
     );
     const wordEl = $("state-word");
 
-    if (state.sseSource || spectrumState.active || hasAnyLiveStreamActive()) {
+    if (state.sseSource || spectrumState.active || cardsConsoleState.active || hasAnyLiveStreamActive()) {
       body.classList.add("runtime-working");
       wordEl.textContent = "Watching";
     } else if (state.activeFetches > 0) {
@@ -857,6 +1373,7 @@
     const target = VIEWS.includes(viewName) ? viewName : "cards";
     if (target !== "cards") {
       stopSpectrum();
+      stopCardsConsoleStream();
       stopFleetWallAutoRefresh();
     }
     if (target !== "live") {
@@ -1134,6 +1651,7 @@
       on: {
         click: () => {
           stopSpectrum();
+          stopCardsConsoleStream();
           state.selectedMachine = "all";
           renderCardsRail();
           renderCardsPane();
@@ -1237,6 +1755,7 @@
           on: {
             click: () => {
               stopSpectrum();
+              stopCardsConsoleStream();
               state.selectedMachine = key;
               renderCardsRail();
               renderCardsPane();
@@ -1305,6 +1824,7 @@
             on: {
               click: () => {
                 stopSpectrum();
+                stopCardsConsoleStream();
                 state.selectedMachine = key;
                 state.uninstrumentedOpen = true;
                 renderCardsRail();
@@ -1338,6 +1858,7 @@
         rollup: null,
         lenses: new Map(),
         controls: null,
+        console: null,
         snapshot: null,
         diff: null
       });
@@ -1372,6 +1893,10 @@
     if (lens === "overview" || lens === "diff") return;
     if (lens === "controls") {
       await loadControlsData(machineKey, false);
+      return;
+    }
+    if (lens === "console") {
+      await loadCardsConsoleData(machineKey, false);
       return;
     }
     if (machineKey === "this") {
@@ -1932,6 +2457,9 @@
             if (l.id !== "controls") {
               stopSpectrum();
             }
+            if (l.id !== "console") {
+              stopCardsConsoleStream();
+            }
             state.activeSublens = l.id;
             renderCardsPane();
             loadSublensData(state.selectedMachine, l.id);
@@ -1966,6 +2494,8 @@
       renderOverviewSublens(lensBody, rollup, peerCard, targetPrefix);
     } else if (state.activeSublens === "controls") {
       renderControlsSublens(lensBody, state.selectedMachine, peerCard, targetPrefix);
+    } else if (state.activeSublens === "console") {
+      renderConsoleSublens(lensBody, state.selectedMachine, peerCard, targetPrefix);
     } else if (state.activeSublens === "diff") {
       const snap = isThis ? state.thisSnapshot : peerEntry?.snapshot;
       const diff = isThis ? state.thisDiff : peerEntry?.diff;
@@ -2103,6 +2633,527 @@
         });
       })
     ));
+  }
+
+  // ---------------------------- Console Sub-Tab (This & Remote Peers) ------
+
+  function getPeerConsoleSlot(peerId) {
+    const entry = getPeerEntry(peerId);
+    if (!entry.console) {
+      entry.console = {
+        loading: false,
+        loaded: false,
+        vtId: "",
+        vts: [],
+        vtsLoaded: false,
+        buffer: null,
+        errorInfo: null
+      };
+    }
+    return entry.console;
+  }
+
+  function consoleBadgeTone(statusLabel, active) {
+    if (active) return "ok";
+    const upper = String(statusLabel || "").toUpperCase();
+    if (upper === "PERMISSION NEEDED" || upper === "LOCAL-ONLY") return "warn";
+    if (upper === "ERROR") return "crit";
+    return "";
+  }
+
+  function consoleDotTone(statusLabel, active) {
+    if (active) return "live-console";
+    const upper = String(statusLabel || "").toUpperCase();
+    if (upper === "PERMISSION NEEDED" || upper === "LOCAL-ONLY") return "warn";
+    if (upper === "ERROR") return "crit";
+    return "muted";
+  }
+
+  function syncCardsConsoleControls() {
+    const cs = cardsConsoleState;
+    const active = cs.active;
+    const label = active ? "LIVE" : (cs.statusLabel || "IDLE");
+    if (cs.dotEl) {
+      cs.dotEl.className = `status-dot ${consoleDotTone(label, active)}`;
+    }
+    if (cs.statusBadgeEl) {
+      const tone = consoleBadgeTone(label, active);
+      cs.statusBadgeEl.className = tone ? `badge ${tone}` : "badge";
+      cs.statusBadgeEl.textContent = label;
+    }
+    if (cs.toggleBtn) {
+      cs.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      cs.toggleBtn.textContent = active ? "Stop" : "Start";
+      cs.toggleBtn.setAttribute("aria-pressed", String(active));
+    }
+    if (cs.pngLink) {
+      cs.pngLink.href = buildConsolePngUrl(cs.vtId);
+    }
+    if (cs.copyBtn) {
+      cs.copyBtn.disabled = !cs.buffer;
+    }
+  }
+
+  function stopCardsConsoleStream(statusLabel = "IDLE", errorInfo = null) {
+    const cs = cardsConsoleState;
+    if (cs.es) {
+      cs.es.close();
+      cs.es = null;
+    }
+    const wasActive = cs.active;
+    cs.active = false;
+    if (errorInfo) {
+      cs.errorInfo = errorInfo;
+      cs.statusLabel = errorInfo.statusLabel || statusLabel;
+    } else if (statusLabel) {
+      cs.statusLabel = statusLabel;
+    }
+    syncCardsConsoleControls();
+    if (errorInfo && cs.termHostEl?.isConnected) {
+      clearNode(cs.termHostEl);
+      cs.termHostEl._consoleTermMeta = null;
+      cs.termHostEl.appendChild(buildConsoleCalloutNode(errorInfo, { allowPolicyLink: true }));
+    }
+    if (cs.statusBarEl?.isConnected) {
+      renderConsoleStatusBar(cs.statusBarEl, cs.buffer, {
+        diffsTotal: cs.diffsTotal,
+        idleText: errorInfo ? errorInfo.title : "Idle (0% load) — click Start for live SSE or Snapshot for one-shot"
+      });
+    }
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  function startCardsConsoleStream() {
+    const cs = cardsConsoleState;
+    if (cs.es) {
+      cs.es.close();
+      cs.es = null;
+    }
+    cs.active = true;
+    cs.errorInfo = null;
+    cs.statusLabel = "LIVE";
+    cs.diffsTotal = 0;
+
+    const url = buildConsoleWatchUrl(cs.vtId, "250ms");
+    const es = new EventSource(url);
+    cs.es = es;
+    let receivedDiff = false;
+
+    es.addEventListener("console_diff", (ev) => {
+      if (!cs.active || cs.es !== es) return;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      receivedDiff = true;
+      cs.diffsTotal += 1;
+      const applied = applyConsoleDiff(cs.buffer, parsed);
+      cs.buffer = applied.state;
+      cs.errorInfo = null;
+      if (cs.termHostEl?.isConnected) {
+        renderAnsiConsoleTerminal(cs.termHostEl, cs.buffer, {
+          showCursor: true,
+          patchRows: applied.full ? null : applied.dirtyRows
+        });
+      }
+      if (cs.statusBarEl?.isConnected) {
+        renderConsoleStatusBar(cs.statusBarEl, cs.buffer, { diffsTotal: cs.diffsTotal });
+      }
+      if (cs.copyBtn) cs.copyBtn.disabled = false;
+    });
+
+    es.addEventListener("s2_error", (ev) => {
+      if (cs.es !== es) return;
+      let parsed = {};
+      try { parsed = JSON.parse(ev.data); } catch (_) { /* ignore */ }
+      const info = classifyConsoleError(parsed);
+      stopCardsConsoleStream(info.statusLabel, info);
+    });
+
+    es.addEventListener("done", () => {
+      if (cs.es === es) stopCardsConsoleStream("IDLE");
+    });
+
+    es.onerror = () => {
+      if (!cs.active || cs.es !== es) return;
+      if (!receivedDiff) {
+        const probeVt = cs.vtId;
+        stopCardsConsoleStream("ERROR");
+        apiJson(buildConsoleReadUrl(probeVt)).catch((err) => {
+          const info = classifyConsoleError(err);
+          cs.errorInfo = info;
+          cs.statusLabel = info.statusLabel;
+          syncCardsConsoleControls();
+          if (cs.termHostEl?.isConnected) {
+            clearNode(cs.termHostEl);
+            cs.termHostEl._consoleTermMeta = null;
+            cs.termHostEl.appendChild(buildConsoleCalloutNode(info, { allowPolicyLink: true }));
+          }
+          if (cs.statusBarEl?.isConnected) {
+            renderConsoleStatusBar(cs.statusBarEl, cs.buffer, { idleText: info.title });
+          }
+        });
+      } else {
+        stopCardsConsoleStream("IDLE");
+      }
+    };
+
+    syncCardsConsoleControls();
+    updateLampAndRibbon();
+  }
+
+  async function fetchCardsConsoleSnapshot(machineKey, vtId = "") {
+    if (machineKey === "this") {
+      const cs = cardsConsoleState;
+      cs.loading = true;
+      cs.vtId = vtId;
+      cs.errorInfo = null;
+      if (state.selectedMachine === "this" && state.activeSublens === "console") {
+        renderCardsPane();
+      }
+      try {
+        const report = await apiJson(buildConsoleReadUrl(vtId));
+        if (report?.value?.type === "console_screen") {
+          cs.buffer = normalizeConsoleBuffer(report.value);
+          cs.statusLabel = cs.active ? "LIVE" : "IDLE";
+          cs.errorInfo = null;
+        } else {
+          cs.errorInfo = classifyConsoleError({ error: "Unexpected console payload" });
+          cs.statusLabel = cs.errorInfo.statusLabel;
+        }
+      } catch (err) {
+        cs.errorInfo = classifyConsoleError(err);
+        cs.statusLabel = cs.errorInfo.statusLabel;
+      } finally {
+        cs.loading = false;
+        cs.loaded = true;
+        if (state.selectedMachine === "this" && state.activeSublens === "console") {
+          renderCardsPane();
+        }
+      }
+      return;
+    }
+
+    if (machineKey.startsWith("peer:")) {
+      const peerId = machineKey.slice(5);
+      const slot = getPeerConsoleSlot(peerId);
+      slot.loading = true;
+      slot.vtId = vtId;
+      slot.errorInfo = null;
+      if (state.selectedMachine === machineKey && state.activeSublens === "console") {
+        renderCardsPane();
+      }
+      const cmd = vtId && vtId !== "active" ? `console/${vtId}` : "console";
+      try {
+        const resp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd })
+        });
+        const inner = unwrapFleetResponse(resp);
+        if (inner?.value?.type === "console_screen") {
+          slot.buffer = normalizeConsoleBuffer(inner.value);
+          slot.errorInfo = null;
+        } else if (inner?.error) {
+          slot.errorInfo = classifyConsoleError(inner);
+        } else {
+          slot.errorInfo = classifyConsoleError({ error: "Remote peer did not return a console_screen report" });
+        }
+      } catch (err) {
+        slot.errorInfo = classifyConsoleError(err);
+      } finally {
+        slot.loading = false;
+        slot.loaded = true;
+        if (state.selectedMachine === machineKey && state.activeSublens === "console") {
+          renderCardsPane();
+        }
+      }
+    }
+  }
+
+  async function loadCardsConsoleData(machineKey, force = false) {
+    if (machineKey === "this") {
+      const cs = cardsConsoleState;
+      if (!cs.vtsLoaded || force) {
+        cs.vtsLoading = true;
+        try {
+          const vtsResp = await apiJson("/api/this/ns/console.vts");
+          cs.vts = Array.isArray(vtsResp?.rows) ? vtsResp.rows : [];
+        } catch (_) {
+          cs.vts = [];
+        } finally {
+          cs.vtsLoading = false;
+          cs.vtsLoaded = true;
+        }
+      }
+      if (!cs.loaded || force) {
+        await fetchCardsConsoleSnapshot("this", cs.vtId);
+      } else if (state.selectedMachine === "this" && state.activeSublens === "console") {
+        renderCardsPane();
+      }
+      return;
+    }
+
+    if (machineKey.startsWith("peer:")) {
+      const peerId = machineKey.slice(5);
+      const slot = getPeerConsoleSlot(peerId);
+      if (!slot.vtsLoaded || force) {
+        try {
+          const vtsResp = await apiJson(`/api/lan/${encodeURIComponent(peerId)}/exec`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cmd: "console.vts" })
+          });
+          const innerVts = unwrapFleetResponse(vtsResp);
+          slot.vts = Array.isArray(innerVts?.rows) ? innerVts.rows : [];
+        } catch (_) {
+          slot.vts = [];
+        } finally {
+          slot.vtsLoaded = true;
+        }
+      }
+      if (!slot.loaded || force) {
+        await fetchCardsConsoleSnapshot(machineKey, slot.vtId);
+      } else if (state.selectedMachine === machineKey && state.activeSublens === "console") {
+        renderCardsPane();
+      }
+    }
+  }
+
+  function buildConsoleVtOptions(selectEl, vts, currentVtId) {
+    clearNode(selectEl);
+    selectEl.appendChild(el("option", { value: "", text: "Active VT" }));
+    for (const vt of vts || []) {
+      const id = String(vt.id || "").trim();
+      if (!id) continue;
+      const suffix = vt.active ? " (active)" : "";
+      const dim = vt.cols && vt.rows ? ` · ${vt.cols}×${vt.rows}` : "";
+      selectEl.appendChild(el("option", { value: id, text: `${id}${suffix}${dim}` }));
+    }
+    selectEl.value = currentVtId || "";
+  }
+
+  function renderConsoleSublens(container, machineKey, peerCard, targetPrefix) {
+    const isThis = machineKey === "this";
+    const shell = el("div", { class: "console-shell" });
+
+    if (isThis) {
+      const cs = cardsConsoleState;
+      const dotEl = el("span", {
+        class: `status-dot ${consoleDotTone(cs.statusLabel, cs.active)}`,
+        "aria-hidden": "true"
+      });
+      const label = cs.active ? "LIVE" : (cs.statusLabel || "IDLE");
+      const tone = consoleBadgeTone(label, cs.active);
+      const statusBadgeEl = el("span", {
+        class: tone ? `badge ${tone}` : "badge",
+        text: label
+      });
+
+      const vtSelect = el("select", {
+        class: "live-select",
+        "aria-label": "Virtual console terminal",
+        on: {
+          change: (ev) => {
+            cs.vtId = ev.target.value;
+            if (cs.pngLink) cs.pngLink.href = buildConsolePngUrl(cs.vtId);
+            if (cs.active) {
+              cs.buffer = null;
+              startCardsConsoleStream();
+            } else {
+              fetchCardsConsoleSnapshot("this", cs.vtId);
+            }
+          }
+        }
+      });
+      buildConsoleVtOptions(vtSelect, cs.vts, cs.vtId);
+
+      const toggleBtn = el("button", {
+        class: cs.active ? "ghost-button sm" : "primary-button sm",
+        type: "button",
+        "aria-pressed": String(cs.active),
+        text: cs.active ? "Stop" : "Start",
+        on: {
+          click: () => {
+            if (cs.active) stopCardsConsoleStream("IDLE");
+            else startCardsConsoleStream();
+          }
+        }
+      });
+
+      const snapBtn = el("button", {
+        class: "ghost-button sm",
+        type: "button",
+        text: cs.loading ? "Reading…" : "Snapshot",
+        disabled: cs.loading,
+        on: { click: () => fetchCardsConsoleSnapshot("this", cs.vtId) }
+      });
+
+      const copyBtn = el("button", {
+        class: "ghost-button sm",
+        type: "button",
+        text: "Copy",
+        disabled: !cs.buffer,
+        on: {
+          click: () => {
+            if (!cs.buffer) return;
+            copyText(getConsolePlainText(cs.buffer), `Copied ${cs.buffer.id || "console"} text`);
+          }
+        }
+      });
+
+      const pngLink = el("a", {
+        class: "ghost-button sm",
+        href: buildConsolePngUrl(cs.vtId),
+        target: "_blank",
+        rel: "noopener noreferrer",
+        download: `${cs.vtId || "console"}.png`,
+        text: "PNG"
+      });
+
+      const toolbar = el("div", { class: "console-toolbar" },
+        el("div", { class: "console-toolbar-group" },
+          dotEl,
+          el("strong", { text: "system.console" }),
+          statusBadgeEl
+        ),
+        el("div", { class: "console-toolbar-group" },
+          vtSelect,
+          toggleBtn,
+          snapBtn,
+          copyBtn,
+          pngLink
+        )
+      );
+
+      const termHostEl = el("div", null);
+      if (cs.loading && !cs.buffer && !cs.errorInfo) {
+        termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
+          el("div", { class: "console-callout-title", text: "Reading virtual console…" }),
+          el("p", { class: "console-callout-body", text: "Fetching one-shot snapshot from GET /api/this/ns/console." })
+        ));
+      } else if (cs.errorInfo) {
+        termHostEl.appendChild(buildConsoleCalloutNode(cs.errorInfo, { allowPolicyLink: true }));
+      } else if (cs.buffer) {
+        renderAnsiConsoleTerminal(termHostEl, cs.buffer, { showCursor: true });
+      } else {
+        termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
+          el("div", { class: "console-callout-title", text: "Idle (0% load)" }),
+          el("p", { class: "console-callout-body", text: "Click Snapshot for a one-shot capture or Start to stream live console diffs over SSE." })
+        ));
+      }
+
+      const statusBarEl = el("div", { class: "console-statusbar" });
+      renderConsoleStatusBar(statusBarEl, cs.buffer, {
+        diffsTotal: cs.diffsTotal,
+        idleText: cs.errorInfo ? cs.errorInfo.title : "Idle (0% load) · GET /api/this/ns/console"
+      });
+
+      const frame = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
+      shell.appendChild(toolbar);
+      shell.appendChild(frame);
+      container.appendChild(shell);
+
+      cs.termHostEl = termHostEl;
+      cs.statusBarEl = statusBarEl;
+      cs.dotEl = dotEl;
+      cs.statusBadgeEl = statusBadgeEl;
+      cs.toggleBtn = toggleBtn;
+      cs.pngLink = pngLink;
+      cs.copyBtn = copyBtn;
+      return;
+    }
+
+    // Remote peer console lens via POST /api/lan/{host}/exec
+    const peerId = machineKey.slice(5);
+    const slot = getPeerConsoleSlot(peerId);
+    const statusLabel = slot.loading
+      ? "LOADING"
+      : slot.errorInfo
+        ? slot.errorInfo.statusLabel
+        : slot.buffer
+          ? "SNAPSHOT"
+          : "IDLE";
+    const badgeTone = consoleBadgeTone(statusLabel, false);
+
+    const vtSelect = el("select", {
+      class: "live-select",
+      "aria-label": `Virtual console on ${peerId}`,
+      on: {
+        change: (ev) => {
+          slot.vtId = ev.target.value;
+          fetchCardsConsoleSnapshot(machineKey, slot.vtId);
+        }
+      }
+    });
+    buildConsoleVtOptions(vtSelect, slot.vts, slot.vtId);
+
+    const refreshBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      text: slot.loading ? "Fetching…" : "Refresh",
+      disabled: slot.loading,
+      on: { click: () => loadCardsConsoleData(machineKey, true) }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy",
+      disabled: !slot.buffer,
+      on: {
+        click: () => {
+          if (!slot.buffer) return;
+          copyText(getConsolePlainText(slot.buffer), `Copied ${peerId} ${slot.buffer.id || "console"} text`);
+        }
+      }
+    });
+
+    const toolbar = el("div", { class: "console-toolbar" },
+      el("div", { class: "console-toolbar-group" },
+        el("span", { class: `status-dot ${consoleDotTone(statusLabel, false)}`, "aria-hidden": "true" }),
+        el("strong", { text: `${peerId} · system.console` }),
+        el("span", { class: badgeTone ? `badge ${badgeTone}` : "badge", text: statusLabel })
+      ),
+      el("div", { class: "console-toolbar-group" },
+        vtSelect,
+        refreshBtn,
+        copyBtn
+      )
+    );
+
+    const termHostEl = el("div", null);
+    if (slot.loading && !slot.buffer && !slot.errorInfo) {
+      termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
+        el("div", { class: "console-callout-title", text: `Querying ${peerId} console…` }),
+        el("p", { class: "console-callout-body", text: `POST /api/lan/${peerId}/exec {"cmd":"console"}` })
+      ));
+    } else if (slot.errorInfo) {
+      termHostEl.appendChild(buildConsoleCalloutNode(slot.errorInfo, { allowPolicyLink: false }));
+    } else if (slot.buffer) {
+      renderAnsiConsoleTerminal(termHostEl, slot.buffer, { showCursor: true });
+    } else {
+      termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
+        el("div", { class: "console-callout-title", text: "Remote console ready" }),
+        el("p", { class: "console-callout-body", text: `Click Refresh to fetch ${peerId}'s virtual console snapshot.` })
+      ));
+    }
+
+    const statusBarEl = el("div", { class: "console-statusbar" });
+    renderConsoleStatusBar(statusBarEl, slot.buffer, {
+      idleText: slot.errorInfo
+        ? slot.errorInfo.title
+        : `POST /api/lan/${peerId}/exec {"cmd":"console"}`
+    });
+
+    const frame = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
+    shell.appendChild(toolbar);
+    shell.appendChild(frame);
+    container.appendChild(shell);
   }
 
   // ---------------------------- Controls Sub-Tab (Auto-Rendered) -----------
@@ -3776,6 +4827,7 @@
         on: {
           click: () => {
             stopSpectrum();
+            stopCardsConsoleStream();
             state.selectedMachine = `peer:${p.id}`;
             state.activeSublens = "overview";
             renderCardsRail();
@@ -4234,14 +5286,17 @@
 
       body.appendChild(el("div", { class: "fleet-wall-pixel-wrap" }, img, fallbackNode));
     } else if (tile.kind === "console" && tile.console) {
-      const con = tile.console;
-      const metaLabel = `${con.id || "tty"} (${con.cols ?? 0}×${con.rows ?? 0})`;
-      const textLines = Array.isArray(con.lines) ? con.lines.join("\n") : "";
-      const pre = el("pre", { class: "fleet-wall-console" });
-      pre.textContent = textLines || "(empty console buffer)";
+      const con = normalizeConsoleBuffer(tile.console);
+      const metaLeft = `${con.id || "tty1"} · ${con.cols ?? 0}×${con.rows ?? 0}`;
+      const metaRight = con.has_color ? "16-color ANSI" : (con.unicode ? "UTF-8" : "text");
+      const termHost = el("div", null);
+      renderAnsiConsoleTerminal(termHost, con, { compact: true, showCursor: true });
       body.appendChild(el("div", { class: "fleet-wall-console-wrap" },
-        el("div", { class: "fleet-wall-console-meta", text: metaLabel }),
-        pre
+        el("div", { class: "fleet-wall-console-meta" },
+          el("span", { text: metaLeft }),
+          el("span", { text: metaRight })
+        ),
+        termHost
       ));
     } else {
       body.appendChild(buildFleetWallTelemetryNode(
@@ -4258,6 +5313,7 @@
         click: () => {
           stopFleetWallAutoRefresh();
           stopSpectrum();
+          stopCardsConsoleStream();
           state.selectedMachine = target.isLocal ? "this" : `peer:${target.key}`;
           state.activeSublens = "overview";
           renderCardsRail();
@@ -4633,7 +5689,7 @@
     }
   }
 
-  function renderNamespaceReadNode(report) {
+  function renderNamespaceReadNode(report, targetPrefix = "") {
     const val = report.value || {};
     const valType = String(val.type || "");
     const metaSignals = el("span", { class: "meta-icon-group" },
@@ -4644,7 +5700,52 @@
 
     const body = el("div", { class: "ctrl-body" });
 
-    if (valType === "subtree" && val.entries && typeof val.entries === "object") {
+    if (valType === "console_screen") {
+      const buf = normalizeConsoleBuffer(val);
+      const isLocal = !targetPrefix;
+      const toolbar = el("div", { class: "console-toolbar" },
+        el("div", { class: "console-toolbar-group" },
+          el("span", { class: "badge ok", text: buf.id || "tty1" }),
+          el("span", { class: "badge", text: `${buf.cols}×${buf.rows}` }),
+          buf.has_color ? el("span", { class: "badge", text: "16-color ANSI" }) : null
+        ),
+        el("div", { class: "console-toolbar-group" },
+          el("button", {
+            class: "ghost-button sm",
+            type: "button",
+            text: "Copy",
+            on: { click: () => copyText(getConsolePlainText(buf), `Copied ${buf.id || "console"} text`) }
+          }),
+          isLocal
+            ? el("a", {
+                class: "ghost-button sm",
+                href: buildConsolePngUrl(buf.id),
+                target: "_blank",
+                rel: "noopener noreferrer",
+                download: `${buf.id || "console"}.png`,
+                text: "PNG"
+              })
+            : null,
+          isLocal
+            ? el("button", {
+                class: "primary-button sm",
+                type: "button",
+                text: "Watch live",
+                on: { click: () => startSseFromUrl(buildConsoleWatchUrl(buf.id, "250ms")) }
+              })
+            : null
+        )
+      );
+
+      const termHost = el("div", null);
+      renderAnsiConsoleTerminal(termHost, buf, { showCursor: true });
+      const statusBar = el("div", { class: "console-statusbar" });
+      renderConsoleStatusBar(statusBar, buf);
+      body.appendChild(el("div", { class: "console-shell" },
+        toolbar,
+        el("div", { class: "console-terminal-frame" }, termHost, statusBar)
+      ));
+    } else if (valType === "subtree" && val.entries && typeof val.entries === "object") {
       const entries = Object.entries(val.entries);
       if (entries.length === 0) {
         body.appendChild(el("p", { class: "muted-note", style: { padding: "4px 0" }, text: "Empty subtree." }));
@@ -4917,7 +6018,7 @@
       return renderNamespaceReceiptNode(data, targetPrefix);
     }
     if (isNamespaceReadResponse(data)) {
-      return renderNamespaceReadNode(data);
+      return renderNamespaceReadNode(data, targetPrefix);
     }
     if (isDescribeNamespaceResponse(data)) {
       return renderDescribeNamespaceNode(data, targetPrefix);
@@ -5222,10 +6323,12 @@
     if (state.watchOpen) {
       // Infer domain from current query input if possible
       const raw = stripS2Prefix($("wb-input")?.value || "");
-      const m = raw.match(/^(?:this\s+)?(?:watch\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics|audio\.spectrum|(?:display|screen)\.capture|system\.events)\b(.*)$/i);
+      const m = raw.match(/^(?:this\s+)?(?:watch\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics|audio\.spectrum|console|tty|(?:display|screen)\.capture|system\.events)\b(.*)$/i);
       if (m) {
         const inferred = m[1].toLowerCase();
-        $("watch-domain").value = inferred === "screen.capture" ? "display.capture" : inferred;
+        $("watch-domain").value = inferred === "screen.capture"
+          ? "display.capture"
+          : (inferred === "tty" ? "console" : inferred);
         const rest = m[2].trim();
         if (rest && !$("watch-filter").value.trim()) $("watch-filter").value = rest;
       }
@@ -5276,9 +6379,55 @@
 
     const maxKeep = settingsCtrl ? settingsCtrl.streams().maxFramesNum : 200;
     let frameCount = 0;
+    const isConsoleWatch = /\/api\/watch\/(?:console|tty)(?:\/|\?|$)/i.test(url);
+    let wbConsoleBuf = null;
+    let wbConsoleTermHost = null;
+    let wbConsoleStatusBar = null;
+    let wbConsolePngLink = null;
+    let wbConsoleCopyBtn = null;
+    let wbConsoleDiffs = 0;
+
     const es = new EventSource(url);
     state.sseSource = es;
     updateLampAndRibbon();
+
+    const ensureWbConsolePanel = () => {
+      if (wbConsoleTermHost && wbConsoleTermHost.isConnected) return;
+      const box = $("watch-stream");
+      wbConsoleCopyBtn = el("button", {
+        class: "ghost-button sm",
+        type: "button",
+        text: "Copy",
+        disabled: true,
+        on: {
+          click: () => {
+            if (!wbConsoleBuf) return;
+            copyText(getConsolePlainText(wbConsoleBuf), `Copied ${wbConsoleBuf.id || "console"} text`);
+          }
+        }
+      });
+      wbConsolePngLink = el("a", {
+        class: "ghost-button sm",
+        href: buildConsolePngUrl(""),
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: "PNG"
+      });
+      wbConsoleTermHost = el("div", null);
+      wbConsoleStatusBar = el("div", { class: "console-statusbar" });
+      const wrap = el("div", { class: "console-shell console-wb-watch-wrap" },
+        el("div", { class: "console-toolbar" },
+          el("div", { class: "console-toolbar-group" },
+            el("span", { class: "status-dot live-console", "aria-hidden": "true" }),
+            el("strong", { text: "Live Console Stream" }),
+            el("span", { class: "badge ok", text: "SSE console_diff" })
+          ),
+          el("div", { class: "console-toolbar-group" }, wbConsoleCopyBtn, wbConsolePngLink)
+        ),
+        el("div", { class: "console-terminal-frame" }, wbConsoleTermHost, wbConsoleStatusBar)
+      );
+      box.prepend(wrap);
+    };
 
     const appendFrame = (kind, raw) => {
       frameCount += 1;
@@ -5310,8 +6459,36 @@
       }
     };
 
+    es.addEventListener("console_diff", (ev) => {
+      let parsed = null;
+      try { parsed = JSON.parse(ev.data); } catch (_) { return; }
+      wbConsoleDiffs += 1;
+      frameCount += 1;
+      ensureWbConsolePanel();
+      const applied = applyConsoleDiff(wbConsoleBuf, parsed);
+      wbConsoleBuf = applied.state;
+      renderAnsiConsoleTerminal(wbConsoleTermHost, wbConsoleBuf, {
+        showCursor: true,
+        patchRows: applied.full ? null : applied.dirtyRows
+      });
+      renderConsoleStatusBar(wbConsoleStatusBar, wbConsoleBuf, { diffsTotal: wbConsoleDiffs });
+      if (wbConsoleCopyBtn) wbConsoleCopyBtn.disabled = false;
+      if (wbConsolePngLink) wbConsolePngLink.href = buildConsolePngUrl(wbConsoleBuf.id);
+      $("watch-status").textContent = `Streaming ${url} · ${wbConsoleDiffs.toLocaleString()} diffs · ${wbConsoleBuf.id} (${wbConsoleBuf.cols}×${wbConsoleBuf.rows})`;
+    });
+
     for (const evName of ["snapshot", "added", "changed", "removed", "heartbeat", "s2_error"]) {
       es.addEventListener(evName, (ev) => {
+        if (evName === "s2_error" && isConsoleWatch) {
+          let parsed = {};
+          try { parsed = JSON.parse(ev.data); } catch (_) { /* ignore */ }
+          ensureWbConsolePanel();
+          clearNode(wbConsoleTermHost);
+          wbConsoleTermHost._consoleTermMeta = null;
+          const info = classifyConsoleError(parsed);
+          wbConsoleTermHost.appendChild(buildConsoleCalloutNode(info, { allowPolicyLink: true }));
+          renderConsoleStatusBar(wbConsoleStatusBar, wbConsoleBuf, { idleText: info.title });
+        }
         appendFrame(evName === "s2_error" ? "error" : evName, ev.data);
       });
     }
@@ -5322,7 +6499,21 @@
     });
 
     es.onerror = () => {
-      if (state.sseSource) stopSse(`Stream closed (${url})`);
+      if (state.sseSource !== es) return;
+      stopSse(`Stream closed (${url})`);
+      if (isConsoleWatch && wbConsoleDiffs === 0) {
+        const vtMatch = url.match(/\/api\/watch\/(?:console|tty)\/([^/?#]+)/i);
+        const probeVt = vtMatch ? decodeURIComponent(vtMatch[1]) : "";
+        apiJson(buildConsoleReadUrl(probeVt)).catch((err) => {
+          ensureWbConsolePanel();
+          clearNode(wbConsoleTermHost);
+          wbConsoleTermHost._consoleTermMeta = null;
+          const info = classifyConsoleError(err);
+          wbConsoleTermHost.appendChild(buildConsoleCalloutNode(info, { allowPolicyLink: true }));
+          renderConsoleStatusBar(wbConsoleStatusBar, wbConsoleBuf, { idleText: info.title });
+          $("watch-status").textContent = `${info.statusLabel} (${url})`;
+        });
+      }
     };
   }
 
@@ -6580,6 +7771,10 @@
     monitorsLoading: false,
     monitorsRefreshQueued: false,
     monitorsPolicyDenied: false,
+    consoleVtsLoaded: false,
+    consoleVtsLoading: false,
+    consoleVts: [],
+    consoleVtsError: null,
     playbackDevices: [],
     recordingDevices: [],
     monitors: [],
@@ -6756,6 +7951,32 @@
       bytesStatEl: null,
       monLabelEl: null,
       monStatEl: null
+    },
+    console: {
+      active: false,
+      es: null,
+      vtId: "",
+      cadence: "250ms",
+      buffer: null,
+      errorInfo: null,
+      loadingSnapshot: false,
+      diffsTotal: 0,
+      framesInWindow: 0,
+      bytesInWindow: 0,
+      fps: 0,
+      kbps: 0,
+      statusLabel: "IDLE",
+      panelEl: null,
+      dotEl: null,
+      statusBadgeEl: null,
+      vtSelect: null,
+      toggleBtn: null,
+      snapshotBtn: null,
+      copyBtn: null,
+      pngLink: null,
+      termHostEl: null,
+      statusBarEl: null,
+      footEl: null
     }
   };
 
@@ -6864,6 +8085,23 @@
         "stroke-width": "1.35",
         "stroke-linecap": "round"
       }));
+    } else if (kind === "console") {
+      svg.appendChild(svgEl("rect", {
+        x: "1.8",
+        y: "2.6",
+        width: "12.4",
+        height: "10.8",
+        rx: "1.6",
+        stroke: "currentColor",
+        "stroke-width": "1.35"
+      }));
+      svg.appendChild(svgEl("path", {
+        d: "M4.5 6.3L6.8 8.2L4.5 10.1M8.2 10.1H11.5",
+        stroke: "currentColor",
+        "stroke-width": "1.35",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round"
+      }));
     }
     return svg;
   }
@@ -6875,13 +8113,22 @@
     return true;
   }
 
+  function isLiveConsoleAvailable() {
+    const err = liveState.console.errorInfo || liveState.consoleVtsError;
+    if (err && (err.category === "unsupported" || err.category === "permission" || err.category === "policy")) {
+      return false;
+    }
+    return true;
+  }
+
   function getLiveAllChannels() {
     return [
       liveState.output,
       liveState.input,
       liveState.metrics,
       liveState.events,
-      liveState.screen
+      liveState.screen,
+      liveState.console
     ];
   }
 
@@ -6896,6 +8143,9 @@
       }
     } else if (isLiveScreenAvailable()) {
       list.push(liveState.screen);
+    }
+    if (isLiveConsoleAvailable()) {
+      list.push(liveState.console);
     }
     return list;
   }
@@ -6925,7 +8175,8 @@
 
     const statsEl = $("live-agg-stats");
     if (statsEl) {
-      statsEl.textContent = `${activeCount} / 5 active · ${totalFps.toFixed(1)} fps · ${totalKbps.toFixed(1)} KB/s`;
+      const totalChannels = getLiveAllChannels().length;
+      statsEl.textContent = `${activeCount} / ${totalChannels} active · ${totalFps.toFixed(1)} fps · ${totalKbps.toFixed(1)} KB/s`;
       statsEl.classList.toggle("is-active", activeCount > 0);
     }
 
@@ -6980,6 +8231,7 @@
         if (liveState.metrics.active) updateLiveMetricsFoot();
         if (liveState.events.active) updateLiveEventsFoot();
         if (liveState.screen.active) updateLiveScreenFoot();
+        if (liveState.console.active) updateLiveConsoleFoot();
         updateLiveAggregateBar();
       }, 1000);
     } else if (!anyActive && liveState.statsTimer) {
@@ -10961,6 +12213,396 @@
     return panelEl;
   }
 
+  // ---- Panel 6: Text-Mode Console (`system.console`) ----
+
+  function populateLiveConsoleVtSelect() {
+    const c = liveState.console;
+    if (!c.vtSelect) return;
+    buildConsoleVtOptions(c.vtSelect, liveState.consoleVts, c.vtId);
+  }
+
+  async function loadLiveConsoleVts(force = false) {
+    if (liveState.consoleVtsLoading) return;
+    if (liveState.consoleVtsLoaded && !force) return;
+    liveState.consoleVtsLoading = true;
+    try {
+      const resp = await apiJson("/api/this/ns/console.vts");
+      liveState.consoleVts = Array.isArray(resp?.rows) ? resp.rows : [];
+      liveState.consoleVtsError = null;
+    } catch (err) {
+      liveState.consoleVts = [];
+      const info = classifyConsoleError(err);
+      liveState.consoleVtsError = info;
+      if (!liveState.console.buffer && !liveState.console.active) {
+        liveState.console.errorInfo = info;
+        liveState.console.statusLabel = info.statusLabel;
+      }
+    } finally {
+      liveState.consoleVtsLoading = false;
+      liveState.consoleVtsLoaded = true;
+      populateLiveConsoleVtSelect();
+      if (liveState.mounted) {
+        syncLiveConsoleUi(liveState.console.active ? "LIVE" : liveState.console.statusLabel);
+        renderLiveConsoleStage();
+        updateLiveConsoleFoot();
+        updateLiveAggregateBar();
+      }
+    }
+  }
+
+  function syncLiveConsoleUi(statusLabel) {
+    const c = liveState.console;
+    const active = c.active;
+    const label = statusLabel || (active ? "LIVE" : (c.errorInfo ? c.errorInfo.statusLabel : "IDLE"));
+    c.statusLabel = label;
+
+    if (c.panelEl) c.panelEl.classList.toggle("is-live", active);
+    if (c.dotEl) {
+      c.dotEl.className = `status-dot ${consoleDotTone(label, active)}`;
+    }
+    if (c.statusBadgeEl) {
+      const tone = consoleBadgeTone(label, active);
+      c.statusBadgeEl.className = tone ? `badge ${tone}` : "badge";
+      c.statusBadgeEl.textContent = label;
+    }
+    if (c.toggleBtn) {
+      c.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
+      c.toggleBtn.textContent = active ? "Stop" : "Start";
+      c.toggleBtn.setAttribute("aria-pressed", String(active));
+    }
+    if (c.snapshotBtn) {
+      c.snapshotBtn.disabled = c.loadingSnapshot;
+      c.snapshotBtn.textContent = c.loadingSnapshot ? "Reading…" : "Snapshot";
+    }
+    if (c.copyBtn) {
+      c.copyBtn.disabled = !c.buffer;
+    }
+    if (c.pngLink) {
+      c.pngLink.href = buildConsolePngUrl(c.vtId);
+      c.pngLink.download = `${c.vtId || "console"}.png`;
+    }
+  }
+
+  function renderLiveConsoleStage(patchRows = null) {
+    const c = liveState.console;
+    if (!c.termHostEl) return;
+
+    if (c.errorInfo) {
+      clearNode(c.termHostEl);
+      c.termHostEl._consoleTermMeta = null;
+      c.termHostEl.appendChild(buildConsoleCalloutNode(c.errorInfo, { allowPolicyLink: true }));
+    } else if (c.buffer) {
+      renderAnsiConsoleTerminal(c.termHostEl, c.buffer, {
+        showCursor: true,
+        patchRows
+      });
+    } else {
+      clearNode(c.termHostEl);
+      c.termHostEl._consoleTermMeta = null;
+      c.termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
+        el("div", { class: "console-callout-title", text: "Idle (0% load)" }),
+        el("p", {
+          class: "console-callout-body",
+          text: "Click Start to stream incremental SSE diffs from /api/watch/console, or click Snapshot for a one-shot capture."
+        })
+      ));
+    }
+
+    if (c.statusBarEl) {
+      renderConsoleStatusBar(c.statusBarEl, c.buffer, {
+        diffsTotal: c.diffsTotal,
+        fpsText: c.active ? `${c.fps.toFixed(1)} diffs/s` : "",
+        idleText: c.errorInfo ? c.errorInfo.title : "Idle · 0% load · /api/watch/console"
+      });
+    }
+  }
+
+  function updateLiveConsoleFoot() {
+    const c = liveState.console;
+    const host = c.footEl;
+    if (!host) return;
+    clearNode(host);
+
+    if (c.errorInfo && !c.active) {
+      const toneClass = c.errorInfo.category === "policy" || c.errorInfo.category === "permission"
+        ? "live-foot-policy"
+        : "";
+      host.appendChild(el("span", { class: toneClass, text: c.errorInfo.title }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 diffs/s · 0.0 KB/s" }));
+      return;
+    }
+
+    const vtLabel = c.buffer?.id || c.vtId || "active VT";
+    if (!c.active) {
+      host.appendChild(el("span", {
+        text: `Idle · 0% CPU · system.console (${vtLabel})`
+      }));
+      host.appendChild(el("span", { class: "live-foot-rate", text: "0.0 diffs/s · 0.0 KB/s" }));
+      return;
+    }
+
+    const n = c.diffsTotal;
+    host.appendChild(el("span", {
+      text: `${n} ${n === 1 ? "diff" : "diffs"} · ${vtLabel} · SSE console_diff`
+    }));
+    host.appendChild(el("span", {
+      class: "live-foot-rate",
+      text: `${c.fps.toFixed(1)} diffs/s · ${c.kbps.toFixed(1)} KB/s`
+    }));
+  }
+
+  function stopLiveConsole(statusLabel = "IDLE", errorInfo = null) {
+    const c = liveState.console;
+    if (c.es) {
+      c.es.close();
+      c.es = null;
+    }
+    const wasActive = c.active;
+    c.active = false;
+    c.framesInWindow = 0;
+    c.bytesInWindow = 0;
+    c.fps = 0;
+    c.kbps = 0;
+    if (errorInfo) {
+      c.errorInfo = errorInfo;
+    }
+
+    const nextStatus = errorInfo
+      ? errorInfo.statusLabel
+      : (c.errorInfo ? c.errorInfo.statusLabel : statusLabel);
+    syncLiveConsoleUi(nextStatus);
+    renderLiveConsoleStage();
+    updateLiveConsoleFoot();
+    syncLiveStatsTimer();
+
+    if (wasActive) {
+      updateLampAndRibbon();
+    }
+  }
+
+  async function takeLiveConsoleSnapshot() {
+    const c = liveState.console;
+    if (c.loadingSnapshot) return;
+    c.loadingSnapshot = true;
+    c.errorInfo = null;
+    syncLiveConsoleUi(c.active ? "LIVE" : "IDLE");
+
+    try {
+      const report = await apiJson(buildConsoleReadUrl(c.vtId));
+      if (report?.value?.type === "console_screen") {
+        c.buffer = normalizeConsoleBuffer(report.value);
+        c.errorInfo = null;
+        if (!c.active) c.statusLabel = "IDLE";
+      } else {
+        c.errorInfo = classifyConsoleError({ error: "Unexpected response from /api/this/ns/console" });
+      }
+    } catch (err) {
+      c.errorInfo = classifyConsoleError(err);
+    } finally {
+      c.loadingSnapshot = false;
+      syncLiveConsoleUi(c.active ? "LIVE" : (c.errorInfo ? c.errorInfo.statusLabel : "IDLE"));
+      renderLiveConsoleStage();
+      updateLiveConsoleFoot();
+      updateLiveAggregateBar();
+    }
+  }
+
+  function startLiveConsole() {
+    const c = liveState.console;
+    if (c.es) {
+      c.es.close();
+      c.es = null;
+    }
+
+    c.active = true;
+    c.errorInfo = null;
+    c.diffsTotal = 0;
+    c.framesInWindow = 0;
+    c.bytesInWindow = 0;
+    c.fps = 0;
+    c.kbps = 0;
+
+    const url = buildConsoleWatchUrl(c.vtId, c.cadence);
+    const es = new EventSource(url);
+    c.es = es;
+    let receivedDiff = false;
+
+    es.addEventListener("console_diff", (ev) => {
+      if (!c.active || c.es !== es) return;
+      c.framesInWindow += 1;
+      c.bytesInWindow += ev.data ? ev.data.length : 0;
+      c.diffsTotal += 1;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      receivedDiff = true;
+      const applied = applyConsoleDiff(c.buffer, parsed);
+      c.buffer = applied.state;
+      c.errorInfo = null;
+      renderLiveConsoleStage(applied.full ? null : applied.dirtyRows);
+      if (c.copyBtn) c.copyBtn.disabled = false;
+      updateLiveConsoleFoot();
+    });
+
+    es.addEventListener("heartbeat", (ev) => {
+      if (!c.active || c.es !== es) return;
+      c.bytesInWindow += ev.data ? ev.data.length : 0;
+    });
+
+    es.addEventListener("s2_error", (ev) => {
+      if (c.es !== es) return;
+      let parsed = {};
+      try { parsed = JSON.parse(ev.data); } catch (_) { /* ignore */ }
+      const info = classifyConsoleError(parsed);
+      stopLiveConsole(info.statusLabel, info);
+    });
+
+    es.addEventListener("done", () => {
+      if (c.es === es) stopLiveConsole("IDLE");
+    });
+
+    es.onerror = () => {
+      if (!c.active || c.es !== es) return;
+      if (!receivedDiff) {
+        const probeVt = c.vtId;
+        stopLiveConsole("ERROR");
+        apiJson(buildConsoleReadUrl(probeVt)).catch((err) => {
+          const info = classifyConsoleError(err);
+          c.errorInfo = info;
+          syncLiveConsoleUi(info.statusLabel);
+          renderLiveConsoleStage();
+          updateLiveConsoleFoot();
+          updateLiveAggregateBar();
+        });
+      } else {
+        stopLiveConsole("IDLE");
+      }
+    };
+
+    syncLiveConsoleUi("LIVE");
+    renderLiveConsoleStage();
+    updateLiveConsoleFoot();
+    syncLiveStatsTimer();
+    updateLampAndRibbon();
+  }
+
+  function buildLiveConsolePanel() {
+    const c = liveState.console;
+    const dotEl = el("span", { class: "status-dot muted", "aria-hidden": "true" });
+    const statusBadgeEl = el("span", { class: "badge", text: "IDLE" });
+
+    const vtSelect = el("select", {
+      class: "live-select",
+      "aria-label": "Virtual console terminal",
+      on: {
+        change: (ev) => {
+          c.vtId = ev.target.value;
+          if (c.pngLink) {
+            c.pngLink.href = buildConsolePngUrl(c.vtId);
+            c.pngLink.download = `${c.vtId || "console"}.png`;
+          }
+          if (c.active) {
+            c.buffer = null;
+            startLiveConsole();
+          } else {
+            updateLiveConsoleFoot();
+          }
+        }
+      }
+    });
+    buildConsoleVtOptions(vtSelect, liveState.consoleVts, c.vtId);
+
+    const toggleBtn = el("button", {
+      class: "primary-button sm",
+      type: "button",
+      "aria-pressed": "false",
+      text: "Start",
+      on: {
+        click: () => {
+          if (c.active) stopLiveConsole("IDLE");
+          else startLiveConsole();
+        }
+      }
+    });
+
+    const snapshotBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Snapshot",
+      on: { click: () => takeLiveConsoleSnapshot() }
+    });
+
+    const copyBtn = el("button", {
+      class: "ghost-button sm",
+      type: "button",
+      text: "Copy",
+      disabled: true,
+      on: {
+        click: () => {
+          if (!c.buffer) return;
+          copyText(getConsolePlainText(c.buffer), `Copied ${c.buffer.id || "console"} text`);
+        }
+      }
+    });
+
+    const pngLink = el("a", {
+      class: "ghost-button sm",
+      href: buildConsolePngUrl(c.vtId),
+      target: "_blank",
+      rel: "noopener noreferrer",
+      download: `${c.vtId || "console"}.png`,
+      text: "PNG"
+    });
+
+    const termHostEl = el("div", null);
+    const statusBarEl = el("div", { class: "console-statusbar" });
+    const frameEl = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
+    const footEl = el("div", { class: "live-panel-foot" });
+
+    const panelEl = el("section", {
+      class: "live-panel live-panel-wide theme-console",
+      "aria-label": "Text-Mode Console"
+    },
+      el("div", { class: "live-panel-head" },
+        el("div", { class: "live-panel-title" },
+          buildLivePanelIcon("console"),
+          el("span", { text: "Console" }),
+          el("span", { class: "live-panel-sub", text: "system.console" }),
+          el("span", { class: "live-panel-status" }, dotEl, statusBadgeEl)
+        ),
+        el("div", { class: "live-panel-controls" },
+          vtSelect,
+          toggleBtn,
+          snapshotBtn,
+          copyBtn,
+          pngLink
+        )
+      ),
+      frameEl,
+      footEl
+    );
+
+    c.panelEl = panelEl;
+    c.dotEl = dotEl;
+    c.statusBadgeEl = statusBadgeEl;
+    c.vtSelect = vtSelect;
+    c.toggleBtn = toggleBtn;
+    c.snapshotBtn = snapshotBtn;
+    c.copyBtn = copyBtn;
+    c.pngLink = pngLink;
+    c.termHostEl = termHostEl;
+    c.statusBarEl = statusBarEl;
+    c.footEl = footEl;
+
+    syncLiveConsoleUi(c.errorInfo ? c.errorInfo.statusLabel : "IDLE");
+    renderLiveConsoleStage();
+    updateLiveConsoleFoot();
+    return panelEl;
+  }
+
   function ensureLiveViewMounted() {
     if (liveState.mounted) return;
     const grid = $("live-grid");
@@ -10972,10 +12614,12 @@
     grid.appendChild(buildLiveMetricsPanel());
     grid.appendChild(buildLiveEventsPanel());
     grid.appendChild(buildLiveScreenPanel());
+    grid.appendChild(buildLiveConsolePanel());
 
     liveState.mounted = true;
     populateLiveAudioSelects();
     populateLiveScreenMonitors();
+    populateLiveConsoleVtSelect();
     updateLiveAggregateBar();
   }
 
@@ -10990,6 +12634,7 @@
     ensureLiveViewMounted();
     loadLiveAudioDevices(false);
     loadLiveDisplayMonitors(false);
+    loadLiveConsoleVts(false);
     // One-shot paint after layout settles (zero recurring rAF while idle)
     requestAnimationFrame(() => {
       if (state.view === "live") {
@@ -11007,6 +12652,7 @@
     if (!liveState.metrics.active) startLiveMetrics();
     if (!liveState.events.active) startLiveEvents();
     if (!liveState.screen.active && isLiveScreenAvailable()) startLiveScreen();
+    if (!liveState.console.active && isLiveConsoleAvailable()) startLiveConsole();
   }
 
   function stopAllLiveStreams() {
@@ -11016,6 +12662,7 @@
     stopLiveMetrics("idle");
     stopLiveEvents("idle");
     stopLiveScreen("idle");
+    stopLiveConsole("IDLE");
     syncLiveAudioRaf();
     syncLiveStatsTimer();
     updateLiveAggregateBar();
@@ -11038,10 +12685,17 @@
     });
     $("cards-refresh")?.addEventListener("click", () => {
       stopSpectrum();
+      stopCardsConsoleStream();
       stopAllLiveStreams();
       liveState.devicesLoaded = false;
       liveState.monitorsLoaded = false;
       liveState.monitorsPolicyDenied = false;
+      liveState.consoleVtsLoaded = false;
+      liveState.consoleVtsError = null;
+      cardsConsoleState.vtsLoaded = false;
+      cardsConsoleState.loaded = false;
+      cardsConsoleState.buffer = null;
+      cardsConsoleState.errorInfo = null;
       state.thisLenses.clear();
       state.thisControls = null;
       state.peerCache.clear();
@@ -11054,10 +12708,14 @@
 
     window.addEventListener("pagehide", () => {
       stopSpectrum();
+      stopCardsConsoleStream();
+      stopSse();
       stopAllLiveStreams();
     });
     window.addEventListener("beforeunload", () => {
       stopSpectrum();
+      stopCardsConsoleStream();
+      stopSse();
       stopAllLiveStreams();
     });
     window.addEventListener("resize", () => {

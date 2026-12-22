@@ -1785,11 +1785,24 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 }
 
 .fleet-wall-console-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--line);
   color: var(--ink-4);
   font: 500 10px/1.2 var(--mono);
   background: rgba(255, 255, 255, .025);
+}
+
+.fleet-wall-console-wrap .console-terminal {
+  border: 0;
+  border-radius: 0;
+  max-height: 176px;
+  padding: 7px 9px;
+  font-size: 10.5px;
+  line-height: 1.32;
 }
 
 .fleet-wall-console {
@@ -4225,6 +4238,273 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ---------------------------- Text-Mode Console (system.console) ----- */
+.live-panel.theme-console.is-live {
+  border-color: rgba(var(--ok-rgb), .28);
+}
+
+.live-panel.theme-console.is-live .live-panel-icon {
+  color: var(--ok);
+}
+
+.status-dot.live-console {
+  background: var(--ok);
+  box-shadow: 0 0 8px rgba(var(--ok-rgb), .85);
+}
+
+.console-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.console-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+}
+
+.console-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.console-terminal-frame {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: #0a0a0e;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.console-terminal {
+  margin: 0;
+  padding: 10px 12px;
+  min-height: 168px;
+  max-height: 460px;
+  overflow: auto;
+  background: #0a0a0e;
+  color: #d4d4d8;
+  font: 400 12px/1.38 var(--mono);
+  font-variant-ligatures: none;
+  tab-size: 8;
+  white-space: pre;
+  scrollbar-width: thin;
+}
+
+.console-terminal::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+.console-terminal::-webkit-scrollbar-thumb {
+  border: 2px solid #0a0a0e;
+  border-radius: 9px;
+  background: #2a2830;
+}
+
+.console-terminal.compact {
+  min-height: 112px;
+  max-height: 220px;
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.32;
+}
+
+.console-term-line {
+  min-height: 1.38em;
+  white-space: pre;
+}
+
+.console-terminal.compact .console-term-line {
+  min-height: 1.32em;
+}
+
+.console-cursor {
+  display: inline-block;
+  min-width: 1ch;
+  background: rgba(var(--argb), .88);
+  color: #0a0a0e !important;
+  border-radius: 1px;
+  animation: console-cursor-blink 1.05s steps(1, end) infinite;
+}
+
+@keyframes console-cursor-blink {
+  0%, 54% {
+    background: rgba(var(--argb), .88);
+    color: #0a0a0e;
+  }
+  55%, 100% {
+    background: rgba(var(--argb), .18);
+    color: inherit;
+    box-shadow: inset 0 0 0 1px rgba(var(--argb), .6);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .console-cursor {
+    animation: none;
+  }
+}
+
+:root[data-motion="reduced"] .console-cursor {
+  animation: none;
+}
+
+.console-statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 11px;
+  border-top: 1px solid var(--line);
+  background: rgba(255, 255, 255, .022);
+  color: var(--ink-4);
+  font: 400 11px/1.2 var(--mono);
+}
+
+.console-statusbar-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.console-statusbar strong {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.console-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+  min-height: 140px;
+  justify-content: center;
+  background: #0a0a0e;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.console-callout.is-amber {
+  border-left: 3px solid var(--amber);
+  background: linear-gradient(90deg, rgba(var(--amber-rgb), .06), rgba(10, 10, 14, 1) 42%);
+}
+
+.console-callout.is-muted {
+  border-left: 3px solid var(--faint);
+}
+
+.console-callout.is-error {
+  border-left: 3px solid var(--danger);
+  background: linear-gradient(90deg, rgba(var(--danger-rgb), .06), rgba(10, 10, 14, 1) 42%);
+}
+
+.console-callout-title {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.console-callout.is-amber .console-callout-title {
+  color: var(--amber);
+}
+
+.console-callout.is-error .console-callout-title {
+  color: var(--danger);
+}
+
+.console-callout-body {
+  margin: 0;
+  color: var(--ink-3);
+  max-width: 72ch;
+}
+
+.console-callout-detail {
+  color: var(--ink-4);
+  font: 400 11px/1.4 var(--mono);
+}
+
+.console-callout-cmds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.console-callout-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .03);
+  color: var(--ink-2);
+  font: 400 11.5px/1.3 var(--mono);
+}
+
+.console-wb-watch-wrap {
+  margin-bottom: 10px;
+}
+
+/* 16-Color VGA ANSI SGR Classes */
+.ansi-bold { font-weight: 600; }
+
+.ansi-fg-30 { color: #52525b; }
+.ansi-fg-31 { color: #e05561; }
+.ansi-fg-32 { color: #4ec970; }
+.ansi-fg-33 { color: #d9a441; }
+.ansi-fg-34 { color: #569cd6; }
+.ansi-fg-35 { color: #c586c0; }
+.ansi-fg-36 { color: #4ec9b0; }
+.ansi-fg-37 { color: #d4d4d8; }
+
+.ansi-fg-90 { color: #71717a; }
+.ansi-fg-91 { color: #f87171; }
+.ansi-fg-92 { color: #4ade80; }
+.ansi-fg-93 { color: #fde047; }
+.ansi-fg-94 { color: #60a5fa; }
+.ansi-fg-95 { color: #e879f9; }
+.ansi-fg-96 { color: #22d3ee; }
+.ansi-fg-97 { color: #ffffff; }
+
+.ansi-bg-40 { background-color: #0a0a0e; }
+.ansi-bg-41 { background-color: #7f1d1d; }
+.ansi-bg-42 { background-color: #14532d; }
+.ansi-bg-43 { background-color: #713f12; }
+.ansi-bg-44 { background-color: #1e3a8a; }
+.ansi-bg-45 { background-color: #581c87; }
+.ansi-bg-46 { background-color: #164e63; }
+.ansi-bg-47 { background-color: #d4d4d8; }
+
+.ansi-bg-100 { background-color: #3f3f46; }
+.ansi-bg-101 { background-color: #dc2626; }
+.ansi-bg-102 { background-color: #16a34a; }
+.ansi-bg-103 { background-color: #ca8a04; }
+.ansi-bg-104 { background-color: #2563eb; }
+.ansi-bg-105 { background-color: #9333ea; }
+.ansi-bg-106 { background-color: #0891b2; }
+.ansi-bg-107 { background-color: #f4f4f5; }
+
+.ansi-bg-47.ansi-fg-30,
+.ansi-bg-107.ansi-fg-30,
+.ansi-bg-103.ansi-fg-30 {
+  color: #09090b;
 }
 
 /* ---------------------------- Container Query Adaptation ------------- */

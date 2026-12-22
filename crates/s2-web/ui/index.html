@@ -80,10 +80,10 @@
           <div>
             <span class="kicker">REAL-TIME SSE &amp; MULTIPART STREAMING</span>
             <h1 id="live-heading">Live</h1>
-            <p>Stream playback audio, microphone input, host metrics, OS events, and live binary multipart or SSE screen preview simultaneously.</p>
+            <p>Stream playback audio, microphone input, host metrics, OS events, live screen preview, and text-mode virtual consoles simultaneously.</p>
           </div>
           <div class="page-heading-actions live-heading-actions">
-            <span class="live-agg-stats" id="live-agg-stats" aria-live="polite">0 / 5 active · 0.0 fps · 0.0 KB/s</span>
+            <span class="live-agg-stats" id="live-agg-stats" aria-live="polite">0 / 6 active · 0.0 fps · 0.0 KB/s</span>
             <button class="primary-button sm" type="button" id="live-start-all">Start all</button>
             <button class="ghost-button sm" type="button" id="live-stop-all" disabled>Stop all</button>
           </div>
@@ -142,6 +142,8 @@
                 <button class="preset-chip" type="button" data-cmd="watch audio.spectrum bins=8 every 33ms">audio spectrum</button>
                 <button class="preset-chip" type="button" data-cmd="clock">clock</button>
                 <button class="preset-chip" type="button" data-cmd="clipboard.mime">clipboard.mime</button>
+                <button class="preset-chip" type="button" data-cmd="console">console</button>
+                <button class="preset-chip" type="button" data-cmd="console.vts">console.vts</button>
                 <button class="preset-chip" type="button" data-cmd="display.monitors">display.monitors</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards">lan cards</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards where trust=verified">verified LAN</button>
@@ -172,6 +174,7 @@
                     <option value="devices">devices</option>
                     <option value="metrics">metrics</option>
                     <option value="audio.spectrum">audio.spectrum</option>
+                    <option value="console">console</option>
                     <option value="display.capture">display.capture</option>
                     <option value="system.events">system.events</option>
                   </select>
