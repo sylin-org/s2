@@ -536,6 +536,15 @@
     workloadLoading: false,
     workloadReport: null,
     workloadError: null,
+    fleetWall: {
+      tiles: new Map(), // targetKey -> { loading, tile, error, fetchedAt }
+      loadedOnce: false,
+      loading: false,
+      autoRefresh: false,
+      timer: null,
+      generation: 0,
+      lastUpdatedAt: 0
+    },
 
     // Workbench view state
     domainFilter: "",
@@ -848,6 +857,7 @@
     const target = VIEWS.includes(viewName) ? viewName : "cards";
     if (target !== "cards") {
       stopSpectrum();
+      stopFleetWallAutoRefresh();
     }
     if (target !== "live") {
       stopAllLiveStreams();
@@ -1665,6 +1675,9 @@
   function renderCardsPane() {
     if (state.selectedMachine !== "this" || state.activeSublens !== "controls") {
       stopSpectrum();
+    }
+    if (state.selectedMachine !== "all") {
+      stopFleetWallAutoRefresh();
     }
     const pane = $("cards-pane");
     clearNode(pane);
@@ -3730,6 +3743,9 @@
     // Compact read-only Workload Suitability panel (GET /api/lan/suitable)
     container.appendChild(buildWorkloadSuitabilityPanel());
 
+    // Fleet Control Plane Wall (demand-activated, auto-refresh OFF by default)
+    container.appendChild(buildFleetWallSection());
+
     if (state.fleetQueryError) {
       container.appendChild(el("div", { class: "error-strip", text: state.fleetQueryError }));
     } else if (state.fleetQueryOutput) {
@@ -4061,6 +4077,348 @@
       state.fleetQueryError = e?.error || "Fleet query failed";
     }
     if (state.selectedMachine === "all") renderCardsPane();
+  }
+
+  // ---------------------------- Fleet Control Plane Wall -------------------
+
+  function stopFleetWallAutoRefresh() {
+    if (state.fleetWall.timer !== null) {
+      clearInterval(state.fleetWall.timer);
+      state.fleetWall.timer = null;
+    }
+    state.fleetWall.autoRefresh = false;
+    const cb = $("fleet-wall-auto");
+    if (cb && cb.checked) {
+      cb.checked = false;
+    }
+  }
+
+  function startFleetWallAutoRefresh() {
+    if (state.fleetWall.timer !== null) {
+      clearInterval(state.fleetWall.timer);
+      state.fleetWall.timer = null;
+    }
+    state.fleetWall.autoRefresh = true;
+    refreshFleetWall();
+    state.fleetWall.timer = setInterval(() => {
+      if (state.view !== "cards" || state.selectedMachine !== "all" || !state.fleetWall.autoRefresh) {
+        stopFleetWallAutoRefresh();
+        return;
+      }
+      if (!state.fleetWall.loading) {
+        refreshFleetWall();
+      }
+    }, 3000);
+  }
+
+  function fleetWallTargets() {
+    const targets = [];
+    const seen = new Set();
+    const localId = state.thisCard?.id || state.thisRollup?.hostname || "this";
+    targets.push({
+      key: "this",
+      displayHost: localId,
+      card: state.thisCard || null,
+      isLocal: true
+    });
+    seen.add("this");
+    if (localId) seen.add(String(localId).toLowerCase());
+
+    for (const peer of state.lanPeers) {
+      const id = String(peer?.id || "").trim();
+      if (!id) continue;
+      const norm = id.toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      targets.push({
+        key: id,
+        displayHost: id,
+        card: peer,
+        isLocal: false
+      });
+    }
+    return targets;
+  }
+
+  function buildFleetWallTelemetryNode(metrics, reasonText) {
+    const stats = el("div", { class: "fleet-wall-stats" },
+      el("div", { class: "fleet-spec" },
+        el("div", { class: "fleet-spec-k", text: "CPU" }),
+        el("div", { class: "fleet-spec-v", text: `${metrics.cpu_cores ?? 0} cores` })
+      ),
+      el("div", { class: "fleet-spec" },
+        el("div", { class: "fleet-spec-k", text: "DRAM" }),
+        el("div", { class: "fleet-spec-v", text: fmtMb(metrics.dram_mb) })
+      ),
+      el("div", { class: "fleet-spec" },
+        el("div", { class: "fleet-spec-k", text: "VRAM" }),
+        el("div", { class: "fleet-spec-v", text: Number(metrics.vram_mb || 0) > 0 ? fmtMb(metrics.vram_mb) : "None" })
+      ),
+      el("div", { class: "fleet-spec" },
+        el("div", { class: "fleet-spec-k", text: "Anomalies" }),
+        el("div", { class: "fleet-spec-v", text: String(metrics.anomalies ?? 0) })
+      )
+    );
+
+    const wrap = el("div", { class: "fleet-wall-telemetry" }, stats);
+    if (reasonText) {
+      wrap.appendChild(el("div", { class: "fleet-wall-reason", text: reasonText }));
+    }
+    return wrap;
+  }
+
+  function buildFleetWallTileNode(target, entry) {
+    const tile = entry?.tile || null;
+    const card = target.card || null;
+    const hostLabel = tile?.host || target.displayHost || target.key;
+    const osLabel = tile?.distro || tile?.os || card?.distro || card?.os || "unknown OS";
+    const trust = String(tile?.trust || card?.trust || (target.isLocal ? "local" : "ambient")).toLowerCase();
+    const health = String(tile?.health || card?.health || "ok").toLowerCase();
+    const coverage = String(tile?.coverage || card?.coverage || "available").toLowerCase();
+    const metrics = {
+      cpu_cores: tile?.cpu_cores ?? card?.cpu_cores ?? 0,
+      dram_mb: tile?.dram_mb ?? card?.dram_mb ?? 0,
+      vram_mb: tile?.vram_mb ?? card?.vram_mb ?? 0,
+      anomalies: tile?.anomalies ?? card?.anomalies ?? 0
+    };
+
+    const trustTone = trust === "verified" ? "ok" : trust === "ambient" ? "warn" : "";
+    const healthTone = health === "ok" ? "ok" : health === "attention" ? "warn" : "";
+
+    const head = el("div", { class: "fleet-wall-tile-head" },
+      el("div", { class: "fleet-wall-tile-ident" },
+        el("div", { class: "fleet-wall-tile-host", text: hostLabel }),
+        el("span", { class: "badge", text: osLabel })
+      ),
+      el("div", { class: "fleet-wall-tile-badges" },
+        el("span", { class: trustTone ? `badge ${trustTone}` : "badge", text: trust }),
+        el("span", { class: healthTone ? `badge ${healthTone}` : "badge", text: health })
+      )
+    );
+
+    const body = el("div", { class: "fleet-wall-tile-body" });
+    let kindLabel = tile?.kind || "telemetry";
+
+    if (entry?.loading && !tile) {
+      kindLabel = "loading";
+      body.appendChild(el("div", { class: "fleet-wall-placeholder", text: "Capturing read-only tile…" }));
+    } else if (entry?.error && !tile) {
+      kindLabel = "telemetry";
+      body.appendChild(buildFleetWallTelemetryNode(metrics, entry.error));
+    } else if (!tile) {
+      kindLabel = "idle";
+      body.appendChild(buildFleetWallTelemetryNode(metrics, "idle — click Load Wall to inspect"));
+    } else if (tile.kind === "pixel" && (tile.image_data_url || safeHttpUrl(tile.image_url))) {
+      let src = tile.image_data_url || "";
+      if (!src) {
+        const verifiedUrl = safeHttpUrl(tile.image_url);
+        const sep = verifiedUrl.includes("?") ? "&" : "?";
+        src = `${verifiedUrl}${sep}_t=${entry?.fetchedAt || Date.now()}`;
+      }
+      const fallbackNode = buildFleetWallTelemetryNode(
+        metrics,
+        "display preview restricted by peer policy (local-only) or sleeping"
+      );
+      fallbackNode.hidden = true;
+
+      const img = el("img", {
+        class: "fleet-wall-img",
+        src,
+        alt: "",
+        loading: "lazy"
+      });
+      img.addEventListener("error", () => {
+        img.hidden = true;
+        fallbackNode.hidden = false;
+      });
+
+      body.appendChild(el("div", { class: "fleet-wall-pixel-wrap" }, img, fallbackNode));
+    } else if (tile.kind === "console" && tile.console) {
+      const con = tile.console;
+      const metaLabel = `${con.id || "tty"} (${con.cols ?? 0}×${con.rows ?? 0})`;
+      const textLines = Array.isArray(con.lines) ? con.lines.join("\n") : "";
+      const pre = el("pre", { class: "fleet-wall-console" });
+      pre.textContent = textLines || "(empty console buffer)";
+      body.appendChild(el("div", { class: "fleet-wall-console-wrap" },
+        el("div", { class: "fleet-wall-console-meta", text: metaLabel }),
+        pre
+      ));
+    } else {
+      body.appendChild(buildFleetWallTelemetryNode(
+        metrics,
+        tile.fallback_reason || "telemetry only"
+      ));
+    }
+
+    const inspectBtn = el("button", {
+      class: "link-button",
+      type: "button",
+      text: "Inspect",
+      on: {
+        click: () => {
+          stopFleetWallAutoRefresh();
+          stopSpectrum();
+          state.selectedMachine = target.isLocal ? "this" : `peer:${target.key}`;
+          state.activeSublens = "overview";
+          renderCardsRail();
+          renderCardsPane();
+          if (!target.isLocal) ensurePeerDoctor(target.key);
+        }
+      }
+    });
+
+    const foot = el("div", { class: "fleet-wall-tile-foot" },
+      el("span", { text: `${kindLabel} · coverage ${coverage}` }),
+      inspectBtn
+    );
+
+    return el("article", { class: "fleet-wall-tile" }, head, body, foot);
+  }
+
+  function renderFleetWallGrid() {
+    const grid = $("fleet-wall-grid");
+    const statusEl = $("fleet-wall-status");
+    const btn = $("fleet-wall-refresh");
+    if (!grid) return;
+
+    const targets = fleetWallTargets();
+    if (btn) {
+      btn.disabled = state.fleetWall.loading;
+      btn.textContent = state.fleetWall.loading
+        ? "Refreshing…"
+        : state.fleetWall.loadedOnce
+          ? "Refresh Wall"
+          : "Load Wall";
+    }
+    if (statusEl) {
+      if (state.fleetWall.loading) {
+        statusEl.textContent = `Refreshing ${targets.length} ${targets.length === 1 ? "host" : "hosts"}…`;
+      } else if (state.fleetWall.loadedOnce && state.fleetWall.lastUpdatedAt) {
+        const ts = new Date(state.fleetWall.lastUpdatedAt).toLocaleTimeString();
+        statusEl.textContent = `${targets.length} ${targets.length === 1 ? "host" : "hosts"} · updated ${ts}${state.fleetWall.autoRefresh ? " · auto 3s" : ""}`;
+      } else {
+        statusEl.textContent = `Idle (0% load) · ${targets.length} ${targets.length === 1 ? "host" : "hosts"} ready`;
+      }
+    }
+
+    clearNode(grid);
+    for (const target of targets) {
+      const entry = state.fleetWall.tiles.get(target.key) || null;
+      grid.appendChild(buildFleetWallTileNode(target, entry));
+    }
+  }
+
+  async function refreshFleetWall() {
+    const targets = fleetWallTargets();
+    const gen = ++state.fleetWall.generation;
+    state.fleetWall.loading = true;
+    state.fleetWall.loadedOnce = true;
+
+    for (const target of targets) {
+      const prev = state.fleetWall.tiles.get(target.key);
+      state.fleetWall.tiles.set(target.key, {
+        loading: true,
+        tile: prev?.tile || null,
+        error: null,
+        fetchedAt: prev?.fetchedAt || 0
+      });
+    }
+    renderFleetWallGrid();
+
+    await Promise.allSettled(targets.map(async (target) => {
+      try {
+        const tile = await apiJson(`/api/lan/${encodeURIComponent(target.key)}/tile`, {
+          cache: "no-store",
+          timeoutMs: 12000
+        });
+        if (state.fleetWall.generation !== gen) return;
+        state.fleetWall.tiles.set(target.key, {
+          loading: false,
+          tile,
+          error: null,
+          fetchedAt: Date.now()
+        });
+      } catch (err) {
+        if (state.fleetWall.generation !== gen) return;
+        state.fleetWall.tiles.set(target.key, {
+          loading: false,
+          tile: null,
+          error: err?.error || "tile request failed",
+          fetchedAt: Date.now()
+        });
+      }
+    }));
+
+    if (state.fleetWall.generation !== gen) return;
+    state.fleetWall.loading = false;
+    state.fleetWall.lastUpdatedAt = Date.now();
+    renderFleetWallGrid();
+  }
+
+  function buildFleetWallSection() {
+    const refreshBtn = el("button", {
+      id: "fleet-wall-refresh",
+      class: "primary-button sm",
+      type: "button",
+      disabled: state.fleetWall.loading ? true : undefined,
+      text: state.fleetWall.loading
+        ? "Refreshing…"
+        : state.fleetWall.loadedOnce
+          ? "Refresh Wall"
+          : "Load Wall",
+      on: {
+        click: () => refreshFleetWall()
+      }
+    });
+
+    const autoCheck = el("input", {
+      id: "fleet-wall-auto",
+      type: "checkbox",
+      checked: state.fleetWall.autoRefresh ? true : undefined,
+      on: {
+        change: (ev) => {
+          if (ev.target.checked) {
+            startFleetWallAutoRefresh();
+          } else {
+            stopFleetWallAutoRefresh();
+            renderFleetWallGrid();
+          }
+        }
+      }
+    });
+
+    const targets = fleetWallTargets();
+    const statusText = state.fleetWall.loading
+      ? `Refreshing ${targets.length} ${targets.length === 1 ? "host" : "hosts"}…`
+      : state.fleetWall.loadedOnce && state.fleetWall.lastUpdatedAt
+        ? `${targets.length} ${targets.length === 1 ? "host" : "hosts"} · updated ${new Date(state.fleetWall.lastUpdatedAt).toLocaleTimeString()}${state.fleetWall.autoRefresh ? " · auto 3s" : ""}`
+        : `Idle (0% load) · ${targets.length} ${targets.length === 1 ? "host" : "hosts"} ready`;
+
+    const grid = el("div", { id: "fleet-wall-grid", class: "fleet-wall-grid" });
+    for (const target of targets) {
+      const entry = state.fleetWall.tiles.get(target.key) || null;
+      grid.appendChild(buildFleetWallTileNode(target, entry));
+    }
+
+    return el("section", {
+      class: "fleet-bar fleet-wall-section",
+      "aria-label": "Fleet Control Plane Wall"
+    },
+      el("div", { class: "fleet-wall-head" },
+        el("div", null,
+          el("span", { class: "kicker", text: "Fleet Control Plane Wall (read-only · GET /api/lan/{target}/tile)" }),
+          el("div", { id: "fleet-wall-status", class: "fleet-wall-status", text: statusText })
+        ),
+        el("div", { class: "fleet-wall-controls" },
+          refreshBtn,
+          el("label", { class: "fleet-wall-toggle", for: "fleet-wall-auto" },
+            autoCheck,
+            el("span", { text: "Auto-Refresh (3s)" })
+          )
+        )
+      ),
+      grid
+    );
   }
 
   // ---------------------------- View 2: Workbench --------------------------
@@ -10782,6 +11140,7 @@
     wireEvents();
     wireAskView();
     armHoloCard();
+    window.addEventListener("pagehide", stopFleetWallAutoRefresh);
     navigate(readHashView(), false);
     bootstrap();
   }

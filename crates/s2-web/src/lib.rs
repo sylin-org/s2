@@ -92,6 +92,7 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api/lan", get(lan_query_handler))
         .route("/api/lan/cards", get(lan_query_handler))
         .route("/api/lan/suitable", get(lan_suitable_handler))
+        .route("/api/lan/{target}/tile", get(lan_tile_handler))
         .route("/api/lan/{target}/exec", post(lan_exec_handler))
         .route("/api/koi", get(koi_handler))
         .route("/api/policy", get(policy_get_handler).put(policy_put_handler))
@@ -466,6 +467,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         (
             "GET /api/lan/suitable",
             "Read-only workload suitability evaluator (?profile=inference|encoding|build&target=all|this|<host>&vram=&ram=&cores=&disk=&max_age=&split=&allow_unverified=)",
+        ),
+        (
+            "GET /api/lan/{target}/tile",
+            "Read-only Fleet Control Plane Wall tile for `this` or a discovered LAN peer (resolves pixel preview, text-mode console, or honest telemetry fallback; Cache-Control: no-store; enforces caller trust ring and zero-downgrade verified transport)",
         ),
         (
             "POST /api/lan/{target}/exec",
@@ -2329,6 +2334,338 @@ async fn lan_exec_handler(
         return Err(ApiError::watch_required(&spec));
     }
     Ok(Json(resp))
+}
+
+#[derive(Debug, Serialize)]
+struct FleetWallTile {
+    host: String,
+    kind: &'static str, // "pixel" | "console" | "telemetry"
+    trust: String,
+    health: String,
+    coverage: String,
+    os: String,
+    distro: String,
+    cpu_cores: u64,
+    dram_mb: u64,
+    vram_mb: u64,
+    anomalies: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    console: Option<s2_spec::ConsoleScreen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reason: Option<String>,
+}
+
+fn encode_base64_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base_tile_from_card(card: &s2_spec::MachineCard) -> FleetWallTile {
+    FleetWallTile {
+        host: card.id.clone(),
+        kind: "telemetry",
+        trust: card.trust.as_str().to_owned(),
+        health: card.health.as_str().to_owned(),
+        coverage: card.coverage.as_str().to_owned(),
+        os: card.os.clone(),
+        distro: card.distro.clone(),
+        cpu_cores: card.cpu_cores,
+        dram_mb: card.dram_mb,
+        vram_mb: card.vram_mb,
+        anomalies: card.anomalies,
+        image_data_url: None,
+        image_url: None,
+        image_mime: None,
+        console: None,
+        fallback_reason: None,
+    }
+}
+
+fn truncate_tile_reason(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn concise_tile_error(err: &S2Error) -> String {
+    match err {
+        S2Error::PolicyDenied(denial) => {
+            if denial.required_ring.eq_ignore_ascii_case("local") {
+                "policy_denied (local-only)".to_owned()
+            } else {
+                format!("policy_denied (requires {})", denial.required_ring)
+            }
+        }
+        S2Error::CapabilityUnavailable { reason, .. } => {
+            let low = reason.to_ascii_lowercase();
+            if low.contains("permission") || low.contains("tty") || low.contains("vcs") {
+                "permission_denied (tty group needed)".to_owned()
+            } else if low.contains("headless")
+                || low.contains("no display")
+                || low.contains("no active display")
+                || low.contains("no monitor")
+            {
+                "headless".to_owned()
+            } else {
+                truncate_tile_reason(reason, 96)
+            }
+        }
+        S2Error::Adapter(msg) => {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("policy_denied")
+                || low.contains("403")
+                || low.contains("local-only")
+                || low.contains("not permitted")
+            {
+                "policy_denied (local-only)".to_owned()
+            } else if low.contains("permission") || low.contains("tty") || low.contains("vcs") {
+                "permission_denied (tty group needed)".to_owned()
+            } else if low.contains("headless")
+                || low.contains("no display")
+                || low.contains("no monitor")
+            {
+                "headless".to_owned()
+            } else if low.contains("timeout")
+                || low.contains("timed out")
+                || low.contains("unreachable")
+                || low.contains("connect")
+                || low.contains("tls")
+                || low.contains("certificate")
+                || low.contains("transport")
+            {
+                format!("transport_error ({})", truncate_tile_reason(msg, 72))
+            } else {
+                truncate_tile_reason(msg, 96)
+            }
+        }
+        S2Error::NotFound { domain, id } => format!("not_found ({domain}/{id})"),
+        other => truncate_tile_reason(&other.to_string(), 96),
+    }
+}
+
+async fn lan_tile_handler(
+    State(state): State<AppState>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let target_trimmed = target.trim().to_owned();
+    if target_trimmed.is_empty() {
+        return Err(ApiError::bad_request(
+            "parse",
+            "empty Fleet Wall tile target",
+            "Specify `this` or a discovered LAN peer id (e.g. GET /api/lan/this/tile).",
+        ));
+    }
+
+    let caller_ring = resolve_caller_ring(&state.engine, connect_info, &headers).await;
+    let read_only = state.opts.read_only;
+
+    let tile = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+        let local_card = match eng.execute_command(S2Command::Card)? {
+            S2Response::Card(card) => card,
+            _ => {
+                return Err(S2Error::Adapter(
+                    "unexpected response while assembling local MachineCard".into(),
+                ));
+            }
+        };
+
+        let is_local = target_trimmed.eq_ignore_ascii_case("this")
+            || target_trimmed.eq_ignore_ascii_case(&local_card.id);
+
+        if is_local {
+            let mut tile = base_tile_from_card(&local_card);
+            let mut policy_denied_reason: Option<String> = None;
+            let mut last_error_reason: Option<String> = None;
+
+            // 1. Graphical Pixel Preview (enforces system.display.preview policy)
+            match eng.check_policy(
+                "system.display.preview",
+                PolicyVerb::Read,
+                caller_ring,
+                read_only,
+            ) {
+                Ok(()) => {
+                    if let Ok(preview_path) = NamespacePath::parse("display.preview") {
+                        let cmd = S2Command::NamespaceGet {
+                            path: preview_path,
+                            mime_hint: Some("image/jpeg".to_owned()),
+                            query: None,
+                            details: false,
+                            capture_opts: Some(DisplayCaptureOptions::preview()),
+                            output_format: Some(S2OutputFormat::ImageJpeg),
+                        };
+                        match eng.execute_command(cmd) {
+                            Ok(S2Response::NamespaceRead(report)) => {
+                                if let NamespaceValue::Blob {
+                                    raw_bytes, mime, ..
+                                } = report.value
+                                    && !raw_bytes.is_empty()
+                                {
+                                    let b64 = encode_base64_std(&raw_bytes);
+                                    tile.kind = "pixel";
+                                    tile.image_data_url = Some(format!("data:{mime};base64,{b64}"));
+                                    tile.image_mime = Some(mime);
+                                    return Ok(tile);
+                                }
+                            }
+                            Err(err) => {
+                                last_error_reason = Some(concise_tile_error(&err));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(S2Error::PolicyDenied(_)) => {
+                    policy_denied_reason = Some("policy_denied (local-only)".to_owned());
+                }
+                Err(err) => {
+                    last_error_reason = Some(concise_tile_error(&err));
+                }
+            }
+
+            // 2. Text-Mode Console (enforces system.console policy)
+            match eng.check_policy("system.console", PolicyVerb::Read, caller_ring, read_only) {
+                Ok(()) => match eng.adapter().namespace_console_screen(None) {
+                    Ok(screen) => {
+                        tile.kind = "console";
+                        tile.console = Some(screen);
+                        return Ok(tile);
+                    }
+                    Err(err) => {
+                        let reason = concise_tile_error(&err);
+                        if last_error_reason.is_none()
+                            || reason.starts_with("permission_denied")
+                        {
+                            last_error_reason = Some(reason);
+                        }
+                    }
+                },
+                Err(S2Error::PolicyDenied(_)) => {
+                    if policy_denied_reason.is_none() {
+                        policy_denied_reason = Some("policy_denied (local-only)".to_owned());
+                    }
+                }
+                Err(err) => {
+                    if last_error_reason.is_none() {
+                        last_error_reason = Some(concise_tile_error(&err));
+                    }
+                }
+            }
+
+            // 3. Honest Telemetry Fallback
+            tile.kind = "telemetry";
+            tile.fallback_reason = policy_denied_reason
+                .or(last_error_reason)
+                .or_else(|| Some("headless / no active display".to_owned()));
+            return Ok(tile);
+        }
+
+        // Remote discovered LAN peer (uses eng.fleet() verified transport, zero downgrade)
+        let peers = eng.fleet().discover_cards()?;
+        let peer = peers
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&target_trimmed))
+            .ok_or_else(|| S2Error::NotFound {
+                domain: "lan".to_owned(),
+                id: target_trimmed.clone(),
+            })?;
+
+        let mut tile = base_tile_from_card(&peer);
+
+        // Untrusted ambient LAN callers may NOT proxy visual/console captures from remote peers
+        if caller_ring == TrustRing::Lan {
+            tile.kind = "telemetry";
+            tile.fallback_reason = Some(
+                "policy_denied (local or mesh caller required for Fleet Wall visuals)".to_owned(),
+            );
+            return Ok(tile);
+        }
+
+        let mut remote_err: Option<String> = None;
+
+        // Step 1: Verified Koi mesh HTTPS peer with active graphical monitors -> direct browser HTTPS preview URL
+        let https_base = peer.https_url.trim().trim_end_matches('/');
+        if peer.trust == s2_spec::CardTrust::Verified && !https_base.is_empty() {
+            match eng.fleet().remote_exec(&peer, "display.monitors") {
+                Ok(S2Response::QueryResult { rows, .. }) if !rows.is_empty() => {
+                    tile.kind = "pixel";
+                    tile.image_url =
+                        Some(format!("{https_base}/api/this/ns/display.preview?format=raw"));
+                    return Ok(tile);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    remote_err = Some(concise_tile_error(&err));
+                }
+            }
+        }
+
+        // Step 2: Text-mode console via fleet remote_exec (JSON ConsoleScreen over verified HTTPS when verified)
+        match eng.fleet().remote_exec(&peer, "console") {
+            Ok(S2Response::NamespaceRead(report)) => {
+                if let NamespaceValue::ConsoleScreen(screen) = report.value {
+                    tile.kind = "console";
+                    tile.console = Some(screen);
+                    return Ok(tile);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let reason = concise_tile_error(&err);
+                if remote_err.is_none()
+                    || reason.starts_with("policy_denied")
+                    || reason.starts_with("permission_denied")
+                {
+                    remote_err = Some(reason);
+                }
+            }
+        }
+
+        // Step 3: Honest Telemetry Fallback
+        tile.kind = "telemetry";
+        tile.fallback_reason = remote_err.or_else(|| {
+            if peer.trust != s2_spec::CardTrust::Verified {
+                Some("ambient peer (verify via Koi mesh for live visual previews)".to_owned())
+            } else {
+                Some("headless / no active display".to_owned())
+            }
+        });
+        Ok(tile)
+    })
+    .await?;
+
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(tile)))
 }
 
 async fn koi_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
@@ -8997,5 +9334,264 @@ mod tests {
             let err_val: Value = serde_json::from_str(&denied.body).unwrap();
             assert_eq!(err_val["kind"], "policy_denied");
         }
+    }
+
+    #[tokio::test]
+    async fn fleet_wall_tile_endpoint_returns_pixel_console_telemetry_and_enforces_local_policy() {
+        use s2_engine::FleetProvider;
+        use s2_spec::{
+            CardHealth, CardMode, CardTrust, ConsoleScreen, CoverageState, MachineCard,
+            NamespaceAccess, NamespaceKind, NamespaceReadReport, NamespaceSensitivity,
+            NamespaceValue,
+        };
+
+        struct WallTestFleet;
+
+        impl WallTestFleet {
+            fn peer_card(
+                id: &str,
+                trust: CardTrust,
+                https_url: &str,
+                gpu: &str,
+                vram_mb: u64,
+            ) -> MachineCard {
+                MachineCard {
+                    id: id.into(),
+                    address: "10.0.0.42".into(),
+                    port: 7420,
+                    os: "linux".into(),
+                    distro: "Ubuntu 24.04".into(),
+                    arch: "x86_64".into(),
+                    init: "systemd".into(),
+                    mode: CardMode::Rw,
+                    cpu_brand: "Test CPU".into(),
+                    cpu_cores: 8,
+                    cpu_threads: 16,
+                    dram_mb: 32768,
+                    gpu: gpu.into(),
+                    vram_mb,
+                    storage_gb: 512,
+                    storage_buses: "nvme".into(),
+                    caps: "memory,display,console".into(),
+                    health: CardHealth::Ok,
+                    anomalies: 0,
+                    coverage: CoverageState::Available,
+                    trust,
+                    https_url: https_url.into(),
+                }
+            }
+        }
+
+        impl FleetProvider for WallTestFleet {
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                Ok(vec![
+                    Self::peer_card(
+                        "peer-gui",
+                        CardTrust::Verified,
+                        "https://s2.peer-gui.internal",
+                        "RTX 4090",
+                        24576,
+                    ),
+                    Self::peer_card(
+                        "peer-tty",
+                        CardTrust::Verified,
+                        "https://s2.peer-tty.internal",
+                        "none",
+                        0,
+                    ),
+                    Self::peer_card("peer-locked", CardTrust::Ambient, "", "none", 0),
+                ])
+            }
+
+            fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
+                match (peer.id.as_str(), cmd) {
+                    ("peer-gui", "display.monitors") => Ok(S2Response::QueryResult {
+                        domain: "system.display.monitors".into(),
+                        archetype: "display_monitors".into(),
+                        count: 1,
+                        total_unfiltered: 1,
+                        rows: vec![json!({"id": "mon-1", "width": 1920, "height": 1080})],
+                        details: false,
+                        applied_wire_query: WireQuery::default(),
+                    }),
+                    ("peer-tty", "display.monitors") => Ok(S2Response::QueryResult {
+                        domain: "system.display.monitors".into(),
+                        archetype: "display_monitors".into(),
+                        count: 0,
+                        total_unfiltered: 0,
+                        rows: Vec::new(),
+                        details: false,
+                        applied_wire_query: WireQuery::default(),
+                    }),
+                    ("peer-tty", "console") => Ok(S2Response::NamespaceRead(NamespaceReadReport {
+                        namespace: "system.console".into(),
+                        kind: NamespaceKind::Property,
+                        access: NamespaceAccess::Ro,
+                        sensitivity: NamespaceSensitivity::Secret,
+                        backend: "linux-vcsa".into(),
+                        value: NamespaceValue::ConsoleScreen(ConsoleScreen {
+                            id: "tty1".into(),
+                            index: 1,
+                            active: true,
+                            cols: 80,
+                            rows: 25,
+                            cursor_x: 10,
+                            cursor_y: 1,
+                            unicode: true,
+                            has_color: false,
+                            lines: vec![
+                                "Ubuntu 24.04 LTS peer-tty tty1".into(),
+                                "peer-tty login: ".into(),
+                            ],
+                            ansi_lines: Vec::new(),
+                            observed_at_ms: 1_700_000_000_000,
+                        }),
+                    })),
+                    ("peer-locked", "console") => Err(S2Error::PolicyDenied(Box::new(
+                        PolicyDenial {
+                            namespace: "system.console".into(),
+                            verb: "read".into(),
+                            required_ring: "local".into(),
+                            caller_ring: "lan".into(),
+                            message: "console is local-only".into(),
+                            hint: "grant mesh read".into(),
+                        },
+                    ))),
+                    _ => Err(S2Error::Adapter("unsupported remote command".into())),
+                }
+            }
+        }
+
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(WallTestFleet),
+        ));
+        let srv = spawn_server(engine, ServeOptions { read_only: true }).await;
+
+        // 0. Endpoint directory advertises GET /api/lan/{target}/tile
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(
+            manifest["endpoints"]
+                .get("GET /api/lan/{target}/tile")
+                .is_some()
+        );
+
+        // 1. Loopback GET /api/lan/this/tile -> 200, Cache-Control: no-store, kind: "pixel" with valid base64 data URL
+        let local_res = http_request(srv.addr, "GET", "/api/lan/this/tile", &[], None).await;
+        assert_eq!(local_res.status, 200, "body: {}", local_res.body);
+        assert_eq!(
+            local_res.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let local_val: Value = serde_json::from_str(&local_res.body).unwrap();
+        assert_eq!(local_val["kind"], "pixel");
+        let data_url = local_val["image_data_url"]
+            .as_str()
+            .expect("expected image_data_url on local pixel tile");
+        assert!(
+            data_url.starts_with("data:image/") && data_url.contains(";base64,"),
+            "unexpected image_data_url prefix: {data_url}"
+        );
+        let b64_payload = data_url.split_once(";base64,").unwrap().1;
+        assert!(
+            !b64_payload.is_empty() && b64_payload.len().is_multiple_of(4),
+            "expected valid padded RFC-4648 base64 payload"
+        );
+        assert!(local_val.get("console").is_none());
+
+        // 2. Remote X-Forwarded-For LAN caller hitting GET /api/lan/this/tile MUST NOT leak pixel or console data
+        let remote_local = http_request(
+            srv.addr,
+            "GET",
+            "/api/lan/this/tile",
+            &[("X-Forwarded-For", "192.168.1.99")],
+            None,
+        )
+        .await;
+        assert_eq!(remote_local.status, 200, "body: {}", remote_local.body);
+        assert_eq!(
+            remote_local.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let remote_local_val: Value = serde_json::from_str(&remote_local.body).unwrap();
+        assert_eq!(remote_local_val["kind"], "telemetry");
+        assert!(remote_local_val.get("image_data_url").is_none());
+        assert!(remote_local_val.get("image_url").is_none());
+        assert!(remote_local_val.get("console").is_none());
+        let reason = remote_local_val["fallback_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            reason.contains("policy_denied") && reason.contains("local"),
+            "expected local-only policy_denied fallback_reason, got: {reason}"
+        );
+
+        // 3. Verified remote peer with monitors -> pixel tile with verified HTTPS image_url
+        let gui_res = http_request(srv.addr, "GET", "/api/lan/peer-gui/tile", &[], None).await;
+        assert_eq!(gui_res.status, 200, "body: {}", gui_res.body);
+        let gui_val: Value = serde_json::from_str(&gui_res.body).unwrap();
+        assert_eq!(gui_val["kind"], "pixel");
+        assert_eq!(
+            gui_val["image_url"].as_str(),
+            Some("https://s2.peer-gui.internal/api/this/ns/display.preview?format=raw")
+        );
+
+        // 4. Verified headless remote peer -> live text-mode console tile
+        let tty_res = http_request(srv.addr, "GET", "/api/lan/peer-tty/tile", &[], None).await;
+        assert_eq!(tty_res.status, 200, "body: {}", tty_res.body);
+        let tty_val: Value = serde_json::from_str(&tty_res.body).unwrap();
+        assert_eq!(tty_val["kind"], "console");
+        assert_eq!(tty_val["console"]["id"], "tty1");
+        assert_eq!(tty_val["console"]["lines"][1], "peer-tty login: ");
+
+        // 5. Locked remote peer -> honest telemetry fallback with policy_denied reason
+        let locked_res =
+            http_request(srv.addr, "GET", "/api/lan/peer-locked/tile", &[], None).await;
+        assert_eq!(locked_res.status, 200, "body: {}", locked_res.body);
+        let locked_val: Value = serde_json::from_str(&locked_res.body).unwrap();
+        assert_eq!(locked_val["kind"], "telemetry");
+        assert!(
+            locked_val["fallback_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("policy_denied")
+        );
+
+        // 6. Remote LAN caller attempting to proxy peer-tty gets telemetry-only policy_denied
+        let lan_proxy = http_request(
+            srv.addr,
+            "GET",
+            "/api/lan/peer-tty/tile",
+            &[("X-Forwarded-For", "192.168.1.99")],
+            None,
+        )
+        .await;
+        assert_eq!(lan_proxy.status, 200, "body: {}", lan_proxy.body);
+        let lan_proxy_val: Value = serde_json::from_str(&lan_proxy.body).unwrap();
+        assert_eq!(lan_proxy_val["kind"], "telemetry");
+        assert!(lan_proxy_val.get("console").is_none());
+
+        // 7. Unknown peer -> 404 not_found
+        let missing_res =
+            http_request(srv.addr, "GET", "/api/lan/no-such-host/tile", &[], None).await;
+        assert_eq!(missing_res.status, 404, "body: {}", missing_res.body);
+        let missing_val: Value = serde_json::from_str(&missing_res.body).unwrap();
+        assert_eq!(missing_val["kind"], "not_found");
+
+        // 8. Guardrail: zero `.innerHTML` usage in embedded Web Console JS
+        assert!(
+            !APP_JS.contains(".innerHTML"),
+            "crates/s2-web/ui/app.js must never use .innerHTML"
+        );
     }
 }
