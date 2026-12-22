@@ -4737,7 +4737,8 @@ mod tests {
         assert_eq!(doc_res.status, 200);
         let doc_v: Value = serde_json::from_str(&doc_res.body).unwrap();
         assert_eq!(doc_v["kind"], "doctor");
-        assert_eq!(doc_v["healthy"], false);
+        assert_eq!(doc_v["health"], "attention");
+        assert_eq!(doc_v["coverage"]["state"], "available");
         assert!(doc_v["anomaly_count"].as_u64().unwrap() >= 3);
 
         // GET /api/this/services?q=where%20status=up
@@ -7646,5 +7647,114 @@ mod tests {
         assert_eq!(exec_v["kind"], "setup");
         assert_eq!(exec_v["host"], "node-zero");
         assert_eq!(exec_v["ready_for_core"], true);
+    }
+
+    #[tokio::test]
+    async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
+        struct DegradedServicesAdapter;
+
+        impl s2_engine::PlatformAdapter for DegradedServicesAdapter {
+            fn info(&self) -> s2_spec::AdapterInfo {
+                s2_spec::AdapterInfo {
+                    adapter_id: "fixture/degraded-http".into(),
+                    os_family: "linux".into(),
+                    arch: "x86_64".into(),
+                    elevation: s2_spec::ElevationLevel::standard,
+                    caller_user: "test".into(),
+                    capabilities: vec!["procfs".into(), "systemd".into()],
+                }
+            }
+            fn host_facts(&self) -> Result<s2_engine::HostFacts, S2Error> {
+                Ok(s2_engine::HostFacts {
+                    hostname: "degraded-node".into(),
+                    os_family: "linux".into(),
+                    os_version: "FixtureOS".into(),
+                    kernel_build: "6.18.0".into(),
+                    arch: "x86_64".into(),
+                    cpu_brand: "Test CPU".into(),
+                    physical_cores: 4,
+                    logical_cpus: 4,
+                    cpu_usage_ratio: 0.05,
+                    uptime_secs: 42,
+                })
+            }
+            fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn devices(
+                &self,
+            ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+                Ok((Vec::new(), Vec::new()))
+            }
+            fn services(&self, _: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+                Err(S2Error::Adapter("dbus permission denied".into()))
+            }
+            fn service_dependencies(&self) -> Result<Vec<s2_spec::ServiceDependency>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn service_verb(
+                &self,
+                id: &str,
+                _: s2_spec::ServiceVerb,
+                _: bool,
+            ) -> Result<s2_spec::MutationReceipt, S2Error> {
+                Err(S2Error::NotFound {
+                    domain: "services".into(),
+                    id: id.into(),
+                })
+            }
+        }
+
+        let engine = Arc::new(S2Engine::new(Arc::new(DegradedServicesAdapter)));
+        let srv = spawn_server(engine, ServeOptions::default()).await;
+
+        // 1. GET /api/this/doctor -> indeterminate + partial coverage + gap reason
+        let doc = http_request(srv.addr, "GET", "/api/this/doctor", &[], None).await;
+        assert_eq!(doc.status, 200, "body: {}", doc.body);
+        let doc_v: Value = serde_json::from_str(&doc.body).unwrap();
+        assert_eq!(doc_v["health"], "indeterminate");
+        assert_eq!(doc_v["coverage"]["state"], "partial");
+        assert_eq!(doc_v["coverage"]["degraded_domains"], 1);
+        assert_eq!(doc_v["total_checks_evaluated"], 0);
+
+        // 2. GET /api/this -> indeterminate + partial coverage
+        let this_r = http_request(srv.addr, "GET", "/api/this", &[], None).await;
+        assert_eq!(this_r.status, 200);
+        let this_v: Value = serde_json::from_str(&this_r.body).unwrap();
+        assert_eq!(this_v["health"], "indeterminate");
+        assert_eq!(this_v["coverage"]["state"], "partial");
+
+        // 3. GET /api/this/card -> indeterminate + partial coverage
+        let card_r = http_request(srv.addr, "GET", "/api/this/card", &[], None).await;
+        assert_eq!(card_r.status, 200);
+        let card_v: Value = serde_json::from_str(&card_r.body).unwrap();
+        assert_eq!(card_v["health"], "indeterminate");
+        assert_eq!(card_v["coverage"], "partial");
+
+        // 4. Streamable HTTP MCP `s2_exec` {"cmd":"doctor"} carries the identical verdict
+        let mcp_body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"doctor"}}}"#;
+        let mcp_r = http_request(
+            srv.addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            Some(mcp_body),
+        )
+        .await;
+        assert_eq!(mcp_r.status, 200, "body: {}", mcp_r.body);
+        assert!(mcp_r.body.contains("indeterminate"));
+        assert!(mcp_r.body.contains("dbus permission denied"));
     }
 }

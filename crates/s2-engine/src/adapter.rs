@@ -7,17 +7,17 @@ pub use crate::pipeline::{
 use crate::S2Response;
 use s2_spec::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, AudioDeviceRecord, AudioDirection, BusFamily,
-    CardHealth, CardMode, CardTrust, ClipboardMimeEntry, DeviceClass, DeviceExport, DeviceRecord,
-    DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord, DoctorReport, ElevationLevel, HostSnapshot,
-    KoiSpaceSummary, MachineCard, MemoryMedium, MemoryPool, MetricSample, MutationReceipt,
-    NamespaceAccess, NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport,
-    NamespaceReceipt, NamespaceSensitivity, NamespaceValue, PolicyDenial, PortForm, ProcessRecord,
-    RawDeviceAtom, RawMemoryPoolAtom, RawProcessAtom, RawServiceAtom, RawSocketAtom,
-    RawStorageVolumeAtom, ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceKind,
-    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
-    SetupReport, SocketBinding, SocketProto, SocketState, StorageVolume, ThisRollup,
-    display_namespace_descriptors, normalize_color_token, round_ratio, system_events_descriptor,
-    wave1_namespace_descriptors,
+    CardHealth, CardMode, CardTrust, ClipboardMimeEntry, CoverageState, DeviceClass, DeviceExport,
+    DeviceRecord, DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord, DoctorReport,
+    ElevationLevel, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium, MemoryPool,
+    MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
+    NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity, NamespaceValue,
+    ObservationCoverage, PolicyDenial, PortForm, ProcessRecord, RawDeviceAtom, RawMemoryPoolAtom,
+    RawProcessAtom, RawServiceAtom, RawSocketAtom, RawStorageVolumeAtom, ReceiptOutcome,
+    ServiceDependency, ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction,
+    ServiceStartMode, ServiceStatus, ServiceVerb, SetupReport, SocketBinding, SocketProto,
+    SocketState, SourceObservation, StorageVolume, ThisRollup, display_namespace_descriptors,
+    normalize_color_token, round_ratio, system_events_descriptor, wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -577,6 +577,426 @@ fn map_rule_severity(severity: linqr::policy::RuleSeverity, elevated_warn: bool)
     }
 }
 
+/// Outcome of observing and auditing one required host domain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomainAuditResult {
+    pub observation: SourceObservation,
+    pub findings: Vec<AnomalyFinding>,
+}
+
+impl DomainAuditResult {
+    pub fn available(
+        domain: impl Into<String>,
+        source: impl Into<String>,
+        checks_evaluated: usize,
+        observed_at_ms: u64,
+        revision: Option<u64>,
+        findings: Vec<AnomalyFinding>,
+    ) -> Self {
+        Self {
+            observation: SourceObservation::available(
+                domain,
+                source,
+                checks_evaluated,
+                observed_at_ms,
+                revision,
+            ),
+            findings,
+        }
+    }
+
+    pub fn stale(
+        domain: impl Into<String>,
+        source: impl Into<String>,
+        checks_evaluated: usize,
+        observed_at_ms: u64,
+        revision: Option<u64>,
+        reason: impl Into<String>,
+        findings: Vec<AnomalyFinding>,
+    ) -> Self {
+        Self {
+            observation: SourceObservation::stale(
+                domain,
+                source,
+                checks_evaluated,
+                observed_at_ms,
+                revision,
+                reason,
+            ),
+            findings,
+        }
+    }
+
+    pub fn unavailable(
+        domain: impl Into<String>,
+        source: impl Into<String>,
+        observed_at_ms: u64,
+        revision: Option<u64>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            observation: SourceObservation::unavailable(
+                domain,
+                source,
+                observed_at_ms,
+                revision,
+                reason,
+            ),
+            findings: Vec::new(),
+        }
+    }
+}
+
+/// Complete single-pass host observation bundle shared by `doctor`, `this`, `card`, and `snapshot`.
+#[derive(Clone, Debug)]
+pub struct HostAuditBundle {
+    pub info: AdapterInfo,
+    pub facts: HostFacts,
+    pub memory: Vec<MemoryPool>,
+    pub storage: Vec<StorageVolume>,
+    pub devices: Vec<DeviceRecord>,
+    pub sockets: Vec<SocketBinding>,
+    pub services: Vec<ServiceRecord>,
+    pub doctor: DoctorReport,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+/// Pure aggregation rule shared by `doctor`, `this`, and `card`.
+///
+/// - Counts `total_checks_evaluated` **only** across completed (`state != unavailable`) domains.
+/// - Preserves usable `findings` from every completed or stale domain even when others fail.
+/// - Applies [`CardHealth::from_audit`]: a required source that failed, expired, or was never
+///   observed can never yield [`CardHealth::Ok`].
+pub fn aggregate_doctor_report(hostname: &str, results: Vec<DomainAuditResult>) -> DoctorReport {
+    let mut findings = Vec::new();
+    let mut observations = Vec::with_capacity(results.len());
+    let mut total_checks = 0usize;
+
+    for res in results {
+        if res.observation.state != CoverageState::Unavailable {
+            total_checks = total_checks.saturating_add(res.observation.checks_evaluated);
+            findings.extend(res.findings);
+        }
+        observations.push(res.observation);
+    }
+
+    let coverage = ObservationCoverage::from_sources(observations);
+    let health = CardHealth::from_audit(findings.len(), &coverage);
+    let anomaly_count = findings.len();
+
+    DoctorReport {
+        hostname: hostname.to_owned(),
+        health,
+        coverage,
+        total_checks_evaluated: total_checks,
+        anomaly_count,
+        findings,
+    }
+}
+
+fn audit_memory_domain(
+    memory: &[MemoryPool],
+    source: &str,
+    observed_at_ms: u64,
+    revision: Option<u64>,
+) -> DomainAuditResult {
+    use linqr::prelude::*;
+    match memory.audit(&MemoryPool::policy()).run() {
+        Ok(mem_violations) => {
+            let mut findings = Vec::new();
+            for (row, violations) in mem_violations {
+                for v in violations {
+                    let severity = if row.usage_ratio >= 0.95 {
+                        AnomalySeverity::critical
+                    } else {
+                        map_rule_severity(v.severity, false)
+                    };
+                    findings.push(AnomalyFinding {
+                        code: v.code,
+                        severity,
+                        domain: "memory".into(),
+                        entity_id: row.id.clone(),
+                        summary: format!(
+                            "Memory pool `{}` ({:?}) is at {:.1}% capacity ({} MiB free of {} MiB)",
+                            row.name,
+                            row.medium,
+                            row.usage_ratio * 100.0,
+                            row.available_mb,
+                            row.total_mb
+                        ),
+                        inspect_cmd: format!("s2 memory {}", row.id),
+                    });
+                }
+            }
+            DomainAuditResult::available(
+                "memory",
+                source,
+                memory.len(),
+                observed_at_ms,
+                revision,
+                findings,
+            )
+        }
+        Err(err) => DomainAuditResult::unavailable(
+            "memory",
+            source,
+            observed_at_ms,
+            revision,
+            format!("memory policy rule evaluation failed: {err}"),
+        ),
+    }
+}
+
+fn audit_storage_domain(
+    storage: &[StorageVolume],
+    source: &str,
+    observed_at_ms: u64,
+    revision: Option<u64>,
+) -> DomainAuditResult {
+    use linqr::prelude::*;
+    match storage.audit(&StorageVolume::policy()).run() {
+        Ok(st_violations) => {
+            let mut findings = Vec::new();
+            for (row, violations) in st_violations {
+                for v in violations {
+                    let severity = if row.usage_ratio >= 0.95 {
+                        AnomalySeverity::critical
+                    } else {
+                        map_rule_severity(v.severity, false)
+                    };
+                    findings.push(AnomalyFinding {
+                        code: v.code,
+                        severity,
+                        domain: "storage".into(),
+                        entity_id: row.id.clone(),
+                        summary: format!(
+                            "Volume `{}` ({}) is {:.1}% full ({} MiB free)",
+                            row.mount,
+                            row.filesystem,
+                            row.usage_ratio * 100.0,
+                            row.available_mb
+                        ),
+                        inspect_cmd: format!("s2 storage {}", row.id),
+                    });
+                }
+            }
+            DomainAuditResult::available(
+                "storage",
+                source,
+                storage.len(),
+                observed_at_ms,
+                revision,
+                findings,
+            )
+        }
+        Err(err) => DomainAuditResult::unavailable(
+            "storage",
+            source,
+            observed_at_ms,
+            revision,
+            format!("storage policy rule evaluation failed: {err}"),
+        ),
+    }
+}
+
+fn audit_devices_domain(
+    devices: &[DeviceRecord],
+    source: &str,
+    observed_at_ms: u64,
+    revision: Option<u64>,
+) -> DomainAuditResult {
+    use linqr::prelude::*;
+    match devices.audit(&DeviceRecord::policy()).run() {
+        Ok(dev_violations) => {
+            let mut findings = Vec::new();
+            for (row, violations) in dev_violations {
+                for v in violations {
+                    if v.code == "DEVICE_DRIVER_HEALTHY" {
+                        findings.push(AnomalyFinding {
+                            code: v.code,
+                            severity: map_rule_severity(v.severity, false),
+                            domain: "devices".into(),
+                            entity_id: row.id.clone(),
+                            summary: format!(
+                                "Device `{}` has degraded driver binding (Win32 problem_code={}: {})",
+                                row.name, row.problem_code, row.problem_reason
+                            ),
+                            inspect_cmd: format!("s2 device {}", row.id),
+                        });
+                    } else if v.code == "DEVICE_LINK_FULL_SPEED" {
+                        let detail_suffix = row
+                            .link_detail
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|d| format!(" [{d}]"))
+                            .unwrap_or_default();
+                        findings.push(AnomalyFinding {
+                            code: v.code,
+                            severity: map_rule_severity(v.severity, true),
+                            domain: "devices".into(),
+                            entity_id: row.id.clone(),
+                            summary: format!(
+                                "Device `{}` on {:?} negotiated {} Mbps below rated {} Mbps{}",
+                                row.name,
+                                row.port.connector,
+                                row.bus.speed_mbps.unwrap_or(0),
+                                row.bus.max_mbps.unwrap_or(0),
+                                detail_suffix
+                            ),
+                            inspect_cmd: "s2 devices where bus.bottlenecked".into(),
+                        });
+                    }
+                }
+            }
+            DomainAuditResult::available(
+                "devices",
+                source,
+                devices.len(),
+                observed_at_ms,
+                revision,
+                findings,
+            )
+        }
+        Err(err) => DomainAuditResult::unavailable(
+            "devices",
+            source,
+            observed_at_ms,
+            revision,
+            format!("devices policy rule evaluation failed: {err}"),
+        ),
+    }
+}
+
+fn audit_sockets_domain(
+    sockets: &[SocketBinding],
+    source: &str,
+    observed_at_ms: u64,
+    revision: Option<u64>,
+) -> DomainAuditResult {
+    use linqr::prelude::*;
+    match sockets.audit(&SocketBinding::policy()).run() {
+        Ok(sock_violations) => {
+            let mut findings = Vec::new();
+            for (row, violations) in sock_violations {
+                for v in violations {
+                    let pid_label = row
+                        .pid
+                        .map_or_else(|| "unprivileged".to_owned(), |p| p.to_string());
+                    findings.push(AnomalyFinding {
+                        code: v.code,
+                        severity: map_rule_severity(v.severity, true),
+                        domain: "sockets".into(),
+                        entity_id: row.id.clone(),
+                        summary: format!(
+                            "Sensitive port {}/{:?} ({}, pid {}) is exposed on {:?} ({})",
+                            row.port,
+                            row.protocol,
+                            row.process_name,
+                            pid_label,
+                            row.exposure,
+                            row.local_addr
+                        ),
+                        inspect_cmd: format!("s2 sockets where port={}", row.port),
+                    });
+                }
+            }
+            DomainAuditResult::available(
+                "sockets",
+                source,
+                sockets.len(),
+                observed_at_ms,
+                revision,
+                findings,
+            )
+        }
+        Err(err) => DomainAuditResult::unavailable(
+            "sockets",
+            source,
+            observed_at_ms,
+            revision,
+            format!("sockets policy rule evaluation failed: {err}"),
+        ),
+    }
+}
+
+fn audit_services_domain(
+    services: &[ServiceRecord],
+    source: &str,
+    observed_at_ms: u64,
+    revision: Option<u64>,
+) -> DomainAuditResult {
+    use linqr::prelude::*;
+    match services.audit(&ServiceRecord::policy()).run() {
+        Ok(svc_violations) => {
+            let mut findings = Vec::new();
+            for (row, violations) in svc_violations {
+                for v in violations {
+                    let meaning_suffix = if row.exit_code_meaning.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", row.exit_code_meaning)
+                    };
+                    findings.push(AnomalyFinding {
+                        code: v.code,
+                        severity: map_rule_severity(v.severity, false),
+                        domain: "services".into(),
+                        entity_id: row.id.clone(),
+                        summary: format!(
+                            "Autostart service `{}` ({}) is down with non-zero exit_code={}{}",
+                            row.id, row.display_name, row.exit_code, meaning_suffix
+                        ),
+                        inspect_cmd: format!("s2 service {}", row.id),
+                    });
+                }
+            }
+            DomainAuditResult::available(
+                "services",
+                source,
+                services.len(),
+                observed_at_ms,
+                revision,
+                findings,
+            )
+        }
+        Err(err) => DomainAuditResult::unavailable(
+            "services",
+            source,
+            observed_at_ms,
+            revision,
+            format!("services policy rule evaluation failed: {err}"),
+        ),
+    }
+}
+
+/// Compute `DoctorReport` using compiled `LinqR` `#[rules]` policies with explicit source
+/// provenance and observation timestamp.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_doctor_with_provenance(
+    hostname: &str,
+    source: &str,
+    observed_at_ms: u64,
+    revision: Option<u64>,
+    memory: &[MemoryPool],
+    storage: &[StorageVolume],
+    devices: &[DeviceRecord],
+    sockets: &[SocketBinding],
+    services: &[ServiceRecord],
+) -> DoctorReport {
+    let results = vec![
+        audit_memory_domain(memory, source, observed_at_ms, revision),
+        audit_storage_domain(storage, source, observed_at_ms, revision),
+        audit_devices_domain(devices, source, observed_at_ms, revision),
+        audit_sockets_domain(sockets, source, observed_at_ms, revision),
+        audit_services_domain(services, source, observed_at_ms, revision),
+    ];
+    aggregate_doctor_report(hostname, results)
+}
+
 /// Compute `DoctorReport` using compiled `LinqR` `#[rules]` policies across all host domains.
 pub fn evaluate_doctor(
     hostname: &str,
@@ -586,178 +1006,146 @@ pub fn evaluate_doctor(
     sockets: &[SocketBinding],
     services: &[ServiceRecord],
 ) -> DoctorReport {
-    use linqr::prelude::*;
+    evaluate_doctor_with_provenance(
+        hostname,
+        "linqr/rules",
+        now_epoch_ms(),
+        None,
+        memory,
+        storage,
+        devices,
+        sockets,
+        services,
+    )
+}
 
-    let mut findings = Vec::new();
-    let total_checks =
-        memory.len() + storage.len() + devices.len() + sockets.len() + services.len();
+/// Collects all five required host domains independently, preserving usable findings and reporting
+/// any acquisition or rule-evaluation failure as an explicit coverage gap rather than fabricating
+/// empty healthy results.
+pub fn collect_host_audit(adapter: &dyn PlatformAdapter) -> Result<HostAuditBundle, S2Error> {
+    let info = adapter.info();
+    let facts = adapter.host_facts()?;
+    let source = info.adapter_id.as_str();
 
-    if let Ok(mem_violations) = memory.audit(&MemoryPool::policy()).run() {
-        for (row, violations) in mem_violations {
-            for v in violations {
-                let severity = if row.usage_ratio >= 0.95 {
-                    AnomalySeverity::critical
-                } else {
-                    map_rule_severity(v.severity, false)
-                };
-                findings.push(AnomalyFinding {
-                    code: v.code,
-                    severity,
-                    domain: "memory".into(),
-                    entity_id: row.id.clone(),
-                    summary: format!(
-                        "Memory pool `{}` ({:?}) is at {:.1}% capacity ({} MiB free of {} MiB)",
-                        row.name,
-                        row.medium,
-                        row.usage_ratio * 100.0,
-                        row.available_mb,
-                        row.total_mb
-                    ),
-                    inspect_cmd: format!("s2 memory {}", row.id),
-                });
-            }
+    let mut results = Vec::with_capacity(5);
+
+    let mem_ts = now_epoch_ms();
+    let memory = match adapter.memory_pools() {
+        Ok(rows) => {
+            results.push(audit_memory_domain(&rows, source, mem_ts, None));
+            rows
         }
-    }
-
-    if let Ok(st_violations) = storage.audit(&StorageVolume::policy()).run() {
-        for (row, violations) in st_violations {
-            for v in violations {
-                let severity = if row.usage_ratio >= 0.95 {
-                    AnomalySeverity::critical
-                } else {
-                    map_rule_severity(v.severity, false)
-                };
-                findings.push(AnomalyFinding {
-                    code: v.code,
-                    severity,
-                    domain: "storage".into(),
-                    entity_id: row.id.clone(),
-                    summary: format!(
-                        "Volume `{}` ({}) is {:.1}% full ({} MiB free)",
-                        row.mount,
-                        row.filesystem,
-                        row.usage_ratio * 100.0,
-                        row.available_mb
-                    ),
-                    inspect_cmd: format!("s2 storage {}", row.id),
-                });
-            }
+        Err(err) => {
+            results.push(DomainAuditResult::unavailable(
+                "memory",
+                source,
+                mem_ts,
+                None,
+                err.to_string(),
+            ));
+            Vec::new()
         }
-    }
+    };
 
-    if let Ok(dev_violations) = devices.audit(&DeviceRecord::policy()).run() {
-        for (row, violations) in dev_violations {
-            for v in violations {
-                if v.code == "DEVICE_DRIVER_HEALTHY" {
-                    findings.push(AnomalyFinding {
-                        code: v.code,
-                        severity: map_rule_severity(v.severity, false),
-                        domain: "devices".into(),
-                        entity_id: row.id.clone(),
-                        summary: format!(
-                            "Device `{}` has degraded driver binding (Win32 problem_code={}: {})",
-                            row.name, row.problem_code, row.problem_reason
-                        ),
-                        inspect_cmd: format!("s2 device {}", row.id),
-                    });
-                } else if v.code == "DEVICE_LINK_FULL_SPEED" {
-                    let detail_suffix = row
-                        .link_detail
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|d| format!(" [{d}]"))
-                        .unwrap_or_default();
-                    findings.push(AnomalyFinding {
-                        code: v.code,
-                        severity: map_rule_severity(v.severity, true),
-                        domain: "devices".into(),
-                        entity_id: row.id.clone(),
-                        summary: format!(
-                            "Device `{}` on {:?} negotiated {} Mbps below rated {} Mbps{}",
-                            row.name,
-                            row.port.connector,
-                            row.bus.speed_mbps.unwrap_or(0),
-                            row.bus.max_mbps.unwrap_or(0),
-                            detail_suffix
-                        ),
-                        inspect_cmd: "s2 devices where bus.bottlenecked".into(),
-                    });
-                }
-            }
+    let stor_ts = now_epoch_ms();
+    let storage = match adapter.storage_volumes() {
+        Ok(rows) => {
+            results.push(audit_storage_domain(&rows, source, stor_ts, None));
+            rows
         }
-    }
-
-    if let Ok(sock_violations) = sockets.audit(&SocketBinding::policy()).run() {
-        for (row, violations) in sock_violations {
-            for v in violations {
-                let pid_label = row
-                    .pid
-                    .map_or_else(|| "unprivileged".to_owned(), |p| p.to_string());
-                findings.push(AnomalyFinding {
-                    code: v.code,
-                    severity: map_rule_severity(v.severity, true),
-                    domain: "sockets".into(),
-                    entity_id: row.id.clone(),
-                    summary: format!(
-                        "Sensitive port {}/{:?} ({}, pid {}) is exposed on {:?} ({})",
-                        row.port, row.protocol, row.process_name, pid_label, row.exposure, row.local_addr
-                    ),
-                    inspect_cmd: format!("s2 sockets where port={}", row.port),
-                });
-            }
+        Err(err) => {
+            results.push(DomainAuditResult::unavailable(
+                "storage",
+                source,
+                stor_ts,
+                None,
+                err.to_string(),
+            ));
+            Vec::new()
         }
-    }
+    };
 
-    if let Ok(svc_violations) = services.audit(&ServiceRecord::policy()).run() {
-        for (row, violations) in svc_violations {
-            for v in violations {
-                let meaning_suffix = if row.exit_code_meaning.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", row.exit_code_meaning)
-                };
-                findings.push(AnomalyFinding {
-                    code: v.code,
-                    severity: map_rule_severity(v.severity, false),
-                    domain: "services".into(),
-                    entity_id: row.id.clone(),
-                    summary: format!(
-                        "Autostart service `{}` ({}) is down with non-zero exit_code={}{}",
-                        row.id, row.display_name, row.exit_code, meaning_suffix
-                    ),
-                    inspect_cmd: format!("s2 service {}", row.id),
-                });
-            }
+    let dev_ts = now_epoch_ms();
+    let devices = match adapter.devices() {
+        Ok((rows, _)) => {
+            results.push(audit_devices_domain(&rows, source, dev_ts, None));
+            rows
         }
-    }
+        Err(err) => {
+            results.push(DomainAuditResult::unavailable(
+                "devices",
+                source,
+                dev_ts,
+                None,
+                err.to_string(),
+            ));
+            Vec::new()
+        }
+    };
 
-    DoctorReport {
-        hostname: hostname.to_owned(),
-        healthy: findings.is_empty(),
-        total_checks_evaluated: total_checks,
-        anomaly_count: findings.len(),
-        findings,
-    }
+    let sock_ts = now_epoch_ms();
+    let sockets = match adapter.sockets() {
+        Ok(rows) => {
+            results.push(audit_sockets_domain(&rows, source, sock_ts, None));
+            rows
+        }
+        Err(err) => {
+            results.push(DomainAuditResult::unavailable(
+                "sockets",
+                source,
+                sock_ts,
+                None,
+                err.to_string(),
+            ));
+            Vec::new()
+        }
+    };
+
+    let svc_ts = now_epoch_ms();
+    let services = match adapter.services(None) {
+        Ok(rows) => {
+            results.push(audit_services_domain(&rows, source, svc_ts, None));
+            rows
+        }
+        Err(err) => {
+            results.push(DomainAuditResult::unavailable(
+                "services",
+                source,
+                svc_ts,
+                None,
+                err.to_string(),
+            ));
+            Vec::new()
+        }
+    };
+
+    let doctor = aggregate_doctor_report(&facts.hostname, results);
+
+    Ok(HostAuditBundle {
+        info,
+        facts,
+        memory,
+        storage,
+        devices,
+        sockets,
+        services,
+        doctor,
+    })
 }
 
 pub fn assemble_this_rollup(adapter: &dyn PlatformAdapter) -> Result<ThisRollup, S2Error> {
-    let info = adapter.info();
-    let facts = adapter.host_facts()?;
-    let memory = adapter.memory_pools()?;
-    let storage = adapter.storage_volumes()?;
-    let (devices, _) = adapter.devices()?;
-    let services = adapter.services(None)?;
-    let processes = adapter.processes()?;
-    let sockets = adapter.sockets()?;
-
-    let doctor = evaluate_doctor(
-        &facts.hostname,
-        &memory,
-        &storage,
-        &devices,
-        &sockets,
-        &services,
-    );
+    let bundle = collect_host_audit(adapter)?;
+    let processes = adapter.processes().unwrap_or_default();
+    let HostAuditBundle {
+        info,
+        facts,
+        memory,
+        storage,
+        devices,
+        sockets,
+        services,
+        doctor,
+    } = bundle;
 
     let dram = memory.iter().find(|m| m.medium == MemoryMedium::dram);
     let dram_total_mb = dram.map_or(0, |m| m.total_mb);
@@ -829,6 +1217,8 @@ pub fn assemble_this_rollup(adapter: &dyn PlatformAdapter) -> Result<ThisRollup,
         processes_total: processes.len(),
         listening_sockets,
         wildcard_sockets,
+        health: doctor.health,
+        coverage: doctor.coverage,
         anomaly_count: doctor.anomaly_count,
         top_anomalies,
     })
@@ -856,22 +1246,15 @@ pub fn assemble_machine_card(
     mode: CardMode,
     port: u64,
 ) -> Result<MachineCard, S2Error> {
-    let info = adapter.info();
-    let facts = adapter.host_facts()?;
-    let memory = adapter.memory_pools()?;
-    let storage = adapter.storage_volumes()?;
-    let (devices, _) = adapter.devices()?;
-    let services = adapter.services(None)?;
-    let sockets = adapter.sockets()?;
-
-    let doctor = evaluate_doctor(
-        &facts.hostname,
-        &memory,
-        &storage,
-        &devices,
-        &sockets,
-        &services,
-    );
+    let HostAuditBundle {
+        info,
+        facts,
+        memory,
+        storage,
+        devices,
+        doctor,
+        ..
+    } = collect_host_audit(adapter)?;
 
     let dram_mb = memory
         .iter()
@@ -917,11 +1300,8 @@ pub fn assemble_machine_card(
     }
     let caps = cap_entries.join(",");
     let anomalies = doctor.anomaly_count as u64;
-    let health = if anomalies == 0 {
-        CardHealth::Ok
-    } else {
-        CardHealth::Attention
-    };
+    let health = doctor.health;
+    let coverage = doctor.coverage.state;
 
     Ok(MachineCard {
         id: facts.hostname,
@@ -943,6 +1323,7 @@ pub fn assemble_machine_card(
         caps,
         health,
         anomalies,
+        coverage,
         trust: CardTrust::Local,
         https_url: String::new(),
     })
@@ -970,22 +1351,15 @@ pub fn enrich_machine_card_with_koi(card: &mut MachineCard, koi: &KoiSpaceSummar
 
 /// Captures a point-in-time [`HostSnapshot`] for drift comparison via `s2 diff <path>`.
 pub fn capture_host_snapshot(adapter: &dyn PlatformAdapter) -> Result<HostSnapshot, S2Error> {
-    let facts = adapter.host_facts()?;
-    let memory = adapter.memory_pools()?;
-    let storage = adapter.storage_volumes()?;
-    let (devices, _) = adapter.devices()?;
-    let services = adapter.services(None)?;
-    let processes = adapter.processes()?;
-    let sockets = adapter.sockets()?;
-
-    let doctor = evaluate_doctor(
-        &facts.hostname,
-        &memory,
-        &storage,
-        &devices,
-        &sockets,
-        &services,
-    );
+    let HostAuditBundle {
+        facts,
+        memory,
+        sockets,
+        services,
+        doctor,
+        ..
+    } = collect_host_audit(adapter)?;
+    let processes = adapter.processes().unwrap_or_default();
 
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2740,6 +3114,7 @@ impl FixtureFleetProvider {
                 caps: "dxgi_vram,win32_scm,nt_process_info".into(),
                 health: CardHealth::Ok,
                 anomalies: 0,
+                coverage: CoverageState::Available,
                 trust: CardTrust::Verified,
                 https_url: "https://s2.leo-desktop-01.internal".into(),
             },
@@ -2763,6 +3138,7 @@ impl FixtureFleetProvider {
                 caps: "procfs,sysfs_pci_usb,drm_vram,nvidia_vram,systemd".into(),
                 health: CardHealth::Attention,
                 anomalies: 1,
+                coverage: CoverageState::Available,
                 trust: CardTrust::Verified,
                 https_url: "https://s2.test-01.internal".into(),
             },
@@ -2786,6 +3162,7 @@ impl FixtureFleetProvider {
                 caps: "procfs,sysfs_pci_usb,systemd".into(),
                 health: CardHealth::Ok,
                 anomalies: 0,
+                coverage: CoverageState::Available,
                 trust: CardTrust::Ambient,
                 https_url: String::new(),
             },
@@ -3095,5 +3472,320 @@ impl FleetProvider for FixtureFleetProvider {
         }
         let peer_engine = crate::S2Engine::new(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
         peer_engine.execute_str(cmd)
+    }
+}
+
+#[cfg(test)]
+mod s2_01_observation_coverage_tests {
+    use super::*;
+
+    /// Deterministic test adapter that can simulate empty clean domains, real findings,
+    /// and per-domain acquisition failures (e.g. permission denied on `services`).
+    struct CoverageFixtureAdapter {
+        fail_services: Option<String>,
+        include_device_finding: bool,
+    }
+
+    impl PlatformAdapter for CoverageFixtureAdapter {
+        fn info(&self) -> AdapterInfo {
+            AdapterInfo {
+                adapter_id: "fixture/coverage-test".into(),
+                os_family: "linux".into(),
+                arch: "x86_64".into(),
+                elevation: ElevationLevel::standard,
+                caller_user: "test".into(),
+                capabilities: vec!["procfs".into(), "systemd".into()],
+            }
+        }
+
+        fn host_facts(&self) -> Result<HostFacts, S2Error> {
+            Ok(HostFacts {
+                hostname: "cov-node".into(),
+                os_family: "linux".into(),
+                os_version: "FixtureOS 1.0".into(),
+                kernel_build: "6.18.0".into(),
+                arch: "x86_64".into(),
+                cpu_brand: "Test CPU".into(),
+                physical_cores: 4,
+                logical_cpus: 8,
+                cpu_usage_ratio: 0.1,
+                uptime_secs: 1000,
+            })
+        }
+
+        fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+            Ok(Vec::new())
+        }
+
+        fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+            Ok(Vec::new())
+        }
+
+        fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+            if !self.include_device_finding {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let bottlenecked = DeviceRecord::from_atom(RawDeviceAtom {
+                id: "net-0".into(),
+                parent_id: None,
+                name: "Test 2.5GbE NIC".into(),
+                class: DeviceClass::net,
+                vendor: "TestVendor".into(),
+                bus_family: BusFamily::pci,
+                port_form: PortForm::card_edge,
+                present_driver: true,
+                problem_code: 0,
+                speed_mbps: Some(1000),
+                max_mbps: Some(2500),
+                link_detail: Some("1000 / 2500 Mbps".into()),
+                vram_mb: None,
+                driver_service: Some("r8169".into()),
+                driver_version: None,
+                driver_date: None,
+                export_target: None,
+                native_instance_id: "PCI\\TEST".into(),
+            });
+            Ok((vec![bottlenecked], Vec::new()))
+        }
+
+        fn services(&self, _point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+            if let Some(ref reason) = self.fail_services {
+                return Err(S2Error::Adapter(reason.clone()));
+            }
+            Ok(Vec::new())
+        }
+
+        fn service_dependencies(&self) -> Result<Vec<ServiceDependency>, S2Error> {
+            Ok(Vec::new())
+        }
+
+        fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+            Ok(Vec::new())
+        }
+
+        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+            Ok(Vec::new())
+        }
+
+        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+            Ok(Vec::new())
+        }
+
+        fn service_verb(
+            &self,
+            id: &str,
+            _verb: ServiceVerb,
+            _dry_run: bool,
+        ) -> Result<MutationReceipt, S2Error> {
+            Err(S2Error::NotFound {
+                domain: "services".into(),
+                id: id.into(),
+            })
+        }
+    }
+
+    fn sample_finding() -> AnomalyFinding {
+        AnomalyFinding {
+            code: "DEVICE_LINK_FULL_SPEED".into(),
+            severity: AnomalySeverity::warning,
+            domain: "devices".into(),
+            entity_id: "net-0".into(),
+            summary: "Device `net-0` negotiated 1000 Mbps below rated 2500 Mbps".into(),
+            inspect_cmd: "s2 devices where bus.bottlenecked".into(),
+        }
+    }
+
+    #[test]
+    fn truth_matrix_pure_aggregation_distinguishes_all_four_outcomes() {
+        let t_fresh = 1_700_000_050_000_u64;
+        let t_stale = 1_699_999_000_000_u64;
+
+        // Row 1: All required checks completed + None -> Healthy (Ok)
+        let row1 = aggregate_doctor_report(
+            "cov-node",
+            vec![
+                DomainAuditResult::available("memory", "linqr/rules", 0, t_fresh, Some(1), vec![]),
+                DomainAuditResult::available("storage", "linqr/rules", 0, t_fresh, Some(1), vec![]),
+                DomainAuditResult::available("devices", "linqr/rules", 0, t_fresh, Some(1), vec![]),
+                DomainAuditResult::available("sockets", "linqr/rules", 0, t_fresh, Some(1), vec![]),
+                DomainAuditResult::available("services", "linqr/rules", 0, t_fresh, Some(1), vec![]),
+            ],
+        );
+        assert_eq!(row1.health, CardHealth::Ok);
+        assert!(row1.is_healthy());
+        assert_eq!(row1.coverage.state, CoverageState::Available);
+        assert_eq!(row1.coverage.completed_domains, 5);
+        assert_eq!(row1.coverage.degraded_domains, 0);
+        assert_eq!(row1.total_checks_evaluated, 0);
+
+        // Row 2: All required checks completed + Present -> Attention with evidence
+        let row2 = aggregate_doctor_report(
+            "cov-node",
+            vec![
+                DomainAuditResult::available("memory", "linqr/rules", 2, t_fresh, Some(2), vec![]),
+                DomainAuditResult::available("storage", "linqr/rules", 1, t_fresh, Some(2), vec![]),
+                DomainAuditResult::available(
+                    "devices",
+                    "linqr/rules",
+                    1,
+                    t_fresh,
+                    Some(2),
+                    vec![sample_finding()],
+                ),
+                DomainAuditResult::available("sockets", "linqr/rules", 3, t_fresh, Some(2), vec![]),
+                DomainAuditResult::available("services", "linqr/rules", 5, t_fresh, Some(2), vec![]),
+            ],
+        );
+        assert_eq!(row2.health, CardHealth::Attention);
+        assert!(!row2.is_healthy());
+        assert_eq!(row2.coverage.state, CoverageState::Available);
+        assert_eq!(row2.total_checks_evaluated, 12);
+        assert_eq!(row2.anomaly_count, 1);
+
+        // Row 3a: Required rule evaluation failure alongside 4 empty domains -> Indeterminate (NEVER Ok!)
+        let row3_err = aggregate_doctor_report(
+            "cov-node",
+            vec![
+                DomainAuditResult::available("memory", "linqr/rules", 0, t_fresh, Some(3), vec![]),
+                DomainAuditResult::available("storage", "linqr/rules", 0, t_fresh, Some(3), vec![]),
+                DomainAuditResult::available("devices", "linqr/rules", 0, t_fresh, Some(3), vec![]),
+                DomainAuditResult::available("sockets", "linqr/rules", 0, t_fresh, Some(3), vec![]),
+                DomainAuditResult::unavailable(
+                    "services",
+                    "linqr/rules",
+                    t_fresh,
+                    Some(3),
+                    "services policy rule evaluation failed: injected error",
+                ),
+            ],
+        );
+        assert_eq!(row3_err.health, CardHealth::Indeterminate);
+        assert!(!row3_err.is_healthy());
+        assert_eq!(row3_err.coverage.state, CoverageState::Partial);
+        assert_eq!(row3_err.coverage.completed_domains, 4);
+        assert_eq!(row3_err.coverage.degraded_domains, 1);
+        assert_eq!(row3_err.anomaly_count, 0);
+        let gap = row3_err.coverage.gaps().next().expect("services gap");
+        assert_eq!(gap.domain, "services");
+        assert_eq!(gap.checks_evaluated, 0);
+        assert!(
+            gap.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("injected error"))
+        );
+
+        // Row 3b: Expired/stale required check + zero findings -> Indeterminate with freshness floor
+        let row3_stale = aggregate_doctor_report(
+            "cov-node",
+            vec![
+                DomainAuditResult::available("memory", "linqr/rules", 2, t_fresh, None, vec![]),
+                DomainAuditResult::available("storage", "linqr/rules", 1, t_fresh, None, vec![]),
+                DomainAuditResult::stale(
+                    "devices",
+                    "linqr/rules",
+                    1,
+                    t_stale,
+                    None,
+                    "device snapshot expired (>30s)",
+                    vec![],
+                ),
+                DomainAuditResult::available("sockets", "linqr/rules", 2, t_fresh, None, vec![]),
+                DomainAuditResult::available("services", "linqr/rules", 4, t_fresh, None, vec![]),
+            ],
+        );
+        assert_eq!(row3_stale.health, CardHealth::Indeterminate);
+        assert_eq!(row3_stale.coverage.state, CoverageState::Stale);
+        assert_eq!(row3_stale.coverage.observed_at_ms, t_stale);
+        assert_eq!(row3_stale.total_checks_evaluated, 10);
+
+        // Row 4: Some checks succeeded with a finding + another failed -> Attention WITH findings AND gaps
+        let row4 = aggregate_doctor_report(
+            "cov-node",
+            vec![
+                DomainAuditResult::available("memory", "linqr/rules", 2, t_fresh, None, vec![]),
+                DomainAuditResult::available("storage", "linqr/rules", 1, t_fresh, None, vec![]),
+                DomainAuditResult::available(
+                    "devices",
+                    "linqr/rules",
+                    1,
+                    t_fresh,
+                    None,
+                    vec![sample_finding()],
+                ),
+                DomainAuditResult::available("sockets", "linqr/rules", 2, t_fresh, None, vec![]),
+                DomainAuditResult::unavailable(
+                    "services",
+                    "fixture/scm",
+                    t_fresh,
+                    None,
+                    "access denied enumerating SCM",
+                ),
+            ],
+        );
+        assert_eq!(row4.health, CardHealth::Attention);
+        assert_eq!(row4.coverage.state, CoverageState::Partial);
+        assert_eq!(row4.total_checks_evaluated, 6);
+        assert_eq!(row4.anomaly_count, 1);
+        assert_eq!(row4.findings[0].code, "DEVICE_LINK_FULL_SPEED");
+        assert_eq!(row4.coverage.gaps().count(), 1);
+    }
+
+    #[test]
+    fn single_aggregation_rule_agrees_across_doctor_this_card_and_mdns_txt() {
+        // 1. Clean empty host -> Ok / Available across doctor, this, card
+        let clean = CoverageFixtureAdapter {
+            fail_services: None,
+            include_device_finding: false,
+        };
+        let doc_ok = collect_host_audit(&clean).unwrap().doctor;
+        let this_ok = assemble_this_rollup(&clean).unwrap();
+        let card_ok = assemble_machine_card(&clean, CardMode::Ro, 7722).unwrap();
+        assert_eq!(doc_ok.health, CardHealth::Ok);
+        assert_eq!(this_ok.health, CardHealth::Ok);
+        assert_eq!(card_ok.health, CardHealth::Ok);
+        assert_eq!(card_ok.coverage, CoverageState::Available);
+
+        // 2. Denied `services` with no other findings -> Indeterminate / Partial everywhere
+        let denied = CoverageFixtureAdapter {
+            fail_services: Some("permission denied reading service table".into()),
+            include_device_finding: false,
+        };
+        let doc_ind = collect_host_audit(&denied).unwrap().doctor;
+        let this_ind = assemble_this_rollup(&denied).unwrap();
+        let card_ind = assemble_machine_card(&denied, CardMode::Ro, 7722).unwrap();
+        assert_eq!(doc_ind.health, CardHealth::Indeterminate);
+        assert_eq!(this_ind.health, CardHealth::Indeterminate);
+        assert_eq!(card_ind.health, CardHealth::Indeterminate);
+        assert_eq!(doc_ind.coverage.state, CoverageState::Partial);
+        assert_eq!(this_ind.coverage.state, CoverageState::Partial);
+        assert_eq!(card_ind.coverage, CoverageState::Partial);
+        assert_eq!(doc_ind.total_checks_evaluated, 0);
+
+        // Verify mDNS TXT round-trip preserves Indeterminate + Partial faithfully.
+        let txt = card_ind.to_mdns_txt();
+        let roundtrip =
+            MachineCard::from_mdns_txt(&card_ind.id, "192.0.2.50", 7722, &txt).expect("roundtrip");
+        assert_eq!(roundtrip.health, CardHealth::Indeterminate);
+        assert_eq!(roundtrip.coverage, CoverageState::Partial);
+        assert_eq!(roundtrip.anomalies, 0);
+
+        // 3. Denied `services` + real device finding -> Attention / Partial everywhere (findings preserved!)
+        let partial_with_finding = CoverageFixtureAdapter {
+            fail_services: Some("permission denied reading service table".into()),
+            include_device_finding: true,
+        };
+        let doc_att = collect_host_audit(&partial_with_finding).unwrap().doctor;
+        let this_att = assemble_this_rollup(&partial_with_finding).unwrap();
+        let card_att = assemble_machine_card(&partial_with_finding, CardMode::Ro, 7722).unwrap();
+        assert_eq!(doc_att.health, CardHealth::Attention);
+        assert_eq!(this_att.health, CardHealth::Attention);
+        assert_eq!(card_att.health, CardHealth::Attention);
+        assert_eq!(doc_att.coverage.state, CoverageState::Partial);
+        assert_eq!(this_att.coverage.state, CoverageState::Partial);
+        assert_eq!(card_att.coverage, CoverageState::Partial);
+        assert_eq!(doc_att.total_checks_evaluated, 1);
+        assert_eq!(doc_att.anomaly_count, 1);
+        assert_eq!(this_att.anomaly_count, 1);
+        assert_eq!(card_att.anomalies, 1);
     }
 }

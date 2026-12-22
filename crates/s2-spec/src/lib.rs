@@ -2,6 +2,7 @@
 
 pub mod domains;
 pub mod namespace;
+pub mod observation;
 pub mod policy;
 pub mod receipt;
 pub mod schema;
@@ -9,6 +10,7 @@ pub mod setup;
 
 pub use domains::*;
 pub use namespace::*;
+pub use observation::*;
 pub use policy::*;
 pub use receipt::*;
 pub use schema::*;
@@ -266,6 +268,7 @@ mod tests {
             caps: "dxgi_vram,win32_scm,nt_process_info".into(),
             health: CardHealth::Ok,
             anomalies: 0,
+            coverage: CoverageState::Available,
             trust: CardTrust::Ambient,
             https_url: String::new(),
         };
@@ -304,7 +307,19 @@ mod tests {
         let mode_col = schema.columns.iter().find(|c| c.path == ["mode"]).unwrap();
         assert_eq!(mode_col.variants, Some(&["local", "ro", "rw"][..]));
         let health_col = schema.columns.iter().find(|c| c.path == ["health"]).unwrap();
-        assert_eq!(health_col.variants, Some(&["ok", "attention"][..]));
+        assert_eq!(
+            health_col.variants,
+            Some(&["ok", "attention", "indeterminate"][..])
+        );
+        let cov_col = schema
+            .columns
+            .iter()
+            .find(|c| c.path == ["coverage"])
+            .unwrap();
+        assert_eq!(
+            cov_col.variants,
+            Some(&["available", "partial", "stale", "unavailable"][..])
+        );
         let trust_col = schema.columns.iter().find(|c| c.path == ["trust"]).unwrap();
         assert_eq!(trust_col.variants, Some(&["verified", "ambient", "local"][..]));
     }

@@ -595,7 +595,8 @@ mod tests {
         let doc_resp = call_tool(&engine, 1, "s2_exec", json!({ "cmd": "doctor" }));
         let doc = extract_tool_json(&doc_resp);
         assert_eq!(doc["kind"], "doctor");
-        assert_eq!(doc["healthy"], false);
+        assert_eq!(doc["health"], "attention");
+        assert_eq!(doc["coverage"]["state"], "available");
         assert!(doc["anomaly_count"].as_u64().unwrap() >= 4);
 
         // Shell-Native LINQ: services where status=up (and backwards-compatible `this services ...`)

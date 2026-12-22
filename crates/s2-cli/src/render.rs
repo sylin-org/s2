@@ -3,7 +3,7 @@ use s2_engine::{
     S2Error, S2Response, WatchSpec, namespace_collection_schema, schema_for_domain,
 };
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, DoctorReport,
+    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, DoctorReport,
     DomainDescriptor, ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt,
     NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome,
     S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview, ThisRollup,
@@ -651,28 +651,73 @@ fn render_host_rollup(r: &ThisRollup) -> String {
         }
     );
 
-    if r.anomaly_count == 0 {
-        let _ = writeln!(out, "  health       : OK (0 anomalies)");
-    } else {
-        let noun = if r.anomaly_count == 1 {
-            "anomaly"
-        } else {
-            "anomalies"
-        };
-        let _ = writeln!(
-            out,
-            "  health       : ATTENTION ({} {noun})",
-            r.anomaly_count
-        );
-        for f in &r.top_anomalies {
-            write_anomaly_line(&mut out, f, "    ");
+    match r.health {
+        CardHealth::Ok => {
+            let _ = writeln!(out, "  health       : OK (0 anomalies)");
         }
-        if r.anomaly_count > r.top_anomalies.len() {
+        CardHealth::Indeterminate => {
             let _ = writeln!(
                 out,
-                "    ... {} more",
-                r.anomaly_count - r.top_anomalies.len()
+                "  health       : INDETERMINATE (coverage={}, {} gap{})",
+                r.coverage.state.as_str(),
+                r.coverage.degraded_domains,
+                if r.coverage.degraded_domains == 1 { "" } else { "s" }
             );
+            for gap in r.coverage.gaps() {
+                let reason = gap.reason.as_deref().unwrap_or("observation unavailable");
+                let _ = writeln!(
+                    out,
+                    "    [GAP] [{}] {} ({}) — {}",
+                    gap.state.as_str(),
+                    gap.domain,
+                    gap.source,
+                    reason
+                );
+            }
+        }
+        CardHealth::Attention => {
+            let noun = if r.anomaly_count == 1 {
+                "anomaly"
+            } else {
+                "anomalies"
+            };
+            if r.coverage.is_complete() {
+                let _ = writeln!(
+                    out,
+                    "  health       : ATTENTION ({} {noun})",
+                    r.anomaly_count
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  health       : ATTENTION ({} {noun}; coverage={}, {} gap{})",
+                    r.anomaly_count,
+                    r.coverage.state.as_str(),
+                    r.coverage.degraded_domains,
+                    if r.coverage.degraded_domains == 1 { "" } else { "s" }
+                );
+            }
+            for f in &r.top_anomalies {
+                write_anomaly_line(&mut out, f, "    ");
+            }
+            if r.anomaly_count > r.top_anomalies.len() {
+                let _ = writeln!(
+                    out,
+                    "    ... {} more",
+                    r.anomaly_count - r.top_anomalies.len()
+                );
+            }
+            for gap in r.coverage.gaps() {
+                let reason = gap.reason.as_deref().unwrap_or("observation unavailable");
+                let _ = writeln!(
+                    out,
+                    "    [GAP] [{}] {} ({}) — {}",
+                    gap.state.as_str(),
+                    gap.domain,
+                    gap.source,
+                    reason
+                );
+            }
         }
     }
 
@@ -858,9 +903,10 @@ fn render_card(card: &MachineCard) -> String {
     };
     let _ = writeln!(
         out,
-        "  health       : {} ({} {noun})",
+        "  health       : {} ({} {noun}, coverage: {})",
         card.health.as_str(),
-        card.anomalies
+        card.anomalies,
+        card.coverage.as_str()
     );
 
     let caps: Vec<&str> = card
@@ -1053,31 +1099,82 @@ fn render_fleet_result(
 fn render_doctor(report: &DoctorReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DOCTOR AUDIT: {}", report.hostname);
-    let status = if report.healthy {
-        "OK (0 anomalies)".to_owned()
-    } else {
-        let noun = if report.anomaly_count == 1 {
-            "anomaly"
-        } else {
-            "anomalies"
-        };
-        format!("ATTENTION ({} {noun})", report.anomaly_count)
+    let status = match report.health {
+        CardHealth::Ok => "OK (0 anomalies)".to_owned(),
+        CardHealth::Indeterminate => format!(
+            "INDETERMINATE (coverage={}, {} gap{})",
+            report.coverage.state.as_str(),
+            report.coverage.degraded_domains,
+            if report.coverage.degraded_domains == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+        CardHealth::Attention => {
+            let noun = if report.anomaly_count == 1 {
+                "anomaly"
+            } else {
+                "anomalies"
+            };
+            if report.coverage.is_complete() {
+                format!("ATTENTION ({} {noun})", report.anomaly_count)
+            } else {
+                format!(
+                    "ATTENTION ({} {noun}; coverage={}, {} gap{})",
+                    report.anomaly_count,
+                    report.coverage.state.as_str(),
+                    report.coverage.degraded_domains,
+                    if report.coverage.degraded_domains == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )
+            }
+        }
     };
-    let _ = writeln!(out, "  health  : {status}");
+    let _ = writeln!(out, "  health   : {status}");
     let _ = writeln!(
         out,
-        "  checked : {} entities across memory, storage, devices, sockets, services",
+        "  coverage : {} ({}/{} domains complete, observed_at_ms={})",
+        report.coverage.state.as_str(),
+        report.coverage.completed_domains,
+        report.coverage.sources.len(),
+        report.coverage.observed_at_ms
+    );
+    let _ = writeln!(
+        out,
+        "  checked  : {} entities across completed domains",
         report.total_checks_evaluated
     );
 
-    if report.findings.is_empty() {
+    if report.findings.is_empty() && report.coverage.is_complete() {
         out.push('\n');
         let _ = writeln!(out, "  No policy violations or synthetic anomalies detected.");
-    } else {
+    } else if !report.findings.is_empty() {
         out.push('\n');
         let _ = writeln!(out, "FINDINGS ({}):", report.findings.len());
         for f in &report.findings {
             write_anomaly_line(&mut out, f, "  ");
+        }
+    }
+
+    let gaps: Vec<_> = report.coverage.gaps().collect();
+    if !gaps.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "COVERAGE GAPS ({}):", gaps.len());
+        for gap in gaps {
+            let reason = gap.reason.as_deref().unwrap_or("observation unavailable");
+            let _ = writeln!(
+                out,
+                "  [{}] {} (source={}, observed_at_ms={}): {}",
+                gap.state.as_str().to_ascii_uppercase(),
+                gap.domain,
+                gap.source,
+                gap.observed_at_ms,
+                reason
+            );
         }
     }
 
@@ -2574,6 +2671,7 @@ mod tests {
             caps: "gpu,nvme".into(),
             health: CardHealth::Ok,
             anomalies: 0,
+            coverage: s2_spec::CoverageState::Available,
             trust: CardTrust::Verified,
             https_url: "https://s2.stone-ember.internal".into(),
         };
@@ -2840,7 +2938,16 @@ mod tests {
         );
         let healthy_doctor = DoctorReport {
             hostname: "node-zero".into(),
-            healthy: true,
+            health: CardHealth::Ok,
+            coverage: s2_spec::ObservationCoverage::from_sources(vec![
+                s2_spec::SourceObservation::available(
+                    "memory",
+                    "test/adapter",
+                    12,
+                    1_700_000_000_000,
+                    None,
+                ),
+            ]),
             anomaly_count: 0,
             total_checks_evaluated: 12,
             findings: Vec::new(),

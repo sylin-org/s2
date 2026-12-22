@@ -360,6 +360,7 @@ mod tests {
                 CardHealth::Attention
             },
             anomalies,
+            coverage: s2_spec::CoverageState::Available,
             trust: s2_spec::CardTrust::Ambient,
             https_url: String::new(),
         }

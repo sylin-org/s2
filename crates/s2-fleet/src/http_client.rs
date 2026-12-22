@@ -625,6 +625,7 @@ mod tests {
             caps: "dxgi_vram,win32_scm".to_owned(),
             health: CardHealth::Ok,
             anomalies: 0,
+            coverage: s2_spec::CoverageState::Available,
             trust: s2_spec::CardTrust::Ambient,
             https_url: String::new(),
         }

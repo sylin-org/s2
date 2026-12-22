@@ -1,3 +1,4 @@
+use crate::observation::{CoverageState, ObservationCoverage};
 use linqr::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1064,10 +1065,18 @@ pub struct AnomalyFinding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub hostname: String,
-    pub healthy: bool,
+    pub health: CardHealth,
+    pub coverage: ObservationCoverage,
     pub total_checks_evaluated: usize,
     pub anomaly_count: usize,
     pub findings: Vec<AnomalyFinding>,
+}
+
+impl DoctorReport {
+    /// Returns `true` only when all required domains completed cleanly with zero findings.
+    pub const fn is_healthy(&self) -> bool {
+        matches!(self.health, CardHealth::Ok)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1101,6 +1110,8 @@ pub struct ThisRollup {
     pub processes_total: usize,
     pub listening_sockets: usize,
     pub wildcard_sockets: usize,
+    pub health: CardHealth,
+    pub coverage: ObservationCoverage,
     pub anomaly_count: usize,
     pub top_anomalies: Vec<AnomalyFinding>,
 }
@@ -1138,13 +1149,19 @@ impl CardMode {
     }
 }
 
-/// High-level anomaly health rollup advertised in a host's `MachineCard`.
+/// Canonical 3-state health verdict shared by `doctor`, `this`, and `card`.
+///
+/// - `Ok`: All required observations completed cleanly with zero findings.
+/// - `Attention`: One or more anomaly findings are present (preserving any coverage gaps too).
+/// - `Indeterminate`: Zero findings were observed, but at least one required observation failed,
+///   expired, lacked permission, or was never collected.
 #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[linqr(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum CardHealth {
     Ok,
     Attention,
+    Indeterminate,
 }
 
 impl CardHealth {
@@ -1152,14 +1169,27 @@ impl CardHealth {
         match self {
             Self::Ok => "ok",
             Self::Attention => "attention",
+            Self::Indeterminate => "indeterminate",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "ok" => Some(Self::Ok),
+            "ok" | "healthy" => Some(Self::Ok),
             "attention" => Some(Self::Attention),
+            "indeterminate" | "unknown" => Some(Self::Indeterminate),
             _ => None,
+        }
+    }
+
+    /// Single canonical verdict rule shared across `doctor`, `this`, and `card`.
+    pub const fn from_audit(findings_count: usize, coverage: &ObservationCoverage) -> Self {
+        if findings_count > 0 {
+            Self::Attention
+        } else if coverage.is_complete() {
+            Self::Ok
+        } else {
+            Self::Indeterminate
         }
     }
 }
@@ -1217,6 +1247,8 @@ pub struct MachineCard {
     pub health: CardHealth,
     pub anomalies: u64,
     #[serde(default)]
+    pub coverage: CoverageState,
+    #[serde(default)]
     pub trust: CardTrust,
     #[serde(default)]
     pub https_url: String,
@@ -1259,6 +1291,7 @@ impl MachineCard {
             ("caps".to_owned(), truncate_clean(&self.caps, 128)),
             ("health".to_owned(), self.health.as_str().to_owned()),
             ("anom".to_owned(), self.anomalies.to_string()),
+            ("cov".to_owned(), self.coverage.as_str().to_owned()),
         ]
     }
 
@@ -1308,13 +1341,19 @@ impl MachineCard {
             .get("anom")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0);
+        let coverage = map
+            .get("cov")
+            .and_then(|v| CoverageState::parse(v))
+            .unwrap_or(CoverageState::Available);
         let health = map
             .get("health")
             .and_then(|v| CardHealth::parse(v))
-            .unwrap_or(if anomalies == 0 {
+            .unwrap_or(if anomalies > 0 {
+                CardHealth::Attention
+            } else if coverage.is_complete() {
                 CardHealth::Ok
             } else {
-                CardHealth::Attention
+                CardHealth::Indeterminate
             });
 
         Some(Self {
@@ -1337,6 +1376,7 @@ impl MachineCard {
             caps: map.get("caps").copied().unwrap_or("").trim().to_owned(),
             health,
             anomalies,
+            coverage,
             trust: CardTrust::Ambient,
             https_url: String::new(),
         })

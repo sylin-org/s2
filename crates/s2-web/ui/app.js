@@ -424,19 +424,24 @@
   }
 
   function buildHealthSignal(healthy, anomalies, { compact = false, healthLabel = "attention" } = {}) {
-    if (healthy) {
+    const labelLow = String(healthLabel || "").toLowerCase();
+    if (healthy && labelLow !== "indeterminate") {
       return buildMetaIcon("ok", { compact, title: "Healthy · 0 anomalies" });
     }
     const count = Number(anomalies || 0);
-    const tip = `${healthLabel} · ${count} ${count === 1 ? "anomaly" : "anomalies"}`;
+    const tip = labelLow === "indeterminate"
+      ? "indeterminate · incomplete observation coverage"
+      : `${healthLabel} · ${count} ${count === 1 ? "anomaly" : "anomalies"}`;
     const node = el("span", {
-      class: "signal-inline warn",
+      class: labelLow === "indeterminate" ? "signal-inline info" : "signal-inline warn",
       title: tip,
       "aria-label": tip
     });
-    node.appendChild(buildMetaIcon("warn", { compact, title: tip }));
+    node.appendChild(buildMetaIcon(labelLow === "indeterminate" ? "info" : "warn", { compact, title: tip }));
     if (count > 0) {
       node.appendChild(el("span", { text: String(count) }));
+    } else if (labelLow === "indeterminate") {
+      node.appendChild(el("span", { text: "?" }));
     }
     return node;
   }
@@ -1427,13 +1432,20 @@
     const wrap = el("div", { class: "triage-strip" });
     const count = Number(doctor?.anomaly_count || 0);
     const checks = Number(doctor?.total_checks_evaluated || 0);
+    const health = String(doctor?.health || (count === 0 ? "ok" : "attention")).toLowerCase();
+    const covState = String(doctor?.coverage?.state || "available").toLowerCase();
+    const gaps = Array.isArray(doctor?.coverage?.sources)
+      ? doctor.coverage.sources.filter((s) => String(s.state || "").toLowerCase() !== "available")
+      : [];
 
     wrap.appendChild(el("div", { class: "triage-head" },
       el("span", { class: "kicker", text: "Doctor & health triage" }),
       doctor
-        ? (count === 0
+        ? (health === "ok"
             ? buildCellSignal(`all clear · ${checks} checks`, "ok", "ok")
-            : el("span", { class: "results-meta", text: `${count} ${count === 1 ? "finding" : "findings"} · ${checks} checks` }))
+            : health === "indeterminate"
+              ? buildCellSignal(`indeterminate · ${gaps.length} gap${gaps.length === 1 ? "" : "s"} · ${checks} checks`, "info", "info")
+              : el("span", { class: "results-meta", text: `${count} ${count === 1 ? "finding" : "findings"} · ${checks} checks${gaps.length ? ` · ${gaps.length} gap${gaps.length === 1 ? "" : "s"}` : ""}` }))
         : null
     ));
 
@@ -1452,11 +1464,29 @@
       return wrap;
     }
 
-    if (count === 0) {
+    if (health === "ok" && count === 0 && gaps.length === 0) {
       wrap.appendChild(el("div", { class: "triage-clear" },
         el("span", { text: `All clear — zero anomalies across ${checks} audited entities.` }),
         el("span", { class: "badge ok", text: "Healthy" })
       ));
+      return wrap;
+    }
+
+    if (gaps.length > 0) {
+      const gapBox = el("div", { class: "triage-list" });
+      for (const gap of gaps) {
+        gapBox.appendChild(el("div", { class: "triage-item advisory" },
+          el("div", { class: "triage-row" },
+            el("span", { class: "badge info", text: String(gap.state || covState).toUpperCase() }),
+            el("strong", { text: `Coverage gap: ${gap.domain || "domain"}` }),
+            el("span", { class: "muted-note", text: gap.reason || "observation unavailable" })
+          )
+        ));
+      }
+      wrap.appendChild(gapBox);
+    }
+
+    if (count === 0) {
       return wrap;
     }
 

@@ -11,11 +11,13 @@ pub mod pipeline;
 pub mod watch;
 
 pub use adapter::{
-    AudioEncoderSession, EncodedAudioChunk, EncodedVideoChunk, FixtureAdapter,
-    FixtureFleetProvider, FleetProvider, HardwareAccel, HostFacts, MediaFileOpenOptions,
-    MediaFilePacket, MediaFileProbe, MediaFileReaderSession, NoopFleetProvider, PlatformAdapter,
-    S2Error, VideoEncodeOptions, VideoEncoderSession, assemble_machine_card, assemble_this_rollup,
-    capture_host_snapshot, enrich_machine_card_with_koi, evaluate_doctor,
+    AudioEncoderSession, DomainAuditResult, EncodedAudioChunk, EncodedVideoChunk, FixtureAdapter,
+    FixtureFleetProvider, FleetProvider, HardwareAccel, HostAuditBundle, HostFacts,
+    MediaFileOpenOptions, MediaFilePacket, MediaFileProbe, MediaFileReaderSession,
+    NoopFleetProvider, PlatformAdapter, S2Error, VideoEncodeOptions, VideoEncoderSession,
+    aggregate_doctor_report, assemble_machine_card, assemble_this_rollup, capture_host_snapshot,
+    collect_host_audit, enrich_machine_card_with_koi, evaluate_doctor,
+    evaluate_doctor_with_provenance,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
 pub use codec::{
@@ -639,20 +641,7 @@ impl S2Engine {
     }
 
     fn run_doctor(&self) -> Result<DoctorReport, S2Error> {
-        let facts = self.adapter.host_facts()?;
-        let memory = self.adapter.memory_pools()?;
-        let storage = self.adapter.storage_volumes()?;
-        let (devices, _) = self.adapter.devices()?;
-        let sockets = self.adapter.sockets()?;
-        let services = self.adapter.services(None)?;
-        Ok(evaluate_doctor(
-            &facts.hostname,
-            &memory,
-            &storage,
-            &devices,
-            &sockets,
-            &services,
-        ))
+        Ok(collect_host_audit(self.adapter.as_ref())?.doctor)
     }
 
     fn execute_explain(&self, target: &str) -> Result<S2Response, S2Error> {
@@ -807,21 +796,14 @@ impl S2Engine {
         }
 
         // 2. Vertical axis (S² live host telemetry)
-        let facts = self.adapter.host_facts()?;
-        let memory = self.adapter.memory_pools()?;
-        let storage = self.adapter.storage_volumes()?;
-        let (devices, _) = self.adapter.devices()?;
-        let services = self.adapter.services(None)?;
-        let processes = self.adapter.processes()?;
-        let sockets = self.adapter.sockets()?;
-        let doctor = evaluate_doctor(
-            &facts.hostname,
-            &memory,
-            &storage,
-            &devices,
-            &sockets,
-            &services,
-        );
+        let HostAuditBundle {
+            facts,
+            services,
+            sockets,
+            doctor,
+            ..
+        } = collect_host_audit(self.adapter.as_ref())?;
+        let processes = self.adapter.processes().unwrap_or_default();
 
         let mut matched_pids: BTreeSet<u64> = BTreeSet::new();
 
@@ -2452,7 +2434,9 @@ mod tests {
 
         match engine.execute_str("this doctor").unwrap() {
             S2Response::Doctor(report) => {
-                assert!(!report.healthy);
+                assert_eq!(report.health, s2_spec::CardHealth::Attention);
+                assert!(!report.is_healthy());
+                assert!(report.coverage.is_complete());
                 assert!(report.anomaly_count >= 4);
                 assert!(report.findings.iter().any(|f| f.code == "DEVICE_LINK_FULL_SPEED"));
                 assert!(report.findings.iter().any(|f| f.code == "SERVICE_NOT_CRASHED"));
@@ -3315,7 +3299,8 @@ mod tests {
                 let test01 = results.iter().find(|r| r.host == "test-01").unwrap();
                 assert!(matches!(
                     &test01.response,
-                    S2Response::Doctor(d) if !d.healthy && d.anomaly_count == 1
+                    S2Response::Doctor(d)
+                        if d.health == s2_spec::CardHealth::Attention && d.anomaly_count == 1
                 ));
             }
             other => panic!("expected FleetResult, got {other:?}"),
@@ -3596,8 +3581,16 @@ mod tests {
                 "this service RpcSs stop --dry-run",
             ),
         ] {
-            let resp_clean = engine.execute_str(clean).unwrap();
-            let resp_explicit = engine.execute_str(explicit).unwrap();
+            let mut resp_clean = engine.execute_str(clean).unwrap();
+            let mut resp_explicit = engine.execute_str(explicit).unwrap();
+            for resp in [&mut resp_clean, &mut resp_explicit] {
+                if let S2Response::Doctor(doc) = resp {
+                    doc.coverage.observed_at_ms = 0;
+                    for s in &mut doc.coverage.sources {
+                        s.observed_at_ms = 0;
+                    }
+                }
+            }
             assert_eq!(
                 resp_clean, resp_explicit,
                 "response mismatch between `{clean}` and `{explicit}`"
