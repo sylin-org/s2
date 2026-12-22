@@ -397,12 +397,9 @@ fn find_active_wayland_socket(runtime_dir: &std::path::Path) -> Option<String> {
         socket_names.push(name.to_owned());
     }
 
-    for name in ranked_wayland_socket_names(socket_names.iter().map(String::as_str)) {
-        if UnixStream::connect(runtime_dir.join(&name)).is_ok() {
-            return Some(name);
-        }
-    }
-    None
+    ranked_wayland_socket_names(socket_names.iter().map(String::as_str))
+        .into_iter()
+        .find(|name| UnixStream::connect(runtime_dir.join(name)).is_ok())
 }
 
 #[cfg(target_os = "linux")]
