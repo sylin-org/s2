@@ -2,11 +2,12 @@ use crate::cmd::{CMD_TIMEOUT, PROBE_TIMEOUT, run_cmd_capture};
 use crate::sockets::read_sockets;
 use s2_engine::S2Error;
 use s2_spec::{
-    ExposureScope, MutationReceipt, RawServiceAtom, ReceiptOutcome, ServiceDependency,
-    ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
-    ServiceStatus, ServiceVerb, SocketState,
+    DependencyRelation, ExposureScope, MutationReceipt, RawServiceAtom, ReceiptOutcome,
+    ServiceDependency, ServiceExposure, ServiceImpactPlan, ServiceKind, ServiceRecord,
+    ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SocketState,
+    plan_service_impact,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -354,6 +355,7 @@ pub fn build_rc_dependencies(scripts: &[RcScriptMeta]) -> Vec<ServiceDependency>
                             id: format!("dep-{seq}"),
                             service_id: sc.name.clone(),
                             target_id: target.to_owned(),
+                            relation: DependencyRelation::Required,
                         });
                         seq += 1;
                     }
@@ -363,51 +365,6 @@ pub fn build_rc_dependencies(scripts: &[RcScriptMeta]) -> Vec<ServiceDependency>
     }
 
     deps
-}
-
-/// Computes the transitive set of running services that depend on `target_id`.
-pub fn compute_transitive_dependents(
-    target_id: &str,
-    deps: &[ServiceDependency],
-    running_ids: &HashSet<String>,
-) -> Vec<String> {
-    let mut rev_adj: HashMap<String, Vec<String>> = HashMap::new();
-    for dep in deps {
-        rev_adj
-            .entry(dep.target_id.to_ascii_lowercase())
-            .or_default()
-            .push(dep.service_id.clone());
-    }
-
-    let running_lower: HashSet<String> = running_ids
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    let root_key = target_id.to_ascii_lowercase();
-    visited.insert(root_key.clone());
-    queue.push_back(root_key);
-
-    let mut impacted = Vec::new();
-    while let Some(curr) = queue.pop_front() {
-        if let Some(dependents) = rev_adj.get(&curr) {
-            for dep_svc in dependents {
-                let dep_low = dep_svc.to_ascii_lowercase();
-                if visited.insert(dep_low.clone()) {
-                    if running_lower.contains(&dep_low) {
-                        impacted.push(dep_svc.clone());
-                    }
-                    queue.push_back(dep_low);
-                }
-            }
-        }
-    }
-
-    impacted.sort();
-    impacted.dedup();
-    impacted
 }
 
 fn match_ps_for_service<'a>(meta: &RcScriptMeta, ps_rows: &'a [PsBrief]) -> Option<&'a PsBrief> {
@@ -820,7 +777,7 @@ fn native_action_for_verb(id: &str, verb: ServiceVerb) -> String {
 pub fn build_service_verb_plan(
     svc: &ServiceRecord,
     verb: ServiceVerb,
-    blast_radius: Vec<String>,
+    impact: ServiceImpactPlan,
 ) -> MutationReceipt {
     let pre_status = match verb {
         ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
@@ -829,15 +786,14 @@ pub fn build_service_verb_plan(
     let expected_status = verb.expected_post_state_label().to_owned();
     let native_action = native_action_for_verb(&svc.id, verb);
     let inspect_native = format!("service {} status", svc.id);
+    let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
     let blast_count = blast_radius.len();
 
-    let message = if blast_count > 0 {
-        format!(
-            "Dry-run plan: `{native_action}` ({pre_status} -> {expected_status}); {blast_count} running dependent(s) in blast radius: {}",
-            blast_radius.join(", ")
-        )
-    } else {
-        format!("Dry-run plan: `{native_action}` ({pre_status} -> {expected_status})")
+    let message = match impact.summary_clause() {
+        Some(clause) => format!(
+            "Dry-run plan: `{native_action}` ({pre_status} -> {expected_status}); {clause}"
+        ),
+        None => format!("Dry-run plan: `{native_action}` ({pre_status} -> {expected_status})"),
     };
 
     MutationReceipt {
@@ -855,6 +811,7 @@ pub fn build_service_verb_plan(
         elapsed_ms: 0,
         blast_radius_count: blast_count,
         blast_radius,
+        impact: Some(impact),
         horizontal_routes: Vec::new(),
         message,
         native_action,
@@ -887,23 +844,30 @@ pub fn execute_service_verb(
         });
     };
 
-    let blast_radius = if matches!(
+    let impact = if matches!(
         verb,
         ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
     ) {
-        let all = read_services(None, caller_elevated).unwrap_or_default();
-        let deps = read_service_dependencies().unwrap_or_default();
-        let running: HashSet<String> = all
-            .into_iter()
-            .filter(|s| s.status == ServiceStatus::up)
-            .map(|s| s.id)
-            .collect();
-        compute_transitive_dependents(&svc.id, &deps, &running)
+        match (read_services(None, caller_elevated), read_service_dependencies()) {
+            (Ok(all), Ok(deps)) => plan_service_impact(&svc.id, verb, &all, Ok(&deps)),
+            (Err(err), _) => plan_service_impact(
+                &svc.id,
+                verb,
+                &[],
+                Err(format!("failed to enumerate FreeBSD rc.d services: {err}")),
+            ),
+            (Ok(all), Err(err)) => plan_service_impact(
+                &svc.id,
+                verb,
+                &all,
+                Err(format!("failed to enumerate FreeBSD rc.d dependencies: {err}")),
+            ),
+        }
     } else {
-        Vec::new()
+        plan_service_impact(&svc.id, verb, &[], Ok(&[]))
     };
 
-    let plan = build_service_verb_plan(svc, verb, blast_radius);
+    let plan = build_service_verb_plan(svc, verb, impact);
     if dry_run {
         return Ok(plan);
     }
@@ -1153,26 +1117,35 @@ command=\"/usr/local/bin/koi\"
         assert!(sshd.elevation_required);
 
         // Transitive blast radius for stopping `dbus` includes both `koi` and `lightdm`.
-        let running_ids: HashSet<String> = records
-            .iter()
-            .filter(|r| r.status == ServiceStatus::up)
-            .map(|r| r.id.clone())
-            .collect();
-        let blast = compute_transitive_dependents("dbus", &deps, &running_ids);
-        assert_eq!(blast, vec!["koi".to_owned(), "lightdm".to_owned()]);
+        assert!(deps.iter().all(|d| d.relation == DependencyRelation::Required));
+        let stop_impact = plan_service_impact("dbus", ServiceVerb::stop, &records, Ok(&deps));
+        assert_eq!(
+            stop_impact.primary_confirmed(),
+            &["koi".to_owned(), "lightdm".to_owned()]
+        );
 
         let dbus = records.iter().find(|r| r.id == "dbus").expect("dbus");
-        let plan = build_service_verb_plan(dbus, ServiceVerb::stop, blast);
+        let plan = build_service_verb_plan(dbus, ServiceVerb::stop, stop_impact);
         assert!(plan.dry_run);
         assert_eq!(plan.outcome, ReceiptOutcome::planned_dry_run);
         assert_eq!(plan.backend, "freebsd/rc.d");
         assert_eq!(plan.native_action, "service dbus stop");
         assert_eq!(plan.inspect_native, "service dbus status");
         assert_eq!(plan.blast_radius_count, 2);
+        assert_eq!(plan.blast_radius, vec!["koi", "lightdm"]);
+        assert!(plan.impact.is_some());
 
-        let enable_plan = build_service_verb_plan(sshd, ServiceVerb::enable, Vec::new());
+        let enable_plan = build_service_verb_plan(
+            sshd,
+            ServiceVerb::enable,
+            plan_service_impact("sshd", ServiceVerb::enable, &records, Ok(&deps)),
+        );
         assert_eq!(enable_plan.native_action, "sysrc sshd_enable=YES");
-        let disable_plan = build_service_verb_plan(sshd, ServiceVerb::disable, Vec::new());
+        let disable_plan = build_service_verb_plan(
+            sshd,
+            ServiceVerb::disable,
+            plan_service_impact("sshd", ServiceVerb::disable, &records, Ok(&deps)),
+        );
         assert_eq!(disable_plan.native_action, "sysrc sshd_enable=NO");
     }
 
@@ -1259,5 +1232,95 @@ command=\"/usr/sbin/${name}\"
         assert_eq!(koi.working_set_mb, 26);
         assert_eq!(koi.listening_ports, 4);
         assert_eq!(koi.exposure, ServiceExposure::wildcard);
+    }
+
+    #[test]
+    fn rc_impact_plan_covers_chain_diamond_cycle_inactive_stop_vs_disable_and_unavailable() {
+        use s2_spec::CoverageState;
+
+        let rc = |name: &str, reqs: &str| {
+            let content = format!(
+                "#!/bin/sh\n# PROVIDE: {name}\n# REQUIRE: {reqs}\nname=\"{name}\"\ncommand=\"/usr/local/bin/{name}\"\n"
+            );
+            parse_rc_script_headers(name, &format!("/usr/local/etc/rc.d/{name}"), &content)
+        };
+
+        // Graph:
+        //   Chain:   app -> mid -> core
+        //   Diamond: top -> left -> core, top -> right -> core
+        //   Cycle:   cyc_a -> cyc_b -> cyc_a -> core (plus core -> cyc_b cycle back to target)
+        //   Inactive: dormant -> core (stopped, enabled -> excluded from stop, included in disable)
+        let scripts = vec![
+            rc("core", "cyc_b"),
+            rc("mid", "core"),
+            rc("app", "mid"),
+            rc("left", "core"),
+            rc("right", "core"),
+            rc("top", "left right"),
+            rc("cyc_a", "core cyc_b"),
+            rc("cyc_b", "cyc_a"),
+            rc("dormant", "core"),
+        ];
+        // app is running manually (NOT enabled), dormant is enabled but stopped!
+        let enabled: HashSet<String> = [
+            "core", "mid", "left", "right", "top", "cyc_a", "cyc_b", "dormant",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut status = HashMap::new();
+        for up in ["core", "mid", "app", "left", "right", "top", "cyc_a", "cyc_b"] {
+            status.insert(up.to_owned(), RcStatusParse::Running(Some(100)));
+        }
+        status.insert("dormant".to_owned(), RcStatusParse::Stopped);
+
+        let (records, deps) =
+            synthesize_rc_services(&scripts, &enabled, &status, &[], &HashMap::new(), true);
+        let core = records.iter().find(|r| r.id == "core").expect("core");
+
+        // 1. Stop: chain + diamond (deduped) + cycle (terminates) + dormant excluded!
+        let stop_impact = plan_service_impact("core", ServiceVerb::stop, &records, Ok(&deps));
+        assert_eq!(stop_impact.coverage, CoverageState::Available);
+        assert_eq!(
+            stop_impact.immediate_confirmed,
+            vec!["app", "cyc_a", "cyc_b", "left", "mid", "right", "top"]
+        );
+        assert!(stop_impact.next_boot_confirmed.is_empty());
+
+        let stop_receipt = build_service_verb_plan(core, ServiceVerb::stop, stop_impact);
+        assert_eq!(stop_receipt.blast_radius_count, 7);
+        assert_eq!(
+            stop_receipt.blast_radius,
+            vec!["app", "cyc_a", "cyc_b", "left", "mid", "right", "top"]
+        );
+
+        // 2. Disable: dormant included in next-boot, manual `app` excluded, immediate empty!
+        let dis_impact = plan_service_impact("core", ServiceVerb::disable, &records, Ok(&deps));
+        assert_eq!(dis_impact.coverage, CoverageState::Available);
+        assert!(dis_impact.immediate_confirmed.is_empty());
+        assert_eq!(
+            dis_impact.next_boot_confirmed,
+            vec!["cyc_a", "cyc_b", "dormant", "left", "mid", "right", "top"]
+        );
+        let dis_receipt = build_service_verb_plan(core, ServiceVerb::disable, dis_impact);
+        assert_eq!(dis_receipt.blast_radius_count, 7);
+        assert!(dis_receipt.blast_radius.contains(&"dormant".to_owned()));
+        assert!(!dis_receipt.blast_radius.contains(&"app".to_owned()));
+
+        // 3. Failed dependency lookup -> CoverageState::Unavailable (never verified 0!)
+        let failed_impact = plan_service_impact(
+            "core",
+            ServiceVerb::stop,
+            &records,
+            Err("failed to execute `service -l`: permission denied".to_owned()),
+        );
+        assert_eq!(failed_impact.coverage, CoverageState::Unavailable);
+        let failed_receipt = build_service_verb_plan(core, ServiceVerb::stop, failed_impact);
+        assert_eq!(failed_receipt.blast_radius_count, 0);
+        assert_eq!(
+            failed_receipt.impact.as_ref().unwrap().coverage,
+            CoverageState::Unavailable
+        );
+        assert!(failed_receipt.message.contains("impact unknown"));
     }
 }

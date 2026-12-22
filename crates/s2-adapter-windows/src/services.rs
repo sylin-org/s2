@@ -3,9 +3,10 @@ use crate::sockets;
 use crate::win32_util::{OwnedScHandle, from_pwstr, from_wide_slice, to_wide};
 use s2_engine::S2Error;
 use s2_spec::{
-    ExposureScope, MutationReceipt, RawServiceAtom, ReceiptOutcome, ServiceDependency,
-    ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
-    ServiceStatus, ServiceVerb,
+    CoverageState, DependencyRelation, ExposureScope, MutationReceipt, RawServiceAtom,
+    ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceImpactPlan, ServiceKind,
+    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
+    plan_service_impact,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -16,19 +17,19 @@ use windows::Win32::System::Diagnostics::Debug::{
     FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfigW, ControlService, ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_STATUSW,
-    ENUM_SERVICE_TYPE, EnumDependentServicesW, EnumServicesStatusExW, GetServiceKeyNameW,
-    NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
-    QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatusEx, SC_ACTION_NONE,
-    SC_ACTION_REBOOT, SC_ACTION_RESTART, SC_ACTION_RUN_COMMAND, SC_ENUM_PROCESS_INFO, SC_HANDLE,
-    SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP,
-    SERVICE_ACTIVE, SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CHANGE_CONFIG,
-    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_TRIGGER_INFO, SERVICE_CONTINUE_PENDING,
-    SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DEMAND_START,
-    SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_ENUMERATE_DEPENDENTS, SERVICE_ERROR,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_FILE_SYSTEM_DRIVER, SERVICE_KERNEL_DRIVER, SERVICE_NO_CHANGE,
-    SERVICE_NOTIFY_2W, SERVICE_NOTIFY_CREATED, SERVICE_NOTIFY_DELETED,
+    ChangeServiceConfigW, ControlService, ENUM_SERVICE_STATE, ENUM_SERVICE_STATUS_PROCESSW,
+    ENUM_SERVICE_STATUSW, ENUM_SERVICE_TYPE, EnumDependentServicesW, EnumServicesStatusExW,
+    GetServiceKeyNameW, NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW,
+    QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatusEx,
+    SC_ACTION_NONE, SC_ACTION_REBOOT, SC_ACTION_RESTART, SC_ACTION_RUN_COMMAND,
+    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+    SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ACTIVE, SERVICE_AUTO_START,
+    SERVICE_BOOT_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_TRIGGER_INFO,
+    SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
+    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_ENUMERATE_DEPENDENTS,
+    SERVICE_ERROR, SERVICE_FAILURE_ACTIONSW, SERVICE_FILE_SYSTEM_DRIVER, SERVICE_KERNEL_DRIVER,
+    SERVICE_NO_CHANGE, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_CREATED, SERVICE_NOTIFY_DELETED,
     SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_CONFIG,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
     SERVICE_START_TYPE, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
@@ -181,6 +182,7 @@ pub fn collect_service_dependencies() -> Result<Vec<ServiceDependency>, S2Error>
                 id: format!("dep-{seq}"),
                 service_id: id.clone(),
                 target_id,
+                relation: DependencyRelation::Required,
             });
             seq += 1;
         }
@@ -219,18 +221,18 @@ pub fn execute_service_verb(
     };
     let inspect_native = format!("sc.exe qc {}", svc.id);
 
-    // Compute live running-dependent blast radius for disruptive verbs.
-    let blast_radius = if matches!(
-        verb,
-        ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
-    ) {
-        query_active_dependents_by_name(&svc.id)
-    } else {
-        Vec::new()
-    };
+    // Compute cycle-safe cross-platform impact plan using native SCM EnumDependentServicesW
+    // with honest fallback to reverse-BFS over SCM dependency edges.
+    let impact = plan_windows_service_impact(&svc, verb, caller_elevated);
+    let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
     const BLAST_RADIUS_PREVIEW_LIMIT: usize = 10;
     let blast_radius_count = blast_radius.len();
-    let blast_suffix = if blast_radius_count > 0 {
+    let blast_suffix = if impact.coverage != CoverageState::Available {
+        impact
+            .summary_clause()
+            .map(|clause| format!("; {clause}"))
+            .unwrap_or_default()
+    } else if blast_radius_count > 0 {
         let preview = if blast_radius_count <= BLAST_RADIUS_PREVIEW_LIMIT {
             blast_radius.join(", ")
         } else {
@@ -240,7 +242,11 @@ pub fn execute_service_verb(
                 blast_radius_count - BLAST_RADIUS_PREVIEW_LIMIT
             )
         };
-        format!("; blast radius: {blast_radius_count} running dependent(s) [{preview}]")
+        let label = match verb {
+            ServiceVerb::disable => "autostart dependent(s) at next boot",
+            _ => "running dependent(s)",
+        };
+        format!("; blast radius: {blast_radius_count} {label} [{preview}]")
     } else {
         String::new()
     };
@@ -261,6 +267,7 @@ pub fn execute_service_verb(
             elapsed_ms: 0,
             blast_radius_count,
             blast_radius,
+            impact: Some(impact),
             horizontal_routes: Vec::new(),
             message: format!(
                 "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({}){}",
@@ -294,6 +301,7 @@ pub fn execute_service_verb(
             elapsed_ms: 0,
             blast_radius_count,
             blast_radius,
+            impact: Some(impact),
             horizontal_routes: Vec::new(),
             message: format!(
                 "Caller is running with a standard token; mutating Win32 SCM service `{}` requires administrator elevation.{}",
@@ -332,6 +340,7 @@ pub fn execute_service_verb(
             elapsed_ms: 0,
             blast_radius_count,
             blast_radius,
+            impact: Some(impact),
             horizontal_routes: Vec::new(),
             message: format!("Service `{}` is already `{}`.", svc.id, pre_status),
             native_action,
@@ -367,6 +376,7 @@ pub fn execute_service_verb(
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 blast_radius_count,
                 blast_radius,
+                impact: Some(impact),
                 horizontal_routes: Vec::new(),
                 message: format!("OpenServiceW returned invalid handle for `{}`", svc.id),
                 native_action,
@@ -389,6 +399,7 @@ pub fn execute_service_verb(
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 blast_radius_count,
                 blast_radius,
+                impact: Some(impact),
                 horizontal_routes: Vec::new(),
                 message: format!("OpenServiceW failed for `{}`: {e}", svc.id),
                 native_action,
@@ -514,6 +525,7 @@ pub fn execute_service_verb(
             elapsed_ms,
             blast_radius_count,
             blast_radius,
+            impact: Some(impact),
             horizontal_routes: Vec::new(),
             message: err_msg,
             native_action,
@@ -551,6 +563,7 @@ pub fn execute_service_verb(
                 elapsed_ms,
                 blast_radius_count,
                 blast_radius,
+                impact: Some(impact),
                 horizontal_routes: Vec::new(),
                 message,
                 native_action,
@@ -684,7 +697,7 @@ fn query_single_service_o1(
 
     let dependents_running = if ssp.dwCurrentState == SERVICE_RUNNING {
         let native = if can_enum_deps {
-            query_active_dependents(svc.raw())
+            query_active_dependents(svc.raw()).ok()
         } else {
             None
         };
@@ -853,7 +866,7 @@ fn enumerate_all_services(
                 let svc = OwnedScHandle(h);
                 let cfg = query_service_config_details(svc.raw());
                 let deps_up = if is_running {
-                    query_active_dependents(svc.raw()).map(|v| v.len() as u32)
+                    query_active_dependents(svc.raw()).ok().map(|v| v.len() as u32)
                 } else {
                     Some(0)
                 };
@@ -1139,33 +1152,155 @@ fn query_recovery_action(svc: SC_HANDLE) -> ServiceRecoveryAction {
     }
 }
 
-fn query_active_dependents_by_name(service_id: &str) -> Vec<String> {
-    let Ok(scm) = open_scm(SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT) else {
-        return Vec::new();
-    };
-    let name_w = to_wide(service_id);
-    if let Ok(h) = unsafe {
-        OpenServiceW(scm.raw(), PCWSTR(name_w.as_ptr()), SERVICE_ENUMERATE_DEPENDENTS)
-    } && !h.is_invalid()
-    {
-        let svc = OwnedScHandle(h);
-        if let Some(list) = query_active_dependents(svc.raw()) {
-            return list;
-        }
+fn plan_from_native_active_dependents(
+    target_id: &str,
+    verb: ServiceVerb,
+    active_dependents: &[String],
+) -> ServiceImpactPlan {
+    let mut records = Vec::with_capacity(active_dependents.len());
+    let mut deps = Vec::with_capacity(active_dependents.len());
+    for (idx, dep_id) in active_dependents.iter().enumerate() {
+        records.push(ServiceRecord::from_atom(RawServiceAtom {
+            id: dep_id.clone(),
+            display_name: dep_id.clone(),
+            description: String::new(),
+            status: ServiceStatus::up,
+            start_mode: ServiceStartMode::auto,
+            service_kind: ServiceKind::own_process,
+            pid: None,
+            can_stop: true,
+            exit_code: 0,
+            exit_code_meaning: String::new(),
+            trigger_started: false,
+            recovery_action: ServiceRecoveryAction::none,
+            depends_on_count: 1,
+            dependents_running: 0,
+            working_set_mb: 0,
+            listening_ports: 0,
+            exposure: ServiceExposure::none,
+            binary_path: String::new(),
+            account: String::new(),
+            caller_elevated: false,
+        }));
+        deps.push(ServiceDependency {
+            id: format!("scm-dep-{idx}"),
+            service_id: dep_id.clone(),
+            target_id: target_id.to_owned(),
+            relation: DependencyRelation::Required,
+        });
     }
-    // Fallback for protected system services (e.g. `RpcSs`) whose DACL denies
-    // `SERVICE_ENUMERATE_DEPENDENTS` to standard users: compute transitive active dependents
-    // directly from SCM's live `EnumServicesStatusExW` + `QueryServiceConfigW(lpDependencies)`.
-    compute_running_dependents_from_scm(scm.raw(), service_id)
+    plan_service_impact(target_id, verb, &records, Ok(&deps))
 }
 
-fn query_active_dependents(svc: SC_HANDLE) -> Option<Vec<String>> {
+fn plan_windows_service_impact(
+    svc: &ServiceRecord,
+    verb: ServiceVerb,
+    caller_elevated: bool,
+) -> ServiceImpactPlan {
+    if !matches!(
+        verb,
+        ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
+    ) {
+        return plan_service_impact(&svc.id, verb, &[], Ok(&[]));
+    }
+
+    let scm = match open_scm(SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT) {
+        Ok(h) => h,
+        Err(err) => return plan_service_impact(&svc.id, verb, &[], Err(err.to_string())),
+    };
+
+    match verb {
+        ServiceVerb::stop | ServiceVerb::restart => {
+            match query_dependents_by_name(scm.raw(), &svc.id, SERVICE_ACTIVE) {
+                Ok(active_names) => {
+                    plan_from_native_active_dependents(&svc.id, verb, &active_names)
+                }
+                Err(native_err) => {
+                    // Fallback for protected system services (e.g. `RpcSs`) whose DACL denies
+                    // `SERVICE_ENUMERATE_DEPENDENTS` to standard users: build the SCM graph
+                    // and run shared cycle-safe reverse BFS; if that also fails, surface
+                    // `CoverageState::Unavailable` honestly rather than claiming 0 dependents.
+                    match collect_scm_graph_for_impact(scm.raw(), caller_elevated) {
+                        Ok((all_services, deps)) => {
+                            plan_service_impact(&svc.id, verb, &all_services, Ok(&deps))
+                        }
+                        Err(fallback_err) => plan_service_impact(
+                            &svc.id,
+                            verb,
+                            &[],
+                            Err(format!(
+                                "{native_err}; SCM reverse-graph fallback failed: {fallback_err}"
+                            )),
+                        ),
+                    }
+                }
+            }
+        }
+        ServiceVerb::disable => {
+            match collect_scm_graph_for_impact(scm.raw(), caller_elevated) {
+                Ok((all_services, mut deps)) => {
+                    if let Ok(all_dep_names) =
+                        query_dependents_by_name(scm.raw(), &svc.id, SERVICE_STATE_ALL)
+                    {
+                        let base_seq = deps.len();
+                        for (idx, dep_name) in all_dep_names.into_iter().enumerate() {
+                            deps.push(ServiceDependency {
+                                id: format!("scm-all-dep-{}", base_seq + idx),
+                                service_id: dep_name,
+                                target_id: svc.id.clone(),
+                                relation: DependencyRelation::Required,
+                            });
+                        }
+                    }
+                    plan_service_impact(&svc.id, verb, &all_services, Ok(&deps))
+                }
+                Err(err) => plan_service_impact(&svc.id, verb, &[], Err(err)),
+            }
+        }
+        ServiceVerb::start | ServiceVerb::enable => {
+            plan_service_impact(&svc.id, verb, &[], Ok(&[]))
+        }
+    }
+}
+
+fn query_dependents_by_name(
+    scm: SC_HANDLE,
+    service_id: &str,
+    state: ENUM_SERVICE_STATE,
+) -> Result<Vec<String>, String> {
+    let name_w = to_wide(service_id);
+    let svc = match unsafe {
+        OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ENUMERATE_DEPENDENTS)
+    } {
+        Ok(h) if !h.is_invalid() => OwnedScHandle(h),
+        Ok(_) => {
+            return Err(format!(
+                "OpenServiceW(SERVICE_ENUMERATE_DEPENDENTS) returned invalid handle for `{service_id}`"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "OpenServiceW(SERVICE_ENUMERATE_DEPENDENTS) failed for `{service_id}`: {e}"
+            ));
+        }
+    };
+    query_dependents_with_state(svc.raw(), state)
+}
+
+fn query_active_dependents(svc: SC_HANDLE) -> Result<Vec<String>, String> {
+    query_dependents_with_state(svc, SERVICE_ACTIVE)
+}
+
+fn query_dependents_with_state(
+    svc: SC_HANDLE,
+    state: ENUM_SERVICE_STATE,
+) -> Result<Vec<String>, String> {
     let mut bytes_needed: u32 = 0;
     let mut services_returned: u32 = 0;
     let probe = unsafe {
         EnumDependentServicesW(
             svc,
-            SERVICE_ACTIVE,
+            state,
             None,
             0,
             &mut bytes_needed,
@@ -1173,23 +1308,23 @@ fn query_active_dependents(svc: SC_HANDLE) -> Option<Vec<String>> {
         )
     };
     match probe {
-        Ok(()) => return Some(Vec::new()),
+        Ok(()) => return Ok(Vec::new()),
         Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && bytes_needed > 0 => {}
-        Err(_) => return None,
+        Err(e) => return Err(format!("EnumDependentServicesW failed: {e}")),
     }
     let mut buf = vec![0u8; bytes_needed as usize];
     let ok = unsafe {
         EnumDependentServicesW(
             svc,
-            SERVICE_ACTIVE,
+            state,
             Some(buf.as_mut_ptr().cast::<ENUM_SERVICE_STATUSW>()),
             buf.len() as u32,
             &mut bytes_needed,
             &mut services_returned,
         )
     };
-    if ok.is_err() {
-        return None;
+    if let Err(e) = ok {
+        return Err(format!("EnumDependentServicesW failed: {e}"));
     }
     let entries = unsafe {
         std::slice::from_raw_parts(
@@ -1204,7 +1339,88 @@ fn query_active_dependents(svc: SC_HANDLE) -> Option<Vec<String>> {
         .collect();
     names.sort();
     names.dedup();
-    Some(names)
+    Ok(names)
+}
+
+fn collect_scm_graph_for_impact(
+    scm: SC_HANDLE,
+    caller_elevated: bool,
+) -> Result<(Vec<ServiceRecord>, Vec<ServiceDependency>), String> {
+    let raw = enum_win32_service_buffer(scm).map_err(|e| e.to_string())?;
+    let (entries, count) = slice_service_entries(&raw);
+
+    let mut records = Vec::with_capacity(count);
+    let mut deps = Vec::new();
+    let mut seq = 0usize;
+    let mut config_opened = 0usize;
+    let mut config_denied = 0usize;
+
+    for entry in entries {
+        let id = unsafe { from_pwstr(entry.lpServiceName) };
+        if id.is_empty() {
+            continue;
+        }
+        let display_name = unsafe { from_pwstr(entry.lpDisplayName) };
+        let ssp = entry.ServiceStatusProcess;
+
+        let name_w = to_wide(&id);
+        let (start_mode, depends_on) = match unsafe {
+            OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG)
+        } {
+            Ok(h) if !h.is_invalid() => {
+                config_opened += 1;
+                let svc = OwnedScHandle(h);
+                let mode = query_start_mode_only(svc.raw()).unwrap_or(ServiceStartMode::manual);
+                let d = query_service_dependencies_only(svc.raw());
+                (mode, d)
+            }
+            _ => {
+                config_denied += 1;
+                (ServiceStartMode::manual, Vec::new())
+            }
+        };
+
+        for target_id in &depends_on {
+            deps.push(ServiceDependency {
+                id: format!("dep-{seq}"),
+                service_id: id.clone(),
+                target_id: target_id.clone(),
+                relation: DependencyRelation::Required,
+            });
+            seq += 1;
+        }
+
+        records.push(ServiceRecord::from_atom(RawServiceAtom {
+            id,
+            display_name,
+            description: String::new(),
+            status: map_service_status(ssp.dwCurrentState),
+            start_mode,
+            service_kind: map_service_kind(ssp.dwServiceType),
+            pid: (ssp.dwProcessId > 0).then_some(ssp.dwProcessId as u64),
+            can_stop: (ssp.dwControlsAccepted & SERVICE_ACCEPT_STOP) != 0,
+            exit_code: 0,
+            exit_code_meaning: String::new(),
+            trigger_started: false,
+            recovery_action: ServiceRecoveryAction::unknown,
+            depends_on_count: depends_on.len() as u32,
+            dependents_running: 0,
+            working_set_mb: 0,
+            listening_ports: 0,
+            exposure: ServiceExposure::none,
+            binary_path: String::new(),
+            account: String::new(),
+            caller_elevated,
+        }));
+    }
+
+    if !entries.is_empty() && config_opened == 0 && config_denied > 0 {
+        return Err(format!(
+            "OpenServiceW(SERVICE_QUERY_CONFIG) denied for all {config_denied} services (ERROR_ACCESS_DENIED)"
+        ));
+    }
+
+    Ok((records, deps))
 }
 
 fn compute_running_dependents_from_scm(scm: SC_HANDLE, target_id: &str) -> Vec<String> {
@@ -1400,5 +1616,132 @@ fn map_service_kind(kind: ENUM_SERVICE_TYPE) -> ServiceKind {
         ServiceKind::shared_process
     } else {
         ServiceKind::own_process
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_svc(id: &str, status: ServiceStatus, start_mode: ServiceStartMode) -> ServiceRecord {
+        ServiceRecord::from_atom(RawServiceAtom {
+            id: id.into(),
+            display_name: id.into(),
+            description: String::new(),
+            status,
+            start_mode,
+            service_kind: ServiceKind::own_process,
+            pid: (status == ServiceStatus::up).then_some(500),
+            can_stop: status == ServiceStatus::up,
+            exit_code: 0,
+            exit_code_meaning: String::new(),
+            trigger_started: false,
+            recovery_action: ServiceRecoveryAction::none,
+            depends_on_count: 0,
+            dependents_running: 0,
+            working_set_mb: 4,
+            listening_ports: 0,
+            exposure: ServiceExposure::none,
+            binary_path: format!("C:\\Windows\\System32\\{id}.exe"),
+            account: "LocalSystem".into(),
+            caller_elevated: false,
+        })
+    }
+
+    #[test]
+    fn native_active_dependents_distinguishes_empty_confirmed_nonempty_and_access_denied() {
+        let empty = plan_from_native_active_dependents("Spooler", ServiceVerb::stop, &[]);
+        assert_eq!(empty.coverage, CoverageState::Available);
+        assert!(empty.immediate_confirmed.is_empty());
+        assert!(empty.primary_confirmed().is_empty());
+
+        let active = plan_from_native_active_dependents(
+            "RpcSs",
+            ServiceVerb::stop,
+            &["Dhcp".to_owned(), "EventLog".to_owned()],
+        );
+        assert_eq!(active.coverage, CoverageState::Available);
+        assert_eq!(active.immediate_confirmed, vec!["Dhcp", "EventLog"]);
+        assert_eq!(active.primary_confirmed(), &["Dhcp", "EventLog"]);
+
+        let denied = plan_service_impact(
+            "RpcSs",
+            ServiceVerb::stop,
+            &[],
+            Err("OpenServiceW(SERVICE_ENUMERATE_DEPENDENTS) failed: ERROR_ACCESS_DENIED".into()),
+        );
+        assert_eq!(denied.coverage, CoverageState::Unavailable);
+        assert!(denied.immediate_confirmed.is_empty());
+        assert!(
+            denied
+                .summary_clause()
+                .is_some_and(|s| s.contains("impact unknown"))
+        );
+    }
+
+    #[test]
+    fn scm_graph_impact_handles_transitive_chain_cycle_and_stop_vs_disable() {
+        let services = vec![
+            test_svc("RpcSs", ServiceStatus::up, ServiceStartMode::auto),
+            test_svc("Netman", ServiceStatus::up, ServiceStartMode::auto),
+            test_svc("WlanSvc", ServiceStatus::up, ServiceStartMode::manual),
+            test_svc("Spooler", ServiceStatus::down, ServiceStartMode::auto),
+            test_svc("CycA", ServiceStatus::up, ServiceStartMode::auto),
+            test_svc("CycB", ServiceStatus::up, ServiceStartMode::auto),
+        ];
+        let deps = vec![
+            ServiceDependency {
+                id: "dep-0".into(),
+                service_id: "Netman".into(),
+                target_id: "RpcSs".into(),
+                relation: DependencyRelation::Required,
+            },
+            ServiceDependency {
+                id: "dep-1".into(),
+                service_id: "WlanSvc".into(),
+                target_id: "Netman".into(),
+                relation: DependencyRelation::Required,
+            },
+            ServiceDependency {
+                id: "dep-2".into(),
+                service_id: "Spooler".into(),
+                target_id: "RpcSs".into(),
+                relation: DependencyRelation::Required,
+            },
+            ServiceDependency {
+                id: "dep-3".into(),
+                service_id: "CycA".into(),
+                target_id: "RpcSs".into(),
+                relation: DependencyRelation::Required,
+            },
+            ServiceDependency {
+                id: "dep-4".into(),
+                service_id: "CycB".into(),
+                target_id: "CycA".into(),
+                relation: DependencyRelation::Required,
+            },
+            ServiceDependency {
+                id: "dep-5".into(),
+                service_id: "CycA".into(),
+                target_id: "CycB".into(),
+                relation: DependencyRelation::Required,
+            },
+        ];
+
+        let stop_plan = plan_service_impact("RpcSs", ServiceVerb::stop, &services, Ok(&deps));
+        assert_eq!(stop_plan.coverage, CoverageState::Available);
+        assert_eq!(
+            stop_plan.immediate_confirmed,
+            vec!["CycA", "CycB", "Netman", "WlanSvc"]
+        );
+        assert!(stop_plan.next_boot_confirmed.is_empty());
+
+        let dis_plan = plan_service_impact("RpcSs", ServiceVerb::disable, &services, Ok(&deps));
+        assert_eq!(dis_plan.coverage, CoverageState::Available);
+        assert!(dis_plan.immediate_confirmed.is_empty());
+        assert_eq!(
+            dis_plan.next_boot_confirmed,
+            vec!["CycA", "CycB", "Netman", "Spooler"]
+        );
     }
 }

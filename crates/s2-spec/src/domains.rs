@@ -1,3 +1,4 @@
+use crate::impact::DependencyRelation;
 use crate::observation::{CoverageState, ObservationCoverage};
 use linqr::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -539,6 +540,8 @@ pub struct ServiceDependency {
     pub id: String,
     pub service_id: String,
     pub target_id: String,
+    #[serde(default)]
+    pub relation: DependencyRelation,
 }
 
 #[derive(Clone, Debug)]

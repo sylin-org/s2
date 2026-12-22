@@ -3,10 +3,11 @@ use s2_engine::{
     S2Error, S2Response, WatchSpec, namespace_collection_schema, schema_for_domain,
 };
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, DoctorReport,
-    DomainDescriptor, ExplainReport, HostDiff, HostSnapshot, MachineCard, MutationReceipt,
-    NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome,
-    S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview, ThisRollup,
+    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, CoverageState,
+    DoctorReport, DomainDescriptor, ExplainReport, HostDiff, HostSnapshot, MachineCard,
+    MutationReceipt, NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue,
+    ReceiptOutcome, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
+    ThisRollup,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1402,7 +1403,13 @@ fn render_mutation(r: &MutationReceipt) -> String {
         r.backend, r.elevation_required, r.elapsed_ms
     );
     if r.blast_radius_count > 0 {
-        let noun = if r.blast_radius_count == 1 {
+        let noun = if r.verb.eq_ignore_ascii_case("disable") {
+            if r.blast_radius_count == 1 {
+                "autostart dependent service"
+            } else {
+                "autostart dependent services"
+            }
+        } else if r.blast_radius_count == 1 {
             "running dependent service"
         } else {
             "running dependent services"
@@ -1416,6 +1423,73 @@ fn render_mutation(r: &MutationReceipt) -> String {
                 "  blast_radius  : {} {noun} [{preview}]",
                 r.blast_radius_count
             );
+        }
+    }
+    if let Some(impact) = &r.impact {
+        if impact.coverage != CoverageState::Available {
+            let reason = impact
+                .coverage_reason
+                .as_deref()
+                .unwrap_or("dependency lookup unavailable");
+            let _ = writeln!(
+                out,
+                "  impact        : UNKNOWN (coverage={}: {reason})",
+                impact.coverage.as_str()
+            );
+        } else {
+            let mut immediate_parts = Vec::new();
+            if !impact.immediate_confirmed.is_empty() {
+                let preview = format_blast_radius_preview(
+                    impact.immediate_confirmed.len(),
+                    &impact.immediate_confirmed,
+                    10,
+                );
+                immediate_parts.push(format!(
+                    "{} confirmed [{preview}]",
+                    impact.immediate_confirmed.len()
+                ));
+            }
+            if !impact.immediate_potential.is_empty() {
+                let preview = format_blast_radius_preview(
+                    impact.immediate_potential.len(),
+                    &impact.immediate_potential,
+                    10,
+                );
+                immediate_parts.push(format!(
+                    "{} potential [{preview}]",
+                    impact.immediate_potential.len()
+                ));
+            }
+            if !immediate_parts.is_empty() {
+                let _ = writeln!(out, "  impact (now)  : {}", immediate_parts.join(" | "));
+            }
+
+            let mut next_boot_parts = Vec::new();
+            if !impact.next_boot_confirmed.is_empty() {
+                let preview = format_blast_radius_preview(
+                    impact.next_boot_confirmed.len(),
+                    &impact.next_boot_confirmed,
+                    10,
+                );
+                next_boot_parts.push(format!(
+                    "{} confirmed [{preview}]",
+                    impact.next_boot_confirmed.len()
+                ));
+            }
+            if !impact.next_boot_potential.is_empty() {
+                let preview = format_blast_radius_preview(
+                    impact.next_boot_potential.len(),
+                    &impact.next_boot_potential,
+                    10,
+                );
+                next_boot_parts.push(format!(
+                    "{} potential [{preview}]",
+                    impact.next_boot_potential.len()
+                ));
+            }
+            if !next_boot_parts.is_empty() {
+                let _ = writeln!(out, "  impact (boot) : {}", next_boot_parts.join(" | "));
+            }
         }
     }
     if !r.horizontal_routes.is_empty() {
@@ -2589,6 +2663,7 @@ mod tests {
             elapsed_ms: 0,
             blast_radius_count: 81,
             blast_radius: services,
+            impact: None,
             horizontal_routes: Vec::new(),
             message: "Dry-run plan".into(),
             native_action: "sc.exe stop RpcSs".into(),
@@ -2598,6 +2673,78 @@ mod tests {
         assert!(rendered.contains(
             "blast_radius  : 81 running dependent services [Svc01, Svc02, Svc03, Svc04, Svc05, Svc06, Svc07, Svc08, Svc09, Svc10, ... (+71 more)]"
         ));
+    }
+
+    #[test]
+    fn mutation_receipt_renders_unavailable_and_structured_service_impact_plans() {
+        use s2_spec::{ServiceImpactPlan, ServiceVerb};
+
+        let unavailable = MutationReceipt {
+            domain: "services".into(),
+            entity_id: "RpcSs".into(),
+            verb: "stop".into(),
+            dry_run: true,
+            outcome: ReceiptOutcome::planned_dry_run,
+            converged: false,
+            backend: "windows/win32-scm".into(),
+            elevation_required: true,
+            pre_status: "up".into(),
+            post_status: "up".into(),
+            expected_status: "down".into(),
+            elapsed_ms: 0,
+            blast_radius_count: 0,
+            blast_radius: Vec::new(),
+            impact: Some(ServiceImpactPlan::unavailable(
+                "RpcSs",
+                ServiceVerb::stop,
+                "SCM ERROR_ACCESS_DENIED",
+            )),
+            horizontal_routes: Vec::new(),
+            message: "Dry-run plan; impact unknown (coverage=unavailable: SCM ERROR_ACCESS_DENIED)"
+                .into(),
+            native_action: "sc.exe stop RpcSs".into(),
+            inspect_native: "sc.exe qc RpcSs".into(),
+        };
+        let unavail_text = render_response(&S2Response::Mutation(unavailable));
+        assert!(unavail_text.contains(
+            "  impact        : UNKNOWN (coverage=unavailable: SCM ERROR_ACCESS_DENIED)"
+        ));
+        assert!(!unavail_text.contains("0 dependents"));
+
+        let structured = MutationReceipt {
+            domain: "services".into(),
+            entity_id: "db".into(),
+            verb: "disable".into(),
+            dry_run: true,
+            outcome: ReceiptOutcome::planned_dry_run,
+            converged: false,
+            backend: "linux/systemd".into(),
+            elevation_required: true,
+            pre_status: "auto".into(),
+            post_status: "auto".into(),
+            expected_status: "disabled".into(),
+            elapsed_ms: 0,
+            blast_radius_count: 2,
+            blast_radius: vec!["api".into(), "dormant".into()],
+            impact: Some(ServiceImpactPlan {
+                target_id: "db".into(),
+                verb: ServiceVerb::disable,
+                coverage: CoverageState::Available,
+                coverage_reason: None,
+                immediate_confirmed: Vec::new(),
+                immediate_potential: Vec::new(),
+                next_boot_confirmed: vec!["api".into(), "dormant".into()],
+                next_boot_potential: vec!["metrics".into()],
+            }),
+            horizontal_routes: Vec::new(),
+            message: "Dry-run plan".into(),
+            native_action: "systemctl disable db".into(),
+            inspect_native: "systemctl status db".into(),
+        };
+        let structured_text = render_response(&S2Response::Mutation(structured));
+        assert!(structured_text.contains("blast_radius  : 2 autostart dependent services [api, dormant]"));
+        assert!(structured_text.contains("impact (boot) : 2 confirmed [api, dormant] | 1 potential [metrics]"));
+        assert!(!structured_text.contains("impact (now)"));
     }
 
     #[test]
@@ -3079,6 +3226,7 @@ mod tests {
             elapsed_ms: 42,
             blast_radius_count: 0,
             blast_radius: vec![],
+            impact: None,
             horizontal_routes: Vec::new(),
             message: "Restarted Spooler".into(),
             native_action: "sc.exe start Spooler".into(),

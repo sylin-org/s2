@@ -1,4 +1,5 @@
 use crate::domains::ServiceStatus;
+use crate::impact::ServiceImpactPlan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -84,6 +85,8 @@ pub struct MutationReceipt {
     pub blast_radius_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub blast_radius: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ServiceImpactPlan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub horizontal_routes: Vec<String>,
     pub message: String,

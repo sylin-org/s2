@@ -7,7 +7,8 @@ pub use crate::pipeline::{
 use crate::S2Response;
 use s2_spec::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, AudioDeviceRecord, AudioDirection, BusFamily,
-    CardHealth, CardMode, CardTrust, ClipboardMimeEntry, CoverageState, DeviceClass, DeviceExport,
+    CardHealth, CardMode, CardTrust, ClipboardMimeEntry, CoverageState, DependencyRelation,
+    DeviceClass, DeviceExport,
     DeviceRecord, DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord, DoctorReport,
     ElevationLevel, HostSnapshot, KoiSpaceSummary, MachineCard, MemoryMedium, MemoryPool,
     MetricSample, MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind,
@@ -17,7 +18,8 @@ use s2_spec::{
     ServiceDependency, ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction,
     ServiceStartMode, ServiceStatus, ServiceVerb, SetupReport, SocketBinding, SocketProto,
     SocketState, SourceObservation, StorageVolume, ThisRollup, display_namespace_descriptors,
-    normalize_color_token, round_ratio, system_events_descriptor, wave1_namespace_descriptors,
+    normalize_color_token, plan_service_impact, round_ratio, system_events_descriptor,
+    wave1_namespace_descriptors,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1734,11 +1736,13 @@ impl PlatformAdapter for FixtureAdapter {
                 id: "dep-0".into(),
                 service_id: "Dhcp".into(),
                 target_id: "RpcSs".into(),
+                relation: DependencyRelation::Required,
             },
             ServiceDependency {
                 id: "dep-1".into(),
                 service_id: "Spooler".into(),
                 target_id: "RpcSs".into(),
+                relation: DependencyRelation::Required,
             },
         ])
     }
@@ -1830,38 +1834,27 @@ impl PlatformAdapter for FixtureAdapter {
         };
         let inspect_native = format!("sc.exe qc {}", svc.id);
 
-        let blast_radius: Vec<String> = if matches!(
+        let impact = if matches!(
             verb,
             ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
         ) {
-            let all_services = self.services(None)?;
-            let deps = self.service_dependencies()?;
-            let mut impacted: Vec<String> = deps
-                .into_iter()
-                .filter(|d| d.target_id.eq_ignore_ascii_case(&svc.id))
-                .filter(|d| {
-                    all_services.iter().any(|s| {
-                        s.id.eq_ignore_ascii_case(&d.service_id) && s.status == ServiceStatus::up
-                    })
-                })
-                .map(|d| d.service_id)
-                .collect();
-            impacted.sort();
-            impacted.dedup();
-            impacted
+            match (self.services(None), self.service_dependencies()) {
+                (Ok(all_services), Ok(deps)) => {
+                    plan_service_impact(&svc.id, verb, &all_services, Ok(&deps))
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    plan_service_impact(&svc.id, verb, &[], Err(err.to_string()))
+                }
+            }
         } else {
-            Vec::new()
+            plan_service_impact(&svc.id, verb, &[], Ok(&[]))
         };
+        let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
         let blast_radius_count = blast_radius.len();
-        let blast_suffix = if blast_radius_count > 0 {
-            format!(
-                "; blast radius: {} running dependent(s) [{}]",
-                blast_radius_count,
-                blast_radius.join(", ")
-            )
-        } else {
-            String::new()
-        };
+        let blast_suffix = impact
+            .summary_clause()
+            .map(|clause| format!("; {clause}"))
+            .unwrap_or_default();
 
         if dry_run {
             return Ok(MutationReceipt {
@@ -1879,6 +1872,7 @@ impl PlatformAdapter for FixtureAdapter {
                 elapsed_ms: 0,
                 blast_radius_count,
                 blast_radius,
+                impact: Some(impact),
                 horizontal_routes: Vec::new(),
                 message: format!(
                     "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({}){}",
@@ -1910,6 +1904,7 @@ impl PlatformAdapter for FixtureAdapter {
             elapsed_ms: 1,
             blast_radius_count,
             blast_radius,
+            impact: Some(impact),
             horizontal_routes: Vec::new(),
             message: format!(
                 "Caller is running with standard token; mutating Win32 SCM system services requires elevation.{blast_suffix}"

@@ -2863,6 +2863,7 @@ mod tests {
                 elapsed_ms: 5,
                 blast_radius_count: 0,
                 blast_radius: Vec::new(),
+                impact: None,
                 horizontal_routes: Vec::new(),
                 message: "restarted".into(),
                 native_action: match verb {
@@ -3084,9 +3085,17 @@ mod tests {
                 assert_eq!(r.pre_status, "auto");
                 assert_eq!(r.expected_status, "disabled");
                 assert_eq!(r.native_action, "sc.exe config RpcSs start= disabled");
-                assert_eq!(r.blast_radius_count, 1);
-                assert_eq!(r.blast_radius, vec!["Dhcp".to_owned()]);
+                assert_eq!(r.blast_radius_count, 2);
+                assert_eq!(r.blast_radius, vec!["Dhcp".to_owned(), "Spooler".to_owned()]);
+                let impact = r.impact.as_ref().expect("service impact plan");
+                assert_eq!(impact.coverage, s2_spec::CoverageState::Available);
+                assert!(impact.immediate_confirmed.is_empty());
+                assert_eq!(
+                    impact.next_boot_confirmed,
+                    vec!["Dhcp".to_owned(), "Spooler".to_owned()]
+                );
                 assert!(r.message.contains("Dhcp"));
+                assert!(r.message.contains("Spooler"));
             }
             other => panic!("expected Mutation, got {other:?}"),
         }
@@ -3112,6 +3121,10 @@ mod tests {
             S2Response::Mutation(r) => {
                 assert_eq!(r.blast_radius_count, 1);
                 assert_eq!(r.blast_radius, vec!["Dhcp".to_owned()]);
+                let impact = r.impact.as_ref().expect("service impact plan");
+                assert_eq!(impact.coverage, s2_spec::CoverageState::Available);
+                assert_eq!(impact.immediate_confirmed, vec!["Dhcp".to_owned()]);
+                assert!(impact.next_boot_confirmed.is_empty());
             }
             other => panic!("expected Mutation, got {other:?}"),
         }
@@ -3740,6 +3753,7 @@ mod tests {
                 elapsed_ms: 0,
                 blast_radius_count: 0,
                 blast_radius: Vec::new(),
+                impact: None,
                 horizontal_routes: Vec::new(),
                 message: "dry-run".into(),
                 native_action: format!("sc.exe {} {}", verb.as_str(), svc.id),

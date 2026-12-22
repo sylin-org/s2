@@ -55,9 +55,9 @@ Koi's `Answer<T>` carries a value, coverage and revision. Align with its availab
 
 Linux currently filters direct dependents. FreeBSD traverses transitively but defaults failed reads to empty collections. Windows has native enumeration and a reverse traversal fallback. Preserve what each backend can actually prove.
 
-- [ ] Normalize dependency edges with native relationship kinds and coverage. Share cycle-safe traversal, deduplication and stable ordering. Distinguish required, advisory and uncertain relationships.
-- [ ] State what stop, restart and disable affect now versus at the next boot. Separate confirmed impact from potential impact. Never claim zero dependents after a failed lookup.
-- [ ] Test a chain, diamond, cycle, inactive service, soft dependency and denied enumeration across adapter fixtures. Assert that dry runs make zero mutation calls. Preserve native action, elevation and convergence fields.
+- [x] Normalize dependency edges with native relationship kinds and coverage. Share cycle-safe traversal, deduplication and stable ordering. Distinguish required, advisory and uncertain relationships.
+- [x] State what stop, restart and disable affect now versus at the next boot. Separate confirmed impact from potential impact. Never claim zero dependents after a failed lookup.
+- [x] Test a chain, diamond, cycle, inactive service, soft dependency and denied enumeration across adapter fixtures. Assert that dry runs make zero mutation calls. Preserve native action, elevation and convergence fields.
 
 ## S2-03 Koi integration
 
@@ -123,3 +123,4 @@ Record native Windows, Linux and FreeBSD runs separately from cross-platform fix
 |---|---|---|
 | Baseline | Reviewed | At `0b3a6f2`, 379 workspace tests and strict Clippy passed on Windows. Native Linux and FreeBSD runs remain to be verified for new changes. |
 | S2-01 | Done (Windows verified; Linux/FreeBSD native pending release) | Unified 3-state `CardHealth` (`ok` \| `attention` \| `indeterminate`) + `ObservationCoverage`/`SourceObservation` (aligned with Koi `Coverage`) in `s2-spec/src/observation.rs`; ablated `DoctorReport.healthy: bool`; consolidated `doctor`/`this`/`card`/`snapshot`/`explain` onto `collect_host_audit` + `aggregate_doctor_report`; propagated through CLI, HTTP, stdio+HTTP MCP, mDNS TXT (`cov=`), and Web Console. Verified 383 workspace tests + 0 Clippy warnings (`observation_coverage_aggregates_all_states_and_freshness_floor`, `truth_matrix_pure_aggregation_distinguishes_all_four_outcomes`, `single_aggregation_rule_agrees_across_doctor_this_card_and_mdns_txt`, `degraded_observation_coverage_propagates_across_http_and_mcp`). Next: S2-02 (Service impact) and S2-03 (Koi integration). |
+| S2-02 | Done (Windows verified; Linux/FreeBSD native pending release) | Added `DependencyRelation` (`required` \| `advisory` \| `uncertain`), `ServiceImpactPlan` (immediate vs next-boot, confirmed vs potential, explicit `CoverageState`), and cycle-safe `plan_service_impact` in `s2-spec/src/impact.rs`; attached `MutationReceipt.impact`; wired systemd (`Requires`/`BindsTo`/`PartOf` vs `Wants`), OpenRC (`need` vs `use`/`after`), runit (`sv check`), FreeBSD `rc.d` (`# REQUIRE:`), Windows SCM (`EnumDependentServicesW` + config reverse-BFS fallback distinguishing empty vs `ERROR_ACCESS_DENIED`), `FixtureAdapter`, and CLI rendering (never claiming 0 dependents on unavailable lookup). Verified chain, diamond, cycle, inactive service, advisory dep, denied enumeration, and zero-mutation dry-run across 406 workspace tests + 0 Clippy warnings. |
