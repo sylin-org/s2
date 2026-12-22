@@ -618,6 +618,12 @@ pub trait FleetProvider: Send + Sync + 'static {
     fn koi_explain(&self, _target: &str) -> Option<serde_json::Value> {
         None
     }
+
+    /// Optional last known telemetry observation timestamp (Unix ms) for a discovered peer.
+    /// Used when a live workload evidence refresh fails or times out so stale age is preserved honestly.
+    fn peer_last_observed_ms(&self, _peer: &MachineCard) -> Option<u64> {
+        None
+    }
 }
 
 /// Default no-op fleet provider used when LAN discovery is disabled or unconfigured.
@@ -727,7 +733,7 @@ pub struct HostAuditBundle {
     pub doctor: DoctorReport,
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)

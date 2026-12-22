@@ -148,6 +148,7 @@
                 <button class="preset-chip" type="button" data-cmd="explain s2">explain s2</button>
                 <button class="preset-chip" type="button" data-cmd="lan cards where dram_mb lt 8192 count">low-RAM LAN count</button>
                 <button class="preset-chip" type="button" data-cmd="lan/all doctor">lan/all doctor</button>
+                <button class="preset-chip" type="button" data-cmd="lan/all suitable inference vram=12GiB ram=16GiB">suitable inference</button>
                 <button class="preset-chip" type="button" data-cmd="devices where bus.bottlenecked">bottlenecked devices</button>
                 <button class="preset-chip" type="button" data-cmd="devices having exports where domain=storage">storage exports</button>
                 <button class="preset-chip" type="button" data-cmd="services where status=up and exposure=wildcard">wildcard services</button>
@@ -275,6 +276,7 @@
             <button class="preset-chip" type="button" data-ask="usb bottleneck">usb bottleneck</button>
             <button class="preset-chip" type="button" data-ask="exposed ports">exposed ports</button>
             <button class="preset-chip" type="button" data-ask="low ram machines on lan">low ram on LAN</button>
+            <button class="preset-chip" type="button" data-ask="which machine is suitable for inference">workload suitability</button>
             <button class="preset-chip" type="button" data-ask="service dependencies RpcSs">depends on RpcSs</button>
             <button class="preset-chip" type="button" data-ask="restart service dry run">restart service</button>
             <button class="preset-chip" type="button" data-ask="snapshot diff">snapshot &amp; diff</button>

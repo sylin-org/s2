@@ -9,6 +9,7 @@ pub mod policy;
 pub mod receipt;
 pub mod schema;
 pub mod setup;
+pub mod workload;
 
 pub use domains::*;
 pub use fleet_query::*;
@@ -19,6 +20,7 @@ pub use policy::*;
 pub use receipt::*;
 pub use schema::*;
 pub use setup::*;
+pub use workload::*;
 
 #[cfg(test)]
 mod tests {

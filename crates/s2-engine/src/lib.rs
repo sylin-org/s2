@@ -46,8 +46,12 @@ pub use linq_parser::{
     looks_like_namespace_token, namespace_collection_schema, parse_command_str,
     parse_display_watch_query_str, parse_domain_query_str, parse_duration,
     parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
-    parse_tokens, parse_watch_query_str, resolve_schema_column, schema_for_domain,
-    tokenize_command_str, valid_fields_hint,
+    parse_tokens, parse_watch_query_str, parse_workload_bool, parse_workload_max_age_secs,
+    resolve_schema_column, schema_for_domain, tokenize_command_str, valid_fields_hint,
+};
+pub use s2_spec::{
+    PeerWorkloadEvidence, WorkloadCandidateEvaluation, WorkloadDecision, WorkloadProfile,
+    WorkloadReasonCode, WorkloadRecommendationReport, WorkloadSpec, parse_capacity_mb,
 };
 pub use pipeline::{
     ActiveTapSummary, CanonicalPipelineSource, FILE_IMAGE_POLL_INTERVAL, MediaPipelineChunk,
@@ -70,16 +74,17 @@ use linqr_wire::{
     WireTerminal,
 };
 use s2_spec::{
-    AdapterInfo, Archetype, AudioDirection, CanonicalDomain, CapabilityPolicy, CardMode,
-    DEFAULT_FLEET_MAX_CONCURRENCY, DisplayCaptureOptions, DoctorReport, DomainDescriptor,
-    ExplainReport, ExplainStep, FleetAggregation, FleetFailureKind, FleetOrderScope,
-    FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, KoiRouteInfo, KoiSpaceSummary,
-    MachineCard, MutationReceipt, NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor,
-    NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity,
-    NamespaceValue, PolicyVerb, ReceiptOutcome, S2StreamEvent, ServiceStatus, SetupCategory,
-    SetupReport, SocketState, SubstrateOverview, ThisRollup, TrustRing, VersionedWireQuery,
+    AdapterInfo, AnomalyFinding, Archetype, AudioDirection, CanonicalDomain, CapabilityPolicy,
+    CardHealth, CardMode, CardTrust, DEFAULT_FLEET_MAX_CONCURRENCY, DisplayCaptureOptions,
+    DoctorReport, DomainDescriptor, ExplainReport, ExplainStep, FleetAggregation, FleetFailureKind,
+    FleetOrderScope, FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, KoiRouteInfo,
+    KoiSpaceSummary, MachineCard, MemoryPool, MutationReceipt, NamespaceAccess,
+    NamespaceCapabilityRow, NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport,
+    NamespaceReceipt, NamespaceSensitivity, NamespaceValue, PolicyVerb, ReceiptOutcome,
+    S2StreamEvent, ServiceStatus, SetupCategory, SetupReport, SocketState, StorageVolume,
+    SubstrateOverview, ThisRollup, TrustRing, VersionedWireQuery,
     can_conclusively_prune_peer_for_vram, describe_domain, describe_overview,
-    wire_filter_conclusively_requires_vram,
+    evaluate_workload_recommendations, wire_filter_conclusively_requires_vram,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -164,6 +169,7 @@ pub enum S2Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aggregation: Option<FleetAggregation>,
     },
+    WorkloadRecommendation(WorkloadRecommendationReport),
     QueryResult {
         domain: String,
         archetype: String,
@@ -401,6 +407,7 @@ impl S2Engine {
                 "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
                 "snapshot [path] | diff <path>".into(),
                 "lan/<host|all> <cmd>".into(),
+                "lan/<host|all> suitable <inference|encoding|build> [vram=12GiB] [ram=16GiB] [cores=8] [disk=20GiB]".into(),
             ],
             combinators: vec![
                 "then (sequential / mutate-then-watch)".into(),
@@ -412,9 +419,11 @@ impl S2Engine {
                 "s2 ask \"gpu vram\"".into(),
                 "s2 memory having pools where medium=vram and available_mb ge 4096".into(),
                 "s2 services where status=up select id,category,description take 10".into(),
+                "s2 lan/all suitable inference vram=12GiB ram=16GiB".into(),
             ],
             web_api: vec![
                 "GET /api/this | /api/describe/<domain> | /api/this/<domain>?q=...".into(),
+                "GET /api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB".into(),
                 "POST /api/exec {\"cmd\":\"...\"} | POST /api/query/<domain> <WireQuery>".into(),
                 "GET /api/watch/<domain>?q=... (SSE)".into(),
             ],
@@ -607,6 +616,9 @@ impl S2Engine {
                 target_host,
                 inner_cmd,
             } => self.execute_fleet(&target_host, &inner_cmd),
+            S2Command::WorkloadRecommend { target_host, spec } => self
+                .recommend_workload(&target_host, spec)
+                .map(S2Response::WorkloadRecommendation),
             S2Command::ServiceAction { id, verb, dry_run } => {
                 let mut receipt = self.adapter.service_verb(&id, verb, dry_run)?;
                 self.enrich_receipt_horizontal_routes(&id, &mut receipt);
@@ -1594,6 +1606,259 @@ impl S2Engine {
         })
     }
 
+    /// Evaluates read-only workload placement recommendations across `target_host`
+    /// (`"this"`, `"all"`, `"*"`, or a single peer host ID) using the current wall clock.
+    pub fn recommend_workload(
+        &self,
+        target_host: &str,
+        spec: WorkloadSpec,
+    ) -> Result<WorkloadRecommendationReport, S2Error> {
+        self.recommend_workload_at(target_host, spec, crate::adapter::now_epoch_ms())
+    }
+
+    /// Evaluates read-only workload placement recommendations with an explicit observation clock
+    /// (`now_ms`, Unix epoch ms) for deterministic testing and reproducible freshness enforcement.
+    ///
+    /// Strictly read-only: never reserves resources, launches workloads, installs software,
+    /// or mutates host state.
+    pub fn recommend_workload_at(
+        &self,
+        target_host: &str,
+        spec: WorkloadSpec,
+        now_ms: u64,
+    ) -> Result<WorkloadRecommendationReport, S2Error> {
+        let want_storage = spec.min_disk_mb.is_some();
+
+        if target_host.eq_ignore_ascii_case("this") {
+            let policy = self.policy();
+            let mut card = assemble_machine_card_with_policy(
+                self.adapter.as_ref(),
+                CardMode::Local,
+                0,
+                &policy,
+            )?;
+            // Standalone single-machine evaluation does not require Koi mesh enrollment.
+            card.trust = CardTrust::Verified;
+
+            let anomalies = collect_host_audit(self.adapter.as_ref())
+                .map(|b| b.doctor.findings)
+                .unwrap_or_default();
+
+            let local_evidence = match self.adapter.memory_pools() {
+                Err(e) => PeerWorkloadEvidence {
+                    card,
+                    observed_at_ms: None,
+                    refreshed: false,
+                    refresh_error: Some((classify_s2_error_for_fleet(&e), e.to_string())),
+                    memory_pools: None,
+                    storage_volumes: None,
+                    anomalies,
+                },
+                Ok(pools) => {
+                    if want_storage {
+                        match self.adapter.storage_volumes() {
+                            Ok(vols) => PeerWorkloadEvidence {
+                                card,
+                                observed_at_ms: Some(now_ms),
+                                refreshed: true,
+                                refresh_error: None,
+                                memory_pools: Some(pools),
+                                storage_volumes: Some(vols),
+                                anomalies,
+                            },
+                            Err(e) => PeerWorkloadEvidence {
+                                card,
+                                observed_at_ms: None,
+                                refreshed: false,
+                                refresh_error: Some((
+                                    classify_s2_error_for_fleet(&e),
+                                    e.to_string(),
+                                )),
+                                memory_pools: Some(pools),
+                                storage_volumes: None,
+                                anomalies,
+                            },
+                        }
+                    } else {
+                        PeerWorkloadEvidence {
+                            card,
+                            observed_at_ms: Some(now_ms),
+                            refreshed: true,
+                            refresh_error: None,
+                            memory_pools: Some(pools),
+                            storage_volumes: None,
+                            anomalies,
+                        }
+                    }
+                }
+            };
+
+            return Ok(evaluate_workload_recommendations(
+                "this",
+                spec,
+                now_ms,
+                vec![local_evidence],
+            ));
+        }
+
+        let cards = self.fleet.discover_cards()?;
+        let is_all = target_host.eq_ignore_ascii_case("all") || target_host == "*";
+        let target_cards: Vec<MachineCard> = if is_all {
+            cards
+        } else {
+            let matched = cards
+                .into_iter()
+                .find(|c| c.id.eq_ignore_ascii_case(target_host));
+            let Some(peer) = matched else {
+                return Err(S2Error::NotFound {
+                    domain: "lan".into(),
+                    id: target_host.to_owned(),
+                });
+            };
+            vec![peer]
+        };
+
+        let total_slots = target_cards.len();
+        let mut slots: Vec<Option<PeerWorkloadEvidence>> = (0..total_slots).map(|_| None).collect();
+        let mut work_items: Vec<(usize, MachineCard)> = Vec::new();
+
+        for (idx, card) in target_cards.into_iter().enumerate() {
+            if spec.require_verified && card.trust != CardTrust::Verified {
+                let observed_at_ms = self.fleet.peer_last_observed_ms(&card);
+                slots[idx] = Some(PeerWorkloadEvidence {
+                    card,
+                    observed_at_ms,
+                    refreshed: false,
+                    refresh_error: None,
+                    memory_pools: None,
+                    storage_volumes: None,
+                    anomalies: Vec::new(),
+                });
+            } else if spec.profile.requires_gpu()
+                && can_conclusively_prune_peer_for_vram(&card).is_some()
+            {
+                slots[idx] = Some(PeerWorkloadEvidence {
+                    card,
+                    observed_at_ms: Some(now_ms),
+                    refreshed: false,
+                    refresh_error: None,
+                    memory_pools: None,
+                    storage_volumes: None,
+                    anomalies: Vec::new(),
+                });
+            } else {
+                work_items.push((idx, card));
+            }
+        }
+
+        let refresh_one = |card: MachineCard| -> PeerWorkloadEvidence {
+            let mem_res = fetch_peer_domain_rows::<MemoryPool>(self.fleet.as_ref(), &card, "memory");
+            let memory_pools = match mem_res {
+                Ok(pools) => pools,
+                Err((kind, err)) => {
+                    let observed_at_ms = self.fleet.peer_last_observed_ms(&card);
+                    return PeerWorkloadEvidence {
+                        card,
+                        observed_at_ms,
+                        refreshed: false,
+                        refresh_error: Some((kind, err)),
+                        memory_pools: None,
+                        storage_volumes: None,
+                        anomalies: Vec::new(),
+                    };
+                }
+            };
+
+            let storage_volumes = if want_storage {
+                match fetch_peer_domain_rows::<StorageVolume>(self.fleet.as_ref(), &card, "storage")
+                {
+                    Ok(vols) => Some(vols),
+                    Err((kind, err)) => {
+                        let observed_at_ms = self.fleet.peer_last_observed_ms(&card);
+                        return PeerWorkloadEvidence {
+                            card,
+                            observed_at_ms,
+                            refreshed: false,
+                            refresh_error: Some((kind, err)),
+                            memory_pools: Some(memory_pools),
+                            storage_volumes: None,
+                            anomalies: Vec::new(),
+                        };
+                    }
+                }
+            } else {
+                None
+            };
+
+            let anomalies: Vec<AnomalyFinding> = if card.health == CardHealth::Attention {
+                match self.fleet.remote_exec(&card, "doctor") {
+                    Ok(S2Response::Doctor(report)) => report.findings,
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+
+            PeerWorkloadEvidence {
+                card,
+                observed_at_ms: Some(now_ms),
+                refreshed: true,
+                refresh_error: None,
+                memory_pools: Some(memory_pools),
+                storage_volumes,
+                anomalies,
+            }
+        };
+
+        if work_items.len() <= 1 {
+            for (idx, card) in work_items {
+                slots[idx] = Some(refresh_one(card));
+            }
+        } else {
+            let worker_count = work_items.len().clamp(1, DEFAULT_FLEET_MAX_CONCURRENCY);
+            let queue = Mutex::new(VecDeque::from(work_items));
+            let slots_mutex = Mutex::new(slots);
+
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    let queue_ref = &queue;
+                    let slots_ref = &slots_mutex;
+                    let refresh_ref = &refresh_one;
+                    s.spawn(move || {
+                        loop {
+                            let next = {
+                                let mut guard = queue_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.pop_front()
+                            };
+                            let Some((idx, card)) = next else {
+                                break;
+                            };
+                            let ev = refresh_ref(card);
+                            let mut out_guard = slots_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            out_guard[idx] = Some(ev);
+                        }
+                    });
+                }
+            });
+
+            slots = slots_mutex
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+
+        let evidences: Vec<PeerWorkloadEvidence> = slots.into_iter().flatten().collect();
+        Ok(evaluate_workload_recommendations(
+            target_host,
+            spec,
+            now_ms,
+            evidences,
+        ))
+    }
+
     fn execute_domain_query(&self, dq: DomainQuery) -> Result<S2Response, S2Error> {
         let details = dq.details || dq.point_key.is_some();
         self.execute_wire_query_inner(
@@ -2314,6 +2579,39 @@ impl S2Engine {
             reason,
             siblings,
         }
+    }
+}
+
+fn fetch_peer_domain_rows<T: serde::de::DeserializeOwned>(
+    fleet: &dyn FleetProvider,
+    peer: &MachineCard,
+    domain: &str,
+) -> Result<Vec<T>, (FleetFailureKind, String)> {
+    let resp = if fleet.supports_wire_query() {
+        let req = VersionedWireQuery::new(domain, None, WireQuery::default(), true);
+        fleet.remote_wire_query(peer, &req)?
+    } else {
+        fleet
+            .remote_exec(peer, domain)
+            .map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))?
+    };
+
+    match resp {
+        S2Response::QueryResult { rows, .. } => {
+            serde_json::from_value(Value::Array(rows)).map_err(|e| {
+                (
+                    FleetFailureKind::InvalidResponse,
+                    format!("failed to decode `{domain}` rows from `{}`: {e}", peer.id),
+                )
+            })
+        }
+        other => Err((
+            FleetFailureKind::InvalidResponse,
+            format!(
+                "unexpected `{domain}` response from `{}`: expected QueryResult, got {other:?}",
+                peer.id
+            ),
+        )),
     }
 }
 
@@ -7210,5 +7508,94 @@ mod tests {
                 "expected S2Error::Query for `{unsupported}`, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn s2_05_workload_command_parser_ask_and_local_evaluation() {
+        // 1. Local & fleet parsing (both `suitable` and `recommend` aliases)
+        let cmd = parse_command_str(
+            "lan/all suitable inference vram=12GiB ram=16GiB max_age=5m split=true allow_unverified=true",
+        )
+        .unwrap();
+        match cmd {
+            S2Command::WorkloadRecommend { target_host, spec } => {
+                assert_eq!(target_host, "all");
+                assert_eq!(spec.profile, WorkloadProfile::Inference);
+                assert_eq!(spec.min_vram_mb, Some(12 * 1024));
+                assert_eq!(spec.min_ram_mb, Some(16 * 1024));
+                assert_eq!(spec.max_evidence_age_secs, 300);
+                assert!(spec.allow_multi_gpu_split);
+                assert!(!spec.require_verified);
+            }
+            other => panic!("expected WorkloadRecommend, got {other:?}"),
+        }
+
+        let local_cmd =
+            parse_command_str("recommend build cores=8 ram=16GiB disk=20GiB max_age=45").unwrap();
+        match local_cmd {
+            S2Command::WorkloadRecommend { target_host, spec } => {
+                assert_eq!(target_host, "this");
+                assert_eq!(spec.profile, WorkloadProfile::Build);
+                assert_eq!(spec.min_cpu_cores, Some(8));
+                assert_eq!(spec.min_ram_mb, Some(16 * 1024));
+                assert_eq!(spec.min_disk_mb, Some(20 * 1024));
+                assert_eq!(spec.max_evidence_age_secs, 45);
+                assert!(spec.require_verified);
+            }
+            other => panic!("expected WorkloadRecommend, got {other:?}"),
+        }
+
+        let peer_cmd = parse_command_str("lan/peer-a recommend encoding vram=4GiB").unwrap();
+        match peer_cmd {
+            S2Command::WorkloadRecommend { target_host, spec } => {
+                assert_eq!(target_host, "peer-a");
+                assert_eq!(spec.profile, WorkloadProfile::Encoding);
+                assert_eq!(spec.min_vram_mb, Some(4 * 1024));
+            }
+            other => panic!("expected WorkloadRecommend, got {other:?}"),
+        }
+
+        // Invalid syntax produces clear S2Error::Parse
+        for bad in [
+            "suitable",
+            "suitable bogus",
+            "suitable inference vram=abc",
+            "suitable inference unknown=1",
+            "suitable inference baretoken",
+            "lan/all suitable inference max_age=notaduration",
+            "lan/all suitable inference split=maybe",
+        ] {
+            let err = parse_command_str(bad).expect_err(&format!("expected parse err for `{bad}`"));
+            assert!(
+                matches!(err, S2Error::Parse { .. }),
+                "expected S2Error::Parse for `{bad}`, got {err:?}"
+            );
+        }
+
+        // 2. Local standalone evaluation (`target="this"`) does not require Koi
+        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+        let mut spec = WorkloadSpec::for_profile(WorkloadProfile::Inference);
+        spec.min_vram_mb = Some(8 * 1024);
+        spec.min_ram_mb = Some(8 * 1024);
+        let report = engine
+            .recommend_workload_at("this", spec, 1_750_000_000_000)
+            .unwrap();
+        assert!(report.read_only);
+        assert_eq!(report.target, "this");
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.observed_at_ms, 1_750_000_000_000);
+        // FixtureAdapter has 24 GiB RTX 4090 (18 GiB free) + 64 GiB DRAM (~40 GiB free)
+        assert!(report.recommended_host.is_some());
+        assert_eq!(report.candidates[0].decision, WorkloadDecision::Recommend);
+
+        // 3. `ask()` resolves workload queries cleanly without regressing `gpu vram`
+        let ask_workload = engine.ask("which machine is suitable for inference workload");
+        assert!(
+            ask_workload.matches[0].cli.contains("suitable inference"),
+            "expected workload recommendation #1, got: {:?}",
+            ask_workload.matches
+        );
+        let ask_vram = engine.ask("gpu vram");
+        assert_eq!(ask_vram.matches[0].cli, "s2 memory where medium=vram");
     }
 }

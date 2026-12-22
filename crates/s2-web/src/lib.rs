@@ -17,13 +17,13 @@ use s2_engine::{
     default_pipeline_video_interval, parse_command_str, parse_display_watch_query_str,
     parse_domain_query_str, parse_duration, parse_fleet_scope_prefix,
     parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
-    parse_watch_query_str, s2_codec,
+    parse_watch_query_str, parse_workload_bool, parse_workload_max_age_secs, s2_codec,
 };
 use s2_spec::{
     AudioChannelLayout, AudioDirection, CanonicalDomain, CapabilityPolicy, DisplayCaptureOptions,
     DisplayColorMode, DisplayCompression, KoiSpaceSummary, NamespacePath, NamespaceRule,
     NamespaceValue, PolicyDenial, PolicyPosture, PolicyVerb, SetupCategory, SpectrumOptions,
-    StreamEventKind, TrustRing,
+    StreamEventKind, TrustRing, WorkloadProfile, WorkloadSpec, parse_capacity_mb,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -90,6 +90,7 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/api/this/{domain}/{key}", get(domain_point_lookup_handler))
         .route("/api/lan", get(lan_query_handler))
         .route("/api/lan/cards", get(lan_query_handler))
+        .route("/api/lan/suitable", get(lan_suitable_handler))
         .route("/api/lan/{target}/exec", post(lan_exec_handler))
         .route("/api/koi", get(koi_handler))
         .route("/api/policy", get(policy_get_handler).put(policy_put_handler))
@@ -456,6 +457,10 @@ fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Alias for GET /api/lan — query discovered LAN peer MachineCards via Shell-Native LINQ",
         ),
         (
+            "GET /api/lan/suitable",
+            "Read-only workload suitability evaluator (?profile=inference|encoding|build&target=all|this|<host>&vram=&ram=&cores=&disk=&max_age=&split=&allow_unverified=)",
+        ),
+        (
             "POST /api/lan/{target}/exec",
             "Gear-2 fleet fan-out executor accepting {\"cmd\": \"...\"} against a LAN peer or `all` (with capability pruning)",
         ),
@@ -738,6 +743,7 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
             "GET /api/this/doctor",
             "GET /api/this/setup",
             "GET /api/lan/cards?q=where%20dram_mb%20lt%208192",
+            "GET /api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB",
             "POST /api/lan/all/exec {\"cmd\":\"memory where medium=vram\"}",
             "GET /api/describe/services",
             "GET /api/ask?q=gpu+vram",
@@ -2123,6 +2129,123 @@ async fn lan_query_handler(
     })
     .await?;
     encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LanSuitableParams {
+    profile: Option<String>,
+    target: Option<String>,
+    vram: Option<String>,
+    ram: Option<String>,
+    cores: Option<String>,
+    disk: Option<String>,
+    max_age: Option<String>,
+    split: Option<String>,
+    allow_unverified: Option<String>,
+}
+
+async fn lan_suitable_handler(
+    State(state): State<AppState>,
+    Query(params): Query<LanSuitableParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_profile = params
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("inference");
+    let profile = WorkloadProfile::parse_str(raw_profile).ok_or_else(|| {
+        ApiError::bad_request(
+            "parse",
+            format!("unknown workload profile `{raw_profile}`"),
+            "Supported profiles: `inference`, `encoding`, `build`. Example: GET /api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB",
+        )
+    })?;
+
+    let target = params
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all")
+        .to_owned();
+
+    let mut spec = WorkloadSpec::for_profile(profile);
+
+    if let Some(raw_vram) = params.vram.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mb = parse_capacity_mb(raw_vram).map_err(|msg| {
+            ApiError::bad_request(
+                "parse",
+                format!("invalid `vram` capacity `{raw_vram}`: {msg}"),
+                "Use capacities like `vram=12GiB`, `vram=8GB`, or `vram=4096MiB`.",
+            )
+        })?;
+        spec.min_vram_mb = Some(mb);
+    }
+
+    if let Some(raw_ram) = params.ram.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mb = parse_capacity_mb(raw_ram).map_err(|msg| {
+            ApiError::bad_request(
+                "parse",
+                format!("invalid `ram` capacity `{raw_ram}`: {msg}"),
+                "Use capacities like `ram=16GiB`, `ram=32GB`, or `ram=8192MiB`.",
+            )
+        })?;
+        spec.min_ram_mb = Some(mb);
+    }
+
+    if let Some(raw_cores) = params.cores.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let cores: u64 = raw_cores.parse().map_err(|_| {
+            ApiError::bad_request(
+                "parse",
+                format!("invalid `cores` count `{raw_cores}`"),
+                "Specify a non-negative integer CPU core count (e.g. `cores=8`).",
+            )
+        })?;
+        spec.min_cpu_cores = Some(cores);
+    }
+
+    if let Some(raw_disk) = params.disk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mb = parse_capacity_mb(raw_disk).map_err(|msg| {
+            ApiError::bad_request(
+                "parse",
+                format!("invalid `disk` capacity `{raw_disk}`: {msg}"),
+                "Use capacities like `disk=20GiB`, `disk=100GB`, or `disk=10240MiB`.",
+            )
+        })?;
+        spec.min_disk_mb = Some(mb);
+    }
+
+    if let Some(raw_age) = params
+        .max_age
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        spec.max_evidence_age_secs = parse_workload_max_age_secs(raw_age)?;
+    }
+
+    if let Some(raw_split) = params
+        .split
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        spec.allow_multi_gpu_split = parse_workload_bool("split", raw_split)?;
+    }
+
+    if let Some(raw_unverified) = params
+        .allow_unverified
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        spec.require_verified = !parse_workload_bool("allow_unverified", raw_unverified)?;
+    }
+
+    let report =
+        run_engine_blocking(state.engine, move |eng| eng.recommend_workload(&target, spec)).await?;
+    Ok(Json(S2Response::WorkloadRecommendation(report)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4188,7 +4311,7 @@ fn mcp_tools_list_payload() -> Value {
             },
             {
                 "name": "s2_exec",
-                "description": "Execute a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'devices where bus.bottlenecked', 'service Spooler restart --dry-run') or structured wire_query against S².",
+                "description": "Execute a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'lan/all suitable inference vram=12GiB ram=16GiB', 'service Spooler restart --dry-run') or structured wire_query against S².",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -8300,5 +8423,283 @@ mod tests {
         }
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only() {
+        use s2_engine::{FleetProvider, WorkloadDecision, WorkloadReasonCode};
+        use s2_spec::{
+            CardHealth, CardMode, CardTrust, CoverageState, FleetFailureKind, MachineCard,
+            MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
+            VersionedWireQuery,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct DemoWorkloadFleet {
+            unverified_queries: Arc<AtomicUsize>,
+        }
+
+        impl DemoWorkloadFleet {
+            fn card(id: &str, trust: CardTrust, gpu: &str, vram_mb: u64) -> MachineCard {
+                MachineCard {
+                    id: id.into(),
+                    address: "192.168.50.10".into(),
+                    port: 7722,
+                    os: "Linux".into(),
+                    distro: "Debian 13".into(),
+                    arch: "x86_64".into(),
+                    init: "systemd".into(),
+                    mode: CardMode::Ro,
+                    cpu_brand: "AMD Ryzen 9".into(),
+                    cpu_cores: 12,
+                    cpu_threads: 24,
+                    dram_mb: 32 * 1024,
+                    gpu: gpu.into(),
+                    vram_mb,
+                    storage_gb: 512,
+                    storage_buses: "nvme".into(),
+                    caps: "systemd".into(),
+                    health: CardHealth::Ok,
+                    anomalies: 0,
+                    coverage: CoverageState::Available,
+                    trust,
+                    https_url: format!("https://s2.{id}.internal"),
+                }
+            }
+
+            fn pools_resp(vram_free_gib: u64) -> S2Response {
+                let dram = MemoryPool::from_measured(
+                    RawMemoryPoolAtom {
+                        id: "dram-system".into(),
+                        name: "System Physical DRAM".into(),
+                        medium: MemoryMedium::dram,
+                        adapter: "system".into(),
+                        total_mb: 32 * 1024,
+                        used_mb: 8 * 1024,
+                        available_mb: 24 * 1024,
+                    },
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::direct_free,
+                        measurement_source: "linux:proc_meminfo".into(),
+                        reported_free_mb: Some(24 * 1024),
+                        reserved_mb: None,
+                        os_budget_mb: None,
+                    },
+                );
+                let vram = MemoryPool::from_measured(
+                    RawMemoryPoolAtom {
+                        id: "vram-gpu-0".into(),
+                        name: "RTX 4090 VRAM".into(),
+                        medium: MemoryMedium::vram,
+                        adapter: "RTX 4090".into(),
+                        total_mb: 24 * 1024,
+                        used_mb: (24 - vram_free_gib) * 1024,
+                        available_mb: vram_free_gib * 1024,
+                    },
+                    MemoryEvidence {
+                        measurement_kind: MemoryMeasurementKind::direct_free,
+                        measurement_source: "linux:nvidia-smi".into(),
+                        reported_free_mb: Some(vram_free_gib * 1024),
+                        reserved_mb: None,
+                        os_budget_mb: None,
+                    },
+                );
+                S2Response::QueryResult {
+                    domain: "memory".into(),
+                    archetype: "pool_and_claims".into(),
+                    count: 2,
+                    total_unfiltered: 2,
+                    rows: vec![
+                        serde_json::to_value(dram).unwrap(),
+                        serde_json::to_value(vram).unwrap(),
+                    ],
+                    details: true,
+                    applied_wire_query: WireQuery::default(),
+                }
+            }
+        }
+
+        impl FleetProvider for DemoWorkloadFleet {
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                Ok(vec![
+                    Self::card("peer-a", CardTrust::Verified, "RTX 4090", 24 * 1024),
+                    Self::card("peer-b", CardTrust::Verified, "RTX 4090", 24 * 1024),
+                    Self::card("peer-d", CardTrust::Verified, "none", 0),
+                    Self::card("peer-e", CardTrust::Verified, "RTX 4090", 24 * 1024),
+                    Self::card("peer-f", CardTrust::Ambient, "RTX 4090", 24 * 1024),
+                ])
+            }
+
+            fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
+                self.remote_wire_query(
+                    peer,
+                    &VersionedWireQuery::new(cmd, None, WireQuery::default(), true),
+                )
+                .map_err(|(_, msg)| S2Error::Adapter(msg))
+            }
+
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+
+            fn remote_wire_query(
+                &self,
+                peer: &MachineCard,
+                _req: &VersionedWireQuery,
+            ) -> Result<S2Response, (FleetFailureKind, String)> {
+                match peer.id.as_str() {
+                    "peer-a" => Ok(Self::pools_resp(18)),
+                    "peer-b" => Ok(Self::pools_resp(6)),
+                    "peer-e" => Err((FleetFailureKind::Timeout, "refresh timed out".into())),
+                    "peer-f" => {
+                        self.unverified_queries.fetch_add(1, Ordering::SeqCst);
+                        Ok(Self::pools_resp(22))
+                    }
+                    other => Err((FleetFailureKind::Unreachable, format!("unexpected {other}"))),
+                }
+            }
+
+            fn peer_last_observed_ms(&self, peer: &MachineCard) -> Option<u64> {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+                if peer.id == "peer-e" {
+                    Some(now.saturating_sub(300_000))
+                } else {
+                    Some(now.saturating_sub(1_000))
+                }
+            }
+        }
+
+        let unverified_queries = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(S2Engine::with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(DemoWorkloadFleet {
+                unverified_queries: Arc::clone(&unverified_queries),
+            }),
+        ));
+        // Strictly read-only daemon mode: workload recommendation MUST remain allowed!
+        let srv = spawn_server(engine, ServeOptions { read_only: true }).await;
+
+        // 1. GET /api/lan/suitable
+        let get_res = http_request(
+            srv.addr,
+            "GET",
+            "/api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(get_res.status, 200, "body: {}", get_res.body);
+        let get_resp: S2Response = serde_json::from_str(&get_res.body).unwrap();
+        let get_report = match get_resp {
+            S2Response::WorkloadRecommendation(r) => r,
+            other => panic!("expected WorkloadRecommendation, got {other:?}"),
+        };
+
+        // 2. POST /api/exec {"cmd":"lan/all suitable inference vram=12GiB ram=16GiB"}
+        let exec_res = http_request(
+            srv.addr,
+            "POST",
+            "/api/exec",
+            &[("Content-Type", "application/json")],
+            Some(r#"{"cmd":"lan/all suitable inference vram=12GiB ram=16GiB"}"#),
+        )
+        .await;
+        assert_eq!(exec_res.status, 200, "body: {}", exec_res.body);
+        let exec_resp: S2Response = serde_json::from_str(&exec_res.body).unwrap();
+        let exec_report = match exec_resp {
+            S2Response::WorkloadRecommendation(r) => r,
+            other => panic!("expected WorkloadRecommendation, got {other:?}"),
+        };
+
+        // 3. POST /mcp (s2_exec)
+        let mcp_body = json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "tools/call",
+            "params": {
+                "name": "s2_exec",
+                "arguments": { "cmd": "lan/all suitable inference vram=12GiB ram=16GiB" }
+            }
+        })
+        .to_string();
+        let mcp_res = http_request(
+            srv.addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            Some(&mcp_body),
+        )
+        .await;
+        assert_eq!(mcp_res.status, 200, "body: {}", mcp_res.body);
+        let mcp_env: Value = serde_json::from_str(&mcp_res.body).unwrap();
+        assert_eq!(mcp_env["result"]["isError"], false);
+        let mcp_text = mcp_env["result"]["content"][0]["text"].as_str().unwrap();
+        let mcp_resp: S2Response = serde_json::from_str(mcp_text).unwrap();
+        let mcp_report = match mcp_resp {
+            S2Response::WorkloadRecommendation(r) => r,
+            other => panic!("expected WorkloadRecommendation, got {other:?}"),
+        };
+
+        // All 3 surfaces agree identically!
+        assert!(get_report.read_only);
+        assert_eq!(get_report.recommended_host.as_deref(), Some("peer-a"));
+        assert_eq!(exec_report.recommended_host, get_report.recommended_host);
+        assert_eq!(mcp_report.recommended_host, get_report.recommended_host);
+
+        let proj = |r: &s2_spec::WorkloadRecommendationReport| {
+            r.candidates
+                .iter()
+                .map(|c| (c.host.clone(), c.decision, c.reason_codes.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(proj(&get_report), proj(&exec_report));
+        assert_eq!(proj(&get_report), proj(&mcp_report));
+        assert_eq!(
+            proj(&get_report),
+            vec![
+                (
+                    "peer-a".into(),
+                    WorkloadDecision::Recommend,
+                    vec![WorkloadReasonCode::EligibleBestCandidate],
+                ),
+                (
+                    "peer-b".into(),
+                    WorkloadDecision::Busy,
+                    vec![WorkloadReasonCode::VramCurrentlyBusy],
+                ),
+                (
+                    "peer-d".into(),
+                    WorkloadDecision::Unsupported,
+                    vec![WorkloadReasonCode::NoCompatibleAccelerator],
+                ),
+                (
+                    "peer-e".into(),
+                    WorkloadDecision::Unknown,
+                    vec![WorkloadReasonCode::EvidenceStaleRefreshTimedOut],
+                ),
+                (
+                    "peer-f".into(),
+                    WorkloadDecision::Excluded,
+                    vec![WorkloadReasonCode::TrustPolicyUnverified],
+                ),
+            ]
+        );
+        assert_eq!(unverified_queries.load(Ordering::SeqCst), 0);
+
+        // Endpoint directory advertises GET /api/lan/suitable
+        let root_res = http_request(
+            srv.addr,
+            "GET",
+            "/",
+            &[("Accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(root_res.status, 200);
+        let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
+        assert!(manifest["endpoints"].get("GET /api/lan/suitable").is_some());
     }
 }

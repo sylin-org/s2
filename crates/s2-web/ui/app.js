@@ -530,6 +530,12 @@
     fleetQueryOutput: null,
     fleetQueryMeta: "",
     fleetQueryError: null,
+    workloadProfile: "inference",
+    workloadVram: "12GiB",
+    workloadRam: "16GiB",
+    workloadLoading: false,
+    workloadReport: null,
+    workloadError: null,
 
     // Workbench view state
     domainFilter: "",
@@ -3710,7 +3716,8 @@
           "lan cards where dram_mb lt 8192",
           "lan cards where vram_mb gt 0",
           "lan/all doctor",
-          "lan/all memory where medium=vram"
+          "lan/all memory where medium=vram",
+          "lan/all suitable inference vram=12GiB ram=16GiB"
         ].map((cmd) => el("button", {
           class: "preset-chip",
           type: "button",
@@ -3719,6 +3726,9 @@
         }))
       )
     ));
+
+    // Compact read-only Workload Suitability panel (GET /api/lan/suitable)
+    container.appendChild(buildWorkloadSuitabilityPanel());
 
     if (state.fleetQueryError) {
       container.appendChild(el("div", { class: "error-strip", text: state.fleetQueryError }));
@@ -3790,6 +3800,247 @@
       ));
     }
     container.appendChild(grid);
+  }
+
+  async function runWorkloadEvaluation() {
+    state.workloadLoading = true;
+    state.workloadError = null;
+    if (state.selectedMachine === "all") renderCardsPane();
+
+    const params = new URLSearchParams();
+    params.set("profile", state.workloadProfile || "inference");
+    params.set("target", "all");
+    const vram = String(state.workloadVram || "").trim();
+    const ram = String(state.workloadRam || "").trim();
+    if (vram) params.set("vram", vram);
+    if (ram) params.set("ram", ram);
+
+    try {
+      const data = await apiJson(`/api/lan/suitable?${params.toString()}`);
+      state.workloadReport = data;
+      state.workloadError = null;
+    } catch (e) {
+      state.workloadReport = null;
+      state.workloadError = e?.error || "Workload suitability evaluation failed";
+    } finally {
+      state.workloadLoading = false;
+      if (state.selectedMachine === "all") renderCardsPane();
+    }
+  }
+
+  function workloadDecisionTone(decision) {
+    const d = String(decision || "").toLowerCase();
+    if (d === "recommend" || d === "eligible") return "ok";
+    if (d === "busy" || d === "insufficient_per_device" || d === "unsupported") return "warn";
+    if (d === "unknown" || d === "excluded") return "crit";
+    return "";
+  }
+
+  function renderWorkloadRecommendationNode(report) {
+    if (!report || typeof report !== "object") {
+      return el("p", { class: "muted-note", text: "No workload evaluation available." });
+    }
+
+    const wrap = el("div", { class: "diff-box" });
+    const winner = report.recommended_host;
+    const cov = report.fleet_coverage || {};
+    const completed = Number(cov.completed_domains ?? 0);
+    const total = Array.isArray(cov.sources)
+      ? cov.sources.length
+      : completed + Number(cov.degraded_domains ?? 0);
+    const covState = String(cov.state || "unknown");
+    const obsTs = report.observed_at_ms
+      ? new Date(Number(report.observed_at_ms)).toLocaleTimeString()
+      : "—";
+
+    const verdictBanner = el("div", { class: "machine-hero", style: { marginBottom: "10px" } },
+      el("div", { class: "machine-hero-top" },
+        el("div", { class: "machine-title-block" },
+          el("div", { class: "machine-host" },
+            el("h3", {
+              text: winner ? `RECOMMENDED: ${winner}` : "No eligible candidate"
+            }),
+            el("span", {
+              class: `badge ${winner ? "ok" : "warn"}`,
+              text: winner ? "eligible" : "none"
+            }),
+            el("span", { class: "badge action", text: "read-only" }),
+            el("span", {
+              class: `badge ${covState === "available" ? "ok" : "warn"}`,
+              text: `coverage: ${covState} (${completed}/${total})`
+            })
+          ),
+          el("div", {
+            class: "machine-meta",
+            text: `${report.summary || ""} · observed_at_ms=${report.observed_at_ms ?? 0} (${obsTs})`
+          })
+        )
+      )
+    );
+    wrap.appendChild(verdictBanner);
+
+    const candidates = Array.isArray(report.candidates) ? report.candidates : [];
+    if (candidates.length === 0) {
+      wrap.appendChild(el("p", { class: "muted-note", text: "No candidate hosts discovered to evaluate." }));
+      return wrap;
+    }
+
+    const tbody = el("tbody");
+    for (const c of candidates) {
+      const dec = String(c.decision || "unknown");
+      const tone = workloadDecisionTone(dec);
+      const rankLabel = c.rank != null ? `#${c.rank}` : "—";
+      let gpuText = "—";
+      if (c.best_gpu_adapter) {
+        if (c.best_gpu_available_mb != null && c.best_gpu_total_mb != null) {
+          gpuText = `${c.best_gpu_adapter} (${fmtMb(c.best_gpu_available_mb)} / ${fmtMb(c.best_gpu_total_mb)})`;
+        } else if (c.best_gpu_total_mb != null) {
+          gpuText = `${c.best_gpu_adapter} (${fmtMb(c.best_gpu_total_mb)} unmeasured)`;
+        } else {
+          gpuText = String(c.best_gpu_adapter);
+        }
+      }
+      const dramText = c.dram_available_mb != null && c.dram_total_mb != null
+        ? `${fmtMb(c.dram_available_mb)} / ${fmtMb(c.dram_total_mb)}`
+        : c.dram_total_mb != null
+          ? fmtMb(c.dram_total_mb)
+          : "—";
+      const reasonsText = Array.isArray(c.reason_codes) && c.reason_codes.length
+        ? c.reason_codes.join(", ")
+        : "—";
+
+      const explainCell = el("td");
+      explainCell.appendChild(el("div", { text: c.explanation || "" }));
+      if (Array.isArray(c.unrelated_warnings) && c.unrelated_warnings.length > 0) {
+        for (const w of c.unrelated_warnings) {
+          explainCell.appendChild(el("div", {
+            class: "signal-inline warn",
+            style: { marginTop: "4px", whiteSpace: "normal" },
+            text: `Warning: ${w}`
+          }));
+        }
+      }
+
+      tbody.appendChild(el("tr", { class: "data-row" },
+        el("td", null, el("strong", { text: c.host || "host" })),
+        el("td", null, el("span", { class: `badge ${tone}`, text: dec })),
+        el("td", { text: rankLabel }),
+        el("td", { text: gpuText }),
+        el("td", { text: dramText }),
+        el("td", { text: reasonsText }),
+        explainCell
+      ));
+    }
+
+    const table = el("table", { class: "data-table" },
+      el("caption", { class: "sr-only", text: "Workload suitability candidates" }),
+      el("thead", null,
+        el("tr", null, [
+          "Host", "Decision", "Rank", "Best GPU", "DRAM", "Reason codes", "Explanation"
+        ].map((h) => el("th", { scope: "col", text: h })))
+      ),
+      tbody
+    );
+
+    wrap.appendChild(el("div", {
+      class: "table-wrap",
+      tabindex: "0",
+      role: "region",
+      "aria-label": "Workload suitability candidates"
+    }, table));
+
+    return wrap;
+  }
+
+  function buildWorkloadSuitabilityPanel() {
+    const profileSelect = el("select", {
+      class: "ctrl-select",
+      "aria-label": "Workload profile",
+      on: {
+        change: (ev) => {
+          state.workloadProfile = ev.target.value || "inference";
+          if (state.workloadProfile === "build") {
+            state.workloadVram = "";
+            if (!state.workloadRam) state.workloadRam = "16GiB";
+          } else if (state.workloadProfile === "encoding") {
+            state.workloadVram = "4GiB";
+            if (!state.workloadRam) state.workloadRam = "8GiB";
+          } else {
+            state.workloadVram = "12GiB";
+            state.workloadRam = "16GiB";
+          }
+          renderCardsPane();
+        }
+      }
+    },
+      ["inference", "encoding", "build"].map((p) => el("option", {
+        value: p,
+        selected: p === state.workloadProfile ? true : undefined,
+        text: p
+      }))
+    );
+
+    const vramInput = el("input", {
+      class: "composer-input",
+      type: "text",
+      value: state.workloadVram,
+      placeholder: "VRAM (e.g. 12GiB)",
+      "aria-label": "Minimum free VRAM",
+      autocomplete: "off",
+      spellcheck: "false",
+      style: { maxWidth: "130px" },
+      on: { input: (ev) => { state.workloadVram = ev.target.value; } }
+    });
+
+    const ramInput = el("input", {
+      class: "composer-input",
+      type: "text",
+      value: state.workloadRam,
+      placeholder: "RAM (e.g. 16GiB)",
+      "aria-label": "Minimum free RAM",
+      autocomplete: "off",
+      spellcheck: "false",
+      style: { maxWidth: "130px" },
+      on: { input: (ev) => { state.workloadRam = ev.target.value; } }
+    });
+
+    const evalBtn = el("button", {
+      class: "primary-button",
+      type: "submit",
+      disabled: state.workloadLoading ? true : undefined,
+      text: state.workloadLoading ? "Evaluating…" : "Evaluate Fleet (Read-Only)"
+    });
+
+    const form = el("form", {
+      class: "composer-form",
+      on: {
+        submit: (ev) => {
+          ev.preventDefault();
+          runWorkloadEvaluation();
+        }
+      }
+    },
+      profileSelect,
+      vramInput,
+      ramInput,
+      evalBtn
+    );
+
+    const panel = el("section", {
+      class: "fleet-bar",
+      "aria-label": "Workload Suitability"
+    },
+      el("span", { class: "kicker", text: "Workload Suitability (read-only · GET /api/lan/suitable)" }),
+      form
+    );
+
+    if (state.workloadError) {
+      panel.appendChild(el("div", { class: "error-strip", text: state.workloadError }));
+    } else if (state.workloadReport) {
+      panel.appendChild(renderWorkloadRecommendationNode(state.workloadReport));
+    }
+
+    return panel;
   }
 
   async function runFleetQuery(cmd) {
@@ -4279,6 +4530,8 @@
         return `card · ${data.id} (${data.health}) · ${ms} ms`;
       case "fleet_result":
         return `fleet/${data.target} · ${(data.queried_hosts || []).length} queried, ${(data.skipped_hosts || []).length} skipped, ${(data.failures || []).length} failed · ${ms} ms`;
+      case "workload_recommendation":
+        return `workload/${data.spec?.profile || "inference"} · ${data.recommended_host ? `recommend ${data.recommended_host}` : "no eligible host"} · ${(data.candidates || []).length} evaluated · ${ms} ms`;
       case "snapshot":
         return `snapshot · ${data.snapshot?.hostname || "this"} · ${ms} ms`;
       case "diff":
@@ -4339,6 +4592,8 @@
           el("div", { class: "metric-label", text: `${data.domain} exists` }),
           el("div", { class: "metric-val", text: String(data.exists) })
         );
+      case "workload_recommendation":
+        return renderWorkloadRecommendationNode(data);
       case "fleet_result": {
         const box = el("div", { class: "diff-box" });
         const summaryRow = el("div", { class: "cap-row" },

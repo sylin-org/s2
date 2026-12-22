@@ -80,6 +80,17 @@ const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         domain: "lan",
         requires_elevation: false,
+        intent: "Evaluate which verified fleet host is suitable for an inference, encoding, or build workload (read-only)",
+        cli: "s2 lan/all suitable inference vram=12GiB ram=16GiB",
+        web: "GET /api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB",
+        keywords: &[
+            "suitable", "recommend", "recommendation", "workload", "inference", "encoding",
+            "transcode", "build", "compile", "which", "machine", "placement", "lan", "fleet",
+        ],
+    },
+    CatalogEntry {
+        domain: "lan",
+        requires_elevation: false,
         intent: "Fan out a doctor anomaly audit or domain query across all discovered LAN peer hosts",
         cli: "s2 lan/all doctor",
         web: "POST /api/exec {\"cmd\":\"lan/all doctor\"}",
@@ -517,6 +528,12 @@ fn expand_synonyms(token: &str) -> &'static [&'static str] {
         "screenshot" | "capture" | "screen" | "monitor" | "monitors" | "display" | "displays"
         | "ambilight" | "motion" => &["display", "capture", "monitor", "monitors", "preview", "screen", "png"],
         "thumbnail" | "thumb" | "preview" => &["preview", "thumbnail", "display", "capture"],
+        "suitable" | "recommend" | "recommendation" | "workload" | "placement" | "which" => {
+            &["suitable", "recommend", "workload", "inference", "lan", "fleet"]
+        }
+        "inference" | "llm" => &["inference", "suitable", "recommend", "workload"],
+        "transcode" | "encode" | "encoding" => &["encoding", "transcode", "suitable", "recommend", "workload"],
+        "build" | "compile" => &["build", "compile", "suitable", "recommend", "workload"],
         _ => &[],
     }
 }

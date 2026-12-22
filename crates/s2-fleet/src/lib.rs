@@ -96,6 +96,7 @@ fn command_is_mutating(cmd: &S2Command) -> bool {
         | S2Command::Diff { .. }
         | S2Command::NamespaceGet { .. }
         | S2Command::Watch(_)
+        | S2Command::WorkloadRecommend { .. }
         | S2Command::Query(_) => false,
     }
 }

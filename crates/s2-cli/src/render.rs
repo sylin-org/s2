@@ -8,7 +8,7 @@ use s2_spec::{
     FleetOrderScope, FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, MachineCard,
     MutationReceipt, NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue,
     ReceiptOutcome, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
-    ThisRollup,
+    ThisRollup, WorkloadRecommendationReport,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,7 @@ pub fn render_response(resp: &S2Response) -> String {
             peer_outcomes,
             aggregation.as_ref(),
         ),
+        S2Response::WorkloadRecommendation(report) => render_workload_recommendation(report),
         S2Response::QueryResult {
             domain,
             archetype,
@@ -1155,6 +1156,136 @@ fn render_fleet_result(
         let _ = writeln!(out, "FAILURES ({}):", failures.len());
         for f in failures {
             let _ = writeln!(out, "  - {}: {} [{}]", f.host, f.error, f.kind.as_str());
+        }
+    }
+
+    trim_trailing_newline(out)
+}
+
+fn render_workload_recommendation(report: &WorkloadRecommendationReport) -> String {
+    let mut out = String::new();
+    let mode_label = if report.read_only {
+        "read-only"
+    } else {
+        "read-write"
+    };
+    let _ = writeln!(
+        out,
+        "WORKLOAD RECOMMENDATION ({}, target={}, {mode_label})",
+        report.spec.profile.as_str(),
+        report.target,
+    );
+
+    match &report.recommended_host {
+        Some(host) => {
+            let _ = writeln!(out, "RECOMMENDED: {host}");
+        }
+        None => {
+            let _ = writeln!(out, "RECOMMENDED: NONE (no eligible candidate)");
+        }
+    }
+
+    let mut reqs = Vec::new();
+    if let Some(vram) = report.spec.min_vram_mb {
+        reqs.push(format!("vram={}", format_mib(vram)));
+    }
+    if let Some(ram) = report.spec.min_ram_mb {
+        reqs.push(format!("ram={}", format_mib(ram)));
+    }
+    if let Some(cores) = report.spec.min_cpu_cores {
+        reqs.push(format!("cores={cores}"));
+    }
+    if let Some(disk) = report.spec.min_disk_mb {
+        reqs.push(format!("disk={}", format_mib(disk)));
+    }
+    reqs.push(format!("max_age={}s", report.spec.max_evidence_age_secs));
+    reqs.push(format!("verified={}", report.spec.require_verified));
+    reqs.push(format!("split={}", report.spec.allow_multi_gpu_split));
+    let _ = writeln!(out, "  requirements : {}", reqs.join(" | "));
+
+    let _ = writeln!(
+        out,
+        "  coverage     : {} ({}/{} complete) | observed_at_ms={}",
+        report.fleet_coverage.state.as_str(),
+        report.fleet_coverage.completed_domains,
+        report.fleet_coverage.sources.len(),
+        report.observed_at_ms,
+    );
+
+    if report.candidates.is_empty() {
+        out.push_str("\n  (no candidate hosts evaluated)\n");
+        return trim_trailing_newline(out);
+    }
+
+    out.push('\n');
+    let headers = [
+        "HOST",
+        "DECISION",
+        "RANK",
+        "BEST GPU",
+        "DRAM",
+        "REASONS",
+        "EXPLANATION",
+    ];
+    let right_align = [false, false, true, false, false, false, false];
+    let rows: Vec<Vec<String>> = report
+        .candidates
+        .iter()
+        .map(|c| {
+            let rank = c.rank.map_or_else(|| "-".to_owned(), |r| format!("#{r}"));
+            let best_gpu = match &c.best_gpu_adapter {
+                Some(adapter) => match (c.best_gpu_available_mb, c.best_gpu_total_mb) {
+                    (Some(avail), Some(total)) => {
+                        format!("{adapter} ({}/{} free)", format_mib(avail), format_mib(total))
+                    }
+                    (None, Some(total)) => format!("{adapter} ({} unmeasured)", format_mib(total)),
+                    _ => adapter.clone(),
+                },
+                None => "-".to_owned(),
+            };
+            let dram = match (c.dram_available_mb, c.dram_total_mb) {
+                (Some(avail), Some(total)) => {
+                    format!("{}/{}", format_mib(avail), format_mib(total))
+                }
+                (None, Some(total)) => format_mib(total),
+                _ => "-".to_owned(),
+            };
+            let reasons = if c.reason_codes.is_empty() {
+                "-".to_owned()
+            } else {
+                c.reason_codes
+                    .iter()
+                    .map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            vec![
+                c.host.clone(),
+                c.decision.as_str().to_owned(),
+                rank,
+                best_gpu,
+                dram,
+                reasons,
+                clean_single_line(&c.explanation),
+            ]
+        })
+        .collect();
+
+    out.push_str(&render_table(&headers, &rows, &right_align));
+
+    let warnings: Vec<(&str, &str)> = report
+        .candidates
+        .iter()
+        .flat_map(|c| {
+            c.unrelated_warnings
+                .iter()
+                .map(move |w| (c.host.as_str(), w.as_str()))
+        })
+        .collect();
+    if !warnings.is_empty() {
+        out.push_str("\n\nWARNINGS:\n");
+        for (host, warning) in warnings {
+            let _ = writeln!(out, "  [{host}] {warning}");
         }
     }
 

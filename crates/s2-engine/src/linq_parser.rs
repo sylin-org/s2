@@ -17,7 +17,7 @@ use s2_spec::{
     DisplayCompression, DisplayMonitorRecord, DisplayPreviewFrame, MachineCard, MemoryPool,
     MetricSample, NamespaceCapabilityRow, NamespacePath, ProcessRecord, ServiceDependency,
     ServiceRecord, ServiceVerb, SetupCategory, SocketBinding, SpectrumOptions, StorageVolume,
-    SystemEventRecord, is_namespace_moniker,
+    SystemEventRecord, WorkloadProfile, WorkloadSpec, is_namespace_moniker, parse_capacity_mb,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -81,6 +81,10 @@ pub enum S2Command {
     FleetExec {
         target_host: String,
         inner_cmd: String,
+    },
+    WorkloadRecommend {
+        target_host: String,
+        spec: WorkloadSpec,
     },
     ServiceAction {
         id: String,
@@ -469,8 +473,14 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if target_host.is_empty() {
             return Err(S2Error::Parse {
                 message: "`lan/<target>` requires a peer host name or `all`".into(),
-                hint: "Try `s2 lan/all doctor` or `s2 lan/test-01 storage`.".into(),
+                hint: "Try `s2 lan/all doctor`, `s2 lan/all suitable inference vram=12GiB ram=16GiB`, or `s2 lan/test-01 storage`.".into(),
             });
+        }
+        if tail
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("suitable") || t.eq_ignore_ascii_case("recommend"))
+        {
+            return parse_workload_recommend(target_host, &tail[1..]);
         }
         let inner_cmd = if tail.is_empty() {
             "this".to_owned()
@@ -481,6 +491,10 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
             target_host,
             inner_cmd,
         });
+    }
+
+    if matches!(head.as_str(), "suitable" | "recommend") {
+        return parse_workload_recommend("this".to_owned(), tail);
     }
 
     if head == "snapshot" {
@@ -651,6 +665,128 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         }
         _ => parse_domain_query(domain, effective_tail).map(S2Command::Query),
     }
+}
+
+/// Parses a workload `max_age` value accepting either plain integer seconds (`60`, `300`)
+/// or a human-friendly duration literal (`60s`, `5m`, `1h`).
+pub fn parse_workload_max_age_secs(raw: &str) -> Result<u64, S2Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(S2Error::Parse {
+            message: "empty `max_age` value".into(),
+            hint: "Specify seconds or a duration like `max_age=60`, `max_age=60s`, or `max_age=5m`."
+                .into(),
+        });
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Ok(secs);
+    }
+    let dur = parse_duration(trimmed).map_err(|_| S2Error::Parse {
+        message: format!("invalid `max_age` value `{raw}`"),
+        hint: "Specify seconds or a duration like `max_age=60`, `max_age=60s`, or `max_age=5m`."
+            .into(),
+    })?;
+    Ok((dur.as_millis() as u64).div_ceil(1000))
+}
+
+/// Parses a boolean parameter (`true`|`false`|`1`|`0`|`yes`|`no`|`on`|`off`) for workload options.
+pub fn parse_workload_bool(key: &str, raw: &str) -> Result<bool, S2Error> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(S2Error::Parse {
+            message: format!("invalid boolean value `{raw}` for `{key}`"),
+            hint: format!("Use `{key}=true` or `{key}=false`."),
+        }),
+    }
+}
+
+fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Command, S2Error> {
+    const EXAMPLES_HINT: &str = "Examples: `s2 lan/all suitable inference vram=12GiB ram=16GiB`, `s2 suitable encoding vram=4GiB`, `s2 lan/all suitable build cores=8 ram=16GiB disk=20GiB`.";
+
+    let Some(raw_profile) = args.first() else {
+        return Err(S2Error::Parse {
+            message: "`suitable` requires a workload profile (`inference`, `encoding`, or `build`)"
+                .into(),
+            hint: EXAMPLES_HINT.into(),
+        });
+    };
+
+    let Some(profile) = WorkloadProfile::parse_str(raw_profile) else {
+        return Err(S2Error::Parse {
+            message: format!(
+                "unknown workload profile `{raw_profile}` (expected `inference`, `encoding`, or `build`)"
+            ),
+            hint: EXAMPLES_HINT.into(),
+        });
+    };
+
+    let mut spec = WorkloadSpec::for_profile(profile);
+    for tok in &args[1..] {
+        let Some((raw_key, raw_val)) = tok.split_once('=') else {
+            return Err(S2Error::Parse {
+                message: format!(
+                    "expected `key=value` workload parameter, got `{tok}`"
+                ),
+                hint: format!(
+                    "Supported parameters: vram, ram, cores, disk, max_age, split, allow_unverified. {EXAMPLES_HINT}"
+                ),
+            });
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        match key.as_str() {
+            "vram" => {
+                let mb = parse_capacity_mb(val).map_err(|msg| S2Error::Parse {
+                    message: format!("invalid `vram` capacity `{val}`: {msg}"),
+                    hint: "Use capacities like `vram=12GiB`, `vram=8GB`, or `vram=4096MiB`.".into(),
+                })?;
+                spec.min_vram_mb = Some(mb);
+            }
+            "ram" => {
+                let mb = parse_capacity_mb(val).map_err(|msg| S2Error::Parse {
+                    message: format!("invalid `ram` capacity `{val}`: {msg}"),
+                    hint: "Use capacities like `ram=16GiB`, `ram=32GB`, or `ram=8192MiB`.".into(),
+                })?;
+                spec.min_ram_mb = Some(mb);
+            }
+            "cores" => {
+                let cores: u64 = val.parse().map_err(|_| S2Error::Parse {
+                    message: format!("invalid `cores` count `{val}`"),
+                    hint: "Specify a non-negative integer CPU core count (e.g. `cores=8`).".into(),
+                })?;
+                spec.min_cpu_cores = Some(cores);
+            }
+            "disk" => {
+                let mb = parse_capacity_mb(val).map_err(|msg| S2Error::Parse {
+                    message: format!("invalid `disk` capacity `{val}`: {msg}"),
+                    hint: "Use capacities like `disk=20GiB`, `disk=100GB`, or `disk=10240MiB`."
+                        .into(),
+                })?;
+                spec.min_disk_mb = Some(mb);
+            }
+            "max_age" => {
+                spec.max_evidence_age_secs = parse_workload_max_age_secs(val)?;
+            }
+            "split" => {
+                spec.allow_multi_gpu_split = parse_workload_bool("split", val)?;
+            }
+            "allow_unverified" => {
+                let allow = parse_workload_bool("allow_unverified", val)?;
+                spec.require_verified = !allow;
+            }
+            other => {
+                return Err(S2Error::Parse {
+                    message: format!("unknown workload parameter `{other}`"),
+                    hint: format!(
+                        "Supported parameters: vram, ram, cores, disk, max_age, split, allow_unverified. {EXAMPLES_HINT}"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(S2Command::WorkloadRecommend { target_host, spec })
 }
 
 fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
