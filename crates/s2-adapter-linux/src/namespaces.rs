@@ -50,6 +50,8 @@ impl AudioBackend {
 pub enum AppearanceBackend {
     /// Headless / TTY Linux (no `DISPLAY` and no `WAYLAND_DISPLAY`): ANSI color palette only.
     TtyAnsi,
+    /// Pop!_OS COSMIC desktop backed by native `cosmic-config` v1 RON files.
+    CosmicConfig,
     /// GNOME / GTK desktop backed by `gsettings`.
     GnomeGsettings,
     /// KDE Plasma desktop backed by `kreadconfig6`/`kreadconfig5` + `plasma-apply-wallpaperimage`.
@@ -64,6 +66,7 @@ impl AppearanceBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::TtyAnsi => "linux/tty-ansi",
+            Self::CosmicConfig => "linux/cosmic-config",
             Self::GnomeGsettings => "linux/gnome-gsettings",
             Self::KdePlasma => "linux/kde-plasma",
             Self::Hyprland => "linux/hyprland",
@@ -178,6 +181,8 @@ impl LinuxNamespaceProbe {
 
         let appearance = if !graphical {
             AppearanceBackend::TtyAnsi
+        } else if desktop_low.contains("cosmic") {
+            AppearanceBackend::CosmicConfig
         } else if (has_hypr_sig || desktop_low.contains("hyprland")) && sig.has_hyprctl {
             AppearanceBackend::Hyprland
         } else if (desktop_low.contains("kde") || desktop_low.contains("plasma"))
@@ -294,6 +299,7 @@ pub fn resolve_probe(cache: &Mutex<Option<CachedProbe>>) -> LinuxNamespaceProbe 
 pub fn infer_desktop_from_process_names<'a>(
     comms: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'static str> {
+    let mut found_cosmic = false;
     let mut found_kde = false;
     let mut found_gnome = false;
     let mut found_hypr = false;
@@ -302,6 +308,7 @@ pub fn infer_desktop_from_process_names<'a>(
     for raw in comms {
         let name = raw.trim();
         match name {
+            "cosmic-comp" | "cosmic-session" => found_cosmic = true,
             "plasmashell" | "kwin_wayland" | "kwin_wayland_wr" | "kwin_x11" | "startplasma-way" => {
                 found_kde = true;
             }
@@ -312,7 +319,9 @@ pub fn infer_desktop_from_process_names<'a>(
         }
     }
 
-    if found_hypr {
+    if found_cosmic {
+        Some("COSMIC")
+    } else if found_hypr {
         Some("Hyprland")
     } else if found_kde {
         Some("KDE")

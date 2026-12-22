@@ -6,6 +6,7 @@
 - `bluefin` — Bluefin 44 (Fedora Silverblue Atomic / immutable `composefs`), `systemd`, GNOME Wayland (`Gateway 2000 22" 1920x1080@60`), PipeWire, `wl-clipboard`, `chronyc`, `ffmpeg`
 - `test-03` — Alpine Linux v3.24, `OpenRC` (`supervise-daemon`), KDE Plasma 6 (Wayland, `HDMI-A-1 1920x1080@60`), `dbus-run-session`, BusyBox `ntpd`, `musl` (zero `ffmpeg`/ImageMagick)
 - `test-nixos` — NixOS 26.11 (Zokor), non-FHS `/nix/store` bind mount + `/etc/zoneinfo`, `systemd 262.2` + `dbus-broker` + `systemd-timesyncd`, declarative default-deny `firewall.service`, Wyse 5070 Pentium J5005, headless (`No Desktop`)
+- `test-popos` — Pop!_OS 24.04 LTS, System76 COSMIC Wayland (`cosmic-comp`, `cosmic-randr`, `cosmic-screenshot`, layered RON `cosmic-config`), PipeWire/WirePlumber, Wyse 5070 Pentium J5005, zero `ffmpeg`, Koi mesh (`https://s2.test-popos.internal`)
 - `stone-obsidian-summit` — Debian 13 server, Intel Core i5-13500, `systemd`, LVM `dm-0` over NVMe (`CT500P5PSSD8`), root-owned MongoDB on `tcp/27017`, GLIBC 2.41
 - `stone-topaz-butte` — Dell Wyse 5070 thin client, Intel Pentium Silver J5005, LVM `dm-0` over 64 GB SATA flash, headless low-power Stone (Debian 13)
 
@@ -27,7 +28,7 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
 | `procfs_storage_dedup` | Ledger handle (refined facet of `procfs`) | Canonical block-source mount deduplication for Btrfs subvolumes & bind mounts (`storage.rs`) |
 | `sysfs_dm_slaves` | Ledger handle (refined facet of `sysfs_pci_usb`) | Recursive `/sys/block/dm-*/slaves/` and `md*/slaves/` physical bus & model resolution (`storage.rs`, `devices.rs`) |
 | `nvidia_vram` | Ledger handle (companion to `drm_vram`) | PCI `0x10de`-gated `nvidia-smi` VRAM probe + companion `.1` GPU HDMI audio suppression (`memory.rs`, `devices.rs`) |
-| `linux_display_subadapters` | Tier-0 GUI sub-adapters (`desktop/`) | Independent `LinuxDesktopAdapter` modules (`desktop/{gnome,kde,hyprland,wlroots,x11,headless}.rs`) owning monitors, capture, and appearance (`desktop/mod.rs`) |
+| `linux_display_subadapters` | Tier-0 GUI sub-adapters (`desktop/`) | Independent `LinuxDesktopAdapter` modules (`desktop/{gnome,kde,cosmic,hyprland,wlroots,x11,headless}.rs`) owning monitors, capture, and appearance (`desktop/mod.rs`) |
 | `linux_dbus_portal` | Ledger handle (facet of `system.display.capture`) | Pure-Rust `#![forbid(unsafe_code)]`, zero-dep D-Bus wire protocol v1 client over `UnixStream` (`EXTERNAL` SASL auth, `Hello`, `AddMatch`, unicast `Request.Response`) (`desktop/dbus_portal.rs`) |
 | `linux_media_pipeline` | Media encoders (`as mp4`/`aac`/`mp3`/`wav`) | Pure-Rust `Fmp4Muxer` + `WavEncoder` paired with low-latency `ffmpeg` H.264/AAC/MP3/decode ladder & pure-Rust PPM P6 decoder (`media.rs`) |
 | `linux_push_events` | Tier-0 stream (`system.events`) | `#![forbid(unsafe_code)]` `pactl subscribe` audio topology push bridge into unified `SystemEventRecord` bus (`events.rs`) |
@@ -256,3 +257,25 @@ Declared cold (zero hardware probing) in `crates/s2-adapter-linux/src/identity.r
   - `crates/s2-adapter-linux/src/storage.rs`: `deduplicate_mounts`
   - `crates/s2-adapter-linux/src/namespaces.rs`: `parse_localtime_symlink`
   - Unit test: `parse_localtime_symlink` NixOS `/etc/zoneinfo/America/New_York` assertion in `namespaces.rs`
+
+---
+
+### 17. Pop!_OS 24.04 COSMIC (`cosmic-comp`, `wayland-1-renderD128` Auxiliary Socket, Layered RON Config, & `cosmic-screenshot`)
+
+- **OS Quirk / Trap:** System76's Rust Wayland desktop (`cosmic-comp`) introduces four distinct seams compared to GNOME, KDE, and generic `wlroots`:
+  1. `cosmic-comp` creates an auxiliary DRM render-node socket `/run/user/<uid>/wayland-1-renderD128` alongside the real display socket `wayland-1`; naive prefix matching on `wayland-*` can bind the wrong socket.
+  2. Display enumeration uses `cosmic-randr list` (not `wlr-randr`, `kscreen-doctor`, or GNOME Mutter D-Bus `DisplayConfig`).
+  3. Because Pop!_OS still ships `gsettings` for GTK compatibility, bare SSH sessions (`XDG_CURRENT_DESKTOP` unset) fall back to stale GNOME `gsettings` (`theme: light`, legacy wallpaper) instead of COSMIC's real layered RON configuration (`~/.config/cosmic/<app>/v1/<key>` overriding `/usr/share/cosmic/<app>/v1/<key>`).
+  4. Non-interactive screen capture succeeds silently and cleanly via `cosmic-screenshot --interactive=false --modal=false --notify=false --save-dir <tmp_dir>` (printing the saved PNG path to stdout), whereas an unprimed bare D-Bus portal call can time out.
+- **Observed Live Symptom:** Before `desktop/cosmic.rs`, `test-popos` (Pop!_OS 24.04 COSMIC, zero `ffmpeg`) reported `0` rows on `s2 get system.display.monitors`, fell back to `linux/gnome-gsettings` (`light` theme instead of COSMIC `dark` + `#63d0df` cyan accent + Orion Nebula wallpaper), and timed out on `s2 get screen.preview`.
+- **Adapter Decision:** Added a dedicated `#![forbid(unsafe_code)]` sub-adapter `crates/s2-adapter-linux/src/desktop/cosmic.rs` (`linux/cosmic-wayland`, `linux/cosmic-config`):
+  1. Tightened `is_wayland_socket_name` in `desktop/mod.rs` to match `wayland-<digits>` strictly (skipping `wayland-1-renderD128`).
+  2. Added passive `/proc/<pid>/comm` detection for `cosmic-comp` / `cosmic-session` ahead of `gsettings`.
+  3. Parsed `cosmic-randr list` for monitors, `cosmic-screenshot --interactive=false ...` decoded in-process via `s2_engine::decode_png_rgb24` (zero `ffmpeg` required, with `dbus_portal` fallback), and pure-Rust layered RON readers/writers for `CosmicTheme.Mode/v1/is_dark`, `CosmicTheme.{Dark|Light}/v1/{background,accent}`, and `CosmicBackground/v1/all`.
+  4. Verified live on `test-popos` over bare SSH: `HDMI-A-2 (Gateway 2000 KX2153, 1920x1080@60 Hz)`, `theme: dark`, `#1b1b1b` / `#63d0df`, `85 KiB` `320×180` `screen.preview` PNG, `170 KiB` 2-frame MJPEG stream, and LAN `HTTP 403 policy_denied` enforcement.
+- **Capability Handle:** `linux_display_subadapters` (`linux/cosmic-wayland`, `linux/cosmic-config`)
+- **Code & Test Anchor:**
+  - `crates/s2-adapter-linux/src/desktop/cosmic.rs`: `CosmicDesktopAdapter`, `parse_cosmic_randr_list`, `parse_cosmic_ron_base_rgb`, `parse_cosmic_background_ron`, `update_cosmic_background_ron`
+  - `crates/s2-adapter-linux/src/desktop/mod.rs`: `is_wayland_socket_name`, `COSMIC_DESKTOP`, `DESKTOP_PROCESS_PRIORITY`
+  - `crates/s2-adapter-linux/src/namespaces.rs`: `AppearanceBackend::CosmicConfig`, `infer_desktop_from_process_names`
+  - Unit tests: `parse_cosmic_randr_list_parses_real_pop_os_single_multi_and_disabled_outputs`, `wayland_socket_discovery_skips_cosmic_renderd_auxiliary_socket`, `passive_cosmic_detection_takes_priority_over_gsettings`, `cosmic_ron_theme_and_background_parsers_cover_dark_light_accent_and_wallpapers`

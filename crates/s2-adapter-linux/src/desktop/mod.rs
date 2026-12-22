@@ -1,9 +1,10 @@
 //! Modular Linux desktop / GUI sub-adapters built around [`LinuxDesktopAdapter`].
 //!
 //! Dispatches display monitor enumeration, screenshot capture, and desktop appearance
-//! reads/writes to dedicated per-stack implementations (`hyprland`, `kde`, `wlroots`,
+//! reads/writes to dedicated per-stack implementations (`cosmic`, `hyprland`, `kde`, `wlroots`,
 //! `gnome`, `x11`, and `headless`) with clean cross-stack fallback ladders.
 
+pub mod cosmic;
 pub mod dbus_portal;
 pub mod gnome;
 pub mod headless;
@@ -62,6 +63,7 @@ pub trait LinuxDesktopAdapter: Send + Sync {
     fn set_color(&self, is_bg: bool, hex: &str, dry_run: bool) -> Result<String, S2Error>;
 }
 
+static COSMIC_DESKTOP: cosmic::CosmicDesktopAdapter = cosmic::CosmicDesktopAdapter;
 static HYPRLAND_DESKTOP: hyprland::HyprlandDesktop = hyprland::HyprlandDesktop;
 static KDE_PLASMA_DESKTOP: kde::KdePlasmaDesktop = kde::KdePlasmaDesktop;
 static WLROOTS_DESKTOP: wlroots::WlrootsDesktop = wlroots::WlrootsDesktop;
@@ -69,7 +71,8 @@ static GNOME_DESKTOP: gnome::GnomeDesktop = gnome::GnomeDesktop;
 static X11_DESKTOP: x11::X11Desktop = x11::X11Desktop;
 static HEADLESS_DESKTOP: headless::HeadlessDesktop = headless::HeadlessDesktop;
 
-static ALL_DESKTOP_ADAPTERS: [&'static dyn LinuxDesktopAdapter; 6] = [
+static ALL_DESKTOP_ADAPTERS: [&'static dyn LinuxDesktopAdapter; 7] = [
+    &COSMIC_DESKTOP,
     &HYPRLAND_DESKTOP,
     &KDE_PLASMA_DESKTOP,
     &WLROOTS_DESKTOP,
@@ -81,6 +84,7 @@ static ALL_DESKTOP_ADAPTERS: [&'static dyn LinuxDesktopAdapter; 6] = [
 /// Resolves the active zero-allocation [`LinuxDesktopAdapter`] for a probed Linux host.
 pub fn resolve_desktop(probe: &LinuxNamespaceProbe) -> &'static dyn LinuxDesktopAdapter {
     match probe.appearance {
+        AppearanceBackend::CosmicConfig => &COSMIC_DESKTOP,
         AppearanceBackend::Hyprland => &HYPRLAND_DESKTOP,
         AppearanceBackend::KdePlasma => &KDE_PLASMA_DESKTOP,
         AppearanceBackend::GnomeGsettings => &GNOME_DESKTOP,
@@ -96,7 +100,7 @@ pub fn resolve_desktop(probe: &LinuxNamespaceProbe) -> &'static dyn LinuxDesktop
 }
 
 /// Returns all registered Linux desktop sub-adapters in deterministic priority order:
-/// Hyprland, KDE Plasma, wlroots, GNOME, X11, Headless.
+/// COSMIC, Hyprland, KDE Plasma, wlroots, GNOME, X11, Headless.
 pub fn all_desktop_adapters() -> &'static [&'static dyn LinuxDesktopAdapter] {
     &ALL_DESKTOP_ADAPTERS
 }
@@ -119,10 +123,36 @@ pub(crate) fn parse_effective_uid_from_proc_status(status: &str) -> Option<u32> 
     None
 }
 
-/// Returns `true` when `name` looks like a Wayland display socket (`wayland-*`), excluding `.lock` files.
+/// Returns `true` when `name` is a primary Wayland display socket (`wayland-<digits>`),
+/// excluding `.lock` files and auxiliary render-node sockets such as COSMIC's `wayland-1-renderD128`.
 #[cfg(any(target_os = "linux", test))]
-fn is_wayland_socket_name(name: &str) -> bool {
-    name.starts_with("wayland-") && name.len() > "wayland-".len() && !name.ends_with(".lock")
+pub(crate) fn is_wayland_socket_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("wayland-") else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Filters and ranks candidate Wayland socket filenames from a runtime directory,
+/// skipping `.lock` files and auxiliary `*-renderD*` sockets so `wayland-1` is chosen
+/// over `wayland-1-renderD128`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ranked_wayland_socket_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut candidates: Vec<(u32, String)> = names
+        .into_iter()
+        .filter(|name| is_wayland_socket_name(name))
+        .map(|name| {
+            let num = name
+                .strip_prefix("wayland-")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            (num, name.to_owned())
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().map(|(_, name)| name).collect()
 }
 
 /// Parses an X11 Unix socket filename (e.g. `X0` -> `(0, ":0")`, `X1` -> `(1, ":1")`).
@@ -183,6 +213,8 @@ pub fn parse_proc_environ_desktop_vars(raw: &[u8]) -> DesktopProcEnv {
 /// forms `startplasma-way` and `dbus-run-sessio`) for graphical desktop session processes.
 #[cfg(any(unix, test))]
 const DESKTOP_PROCESS_PRIORITY: &[&str] = &[
+    "cosmic-session",
+    "cosmic-comp",
     "plasmashell",
     "kwin_wayland",
     "kwin_wayland_wr",
@@ -347,7 +379,7 @@ fn find_active_wayland_socket(runtime_dir: &std::path::Path) -> Option<String> {
     use std::os::unix::net::UnixStream;
 
     let read_dir = std::fs::read_dir(runtime_dir).ok()?;
-    let mut candidates: Vec<(u32, String, PathBuf)> = Vec::new();
+    let mut socket_names: Vec<String> = Vec::new();
     for entry in read_dir.flatten() {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
@@ -362,17 +394,12 @@ fn find_active_wayland_socket(runtime_dir: &std::path::Path) -> Option<String> {
         if !is_sock {
             continue;
         }
-        let sort_key = name
-            .strip_prefix("wayland-")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(u32::MAX);
-        candidates.push((sort_key, name.to_owned(), path));
+        socket_names.push(name.to_owned());
     }
 
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, name, path) in &candidates {
-        if UnixStream::connect(path).is_ok() {
-            return Some(name.clone());
+    for name in ranked_wayland_socket_names(socket_names.iter().map(String::as_str)) {
+        if UnixStream::connect(runtime_dir.join(&name)).is_ok() {
+            return Some(name);
         }
     }
     None
@@ -567,6 +594,8 @@ pub fn has_graphical_session() -> bool {
 pub fn display_backend_for_probe(probe: &LinuxNamespaceProbe) -> Option<&'static str> {
     if !probe.graphical {
         None
+    } else if probe.appearance == AppearanceBackend::CosmicConfig && probe.wayland {
+        Some("linux/cosmic-wayland")
     } else if probe.wayland {
         Some("linux/wayland")
     } else {
@@ -921,6 +950,7 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
 
     let fallbacks: &[&'static dyn LinuxDesktopAdapter] = if probe.wayland {
         &[
+            &COSMIC_DESKTOP,
             &HYPRLAND_DESKTOP,
             &KDE_PLASMA_DESKTOP,
             &WLROOTS_DESKTOP,
@@ -989,23 +1019,33 @@ pub fn capture_display_screenshot(
     let monitor_id = target.map_or_else(|| "mon-1".to_owned(), |m| m.id.clone());
 
     let primary = resolve_desktop(&probe);
-    let mut candidates: Vec<&'static dyn LinuxDesktopAdapter> = Vec::with_capacity(5);
+    let mut candidates: Vec<&'static dyn LinuxDesktopAdapter> = Vec::with_capacity(6);
     candidates.push(primary);
 
     let fallbacks: &[&'static dyn LinuxDesktopAdapter] = if probe.wayland {
-        // `HyprlandDesktop` and `WlrootsDesktop` both capture via `grim`; deduplicate below so a
-        // failing `grim` invocation is never retried redundantly.
-        &[&HYPRLAND_DESKTOP, &KDE_PLASMA_DESKTOP, &GNOME_DESKTOP]
+        // `HyprlandDesktop` and `WlrootsDesktop` both capture via `grim`, and `CosmicDesktopAdapter`
+        // already falls back to `xdg-desktop-portal`; deduplicate below so failing backends are
+        // never retried redundantly.
+        &[
+            &COSMIC_DESKTOP,
+            &HYPRLAND_DESKTOP,
+            &KDE_PLASMA_DESKTOP,
+            &GNOME_DESKTOP,
+        ]
     } else {
         &[&X11_DESKTOP]
     };
 
     let primary_uses_grim = matches!(primary.id(), "hyprland" | "wlroots");
+    let primary_uses_portal = matches!(primary.id(), "cosmic" | "gnome");
     for &adapter in fallbacks {
         if adapter.id() == primary.id() {
             continue;
         }
         if primary_uses_grim && matches!(adapter.id(), "hyprland" | "wlroots") {
+            continue;
+        }
+        if primary_uses_portal && adapter.id() == "gnome" {
             continue;
         }
         candidates.push(adapter);
@@ -1035,7 +1075,7 @@ pub fn capture_display_screenshot(
     }
 
     let reason = if probe.wayland {
-        "Wayland screenshot capture requires `grim` (wlroots/Hyprland/Sway), `spectacle` (KDE Plasma), or a reachable D-Bus session bus (`xdg-desktop-portal`)"
+        "Wayland screenshot capture requires `cosmic-screenshot` (COSMIC), `grim` (wlroots/Hyprland/Sway), `spectacle` (KDE Plasma), or a reachable D-Bus session bus (`xdg-desktop-portal`)"
     } else {
         "X11 screenshot capture requires `import` (ImageMagick) or `ffmpeg` in PATH (install e.g. `sudo apt install imagemagick` or `sudo apt install ffmpeg`)"
     };
@@ -1424,6 +1464,7 @@ mod tests {
         assert_eq!(
             all_ids,
             vec![
+                "cosmic",
                 "hyprland",
                 "kde-plasma",
                 "wlroots",
@@ -1431,6 +1472,22 @@ mod tests {
                 "x11",
                 "headless"
             ]
+        );
+
+        let cosmic = LinuxNamespaceProbe::from_signals(&ProbeSignals {
+            wayland_display: Some("wayland-1".into()),
+            xdg_current_desktop: Some("COSMIC".into()),
+            has_gsettings: true,
+            ..ProbeSignals::default()
+        });
+        assert_eq!(resolve_desktop(&cosmic).id(), "cosmic");
+        assert_eq!(
+            resolve_desktop(&cosmic).appearance_backend(),
+            AppearanceBackend::CosmicConfig
+        );
+        assert_eq!(
+            display_backend_for_probe(&cosmic),
+            Some("linux/cosmic-wayland")
         );
 
         let hypr = LinuxNamespaceProbe::from_signals(&ProbeSignals {
@@ -1885,6 +1942,7 @@ mod tests {
 
         assert!(is_wayland_socket_name("wayland-0"));
         assert!(is_wayland_socket_name("wayland-1"));
+        assert!(!is_wayland_socket_name("wayland-1-renderD128"));
         assert!(!is_wayland_socket_name("wayland-0.lock"));
         assert!(!is_wayland_socket_name("wayland-1.lock"));
         assert!(!is_wayland_socket_name("wayland-"));
@@ -1997,6 +2055,8 @@ mod tests {
         assert_eq!(parse_proc_environ_desktop_vars(b""), DesktopProcEnv::default());
 
         // Desktop process matching covers both full names and Linux 15-char comm truncations.
+        assert!(desktop_process_rank("cosmic-session").is_some());
+        assert!(desktop_process_rank("cosmic-comp").is_some());
         assert!(desktop_process_rank("plasmashell").is_some());
         assert!(desktop_process_rank("kwin_wayland").is_some());
         assert!(desktop_process_rank("startplasma-wayland").is_some());
