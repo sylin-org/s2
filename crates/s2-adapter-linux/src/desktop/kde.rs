@@ -10,10 +10,8 @@ use super::{
     maybe_crop_to_monitor, parse_ppm_p6, read_bounded_file, run_display_cmd, sanitize_refresh_hz,
     sanitize_scale, strip_file_uri,
 };
-use crate::namespaces::{
-    AppearanceBackend, CMD_TIMEOUT, LinuxNamespaceProbe, PROBE_TIMEOUT, command_in_path,
-    non_empty_env, run_cmd_capture,
-};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
+use crate::command::{CMD_TIMEOUT, PROBE_TIMEOUT, command_in_path, non_empty_env, run_cmd_capture};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 use serde::Deserialize;

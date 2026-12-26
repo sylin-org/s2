@@ -7,7 +7,7 @@ struct CoverageFixtureAdapter {
     include_device_finding: bool,
 }
 
-impl PlatformAdapter for CoverageFixtureAdapter {
+impl HostAdapter for CoverageFixtureAdapter {
     fn info(&self) -> AdapterInfo {
         AdapterInfo {
             adapter_id: "fixture/coverage-test".into(),
@@ -33,15 +33,21 @@ impl PlatformAdapter for CoverageFixtureAdapter {
             uptime_secs: 1000,
         })
     }
+}
 
+impl ComputeAdapter for CoverageFixtureAdapter {
     fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
         Ok(Vec::new())
     }
+}
 
+impl StorageAdapter for CoverageFixtureAdapter {
     fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
         Ok(Vec::new())
     }
+}
 
+impl DeviceAdapter for CoverageFixtureAdapter {
     fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
         if !self.include_device_finding {
             return Ok((Vec::new(), Vec::new()));
@@ -68,7 +74,9 @@ impl PlatformAdapter for CoverageFixtureAdapter {
         });
         Ok((vec![bottlenecked], Vec::new()))
     }
+}
 
+impl RuntimeAdapter for CoverageFixtureAdapter {
     fn services(&self, _point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
         if let Some(ref reason) = self.fail_services {
             return Err(S2Error::Adapter(reason.clone()));
@@ -81,14 +89,6 @@ impl PlatformAdapter for CoverageFixtureAdapter {
     }
 
     fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
-        Ok(Vec::new())
-    }
-
-    fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
-        Ok(Vec::new())
-    }
-
-    fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
         Ok(Vec::new())
     }
 
@@ -105,6 +105,30 @@ impl PlatformAdapter for CoverageFixtureAdapter {
     }
 }
 
+impl NetworkAdapter for CoverageFixtureAdapter {
+    fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+        Ok(Vec::new())
+    }
+}
+
+impl PowerAdapter for CoverageFixtureAdapter {}
+
+impl PackagesAdapter for CoverageFixtureAdapter {}
+
+impl DesktopAdapter for CoverageFixtureAdapter {}
+
+impl MetaAdapter for CoverageFixtureAdapter {
+    fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(feature = "media")]
+impl crate::adapter::MediaAdapter for CoverageFixtureAdapter {
+    fn media_host(&self) -> String { self.info().adapter_id }
+
+}
+
 fn sample_finding() -> AnomalyFinding {
     AnomalyFinding {
         code: "DEVICE_LINK_FULL_SPEED".into(),
@@ -112,7 +136,7 @@ fn sample_finding() -> AnomalyFinding {
         domain: "devices".into(),
         entity_id: "net-0".into(),
         summary: "Device `net-0` negotiated 1000 Mbps below rated 2500 Mbps".into(),
-        inspect_cmd: "s2 devices where bus.bottlenecked".into(),
+        inspect_cmd: "s2 system.device.inventory where bus.bottlenecked".into(),
     }
 }
 
@@ -321,4 +345,24 @@ fn infer_init_system_maps_runit_capability() {
         capabilities: vec!["procfs".to_owned(), "runit".to_owned()],
     };
     assert_eq!(infer_init_system(&info, "linux"), "runit");
+}
+
+#[test]
+fn composed_adapter_exposes_lossless_context_views() {
+    let system: &dyn SystemAdapter = &FixtureAdapter;
+    let compute: &dyn ComputeAdapter = system;
+    let storage: &dyn StorageAdapter = system;
+    let network: &dyn NetworkAdapter = system;
+    let power: &dyn PowerAdapter = system;
+    // The fixture only has a CPU sensor. It must not appear as drive or GPU evidence.
+    assert_eq!(power.diagnostics().unwrap().len(), 1);
+    assert!(compute.gpu_acceleration().unwrap().is_empty());
+    assert!(storage.drive_health().unwrap().is_empty());
+    assert_eq!(network.wol_nics().unwrap(), power.power_status().unwrap().wol_nics);
+    assert!(power.power_readiness().is_ok());
+    #[cfg(feature = "media")]
+    {
+        let media: &dyn MediaAdapter = system;
+        assert_eq!(media.media_host(), system.info().adapter_id);
+    }
 }

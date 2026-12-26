@@ -1,6 +1,6 @@
 //! Interpret evidence first. Readiness and placement project only relevant findings.
 use crate::{
-    PlatformAdapter, S2Engine,
+    SystemAdapter, S2Engine,
     readiness::{History, PlacementFacts},
 };
 use s2_spec::{
@@ -268,13 +268,13 @@ impl PowerConditions {
     }
 }
 
-pub(super) fn observe(adapter: &dyn PlatformAdapter) -> Vec<Condition> {
+pub(super) fn observe(adapter: &dyn SystemAdapter) -> Vec<Condition> {
     let (r, signals) = crate::readiness::conditions(adapter);
     project(adapter, r, signals)
 }
 
 pub(super) fn project(
-    adapter: &dyn PlatformAdapter,
+    adapter: &dyn SystemAdapter,
     r: s2_spec::PowerReadiness,
     signals: PowerConditions,
 ) -> Vec<Condition> {
@@ -339,27 +339,27 @@ mod tests {
             S2Response::QueryResult { rows, .. } => rows,
             _ => panic!(),
         };
-        let all = rows("conditions");
+        let all = rows("condition.inventory");
         assert_eq!(all.len(), 10);
         let ids: std::collections::HashSet<_> =
             all.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids.len(), all.len());
-        let one = rows("conditions/maintenance.reboot --details");
+        let one = rows("condition.inventory where id=maintenance.reboot --details");
         assert_eq!(one.len(), 1);
         assert_eq!(one[0]["state"], "required");
         assert_eq!(
-            rows("conditions where domain=maintenance select state,severity"),
+            rows("system.condition.inventory where domain=maintenance select state,severity"),
             vec![serde_json::json!({"state":"required","severity":"warning"})]
         );
         let power = rows("power.readiness");
         assert_eq!(one[0]["id"], power[0]["workload_conditions"]);
         assert_eq!(
-            rows("conditions/continuity.reliability")[0]["state"],
+            rows("condition.inventory where id=continuity.reliability")[0]["state"],
             power[0]["continuity"]
         );
-        assert!(engine.execute_str("conditions/unknown.missing").is_err());
+        assert!(engine.execute_str("condition[unknown.missing]").is_err());
         assert!(
-            crate::parse_command_str("watch conditions where severity=critical select id,state")
+            crate::parse_command_str("watch system.condition.inventory where severity=critical select id,state")
                 .is_ok()
         );
     }

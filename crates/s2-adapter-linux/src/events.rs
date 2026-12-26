@@ -189,7 +189,7 @@ fn spawn_pactl_listener(hub: Arc<LinuxEventHub>) {
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    if !crate::namespaces::command_in_path("pactl") {
+    if !crate::command::command_in_path("pactl") {
         return;
     }
 
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(rx1.try_recv().unwrap(), pushed);
         assert_eq!(rx2.try_recv().unwrap(), pushed);
 
-        // Condvar wake latency test on `system.audio.devices`: must wake well under 20ms!
+        // Condvar wake latency test on `system.audio.inventory`: must wake well under 20ms!
         let waiter_hub = Arc::clone(&hub);
         let ready = Arc::new((Mutex::new(false), Condvar::new()));
         let ready_waiter = Arc::clone(&ready);
@@ -372,7 +372,7 @@ mod tests {
                 cvar.notify_one();
             }
             let woke = waiter_hub.wait_namespace_event(
-                "system.audio.devices",
+                "system.audio.inventory",
                 Duration::from_millis(500),
             );
             (woke, Instant::now())
@@ -410,7 +410,7 @@ mod tests {
     fn event_hub_wait_times_out_cleanly_when_silent() {
         let hub = LinuxEventHub::new_detached();
         let start = Instant::now();
-        let woke = hub.wait_namespace_event("system.audio.devices", Duration::from_millis(15));
+        let woke = hub.wait_namespace_event("system.audio.inventory", Duration::from_millis(15));
         assert!(!woke);
         assert!(start.elapsed() >= Duration::from_millis(10));
     }

@@ -630,7 +630,7 @@ fn current_unix_uid() -> Option<u32> {
 /// Resolves the active session D-Bus Unix domain socket path on Unix hosts.
 #[cfg(unix)]
 pub fn resolve_dbus_session_socket_path() -> Option<PathBuf> {
-    if let Some(addr) = crate::namespaces::non_empty_env("DBUS_SESSION_BUS_ADDRESS")
+    if let Some(addr) = crate::command::non_empty_env("DBUS_SESSION_BUS_ADDRESS")
         && let Some(path) = parse_dbus_unix_socket_path(&addr)
         && path.exists()
     {
@@ -647,7 +647,7 @@ pub fn resolve_dbus_session_socket_path() -> Option<PathBuf> {
         return Some(path);
     }
 
-    let runtime_dir = crate::namespaces::non_empty_env("XDG_RUNTIME_DIR").or_else(|| {
+    let runtime_dir = crate::command::non_empty_env("XDG_RUNTIME_DIR").or_else(|| {
         child_env
             .iter()
             .find(|(k, _)| *k == "XDG_RUNTIME_DIR")

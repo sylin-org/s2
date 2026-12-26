@@ -149,7 +149,7 @@ impl Seat {
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("WAYLAND_DISPLAY", &self.socket)
             .args(args);
-        let out = crate::namespaces::run_prepared_capture_bounded(cmd, path, timeout, limit)?;
+        let out = crate::command::run_prepared_capture_bounded(cmd, path, timeout, limit)?;
         if !out.success {
             return Err(format!("{path} failed in the configured desktop session"));
         }

@@ -1,12 +1,14 @@
 //! Native Windows Slice 2 software package inventory & whole-machine update orchestration:
-//! - `system.packages.managers` (`windows-registry` + `winget` when present)
-//! - `system.packages` (fast Win32 Uninstall Registry enumeration across HKLM x64, WOW6432Node x86, and HKCU)
-//! - `system.packages.updates` (bounded read-only `winget upgrade` table parsing)
-//! - `system.packages.{refresh,upgrade,install,remove}` (`winget` actions with strict package validation & `--dry-run`)
-//! - `system.update` / `system.update.check` / `system.update.run` (Windows Update Registry policy/history + USO + `winget` async `UpdateJobManager`)
+//! - `system.package.manager.inventory` (`windows-registry` + `winget` when present)
+//! - `system.package.inventory` (fast Win32 Uninstall Registry enumeration across HKLM x64, WOW6432Node x86, and HKCU)
+//! - `system.package.updates` (bounded read-only `winget upgrade` table parsing)
+//! - `system.package.{refresh,upgrade,install,remove}` (`winget` actions with strict package validation & `--dry-run`)
+//! - `system.update` / `system.update.check` / `system.update.apply` (Windows Update Registry policy/history + USO + `winget` async `UpdateJobManager`)
 //!
 //! All `unsafe` Win32 Registry FFI calls are strictly isolated inside private `mod ffi`;
 //! everything outside `mod ffi` is 100% safe Rust with zero new third-party dependencies.
+
+mod adapter;
 
 use crate::win32_util::{read_reg_string, read_reg_u32};
 use s2_engine::{PowerActionScheduler, S2Error, UpdateJobHandle, UpdateJobManager};
@@ -531,11 +533,11 @@ pub(crate) fn build_package_action_plan(
         }
         "install" => {
             let raw_name = args.first().ok_or_else(|| S2Error::Parse {
-                message: "missing package name/id for `system.packages.install`".into(),
-                hint: "Example: `s2 run packages.install Microsoft.PowerToys --dry-run`".into(),
+                message: "missing package name/id for `system.package.install`".into(),
+                hint: "Example: `s2 run package.install Microsoft.PowerToys --dry-run`".into(),
             })?;
             let pkg = validate_package_name(raw_name).map_err(|msg| S2Error::Query {
-                domain: "system.packages.install".into(),
+                domain: "system.package.install".into(),
                 message: msg,
                 hint: "Provide a valid winget package ID (e.g. `Microsoft.PowerToys` or `Git.Git`)."
                     .into(),
@@ -566,11 +568,11 @@ pub(crate) fn build_package_action_plan(
         }
         "remove" => {
             let raw_name = args.first().ok_or_else(|| S2Error::Parse {
-                message: "missing package name/id for `system.packages.remove`".into(),
-                hint: "Example: `s2 run packages.remove Microsoft.PowerToys --dry-run`".into(),
+                message: "missing package name/id for `system.package.remove`".into(),
+                hint: "Example: `s2 run package.remove Microsoft.PowerToys --dry-run`".into(),
             })?;
             let pkg = validate_package_name(raw_name).map_err(|msg| S2Error::Query {
-                domain: "system.packages.remove".into(),
+                domain: "system.package.remove".into(),
                 message: msg,
                 hint: "Provide a valid winget package ID (e.g. `Microsoft.PowerToys` or `Git.Git`)."
                     .into(),
@@ -596,14 +598,14 @@ pub(crate) fn build_package_action_plan(
             })
         }
         other => Err(S2Error::CapabilityUnavailable {
-            namespace: format!("system.packages.{other}"),
+            namespace: format!("system.package.{other}"),
             host: HOST_LABEL.into(),
             reason: format!("unsupported package action `{other}` on Windows"),
             siblings: vec![
-                "system.packages.refresh".into(),
-                "system.packages.upgrade".into(),
-                "system.packages.install".into(),
-                "system.packages.remove".into(),
+                "system.package.refresh".into(),
+                "system.package.upgrade".into(),
+                "system.package.install".into(),
+                "system.package.remove".into(),
             ],
         }),
     }
@@ -612,7 +614,7 @@ pub(crate) fn build_package_action_plan(
 /// Converts a [`PackageActionPlan`] into a clean `planned_dry_run` receipt.
 pub(crate) fn dry_run_package_receipt(plan: &PackageActionPlan) -> NamespaceReceipt {
     NamespaceReceipt {
-        namespace: format!("system.packages.{}", plan.action),
+        namespace: format!("system.package.{}", plan.action),
         verb: "run".into(),
         dry_run: true,
         outcome: "planned_dry_run".into(),
@@ -631,7 +633,7 @@ pub(crate) fn dry_run_package_receipt(plan: &PackageActionPlan) -> NamespaceRece
     }
 }
 
-/// Builds the native command summary for `system.update.run`.
+/// Builds the native command summary for `system.update.apply`.
 pub(crate) fn build_update_run_native_action(scope: UpdateScope, has_winget: bool) -> String {
     let mut parts = vec![
         format!("{USO_CLIENT_EXE} StartInteractiveScan"),
@@ -648,7 +650,7 @@ pub(crate) fn build_update_run_native_action(scope: UpdateScope, has_winget: boo
 }
 
 // ============================================================================
-// Package Manager Discovery & Inventory (`system.packages.*`)
+// Package Manager Discovery & Inventory (`system.package.*`)
 // ============================================================================
 
 /// Probes `PATH` and `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` for `winget.exe`.
@@ -873,12 +875,12 @@ fn execute_plan(plan: PackageActionPlan, dry_run: bool) -> Result<NamespaceRecei
     let t0 = Instant::now();
     let Some(winget) = find_winget_exe() else {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: format!("system.packages.{}", plan.action),
+            namespace: format!("system.package.{}", plan.action),
             host: HOST_LABEL.into(),
             reason: "winget.exe (Windows Package Manager) is not available on this host".into(),
             siblings: vec![
-                "system.packages".into(),
-                "system.packages.managers".into(),
+                "system.package.inventory".into(),
+                "system.package.manager.inventory".into(),
             ],
         });
     };
@@ -895,7 +897,7 @@ fn execute_plan(plan: PackageActionPlan, dry_run: bool) -> Result<NamespaceRecei
     let arg_refs: Vec<&str> = plan.winget_args.iter().map(String::as_str).collect();
     let res = run_bounded_output(&winget, &arg_refs, timeout).ok_or_else(|| {
         S2Error::Adapter(format!(
-            "failed to spawn `{}` for `system.packages.{}`",
+            "failed to spawn `{}` for `system.package.{}`",
             winget.display(),
             plan.action
         ))
@@ -936,7 +938,7 @@ fn execute_plan(plan: PackageActionPlan, dry_run: bool) -> Result<NamespaceRecei
     };
 
     Ok(NamespaceReceipt {
-        namespace: format!("system.packages.{}", plan.action),
+        namespace: format!("system.package.{}", plan.action),
         verb: "run".into(),
         dry_run: false,
         outcome: outcome.into(),
@@ -989,7 +991,7 @@ pub fn read_system_update_status(
         tracks.push("winget".into());
     }
 
-    let power = crate::operator::read_power_status(power_scheduler);
+    let power = crate::power::read_power_status(power_scheduler);
     let active_job = job_mgr.snapshot();
 
     let pending_software_count = if CACHED_PENDING_WINGET_KNOWN.load(Ordering::Acquire) {
@@ -1181,7 +1183,7 @@ pub fn execute_system_update_run(
             "will not auto-reboot (sets reboot_required if needed)"
         };
         return Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: true,
             outcome: "planned_dry_run".into(),
@@ -1206,7 +1208,7 @@ pub fn execute_system_update_run(
 
     if !elevated {
         return Err(S2Error::Adapter(
-            "elevation required: Windows whole-machine update (`system.update.run`) requires an Administrator token; re-run from an elevated terminal or service".into(),
+            "elevation required: Windows whole-machine update (`system.update.apply`) requires an Administrator token; re-run from an elevated terminal or service".into(),
         ));
     }
 
@@ -1220,7 +1222,7 @@ pub fn execute_system_update_run(
 
     match start_result {
         Ok(snap) => Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
             outcome: "started".into(),
@@ -1238,7 +1240,7 @@ pub fn execute_system_update_run(
             inspect_cmd: Some("s2 get update".into()),
         }),
         Err(active) => Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
             outcome: "already_running".into(),
@@ -1383,7 +1385,7 @@ fn run_windows_update_worker(
         return;
     }
 
-    let power = crate::operator::read_power_status(&PowerActionScheduler::new());
+    let power = crate::power::read_power_status(&PowerActionScheduler::new());
     let reboot_required = power.reboot_required;
     if reboot_required && auto_reboot {
         handle.push_log("Reboot required and reboot=if_needed set; scheduling reboot in 5s.");
@@ -1955,17 +1957,17 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
 
     #[test]
     fn live_windows_adapter_packages_and_update_capabilities_and_engine_smoke() {
-        use s2_engine::PlatformAdapter;
+        use s2_engine::{MetaAdapter, PackagesAdapter};
         let adapter = crate::WindowsAdapter::new();
         let caps = adapter.namespace_capabilities();
         for expected in [
-            "system.packages",
-            "system.packages.updates",
-            "system.packages.managers",
-            "system.packages.refresh",
+            "system.package.inventory",
+            "system.package.updates",
+            "system.package.manager.inventory",
+            "system.package.refresh",
             "system.update",
             "system.update.check",
-            "system.update.run",
+            "system.update.apply",
         ] {
             assert!(
                 caps.iter().any(|c| c.namespace == expected),
@@ -1988,8 +1990,8 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
 
         let engine = s2_engine::S2Engine::new(std::sync::Arc::new(crate::WindowsAdapter::new()));
         assert!(matches!(
-            engine.execute_str("get packages.managers").expect("get packages.managers"),
-            s2_engine::S2Response::NamespaceRead(_)
+            engine.execute_str("get package.manager.inventory").expect("get package.manager.inventory"),
+            s2_engine::S2Response::QueryResult{..}
         ));
         assert!(matches!(
             engine.execute_str("get update").expect("get update"),
@@ -1997,8 +1999,8 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
         ));
         assert!(matches!(
             engine
-                .execute_str("run update.run scope=software --dry-run")
-                .expect("dry-run update.run"),
+                .execute_str("run update.apply scope=software --dry-run")
+                .expect("dry-run update.apply"),
             s2_engine::S2Response::NamespaceReceipt(r) if r.dry_run && r.outcome == "planned_dry_run"
         ));
     }

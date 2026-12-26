@@ -4,6 +4,8 @@
 //! reads/writes to dedicated per-stack implementations (`cosmic`, `hyprland`, `kde`, `wlroots`,
 //! `gnome`, `x11`, and `headless`) with clean cross-stack fallback ladders.
 
+mod adapter;
+
 pub mod cosmic;
 pub mod dbus_portal;
 pub mod gnome;
@@ -15,10 +17,9 @@ pub mod wlroots;
 pub(crate) mod wlroots_seat;
 pub mod x11;
 
-use crate::namespaces::{
-    AppearanceBackend, CachedProbe, CmdOutput, LinuxNamespaceProbe, capability_unavailable,
-    command_in_path, non_empty_env, resolve_probe, run_cmd_capture_bounded_with_env,
-};
+use crate::probe::{AppearanceBackend, CachedProbe, LinuxNamespaceProbe, resolve_probe};
+use crate::command::{CmdOutput, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env};
+use crate::capabilities::capability_unavailable;
 use s2_engine::S2Error;
 use s2_engine::display::{EncodedDisplayImage, RawDisplayImage, resize_rgb_aspect, rgb_to_gray};
 use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
@@ -893,7 +894,7 @@ pub fn resolve_target_monitor<'a>(
         })
         .map(Some)
         .ok_or_else(|| S2Error::NotFound {
-            domain: "system.display.monitors".into(),
+            domain: "system.display.inventory".into(),
             id: raw_key.to_owned(),
         })
 }
@@ -1246,7 +1247,7 @@ pub fn capture_display_screenshot(
 ) -> Result<RawDisplayImage, S2Error> {
     let probe = resolve_probe(cache);
     let namespace = match monitor_key {
-        Some(id) => format!("system.display.capture/{id}"),
+        Some(id) => format!("system.display/{id}.capture"),
         None => "system.display.capture".into(),
     };
 
@@ -1717,9 +1718,9 @@ pub fn encode_display_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::namespaces::ProbeSignals;
+    use crate::probe::ProbeSignals;
     use crate::{InitSystem, LinuxAdapter};
-    use s2_engine::PlatformAdapter;
+    use s2_engine::MediaAdapter;
     use s2_spec::DisplayColorMode;
 
     #[test]

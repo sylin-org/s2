@@ -415,7 +415,7 @@ impl UpdateJobHandle {
     }
 }
 
-/// Single-flight asynchronous whole-machine update job manager (`system.update.run`).
+/// Single-flight asynchronous whole-machine update job manager (`system.update.apply`).
 ///
 /// Prevents overlapping package/firmware managers from colliding on locks, keeps HTTP responses
 /// immediate (<5ms), and feeds live state into `GET /api/v1/s2?c=get%20system.update` & `s2 watch update`.

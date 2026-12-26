@@ -3,7 +3,7 @@
 //! - TTY ANSI OSC 10/11 foreground/background console color palette writes
 
 use super::{LinuxDesktopAdapter, emit_tty_osc_color};
-use crate::namespaces::{AppearanceBackend, LinuxNamespaceProbe};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 
@@ -78,9 +78,10 @@ impl LinuxDesktopAdapter for HeadlessDesktop {
 mod tests {
     use super::*;
     use crate::desktop::display_backend_for_probe;
-    use crate::namespaces::{ProbeSignals, build_capabilities};
+    use crate::probe::ProbeSignals;
+    use crate::capabilities::build_capabilities;
     use crate::{InitSystem, LinuxAdapter};
-    use s2_engine::PlatformAdapter;
+    use s2_engine::{MediaAdapter, DesktopAdapter};
     use s2_spec::DisplayCaptureOptions;
 
     #[test]
@@ -130,7 +131,7 @@ mod tests {
             .unwrap_err();
         match keyed_err {
             S2Error::CapabilityUnavailable { namespace, .. } => {
-                assert_eq!(namespace, "system.display.capture/mon-1");
+                assert_eq!(namespace, "system.display/mon-1.capture");
             }
             other => panic!("expected CapabilityUnavailable, got {other:?}"),
         }

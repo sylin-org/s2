@@ -1,20 +1,24 @@
 use crate::{
-    DEFAULT_WIRE_LIMITS, FleetHostFailure, FleetHostResponse, S2Command, S2Engine, S2Error, S2Response,
-    classify_s2_error_for_fleet, parse_command_str, resources, schema_for_domain,
+    DEFAULT_WIRE_LIMITS, FleetHostFailure, FleetHostResponse, S2Command, S2Engine, S2Error,
+    S2Response, classify_s2_error_for_fleet, parse_command_str,
 };
 use linqr_wire::federated::{merge_responses, strip_fields};
 use linqr_wire::{WireQuery, WireResponse};
 use s2_spec::{
-    CanonicalDomain, DEFAULT_FLEET_MAX_CONCURRENCY, FleetAggregation, FleetFailureKind, FleetOrderScope,
-    FleetPeerOutcome, FleetPeerStatus, MachineCard, VersionedWireQuery, can_conclusively_prune_peer_for_vram,
-    wire_filter_conclusively_requires_vram,
+    DEFAULT_FLEET_MAX_CONCURRENCY, FleetAggregation, FleetFailureKind, FleetOrderScope,
+    FleetPeerOutcome, FleetPeerStatus, MachineCard, ResourcePath, ResourceWireQuery,
+    can_conclusively_prune_peer_for_vram, wire_filter_conclusively_requires_vram,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
 impl S2Engine {
-    pub(super) fn execute_fleet(&self, target_host: &str, inner_cmd: &str) -> Result<S2Response, S2Error> {
+    pub(super) fn execute_fleet(
+        &self,
+        target_host: &str,
+        inner_cmd: &str,
+    ) -> Result<S2Response, S2Error> {
         let (scope, stripped_cmd) = parse_fleet_scope_prefix(inner_cmd);
         self.execute_fleet_with_scope(target_host, stripped_cmd, scope)
     }
@@ -30,41 +34,39 @@ impl S2Engine {
     ) -> Result<S2Response, S2Error> {
         let trimmed_cmd = inner_cmd.trim();
         let parsed_inner = parse_command_str(trimmed_cmd);
-        // Keep resource names intact over the wire. Translation to a v1 domain
-        // would bypass any stricter rule on the normalized resource.
         let default_query = WireQuery::default();
         let request = match &parsed_inner {
-            Ok(S2Command::NamespaceGet { path, query, details, .. })
-                if path.item_key.is_none() && resources::schema(&path.canonical).is_some()
-                    && (query.is_some() || scope == FleetOrderScope::Global) =>
+            Ok(S2Command::NamespaceGet {
+                path,
+                query,
+                details,
+                mime_hint: None,
+                capture_opts: None,
+                ..
+            }) if path.item_key.is_none()
+                && (query.is_some() || scope == FleetOrderScope::Global) =>
             {
-                Some((
-                    path.canonical.as_str(),
-                    query.as_ref().unwrap_or(&default_query),
-                    None,
-                    *details,
-                    s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION,
-                ))
+                ResourcePath::resolve(&path.canonical)
+                    .filter(|r| r.node().schema.is_some())
+                    .map(|r| (r, query.as_ref().unwrap_or(&default_query), None, *details))
             }
-            Ok(S2Command::Query(dq)) if dq.having.is_none() && schema_for_domain(dq.domain).is_some() => {
-                Some((
-                    dq.domain.name(),
-                    &dq.wire_query,
-                    dq.point_key.clone(),
-                    dq.details || dq.point_key.is_some(),
-                    s2_spec::WIRE_QUERY_PROTOCOL_VERSION,
-                ))
-            }
+            Ok(S2Command::Query(dq)) if dq.having.is_none() => Some((
+                dq.domain,
+                &dq.wire_query,
+                dq.point_key.clone(),
+                dq.details || dq.point_key.is_some(),
+            )),
             _ => None,
         };
         let global_query = if scope == FleetOrderScope::Global {
-            let Some((domain, query, _, _, version)) = &request else {
+            let Some((resource, query, _, _)) = &request else {
                 return Err(S2Error::Query {
-                    domain: "lan".into(),
+                    domain: "system.peer.inventory".into(),
                     message: "global requires a typed collection or summary without having".into(),
                     hint: "Use per_host for singleton commands or having.".into(),
                 });
             };
+            let domain = &resource.name();
             // Validate composability before contacting any peers, even on an empty roster.
             merge_responses(query, Vec::new()).map_err(|e| global_error(domain, e))?;
             if query.skip.is_some_and(|s| s > 0) && query.order_by.is_empty() {
@@ -74,9 +76,7 @@ impl S2Engine {
                     hint: "Add orderby before skip.".into(),
                 });
             }
-            if (*version == s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION || query.group_by.is_some())
-                && !self.fleet.supports_wire_query()
-            {
+            if !self.fleet.supports_wire_query() {
                 return Err(global_error(
                     domain,
                     "global groups and resources require WireQuery peers",
@@ -88,7 +88,7 @@ impl S2Engine {
         };
 
         let requires_vram = match &parsed_inner {
-            Ok(S2Command::Query(dq)) if dq.domain == CanonicalDomain::Memory => dq
+            Ok(S2Command::Query(dq)) if dq.domain == ResourcePath::COMPUTE_MEMORY_INVENTORY => dq
                 .wire_query
                 .filter
                 .as_ref()
@@ -96,10 +96,10 @@ impl S2Engine {
             _ => false,
         };
 
-        // Build structured VersionedWireQuery when dispatching a supported collection query.
+        // Build structured ResourceWireQuery when dispatching a supported collection query.
         let mut injected_sort_fields: Vec<&str> = Vec::new();
         let wire_req = request.filter(|_| self.fleet.supports_wire_query()).map(
-            |(domain, query, key, details, version)| {
+            |(resource, query, key, details)| {
                 let mut peer_wq = query.clone();
                 if scope == FleetOrderScope::Global {
                     peer_wq.skip = None;
@@ -126,9 +126,7 @@ impl S2Engine {
                         }
                     }
                 }
-                let mut req = VersionedWireQuery::new(domain, key, peer_wq, details);
-                req.version = version;
-                req
+                ResourceWireQuery::new(resource, key, peer_wq, details)
             },
         );
 
@@ -150,7 +148,9 @@ impl S2Engine {
         let target_cards: Vec<MachineCard> = if is_all {
             cards
         } else {
-            let matched = cards.into_iter().find(|c| c.id.eq_ignore_ascii_case(target_host));
+            let matched = cards
+                .into_iter()
+                .find(|c| c.id.eq_ignore_ascii_case(target_host));
             match matched {
                 Some(peer) => vec![peer],
                 None if discovery_failures
@@ -161,7 +161,7 @@ impl S2Engine {
                 }
                 None => {
                     return Err(S2Error::NotFound {
-                        domain: "lan".into(),
+                        domain: "system.peer.inventory".into(),
                         id: target_host.to_owned(),
                     });
                 }
@@ -210,22 +210,15 @@ impl S2Engine {
                         | S2Command::NamespaceGet { .. }
                 )
             {
-                let result = match (inner, &wire_req) {
-                    (S2Command::NamespaceGet { path, .. }, Some(req)) => self.execute_namespace_get(
-                        path,
-                        None,
-                        Some(req.wire_query.clone()),
-                        req.details,
-                        None,
-                        None,
-                    ),
-                    (S2Command::Query(dq), Some(req)) => self.execute_wire_query_with_details(
-                        dq.domain,
+                let result = if let Some(req) = &wire_req {
+                    self.execute_wire_query_with_details(
+                        req.resource,
                         req.wire_query.clone(),
                         req.point_key.as_deref(),
                         req.details,
-                    ),
-                    _ => self.execute_str(trimmed_cmd),
+                    )
+                } else {
+                    self.execute_str(trimmed_cmd)
                 };
                 return result.map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()));
             }
@@ -310,8 +303,12 @@ impl S2Engine {
                         Ok(response) => {
                             let row_count = match &response {
                                 S2Response::QueryResult { rows, .. } => Some(rows.len()),
-                                S2Response::ScalarCount { count, .. } => usize::try_from(*count).ok(),
-                                S2Response::ScalarExists { exists, .. } => Some(usize::from(*exists)),
+                                S2Response::ScalarCount { count, .. } => {
+                                    usize::try_from(*count).ok()
+                                }
+                                S2Response::ScalarExists { exists, .. } => {
+                                    Some(usize::from(*exists))
+                                }
                                 _ => None,
                             };
                             peer_outcomes.push(FleetPeerOutcome {
@@ -343,7 +340,9 @@ impl S2Engine {
         // An unavailable fleet is not evidence of a zero count or empty summary.
         let aggregation = global_query
             .filter(|_| !results.is_empty() || failures.is_empty())
-            .map(|(domain, query)| global_aggregation(domain, query, &mut results, &injected_sort_fields))
+            .map(|(domain, query)| {
+                global_aggregation(domain, query, &mut results, &injected_sort_fields)
+            })
             .transpose()?;
 
         Ok(S2Response::FleetResult {
@@ -360,7 +359,7 @@ impl S2Engine {
 }
 
 /// Parses an optional leading fleet scope keyword (`global`, `scope=global`, `per_host`,
-/// `scope=per_host`) from a `lan/<target>` inner command string, defaulting to
+/// `scope=per_host`) from a `fleet/<target>` inner command string, defaulting to
 /// [`FleetOrderScope::PerHost`].
 pub fn parse_fleet_scope_prefix(inner_cmd: &str) -> (FleetOrderScope, &str) {
     let trimmed = inner_cmd.trim();
@@ -370,7 +369,9 @@ pub fn parse_fleet_scope_prefix(inner_cmd: &str) -> (FleetOrderScope, &str) {
             if first.eq_ignore_ascii_case("global") || first.eq_ignore_ascii_case("scope=global") {
                 return (FleetOrderScope::Global, rest_trimmed);
             }
-            if first.eq_ignore_ascii_case("per_host") || first.eq_ignore_ascii_case("scope=per_host") {
+            if first.eq_ignore_ascii_case("per_host")
+                || first.eq_ignore_ascii_case("scope=per_host")
+            {
                 return (FleetOrderScope::PerHost, rest_trimmed);
             }
         }
@@ -513,7 +514,7 @@ mod tests {
     #[test]
     fn fleet_global_group_by_and_aggregate_merges_across_peers() {
         let merged = global(concat!(
-            "fleet/* global processes groupby name aggregate ",
+            "fleet/* global system.process.inventory groupby name aggregate ",
             r#"'{"n":{"op":"count"},"total":{"op":"sum","field":"pid"},"#,
             r#""lo":{"op":"min","field":"pid"},"hi":{"op":"max","field":"pid"}}'"#,
             " orderby n desc take 1",
@@ -529,14 +530,14 @@ mod tests {
 
     #[test]
     fn fleet_global_summary_combines_peer_counts() {
-        let merged = global("fleet/* global processes aggregate count");
+        let merged = global("fleet/* global system.process.inventory aggregate count");
         assert_eq!(merged.rows, [serde_json::json!({"count": 3})]);
     }
 
     #[test]
     fn fleet_global_pages_after_combining_groups() {
         let merged = global(
-            "fleet/* global processes group_by name aggregate count orderby count desc skip 1 take 1",
+            "fleet/* global system.process.inventory group_by name aggregate count orderby count desc skip 1 take 1",
         );
         assert_eq!((merged.total_rows, merged.returned_rows), (1, 0));
         assert!(merged.rows.is_empty());
@@ -551,7 +552,8 @@ mod tests {
             ("distinct", "distinct"),
             ("per_group name orderby pid take 1", "per-group"),
         ] {
-            let result = fleet().execute_str(&format!("fleet/* global processes {clause}"));
+            let result =
+                fleet().execute_str(&format!("fleet/* global system.process.inventory {clause}"));
             assert!(
                 matches!(&result, Err(S2Error::Query { message, .. }) if message.contains(reason)),
                 "{result:?}"

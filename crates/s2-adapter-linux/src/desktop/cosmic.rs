@@ -11,7 +11,8 @@ use super::{
     finalize_monitors, maybe_crop_to_monitor, run_display_cmd, sanitize_refresh_hz, sanitize_scale,
     strip_file_uri,
 };
-use crate::namespaces::{AppearanceBackend, LinuxNamespaceProbe, command_in_path, non_empty_env};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
+use crate::command::{command_in_path, non_empty_env};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 use std::borrow::Cow;
@@ -1145,9 +1146,9 @@ mod tests {
         display_backend_for_probe, is_wayland_socket_name, ranked_wayland_socket_names,
         resolve_desktop,
     };
-    use crate::namespaces::{ProbeSignals, infer_desktop_from_process_names};
+    use crate::probe::{ProbeSignals, infer_desktop_from_process_names};
     use crate::{InitSystem, LinuxAdapter};
-    use s2_engine::PlatformAdapter;
+    use s2_engine::DesktopAdapter;
     use s2_spec::NamespacePath;
 
     #[test]

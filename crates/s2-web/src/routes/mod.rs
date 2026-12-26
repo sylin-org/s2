@@ -9,7 +9,7 @@ pub(super) use meta::{
     all_canonical_domain_names, describe_codec_handler, describe_proto_handler, endpoint_map,
     koi_handler, policy_get_handler, policy_put_handler,
 };
-pub(super) use query::{s2_v1_get_handler, s2_v1_post_handler};
+pub(super) use query::{s2_get_handler, s2_post_handler};
 pub(super) use watch::build_watch_url;
 #[cfg(test)]
 pub(super) use watch::percent_encode_query_component;

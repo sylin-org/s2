@@ -68,13 +68,13 @@ pub(super) fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliActi
             let Some(val) = raw_args.get(i + 1) else {
                 return Err((
                     "missing value for `--out`".into(),
-                    Some("Example: `s2 get clipboard image/png --out shot.png`".into()),
+                    Some("Example: `s2 get clipboard.content image/png --out shot.png`".into()),
                 ));
             };
             if val.is_empty() {
                 return Err((
                     "empty value for `--out`".into(),
-                    Some("Example: `s2 get clipboard image/png --out shot.png`".into()),
+                    Some("Example: `s2 get clipboard.content image/png --out shot.png`".into()),
                 ));
             }
             opts.out_path = Some(val.clone());
@@ -83,7 +83,7 @@ pub(super) fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliActi
             if val.is_empty() {
                 return Err((
                     "empty value for `--out=`".into(),
-                    Some("Example: `s2 get clipboard image/png --out=shot.png`".into()),
+                    Some("Example: `s2 get clipboard.content image/png --out=shot.png`".into()),
                 ));
             }
             opts.out_path = Some(val.to_owned());
@@ -92,13 +92,13 @@ pub(super) fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliActi
             let Some(val) = raw_args.get(i + 1) else {
                 return Err((
                     "missing value for `--in`".into(),
-                    Some("Example: `s2 set clipboard --in shot.png` or `--in -` for stdin".into()),
+                    Some("Example: `s2 set clipboard.content --in shot.png` or `--in -` for stdin".into()),
                 ));
             };
             if val.is_empty() {
                 return Err((
                     "empty value for `--in`".into(),
-                    Some("Example: `s2 set clipboard --in shot.png` or `--in -` for stdin".into()),
+                    Some("Example: `s2 set clipboard.content --in shot.png` or `--in -` for stdin".into()),
                 ));
             }
             opts.in_path = Some(val.clone());
@@ -107,7 +107,7 @@ pub(super) fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliActi
             if val.is_empty() {
                 return Err((
                     "empty value for `--in=`".into(),
-                    Some("Example: `s2 set clipboard --in=shot.png` or `--in=-` for stdin".into()),
+                    Some("Example: `s2 set clipboard.content --in=shot.png` or `--in=-` for stdin".into()),
                 ));
             }
             opts.in_path = Some(val.to_owned());

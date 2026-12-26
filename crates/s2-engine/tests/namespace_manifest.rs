@@ -1,14 +1,14 @@
 //! Public entry-point checks. Parse actions without invoking any native operations.
 use s2_engine::{S2Command, parse_command_str};
 use s2_spec::{
-    CapabilityPolicy, NamespacePath, PolicyVerb, TIER0_MONIKERS, TrustRing,
-    manifest::{self, Shape},
+    CapabilityPolicy, NamespacePath, PolicyVerb, Catalog, TrustRing,
+    catalog::Shape,
 };
 
 #[test]
 fn every_registered_shortcut_round_trips_through_the_public_parser() {
-    for node in manifest::NODES {
-        for (moniker, root) in TIER0_MONIKERS {
+    for node in Catalog::nodes() {
+        for (moniker, root) in Catalog::MODULES.iter().flat_map(|m|m.monikers).map(|m|(m.alias,m.canonical_prefix)) {
             let Some(tail) = node.path.strip_prefix(root) else {
                 continue;
             };
@@ -17,18 +17,20 @@ fn every_registered_shortcut_round_trips_through_the_public_parser() {
             }
             let spelling = format!("{moniker}{tail}");
             let cmd = format!("describe {spelling}");
-            let S2Command::DescribeNamespace(path) = parse_command_str(&cmd).unwrap() else {
-                panic!("{cmd}")
+            let path=match parse_command_str(&cmd).unwrap(){
+                S2Command::DescribeNamespace(path)=>path,
+                S2Command::DescribeDomain(id)=>NamespacePath::parse(id.name()).unwrap(),
+                _=>panic!("{cmd}")
             };
             assert_eq!(path.canonical, node.path, "{cmd}");
-            assert_eq!(manifest::resolve(&path).unwrap().path, node.path, "{cmd}");
+            assert_eq!(Catalog::resolve(&path).unwrap().path, node.path, "{cmd}");
         }
     }
 }
 
 #[test]
 fn verbs_match_the_manifest_without_starting_a_stream_or_performing_a_write() {
-    for node in manifest::NODES {
+    for node in Catalog::nodes() {
         let target = node.path;
         match node.shape {
             Shape::Action => assert!(
@@ -51,13 +53,12 @@ fn verbs_match_the_manifest_without_starting_a_stream_or_performing_a_write() {
                 } else {
                     ""
                 };
-                assert!(
-                    matches!(
-                        parse_command_str(&format!("watch {target}{format}")),
-                        Ok(S2Command::Watch(_))
-                    ),
-                    "{target}"
-                );
+                let parsed = parse_command_str(&format!("watch {target}{format}"));
+                if target.ends_with(".samples") && !cfg!(feature = "media") {
+                    assert!(parsed.is_err(), "{target}");
+                } else {
+                    assert!(matches!(parsed, Ok(S2Command::Watch(_))), "{target}");
+                }
             }
             _ => {}
         }
@@ -87,9 +88,9 @@ fn normalized_policy_preserves_privacy_and_provider_restrictions() {
     }
     policy
         .overrides
-        .entry("system.services".into())
+        .entry("system.service/k.restart".into())
         .or_default()
-        .write = Some(TrustRing::Off);
+        .run = Some(TrustRing::Off);
     assert_eq!(
         policy.effective_ceiling(
             "system.service[demo.service].restart",

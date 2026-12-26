@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn assemble_this_rollup(adapter: &dyn PlatformAdapter) -> Result<ThisRollup, S2Error> {
+pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S2Error> {
     let bundle = collect_host_audit(adapter)?;
     let processes = adapter.processes().unwrap_or_default();
     let HostAuditBundle {
@@ -218,7 +218,7 @@ pub fn reconcile_namespace_descriptors(
 
         #[cfg(not(feature = "media"))]
         if matches!(desc.namespace.as_str(),
-            "system.display.capture" | "system.display.preview" | "system.audio.spectrum")
+            "system.display.capture" | "system.display.preview" | "system.audio.playback.spectrum" | "system.audio.recording.spectrum" | "system.audio.playback.samples" | "system.audio.recording.samples")
         {
             desc.availability.implemented = false;
             desc.availability.unavailable_reason = Some("Requires the media feature".into());
@@ -324,7 +324,7 @@ pub fn reconcile_namespace_descriptors(
 
 /// Assembles a compact, mDNS-TXT-compatible [`MachineCard`] for the local host using default policy.
 pub fn assemble_machine_card(
-    adapter: &dyn PlatformAdapter,
+    adapter: &dyn SystemAdapter,
     mode: CardMode,
     port: u64,
 ) -> Result<MachineCard, S2Error> {
@@ -335,7 +335,7 @@ pub fn assemble_machine_card(
 /// Assembles a compact, mDNS-TXT-compatible [`MachineCard`] reconciled against `policy` and
 /// read-only `setup --check` prerequisites so advertised `caps` never contradict `capabilities`.
 pub fn assemble_machine_card_with_policy(
-    adapter: &dyn PlatformAdapter,
+    adapter: &dyn SystemAdapter,
     mode: CardMode,
     port: u64,
     policy: &CapabilityPolicy,
@@ -453,7 +453,7 @@ pub fn enrich_machine_card_with_koi(card: &mut MachineCard, koi: &KoiSpaceSummar
 }
 
 /// Captures a point-in-time [`HostSnapshot`] for drift comparison via `s2 diff <path>`.
-pub fn capture_host_snapshot(adapter: &dyn PlatformAdapter) -> Result<HostSnapshot, S2Error> {
+pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot, S2Error> {
     let HostAuditBundle {
         facts,
         memory,

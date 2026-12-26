@@ -1,4 +1,4 @@
-use crate::namespaces::{PROBE_TIMEOUT, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env};
+use crate::command::{PROBE_TIMEOUT, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env};
 use s2_engine::HostFacts;
 use s2_spec::{AdapterInfo, SetupCategory, SetupCheckItem, SetupItemStatus, SetupReport};
 use std::fs;
@@ -327,7 +327,7 @@ pub fn collect_linux_setup(
 
 fn build_firewall_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
     let impact_without = "Local CLI and localhost web console work normally.".to_owned();
-    let unlocks = "LAN mDNS discovery (5353/udp) and remote `s2 lan` fleet queries (7722/tcp).".to_owned();
+    let unlocks = "LAN mDNS discovery (5353/udp) and remote `s2 peer.inventory` fleet queries (7722/tcp).".to_owned();
 
     // Priority 1: NixOS declarative firewall
     let is_nixos_host = probe.is_nixos
@@ -515,7 +515,7 @@ networking.firewall.allowedUDPPorts = [ 5353 ];"
 }
 
 fn build_service_control_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
-    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 services`, `--dry-run` mutation plans) works unprivileged.".to_owned();
+    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 service.inventory`, `--dry-run` mutation plans) works unprivileged.".to_owned();
     let unlocks = "Live service lifecycle mutations (`start`/`stop`/`restart`/`enable`/`disable`).".to_owned();
 
     if probe.caller_elevated {

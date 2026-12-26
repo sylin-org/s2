@@ -2952,7 +2952,7 @@ pub fn probe_media_file(path: &str) -> Result<MediaFileProbe, S2Error> {
         ),
         siblings: vec![
             "system.display.capture".into(),
-            "system.audio.spectrum".into(),
+            "system.audio.playback.spectrum".into(),
         ],
     })
 }
@@ -2994,7 +2994,7 @@ pub fn open_media_file(
                     ),
                     siblings: vec![
                         "system.display.capture".into(),
-                        "system.audio.spectrum".into(),
+                        "system.audio.playback.spectrum".into(),
                     ],
                 });
             }
@@ -3009,7 +3009,7 @@ pub fn open_media_file(
         ),
         siblings: vec![
             "system.display.capture".into(),
-            "system.audio.spectrum".into(),
+            "system.audio.playback.spectrum".into(),
         ],
     })
 }
@@ -3195,7 +3195,7 @@ mod tests {
     #[test]
     fn live_mf_encoders_work_across_worker_threads_and_adapter_hooks() {
         use crate::WindowsAdapter;
-        use s2_engine::PlatformAdapter;
+        use s2_engine::MediaAdapter;
 
         let adapter = WindowsAdapter::new();
         let codecs = adapter.media_codecs();
@@ -3314,7 +3314,7 @@ mod tests {
     #[test]
     fn live_open_h264_encoder_with_options_auto_and_off() {
         use crate::WindowsAdapter;
-        use s2_engine::PlatformAdapter;
+        use s2_engine::MediaAdapter;
 
         let adapter = WindowsAdapter::new();
         let hw_probed = probe_windows_hw_h264_mfts();
@@ -3437,7 +3437,7 @@ mod tests {
     #[test]
     fn live_mf_source_reader_roundtrip_mp4_video_and_audio() {
         use crate::WindowsAdapter;
-        use s2_engine::PlatformAdapter;
+        use s2_engine::MediaAdapter;
 
         struct TempFileGuard(PathBuf);
         impl Drop for TempFileGuard {

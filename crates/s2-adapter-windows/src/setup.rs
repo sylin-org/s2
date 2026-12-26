@@ -386,8 +386,8 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
 }
 
 fn build_firewall_item(probe: &WindowsSetupProbe) -> SetupCheckItem {
-    let impact_without = "Local CLI, localhost Web Console (`http://127.0.0.1:7722`), and outbound `s2 lan` queries work normally.";
-    let unlocks = "Inbound LAN `s2 lan/<host>` queries and mDNS peer discovery from other machines.";
+    let impact_without = "Local CLI, localhost Web Console (`http://127.0.0.1:7722`), and outbound `s2 peer.inventory` queries work normally.";
+    let unlocks = "Inbound LAN `s2 fleet/<host>` queries and mDNS peer discovery from other machines.";
 
     let profile_suffix = if probe.active_firewall_profiles.is_empty() {
         String::new()

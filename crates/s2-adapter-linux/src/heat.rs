@@ -1,5 +1,5 @@
 //! Demand-only reads. Do not confuse historical throttle counters with active throttling.
-use super::telemetry::{command, dirs, read};
+use crate::sysfs::{command, dirs, read};
 use s2_spec::ThermalReading as Sample;
 use std::{path::Path, time::Duration};
 

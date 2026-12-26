@@ -13,7 +13,7 @@ fn extract_wol_nics_from_namespace_read(
     report: &s2_spec::NamespaceReadReport,
 ) -> Option<Vec<s2_spec::WolNicInfo>> {
     let ns = report.namespace.as_str();
-    if ns != "system.power" && ns != "system.power.wol" {
+    if ns != "system.power" && ns != "system.power.wake_on_lan.inventory" {
         return None;
     }
     let NamespaceValue::Subtree { entries } = &report.value else {
@@ -312,7 +312,7 @@ pub(crate) async fn lan_tile_handler(
             .into_iter()
             .find(|p| p.id.eq_ignore_ascii_case(&target_trimmed))
             .ok_or_else(|| S2Error::NotFound {
-                domain: "lan".to_owned(),
+                domain: "system.peer.inventory".to_owned(),
                 id: target_trimmed.clone(),
             })?;
 
@@ -332,7 +332,7 @@ pub(crate) async fn lan_tile_handler(
         // Step 1: The local browser must fetch previews through authenticated Koi IPC.
         let https_base = peer.https_url.trim().trim_end_matches('/');
         if caller_ring == TrustRing::Local && peer.trust == s2_spec::CardTrust::Verified && !https_base.is_empty() && peer.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            match eng.fleet().remote_exec(&peer, "display.monitors") {
+            match eng.fleet().remote_exec(&peer, "display.inventory") {
                 Ok(S2Response::QueryResult { rows, .. }) if !rows.is_empty() => {
                     tile.kind = "pixel";
                     tile.image_url =

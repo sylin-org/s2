@@ -4,7 +4,7 @@
 //! media file probing/demuxing (pure-Rust `.wav` fast-path + `ffprobe`/`ffmpeg`).
 
 use crate::desktop::parse_ppm_p6;
-use crate::namespaces::{command_in_path, run_cmd_capture_bounded};
+use crate::command::{command_in_path, run_cmd_capture_bounded};
 use s2_engine::fmp4::{
     AacTrackConfig, H264TrackConfig, aac_lc_audio_specific_config, align_even_dims,
     annex_b_to_avcc, extract_sps_pps, f32_pcm_to_i16le_bytes, split_annex_b_nals,
@@ -2345,7 +2345,7 @@ pub fn probe_media_file_with_probe(
             ),
             siblings: vec![
                 "system.display.capture".into(),
-                "system.audio.spectrum".into(),
+                "system.audio.playback.spectrum".into(),
             ],
         });
     }
@@ -2458,7 +2458,7 @@ pub fn open_media_file_with_probe(
             ),
             siblings: vec![
                 "system.display.capture".into(),
-                "system.audio.spectrum".into(),
+                "system.audio.playback.spectrum".into(),
             ],
         });
     }

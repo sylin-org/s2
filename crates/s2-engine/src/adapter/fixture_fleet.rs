@@ -1,6 +1,6 @@
 use super::*;
 
-/// Deterministic 3-node LAN fixture fleet provider for Gear-1 mDNS `lan cards` and Gear-2 `lan/<target>` tests.
+/// Deterministic 3-node LAN fixture fleet provider for Gear-1 mDNS `lan cards` and Gear-2 `fleet/<target>` tests.
 pub struct FixtureFleetProvider;
 
 impl FixtureFleetProvider {
@@ -86,7 +86,7 @@ struct PeerFixtureAdapter {
     card: MachineCard,
 }
 
-impl PlatformAdapter for PeerFixtureAdapter {
+impl HostAdapter for PeerFixtureAdapter {
     fn info(&self) -> AdapterInfo {
         AdapterInfo {
             adapter_id: format!("fixture-peer/{}", self.card.os),
@@ -112,7 +112,9 @@ impl PlatformAdapter for PeerFixtureAdapter {
             uptime_secs: 43_200,
         })
     }
+}
 
+impl ComputeAdapter for PeerFixtureAdapter {
     fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
         let dram_used = self.card.dram_mb / 3;
         let mut pools = vec![MemoryPool::from_atom(RawMemoryPoolAtom {
@@ -138,7 +140,9 @@ impl PlatformAdapter for PeerFixtureAdapter {
         }
         Ok(pools)
     }
+}
 
+impl StorageAdapter for PeerFixtureAdapter {
     fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
         let total_mb = self.card.storage_gb * 1024;
         let bus = if self.card.storage_buses.iter().any(|bus| bus == "nvme") {
@@ -170,7 +174,9 @@ impl PlatformAdapter for PeerFixtureAdapter {
             available_mb: total_mb / 2,
         })])
     }
+}
 
+impl DeviceAdapter for PeerFixtureAdapter {
     fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
         let mut devs = Vec::new();
         let mut exports = Vec::new();
@@ -205,14 +211,16 @@ impl PlatformAdapter for PeerFixtureAdapter {
                 exports.push(DeviceExport {
                     id: "exp-0".into(),
                     device_id: "gpu-0".into(),
-                    domain: "memory".into(),
+                    domain: "system.compute.memory.inventory".into(),
                     target_id: "vram-gpu-0".into(),
                 });
             }
         }
         Ok((devs, exports))
     }
+}
 
+impl RuntimeAdapter for PeerFixtureAdapter {
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
         let mut rows = vec![ServiceRecord::from_atom(RawServiceAtom {
             id: "s2d".into(),
@@ -279,29 +287,6 @@ impl PlatformAdapter for PeerFixtureAdapter {
         })])
     }
 
-    fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
-        Ok(vec![SocketBinding::from_atom(RawSocketAtom {
-            protocol: SocketProto::tcp,
-            local_addr: self.card.address.clone(),
-            port: self.card.port,
-            state: SocketState::listen,
-            pid: Some(1000),
-            process_name: "s2".into(),
-        })])
-    }
-
-    fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
-        Ok(vec![MetricSample::new(
-            "cpu.total",
-            "compute",
-            0.12,
-            12.0,
-            100.0,
-            "%",
-            "Peer CPU load",
-        )])
-    }
-
     fn service_verb(
         &self,
         id: &str,
@@ -315,29 +300,34 @@ impl PlatformAdapter for PeerFixtureAdapter {
             id
         )))
     }
+}
 
-    fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
-        let mut caps = wave1_namespace_descriptors(
-            &format!("fixture-peer/{}/audio", self.card.os),
-            &format!("fixture-peer/{}/appearance", self.card.os),
-            &format!("fixture-peer/{}/clock", self.card.os),
-            &format!("fixture-peer/{}/clipboard", self.card.os),
-        );
-        caps.push(system_name_descriptor(&format!(
-            "fixture-peer/{}/hostname",
-            self.card.os
-        )));
-        caps
+impl NetworkAdapter for PeerFixtureAdapter {
+    fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+        Ok(vec![SocketBinding::from_atom(RawSocketAtom {
+            protocol: SocketProto::tcp,
+            local_addr: self.card.address.clone(),
+            port: self.card.port,
+            state: SocketState::listen,
+            pid: Some(1000),
+            process_name: "s2".into(),
+        })])
     }
+}
 
+impl PowerAdapter for PeerFixtureAdapter {}
+
+impl PackagesAdapter for PeerFixtureAdapter {}
+
+impl DesktopAdapter for PeerFixtureAdapter {
     fn namespace_get(
         &self,
         path: &NamespacePath,
         mime_hint: Option<&str>,
     ) -> Result<NamespaceReadReport, S2Error> {
-        if path.canonical == "system.name" {
+        if path.canonical == "system.host.name" {
             return Ok(NamespaceReadReport {
-                namespace: "system.name".into(),
+                namespace: "system.host.name".into(),
                 kind: NamespaceKind::Property,
                 access: NamespaceAccess::Rw,
                 sensitivity: NamespaceSensitivity::Privileged,
@@ -384,6 +374,40 @@ impl PlatformAdapter for PeerFixtureAdapter {
     }
 }
 
+impl MetaAdapter for PeerFixtureAdapter {
+    fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+        Ok(vec![MetricSample::new(
+            "cpu.total",
+            "compute",
+            0.12,
+            12.0,
+            100.0,
+            "%",
+            "Peer CPU load",
+        )])
+    }
+
+    fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+        let mut caps = wave1_namespace_descriptors(
+            &format!("fixture-peer/{}/audio", self.card.os),
+            &format!("fixture-peer/{}/appearance", self.card.os),
+            &format!("fixture-peer/{}/clock", self.card.os),
+            &format!("fixture-peer/{}/clipboard", self.card.os),
+        );
+        caps.push(system_name_descriptor(&format!(
+            "fixture-peer/{}/hostname",
+            self.card.os
+        )));
+        caps
+    }
+}
+
+#[cfg(feature = "media")]
+impl crate::adapter::MediaAdapter for PeerFixtureAdapter {
+    fn media_host(&self) -> String { self.info().adapter_id }
+
+}
+
 impl FleetProvider for FixtureFleetProvider {
     fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
         Ok(Self::sample_cards())
@@ -404,32 +428,12 @@ impl FleetProvider for FixtureFleetProvider {
     fn remote_wire_query(
         &self,
         peer: &MachineCard,
-        req: &VersionedWireQuery,
+        req: &ResourceWireQuery,
     ) -> Result<S2Response, (FleetFailureKind, String)> {
-        if req.version == s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION {
-            let engine = crate::S2Engine::new(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
-            return engine.execute_resource_query(&req.domain,req.wire_query.clone(),req.point_key.as_deref(),req.details,s2_spec::TrustRing::Mesh,true)
-                .map_err(|err| (classify_s2_error_for_fleet(&err), err.to_string()));
-        }
-        if req.version != WIRE_QUERY_PROTOCOL_VERSION {
-            return Err((
-                FleetFailureKind::UnsupportedVersion,
-                format!(
-                    "unsupported wire query protocol version {}; supported version is {}",
-                    req.version, WIRE_QUERY_PROTOCOL_VERSION
-                ),
-            ));
-        }
-        let Some(domain) = CanonicalDomain::parse(&req.domain) else {
-            return Err((
-                FleetFailureKind::QueryError,
-                format!("unknown domain `{}`", req.domain),
-            ));
-        };
         let peer_engine = crate::S2Engine::new(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
         peer_engine
-            .execute_wire_query_with_details(
-                domain,
+            .for_caller(s2_spec::TrustRing::Mesh,true).execute_wire_query_with_details(
+                req.resource,
                 req.wire_query.clone(),
                 req.point_key.as_deref(),
                 req.details,

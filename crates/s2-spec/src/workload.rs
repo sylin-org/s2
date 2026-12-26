@@ -1,4 +1,4 @@
-use crate::domains::{
+use crate::{
     AnomalyFinding, CardHealth, CardTrust, MachineCard, MemoryMeasurementKind, MemoryMedium,
     MemoryPool, StorageVolume,
 };
@@ -1629,7 +1629,7 @@ pub fn evaluate_workload_recommendations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::{
+    use crate::{
         AnomalySeverity, BusFamily, CardMode, MemoryEvidence, RawMemoryPoolAtom,
         RawStorageVolumeAtom,
     };

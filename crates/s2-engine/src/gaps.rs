@@ -193,7 +193,7 @@ pub(super) fn target(s: &PackageSuggestion) -> &str {
         "hardware-sensors" => "system.thermal.readings",
         "power-wol" => "system.power.wake_on_lan.inventory",
         "display-outputs" => "system.display.inventory",
-        "media-codecs" if s.capability == "system.audio.devices" => {
+        "media-codecs" if s.capability == "system.audio.inventory" => {
             "system.audio.playback.inventory"
         }
         _ if s.category == "acceleration" => "system.compute.gpu.acceleration",
@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn optional_media_can_link_to_working_displays_without_opening_a_gap() {
         use s2_spec::SetupItemStatus;
-        let mut d = crate::resources::descriptors(&[])
+        let mut d = crate::context::descriptors(&[])
             .into_iter()
             .find(|d| d.namespace == "system.display.inventory")
             .unwrap();

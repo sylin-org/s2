@@ -6,7 +6,7 @@
   "use strict";
 
   const SEED_PROMPT =
-    "Use S2 via s2_discover (help/describe/ask) then s2_exec (this, card, doctor, lan cards, or Shell-Native LINQ); use --dry-run before mutations.";
+    "Use S2 via s2_discover (help/describe/ask) then s2_exec (this, card, doctor, peer.inventory, or Shell-Native LINQ); use --dry-run before mutations.";
 
   const VIEWS = ["cards", "live", "workbench", "connect", "ask", "settings", "about"];
 
@@ -16,11 +16,11 @@
     { id: "operations", label: "Operations", domain: "power" },
     { id: "packages", label: "Packages", domain: "package.inventory" },
     { id: "controls", label: "Controls", domain: "capability.inventory" },
-    { id: "console", label: "Console", domain: "console" },
-    { id: "devices", label: "Devices", domain: "devices" },
-    { id: "services", label: "Services", domain: "services" },
-    { id: "processes", label: "Processes", domain: "processes" },
-    { id: "sockets", label: "Sockets", domain: "sockets" },
+    { id: "console", label: "Console", domain: "console.screen" },
+    { id: "devices", label: "Devices", domain: "system.device.inventory" },
+    { id: "services", label: "Services", domain: "system.service.inventory" },
+    { id: "processes", label: "Processes", domain: "system.process.inventory" },
+    { id: "sockets", label: "Sockets", domain: "system.network.socket.inventory" },
     { id: "diff", label: "Diff" }
   ];
 
@@ -655,7 +655,7 @@
 
   function buildConsoleReadUrl(vtId) {
     const clean = String(vtId || "").trim();
-    const cmd = (!clean || clean === "active") ? "console.screen" : `console/${clean}.screen`;
+    const cmd = (!clean || clean === "active") ? "console.screen" : `console[${clean}].screen`;
     return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
@@ -663,13 +663,13 @@
     const clean = String(vtId || "").trim();
     const cmd = (!clean || clean === "active")
       ? "get console.screen as image/png"
-      : `get console/${clean}.screen as image/png`;
+      : `get console[${clean}].screen as image/png`;
     return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function buildConsoleWatchUrl(vtId, cadence = "250ms") {
     const clean = String(vtId || "").trim();
-    const target = (!clean || clean === "active") ? "console.screen" : `console/${clean}.screen`;
+    const target = (!clean || clean === "active") ? "console.screen" : `console[${clean}].screen`;
     const cmd = cadence ? `watch ${target} every ${cadence}` : `watch ${target}`;
     return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
@@ -1359,7 +1359,7 @@
       s2Get("this"),
       s2Get("card"),
       s2Get("doctor"),
-      s2Get("fleet"),
+      s2Get("peer.inventory"),
       apiJson("/api/v1/koi"),
       apiJson("/api/v1/policy"),
       apiJson("/api/v1/codec")
@@ -1420,7 +1420,7 @@
 
     // Preload default schema for Workbench
     if (state.overview?.domains?.length && !state.expandedDomain) {
-      const def = state.overview.domains.find((d) => d.domain === "services")?.domain
+      const def = state.overview.domains.find((d) => d.domain === "system.service.inventory")?.domain
         || state.overview.domains[0].domain;
       loadDomainSchema(def, false);
     }
@@ -1616,8 +1616,8 @@
           on: { click: () => copyText(JSON.stringify(row, null, 2), "Row JSON copied") }
         }));
 
-        if (domain === "services" && row.id) {
-          const dryCmd = prefixCmd(targetPrefix, `service ${row.id} stop --dry-run`);
+        if (domain === "system.service.inventory" && row.id) {
+          const dryCmd = prefixCmd(targetPrefix, `run service[${row.id}].stop --dry-run`);
           acts.appendChild(el("button", {
             class: "ghost-button sm",
             type: "button",
@@ -1625,8 +1625,8 @@
             on: { click: () => openWorkbenchAndRun(dryCmd) }
           }));
         }
-        if (domain === "devices" && row.id) {
-          const devCmd = prefixCmd(targetPrefix, `device ${row.id}`);
+        if (domain === "system.device.inventory" && row.id) {
+          const devCmd = prefixCmd(targetPrefix, `device[${row.id}]`);
           acts.appendChild(el("button", {
             class: "ghost-button sm",
             type: "button",
@@ -1971,9 +1971,11 @@
       await loadCardsConsoleData(machineKey, false);
       return;
     }
+    const resource = SUBLENSES.find((item) => item.id === lens)?.domain;
+    if (!resource) return;
     if (machineKey === "this") {
       try {
-        const resp = await s2Get(lens);
+        const resp = await s2Get(resource);
         state.thisLenses.set(lens, { data: resp, error: null });
       } catch (e) {
         state.thisLenses.set(lens, { data: null, error: e?.error || "Failed to load lens" });
@@ -1985,7 +1987,7 @@
       const peerId = machineKey.slice(5);
       const entry = getPeerEntry(peerId);
       try {
-        const resp = await s2Get(`fleet/${peerId} ${lens}`);
+        const resp = await s2Get(`fleet/${peerId} ${resource}`);
         const inner = resp?.kind === "fleet_result" && Array.isArray(resp.results)
           ? resp.results[0]?.response
           : resp;
@@ -2327,7 +2329,7 @@
       disabled: readOnly,
       title: readOnly
         ? "Daemon is in read-only mode (preview --dry-run is still available)"
-        : "Apply hostname change via set system.name"
+        : "Apply hostname change via set system.host.name"
     });
     const cancelBtn = el("button", {
       class: "ghost-button sm",
@@ -2352,14 +2354,14 @@
         let receipt = null;
         if (isThis) {
           const cmd = dryRun
-            ? `set system.name ${nextName} --dry-run`
-            : `set system.name ${nextName}`;
+            ? `set system.host.name ${nextName} --dry-run`
+            : `set system.host.name ${nextName}`;
           const resp = dryRun ? await s2Get(cmd) : await s2Post(cmd);
           receipt = resp?.kind === "namespace_receipt" ? resp : resp;
         } else {
           const cmd = dryRun
-            ? `fleet/${peerId} set system.name ${nextName} --dry-run`
-            : `fleet/${peerId} set system.name ${nextName}`;
+            ? `fleet/${peerId} set system.host.name ${nextName} --dry-run`
+            : `fleet/${peerId} set system.host.name ${nextName}`;
           const resp = dryRun ? await s2Get(cmd) : await s2Post(cmd);
           if (resp?.kind === "fleet_result") {
             const fail = (resp.failures || [])[0];
@@ -2415,7 +2417,7 @@
     });
 
     const row = el("div", { class: "host-rename-row" },
-      el("span", { class: "host-rename-label", text: "system.name" }),
+      el("span", { class: "host-rename-label", text: "system.host.name" }),
       input,
       previewBtn,
       applyBtn,
@@ -2433,7 +2435,7 @@
     const button = el("button", {
       class: "rename-pencil-btn",
       type: "button",
-      title: `Rename ${hostname} (set system.name)`,
+      title: `Rename ${hostname} (set system.host.name)`,
       "aria-label": `Rename ${hostname}`,
       "aria-expanded": "false",
       on: {
@@ -2776,7 +2778,7 @@
         on: {
           click: () => {
             const cmd = state.activeSublens === "overview"
-              ? (isThis ? "card" : `lan/${peerId} this`)
+              ? (isThis ? "card" : `fleet/${peerId} this`)
               : prefixCmd(targetPrefix, activeLensDef?.domain || state.activeSublens);
             openWorkbenchAndRun(cmd);
           }
@@ -3239,9 +3241,9 @@
 
     container.appendChild(el("div", { class: "chip-row", style: { marginTop: "14px" } },
       [
-        "devices where bus.bottlenecked",
-        "services where status=up and exposure=wildcard",
-        "memory"
+        "device.inventory where bus.bottlenecked",
+        "service.inventory where status=up and exposure=wildcard",
+        "memory.inventory"
       ].map((q) => {
         const fullCmd = prefixCmd(targetPrefix, q);
         return el("button", {
@@ -3466,7 +3468,7 @@
       if (state.selectedMachine === machineKey && state.activeSublens === "console") {
         renderCardsPane();
       }
-      const cmd = vtId && vtId !== "active" ? `console/${vtId}.screen` : "console.screen";
+      const cmd = vtId && vtId !== "active" ? `console[${vtId}].screen` : "console.screen";
       try {
         const resp = await s2Get(`fleet/${peerId} ${cmd}`);
         const inner = unwrapFleetResponse(resp);
@@ -3645,7 +3647,7 @@
       if (cs.loading && !cs.buffer && !cs.errorInfo) {
         termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
           el("div", { class: "console-callout-title", text: "Reading virtual console…" }),
-          el("p", { class: "console-callout-body", text: "Fetching one-shot snapshot from GET /api/v1/s2?c=console." })
+          el("p", { class: "console-callout-body", text: "Fetching one-shot snapshot from GET /api/v1/s2?c=console.screen." })
         ));
       } else if (cs.errorInfo) {
         termHostEl.appendChild(buildConsoleCalloutNode(cs.errorInfo, { allowPolicyLink: true }));
@@ -3661,7 +3663,7 @@
       const statusBarEl = el("div", { class: "console-statusbar" });
       renderConsoleStatusBar(statusBarEl, cs.buffer, {
         diffsTotal: cs.diffsTotal,
-        idleText: cs.errorInfo ? cs.errorInfo.title : "Idle (0% load) · GET /api/v1/s2?c=console"
+        idleText: cs.errorInfo ? cs.errorInfo.title : "Idle (0% load) · GET /api/v1/s2?c=console.screen"
       });
 
       const frame = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
@@ -3741,7 +3743,7 @@
     if (slot.loading && !slot.buffer && !slot.errorInfo) {
       termHostEl.appendChild(el("div", { class: "console-callout is-muted" },
         el("div", { class: "console-callout-title", text: `Querying ${peerId} console…` }),
-        el("p", { class: "console-callout-body", text: `GET /api/v1/s2?c=fleet/${peerId} console` })
+        el("p", { class: "console-callout-body", text: `GET /api/v1/s2?c=fleet/${peerId} console.screen` })
       ));
     } else if (slot.errorInfo) {
       termHostEl.appendChild(buildConsoleCalloutNode(slot.errorInfo, { allowPolicyLink: false }));
@@ -3758,7 +3760,7 @@
     renderConsoleStatusBar(statusBarEl, slot.buffer, {
       idleText: slot.errorInfo
         ? slot.errorInfo.title
-        : `GET /api/v1/s2?c=fleet/${peerId} console`
+        : `GET /api/v1/s2?c=fleet/${peerId} console.screen`
     });
 
     const frame = el("div", { class: "console-terminal-frame" }, termHostEl, statusBarEl);
@@ -3896,7 +3898,7 @@
     return apiJson("/api/v1/s2", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(headers || {}) },
-      body: JSON.stringify({ c: cmd }),
+      body: JSON.stringify({ cmd }),
       ...rest
     });
   }
@@ -4309,7 +4311,7 @@
     const slot = getOperationsSlot(machineKey);
     if (slot.updateBusy) return;
     slot.updateBusy = true;
-    const innerCmd = `run update.run scope=${scope} reboot=${reboot}${dryRun ? " --dry-run" : ""}`;
+    const innerCmd = `run update.apply scope=${scope} reboot=${reboot}${dryRun ? " --dry-run" : ""}`;
     slot.updateReceipt = {
       tone: "muted",
       title: dryRun ? "Planning system update…" : "Starting system update…",
@@ -4545,7 +4547,7 @@
 
     // Safe 2-step Inline Confirm Drawer for Run System Update
     if (slot.updateDrawerOpen) {
-      const previewCmd = `run update.run scope=${slot.updateScope} reboot=${slot.updateReboot}`;
+      const previewCmd = `run update.apply scope=${slot.updateScope} reboot=${slot.updateReboot}`;
       const runUnsupported = update?.supports_run === false;
       const startDisabled = slot.updateBusy || hostReadOnly || runUnsupported;
       const startTitle = hostReadOnly
@@ -6028,7 +6030,7 @@
   }
 
   function instancePath(resource, id) {
-    return String(id).includes(".") ? resource + "[" + id + "]" : resource + "/" + id;
+    return resource + "[" + id + "]";
   }
 
   function renderAudioDeviceRows(title, dirNamespace, devices, machineKey, isReadOnly) {
@@ -7477,7 +7479,7 @@
     fu.busy = true;
     fu.error = null;
     fu.lastDryRun = Boolean(dryRun);
-    const cmd = `fleet/all run update.run scope=${scope}${dryRun ? " --dry-run" : ""}`;
+    const cmd = `fleet/all run update.apply scope=${scope}${dryRun ? " --dry-run" : ""}`;
     fu.lastCmd = cmd;
     if (state.selectedMachine === "all") renderCardsPane();
 
@@ -7613,7 +7615,7 @@
     const localReadOnlyReason = state.readOnlyClamp
       ? "Local daemon was started with --read-only — live fleet updates are disabled (Preview --dry-run remains available)."
       : "Local safety lock is engaged — unlock from localhost to dispatch live fleet updates (Preview --dry-run remains available).";
-    const previewCmd = `fleet/all run update.run scope=${fu.scope}`;
+    const previewCmd = `fleet/all run update.apply scope=${fu.scope}`;
 
     const drawer = el("section", {
       class: "ops-confirm-drawer fleet-update-drawer",
@@ -7626,7 +7628,7 @@
         ),
         el("span", {
           class: "ops-confirm-desc",
-          text: "Fans out system.update.run across this machine and every reachable LAN peer. Preview (--dry-run) shows each host's exact native plan first."
+          text: "Fans out system.update.apply across this machine and every reachable LAN peer. Preview (--dry-run) shows each host's exact native plan first."
         })
       ),
       el("div", { class: "ops-delay-row" },
@@ -7708,8 +7710,8 @@
         const input = el("input", {
           class: "composer-input",
           type: "text",
-          value: "lan cards where dram_mb lt 8192",
-          placeholder: "lan cards where dram_mb lt 8192 — or lan/all doctor",
+          value: "peer.inventory where dram_mb lt 8192",
+          placeholder: "peer.inventory where dram_mb lt 8192 — or fleet/all doctor",
           autocomplete: "off",
           spellcheck: "false"
         });
@@ -7729,23 +7731,23 @@
       })(),
       el("div", { class: "chip-row" },
         [
-          "lan cards where dram_mb lt 8192",
-          "lan cards where vram_mb gt 0",
-          "lan/all doctor",
+          "peer.inventory where dram_mb lt 8192",
+          "peer.inventory where vram_mb gt 0",
+          "fleet/all doctor",
           "fleet/all package.suggestion.inventory",
           "fleet/all condition.inventory where severity=critical select id,state,evidence",
           "fleet/all condition.inventory where state=unknown select id,evidence",
           "fleet/all condition.inventory where domain=thermal",
-          "lan/all power.readiness select sleep,wake,workload,unclean_recent,reboot_required",
+          "fleet/all power.readiness select sleep,wake,workload,unclean_recent,reboot_required",
           "fleet/all power select source,plan,battery.charge,battery.runtime",
-          "lan/all power.coverage select os,capability,state,backend",
+          "fleet/all power.coverage select os,capability,state,backend",
           "fleet/all thermal.readings",
           "fleet/all battery.inventory",
-          "lan/all power.inhibitors",
-          "lan/all power.history take 5",
-          "lan/all diagnostics where category=storage",
-          "lan/all memory where medium=vram",
-          "lan/all suitable inference vram=12GiB ram=16GiB"
+          "fleet/all power.inhibitors",
+          "fleet/all power.history take 5",
+          "fleet/all system.diagnostics where category=storage",
+          "fleet/all memory.inventory where medium=vram",
+          "fleet/all suitable inference vram=12GiB ram=16GiB"
         ].map((cmd) => el("button", {
           class: "preset-chip",
           type: "button",
@@ -9068,7 +9070,7 @@
               el("strong", { text: item.host || "host" }),
               el("span", { class: "badge", text: item.response?.kind || "response" })
             ),
-            renderVisualExecResponse(item.response, item.host ? `lan/${item.host}` : "")
+            renderVisualExecResponse(item.response, item.host ? `fleet/${item.host}` : "")
           ));
         }
         return box;
@@ -9215,7 +9217,7 @@
   }
 
   function renderSchemaTab(container) {
-    const domain = state.expandedDomain || state.overview?.domains?.[0]?.domain || "services";
+    const domain = state.expandedDomain || state.overview?.domains?.[0]?.domain || "system.service.inventory";
     const desc = state.domainSchemas.get(domain);
     if (!desc) {
       container.appendChild(el("p", { class: "muted-note", text: `Loading schema for ${domain}…` }));
@@ -9316,13 +9318,11 @@
     if (state.watchOpen) {
       // Infer domain from current query input if possible
       const raw = stripS2Prefix($("wb-input")?.value || "");
-      const m = raw.match(/^(?:this\s+)?(?:watch\s+)?(services|lan|processes|sockets|memory|storage|devices|metrics|audio\.spectrum|console|tty|(?:display|screen)\.capture|system\.events)\b(.*)$/i);
-      if (m) {
-        const inferred = m[1].toLowerCase();
-        $("watch-domain").value = inferred === "screen.capture"
-          ? "display.capture"
-          : (inferred === "tty" ? "console" : inferred);
-        const rest = m[2].trim();
+      const [resource, ...filters] = raw.replace(/^(?:this\s+)?(?:watch\s+)?/i, "").split(/\s+/);
+      const domain = Array.from($("watch-domain").options).find(option => option.value === resource || option.value === "system." + resource);
+      if (domain) {
+        $("watch-domain").value = domain.value;
+        const rest = filters.join(" ");
         if (rest && !$("watch-filter").value.trim()) $("watch-filter").value = rest;
       }
       syncWatchDefaultsFromSettings();
@@ -9344,7 +9344,7 @@
     try {
       const u = new URL(url, window.location.origin);
       const cmd = (u.searchParams.get("c") || u.searchParams.get("cmd") || "").trim();
-      const m = cmd.match(/^watch\s+(?:system\.)?(?:console|tty)(?:\/([^\s]+))?(?:\s|$)/i);
+      const m = cmd.match(/^watch\s+(?:system\.)?console(?:\/([^\s]+))?\.screen(?:\s|$)/i);
       if (m) return { isConsole: true, vt: m[1] || "" };
     } catch (_) { /* ignore */ }
     return { isConsole: false, vt: "" };
@@ -9656,10 +9656,10 @@
         snippet: [
           "s2 this",
           "s2 doctor",
-          "s2 lan cards where dram_mb lt 8192",
-          "s2 devices where bus.bottlenecked",
-          "s2 service RpcSs stop --dry-run",
-          "s2 watch services where status=up --compact"
+          "s2 peer.inventory where dram_mb lt 8192",
+          "s2 device.inventory where bus.bottlenecked",
+          "s2 run service[RpcSs].stop --dry-run",
+          "s2 watch service.inventory where status=up --compact"
         ].join("\n")
       },
       {
@@ -9675,9 +9675,9 @@
         snippetLabel: "curl examples",
         snippet: [
           `curl -s "${origin}/api/v1/s2?c=card"`,
-          `curl -s "${origin}/api/v1/s2?c=fleet%20where%20dram_mb%20lt%208192"`,
-          `curl -s -X POST ${origin}/api/v1/s2 -H "Content-Type: application/json" -d '{"c":"devices where bus.bottlenecked"}'`,
-          `curl -N "${origin}/api/v1/s2?c=watch%20services%20every%201s%20changes_only"`
+          `curl -s "${origin}/api/v1/s2?c=peer.inventory%20where%20dram_mb%20lt%208192"`,
+          `curl -s -X POST ${origin}/api/v1/s2 -H "Content-Type: application/json" -d '{"cmd":"device.inventory where bus.bottlenecked"}'`,
+          `curl -N "${origin}/api/v1/s2?c=watch%20service.inventory%20every%201s%20changes_only"`
         ].join("\n")
       },
       {
@@ -10056,18 +10056,18 @@
       el("span", { class: "settings-acts" })
     ));
 
-    const protoPath = "/api/v1/proto/processes";
+    const protoPath = "/api/v1/proto/system.process.inventory";
     const protoFullUrl = buildLiveFullUrl(protoPath);
     const examples = [
       {
-        code: "s2 processes take 5 as protobuf",
-        copyVal: "s2 processes take 5 as protobuf",
+        code: "s2 process.inventory take 5 as protobuf",
+        copyVal: "s2 process.inventory take 5 as protobuf",
         toast: "Copied Protobuf CLI example",
         btnLabel: "Copy"
       },
       {
-        code: "s2 services where status=up as cbor",
-        copyVal: "s2 services where status=up as cbor",
+        code: "s2 service.inventory where status=up as cbor",
+        copyVal: "s2 service.inventory where status=up as cbor",
         toast: "Copied CBOR CLI example",
         btnLabel: "Copy"
       },
@@ -10078,8 +10078,8 @@
         btnLabel: "Copy"
       },
       {
-        code: "s2 watch screen.capture width=1280 hw=auto bitrate=4M + audio/playback as mp4 --out clip.mp4",
-        copyVal: "s2 watch screen.capture width=1280 hw=auto bitrate=4M + audio/playback as mp4 --out clip.mp4",
+        code: "s2 watch display.capture width=1280 hw=auto bitrate=4M + playback.samples as mp4 --out clip.mp4",
+        copyVal: "s2 watch display.capture width=1280 hw=auto bitrate=4M + playback.samples as mp4 --out clip.mp4",
         toast: "Copied MP4 live capture CLI example",
         btnLabel: "Copy"
       },
@@ -10160,12 +10160,12 @@
 
   const POLICY_NAMESPACES = [
     {
-      ns: "system.audio.spectrum",
+      ns: "system.audio.playback.spectrum",
       desc: "Playback audio visualizer stream",
       verbs: ["stream"]
     },
     {
-      ns: "system.audio.devices.recording",
+      ns: "system.audio.recording",
       desc: "Microphones & recording taps",
       verbs: ["read", "stream", "write"]
     },
@@ -10314,19 +10314,8 @@
       return "off";
     }
     const rawLower = String(namespace || "").trim().toLowerCase();
-    const slashIdx = rawLower.indexOf("/");
-    let base = slashIdx === -1 ? rawLower : rawLower.slice(0, slashIdx);
-    if (slashIdx !== -1 && base === "system.display.monitors") {
-      const rhs = rawLower.slice(slashIdx + 1);
-      if (rhs.endsWith(".capture")) base = "system.display.capture";
-      else if (rhs.endsWith(".preview")) base = "system.display.preview";
-    } else if (base === "system.display.capture") {
-      if (slashIdx !== -1 && rawLower.slice(slashIdx + 1).endsWith(".preview")) {
-        base = "system.display.preview";
-      }
-    } else if (rawLower.endsWith(".preview") && (base.startsWith("system.display.") || base === "display")) {
-      base = "system.display.preview";
-    }
+    // Resource keys select instances. The enclosing capability owns the ceiling.
+    const base = rawLower.replace(/\[[^\]]+\]|\/[^.]+/, "");
     const overrides = policy?.overrides || {};
 
     let bestLen = -1;
@@ -11987,10 +11976,10 @@
     }
   }
 
-  // ---- Panel 3: Host Metrics Sparklines (watch metrics) ----
+  // ---- Panel 3: Host Metrics Sparklines (watch metric.inventory) ----
 
   function buildLiveMetricsRelUrl() {
-    const cmd = `watch metrics every ${liveState.metrics.cadence}`;
+    const cmd = `watch metric.inventory every ${liveState.metrics.cadence}`;
     return livePath(`/api/v1/s2?c=${encodeURIComponent(cmd)}`);
   }
 
@@ -12204,7 +12193,7 @@
     }
 
     host.appendChild(el("span", {
-      text: storagePart || `Streaming watch metrics · every ${m.cadence}`
+      text: storagePart || `Streaming watch metric.inventory · every ${m.cadence}`
     }));
     host.appendChild(el("span", {
       class: "live-foot-rate",
@@ -13326,7 +13315,7 @@
         cmdParts.push(`bitrate=${s.bitrate}`);
       }
       if (s.withAudio) {
-        cmdParts.push("+ audio/playback");
+        cmdParts.push("+ playback.samples");
       }
       cmdParts.push("as mp4");
       return livePath(`/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`);
@@ -13669,7 +13658,7 @@
     const startable = isLiveScreenStartable();
     const isMp4 = s.wire === "mp4";
     if (s.panelSubEl) {
-      s.panelSubEl.textContent = isFile ? "file.media" : "screen.capture";
+      s.panelSubEl.textContent = isFile ? "file.media" : "display.capture";
     }
     if (s.monLabelEl) {
       s.monLabelEl.textContent = isFile ? "Source" : "Monitor";
@@ -15284,7 +15273,7 @@
 
     const stageEl = el("div", { class: "live-screen-stage" }, viewportEl, telemetryEl);
     const footEl = el("div", { class: "live-panel-foot" });
-    const panelSubEl = el("span", { class: "live-panel-sub", text: "screen.capture" });
+    const panelSubEl = el("span", { class: "live-panel-sub", text: "display.capture" });
 
     const panelEl = el("section", {
       class: "live-panel live-panel-wide theme-screen",
@@ -15458,7 +15447,7 @@
         el("div", { class: "console-callout-title", text: "Idle (0% load)" }),
         el("p", {
           class: "console-callout-body",
-          text: "Click Start to stream incremental SSE diffs from watch console, or click Snapshot for a one-shot capture."
+          text: "Click Start to stream incremental SSE diffs from watch console.screen, or click Snapshot for a one-shot capture."
         })
       ));
     }
@@ -15467,7 +15456,7 @@
       renderConsoleStatusBar(c.statusBarEl, c.buffer, {
         diffsTotal: c.diffsTotal,
         fpsText: c.active ? `${c.fps.toFixed(1)} diffs/s` : "",
-        idleText: c.errorInfo ? c.errorInfo.title : "Idle · 0% load · watch console"
+        idleText: c.errorInfo ? c.errorInfo.title : "Idle · 0% load · watch console.screen"
       });
     }
   }

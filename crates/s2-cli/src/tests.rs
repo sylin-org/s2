@@ -25,7 +25,7 @@ fn fixture_engine() -> Arc<S2Engine> {
 #[test]
 fn parses_global_flags_anywhere_in_argv() {
     let (opts, action) =
-        parse_cli_args(&args(&["this", "--json", "services", "--compact", "take", "5"]))
+        parse_cli_args(&args(&["this", "--json", "system.service.inventory", "--compact", "take", "5"]))
             .unwrap();
     assert_eq!(
         opts,
@@ -40,7 +40,7 @@ fn parses_global_flags_anywhere_in_argv() {
     assert_eq!(
         action,
         CliAction::Execute {
-            tokens: args(&["this", "services", "take", "5"])
+            tokens: args(&["this", "system.service.inventory", "take", "5"])
         }
     );
 }
@@ -258,7 +258,7 @@ async fn execute_and_emit_handles_json_compact_human_and_errors() {
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["this", "services", "where", "status=up", "count"]),
+        &args(&["this", "system.service.inventory", "where", "status=up", "count"]),
         CliOptions {
             json: true,
             compact: true,
@@ -295,7 +295,7 @@ async fn execute_and_emit_handles_json_compact_human_and_errors() {
     assert!(out.is_empty());
     let err_json: Value = serde_json::from_str(std::str::from_utf8(&err).unwrap().trim())
         .expect("valid JSON error");
-    assert_eq!(err_json["kind"], "unknown_domain");
+    assert_eq!(err_json["kind"], "parse");
 }
 
 #[tokio::test]
@@ -308,7 +308,7 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     let code = execute_and_emit(
         &engine,
         &args(&[
-            "this", "watch", "services", "where", "status=up", "take", "2", "within", "2s",
+            "this", "watch", "system.service.inventory", "where", "status=up", "take", "2", "within", "2s",
             "every", "20ms",
         ]),
         CliOptions::default(),
@@ -323,7 +323,7 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     assert_eq!(lines.len(), 2);
     for line in lines {
         let ev: Value = serde_json::from_str(line).expect("NDJSON line");
-        assert_eq!(ev["domain"], "services");
+        assert_eq!(ev["domain"], "system.service.inventory");
         assert_eq!(ev["event"], "snapshot");
     }
 
@@ -333,7 +333,7 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     let code = execute_and_emit(
         &engine,
         &args(&[
-            "this", "services", "where", "status=up", "count", "then", "watch", "services",
+            "this", "system.service.inventory", "where", "status=up", "count", "then", "watch", "system.service.inventory",
             "where", "status=up", "take", "1", "within", "2s", "every", "20ms",
         ]),
         CliOptions {
@@ -353,7 +353,7 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     let step1: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(step1["kind"], "scalar_count");
     let step2_ev: Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(step2_ev["domain"], "services");
+    assert_eq!(step2_ev["domain"], "system.service.inventory");
     assert_eq!(step2_ev["event"], "snapshot");
 }
 
@@ -361,27 +361,27 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
 fn parses_blob_io_flags_anywhere_in_argv() {
     let (opts, action) = parse_cli_args(&args(&[
         "get",
-        "clipboard",
+        "clipboard.content",
         "--out",
-        "clip.png",
+        "clipboard.png",
         "image/png",
         "--raw",
     ]))
     .unwrap();
-    assert_eq!(opts.out_path.as_deref(), Some("clip.png"));
+    assert_eq!(opts.out_path.as_deref(), Some("clipboard.png"));
     assert!(opts.raw);
     assert_eq!(opts.in_path, None);
     assert_eq!(
         action,
         CliAction::Execute {
-            tokens: args(&["get", "clipboard", "image/png"])
+            tokens: args(&["get", "clipboard.content", "image/png"])
         }
     );
 
     let (opts_eq, action_eq) = parse_cli_args(&args(&[
         "--in=shot.png",
         "set",
-        "clipboard",
+        "clipboard.content",
         "--out=out.bin",
         "--json",
     ]))
@@ -392,14 +392,14 @@ fn parses_blob_io_flags_anywhere_in_argv() {
     assert_eq!(
         action_eq,
         CliAction::Execute {
-            tokens: args(&["set", "clipboard"])
+            tokens: args(&["set", "clipboard.content"])
         }
     );
 
-    assert!(parse_cli_args(&args(&["get", "clipboard", "--out"])).is_err());
-    assert!(parse_cli_args(&args(&["get", "clipboard", "--out="])).is_err());
-    assert!(parse_cli_args(&args(&["set", "clipboard", "--in"])).is_err());
-    assert!(parse_cli_args(&args(&["set", "clipboard", "--in="])).is_err());
+    assert!(parse_cli_args(&args(&["get", "clipboard.content", "--out"])).is_err());
+    assert!(parse_cli_args(&args(&["get", "clipboard.content", "--out="])).is_err());
+    assert!(parse_cli_args(&args(&["set", "clipboard.content", "--in"])).is_err());
+    assert!(parse_cli_args(&args(&["set", "clipboard.content", "--in="])).is_err());
 }
 
 #[test]
@@ -425,7 +425,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let tmp_dir = std::env::temp_dir().join(format!("s2_cli_blob_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
 
-    // 1. `s2 get clipboard --out <temp_file>` writes default fixture bytes cleanly
+    // 1. `s2 get clipboard.content --out <temp_file>` writes default fixture bytes cleanly
     let out_txt = tmp_dir.join("clip_out.txt");
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -447,13 +447,13 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let receipt_line = String::from_utf8(out).unwrap();
     assert!(receipt_line.contains("wrote 39 B (text/plain;charset=utf-8) -> "));
 
-    // 2. `s2 get clipboard image/png --out <temp_png> --json` writes PNG bytes & JSON receipt
+    // 2. `s2 get clipboard.content image/png --out <temp_png> --json` writes PNG bytes & JSON receipt
     let out_png = tmp_dir.join("clip_out.png");
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["get", "clipboard", "image/png"]),
+        &args(&["get", "clipboard.content", "image/png"]),
         CliOptions {
             json: true,
             out_path: Some(out_png.to_string_lossy().into_owned()),
@@ -473,12 +473,12 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert_eq!(receipt_json["mime"], "image/png");
     assert_eq!(receipt_json["bytes"], 8);
 
-    // 3. `s2 get clipboard image/png --raw` streams raw bytes without trailing newline
+    // 3. `s2 get clipboard.content image/png --raw` streams raw bytes without trailing newline
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["get", "clipboard", "image/png"]),
+        &args(&["get", "clipboard.content", "image/png"]),
         CliOptions {
             raw: true,
             ..CliOptions::default()
@@ -491,7 +491,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert!(err.is_empty());
     assert_eq!(out, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
 
-    // 4. `s2 set clipboard <temp_jpg> --dry-run` infers image/jpeg and returns planned_dry_run
+    // 4. `s2 set clipboard.content <temp_jpg> --dry-run` infers image/jpeg and returns planned_dry_run
     let temp_jpg = tmp_dir.join("sample.jpg");
     std::fs::write(&temp_jpg, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
     let temp_jpg_str = temp_jpg.to_string_lossy().into_owned();
@@ -499,7 +499,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["set", "clipboard", &temp_jpg_str, "--dry-run"]),
+        &args(&["set", "clipboard.content", &temp_jpg_str, "--dry-run"]),
         CliOptions {
             json: true,
             compact: true,
@@ -514,17 +514,17 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let set_json: Value =
         serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(set_json["kind"], "namespace_receipt");
-    assert_eq!(set_json["namespace"], "system.clipboard");
+    assert_eq!(set_json["namespace"], "system.clipboard.content");
     assert_eq!(set_json["outcome"], "planned_dry_run");
     assert_eq!(set_json["current"]["mime"], "image/jpeg");
     assert_eq!(set_json["current"]["bytes"], 6);
 
-    // 5. `s2 set clipboard <temp_jpg> text/uri-list --dry-run` canonicalizes into file:/// URI
+    // 5. `s2 set clipboard.content <temp_jpg> text/uri-list --dry-run` canonicalizes into file:/// URI
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["set", "clipboard", &temp_jpg_str, "text/uri-list", "--dry-run"]),
+        &args(&["set", "clipboard.content", &temp_jpg_str, "text/uri-list", "--dry-run"]),
         CliOptions {
             json: true,
             compact: true,
@@ -546,12 +546,12 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
             .starts_with("file:///")
     );
 
-    // 6. `s2 set clipboard --in <temp_jpg> --dry-run` reads bytes & infers image/jpeg
+    // 6. `s2 set clipboard.content --in <temp_jpg> --dry-run` reads bytes & infers image/jpeg
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["set", "clipboard", "--dry-run"]),
+        &args(&["set", "clipboard.content", "--dry-run"]),
         CliOptions {
             json: true,
             compact: true,
@@ -569,12 +569,12 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert_eq!(in_json["current"]["mime"], "image/jpeg");
     assert_eq!(in_json["current"]["bytes"], 6);
 
-    // 7. `s2 get audio.devices.playback select id,name` renders clean table
+    // 7. `s2 get audio.playback.inventory select id,name` renders clean table
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["get", "audio.devices.playback", "select", "id,name"]),
+        &args(&["get", "audio.playback.inventory", "select", "id,name"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -583,7 +583,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert_eq!(code, ExitCode::SUCCESS);
     assert!(err.is_empty());
     let table = String::from_utf8(out).unwrap();
-    assert!(table.contains("SYSTEM.AUDIO.DEVICES.PLAYBACK"));
+    assert!(table.contains("SYSTEM.AUDIO.PLAYBACK.INVENTORY"));
     assert!(table.contains("id"));
     assert!(table.contains("name"));
     assert!(table.contains("rows: "));
@@ -756,12 +756,12 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     let expected_proc_rows = engine.adapter().processes().unwrap().len().min(2);
     assert!(expected_proc_rows >= 1);
 
-    // 1. `s2 processes take 2 as cbor --raw` decodes valid RFC 8949 CBOR array of process maps
+    // 1. `s2 system.process.inventory take 2 as cbor --raw` decodes valid RFC 8949 CBOR array of process maps
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["processes", "take", "2", "as", "cbor"]),
+        &args(&["system.process.inventory", "take", "2", "as", "cbor"]),
         CliOptions {
             raw: true,
             ..CliOptions::default()
@@ -781,12 +781,12 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     assert!(arr[0].get("id").is_some());
     assert!(arr[0].get("name").is_some());
 
-    // 2. `s2 services take 2 as cbor-seq --raw` decodes 2 sequential CBOR maps
+    // 2. `s2 system.service.inventory take 2 as cbor-seq --raw` decodes 2 sequential CBOR maps
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["services", "take", "2", "as", "cbor-seq"]),
+        &args(&["system.service.inventory", "take", "2", "as", "cbor-seq"]),
         CliOptions {
             raw: true,
             ..CliOptions::default()
@@ -806,12 +806,12 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     }
     assert_eq!(count, 2);
 
-    // 3. `s2 processes take 2 as protobuf --raw` produces valid non-empty Protobuf v3 batch
+    // 3. `s2 system.process.inventory take 2 as protobuf --raw` produces valid non-empty Protobuf v3 batch
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["processes", "take", "2", "as", "protobuf"]),
+        &args(&["system.process.inventory", "take", "2", "as", "protobuf"]),
         CliOptions {
             raw: true,
             ..CliOptions::default()
@@ -828,13 +828,13 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
         expected_proc_rows
     );
 
-    // 4. `s2 processes take 2 as protobuf --out <file>` writes raw bytes & prints crisp receipt
+    // 4. `s2 system.process.inventory take 2 as protobuf --out <file>` writes raw bytes & prints crisp receipt
     let out_pb = tmp_dir.join("procs.pb");
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["processes", "take", "2", "as", "protobuf"]),
+        &args(&["system.process.inventory", "take", "2", "as", "protobuf"]),
         CliOptions {
             out_path: Some(out_pb.to_string_lossy().into_owned()),
             ..CliOptions::default()
@@ -861,7 +861,7 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     let mut err = Vec::new();
     let code = execute_and_emit_with_tty(
         &engine,
-        &args(&["processes", "take", "2", "as", "protobuf"]),
+        &args(&["system.process.inventory", "take", "2", "as", "protobuf"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -877,12 +877,12 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     assert!(tty_summary.contains("--out"));
     assert!(tty_summary.contains("--raw"));
 
-    // 6. `s2 services take 2 as ndjson` emits 2 clean JSON lines
+    // 6. `s2 system.service.inventory take 2 as ndjson` emits 2 clean JSON lines
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["services", "take", "2", "as", "ndjson"]),
+        &args(&["system.service.inventory", "take", "2", "as", "ndjson"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -898,10 +898,10 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
         assert!(row.get("id").is_some());
     }
 
-    // 7. `s2 processes as proto` and `s2 describe processes as proto` emit proto3 schema
+    // 7. `s2 system.process.inventory as proto` and `s2 describe system.process.inventory as proto` emit proto3 schema
     for cmd_tokens in [
-        args(&["processes", "as", "proto"]),
-        args(&["describe", "processes", "as", "proto"]),
+        args(&["system.process.inventory", "as", "proto"]),
+        args(&["describe", "system.process.inventory", "as", "proto"]),
     ] {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -971,12 +971,12 @@ async fn execute_and_emit_display_compression_jpeg_and_encoder_receipt() {
     assert!(err.is_empty());
     assert!(!std::fs::read(&out_jpeg).unwrap().is_empty());
 
-    // 3. Human-readable receipt without `--out` displays encoder cleanly (`screen.capture/mon-2`)
+    // 3. Human-readable receipt without `--out` displays encoder cleanly (`display/mon-2.capture`)
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["get", "screen.capture/mon-2", "width=160"]),
+        &args(&["get", "display/mon-2.capture", "width=160"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -995,14 +995,14 @@ async fn execute_and_emit_display_compression_jpeg_and_encoder_receipt() {
 async fn execute_and_emit_streams_multipart_cbor_seq_and_protobuf_watches() {
     let engine = fixture_engine();
 
-    // 1. `s2 watch screen.capture width=160 compression=auto take 2 every 10ms as multipart/x-mixed-replace`
+    // 1. `s2 watch display.capture width=160 compression=auto take 2 every 10ms as multipart/x-mixed-replace`
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
         &args(&[
             "watch",
-            "screen.capture",
+            "display.capture",
             "width=160",
             "compression=auto",
             "take",
@@ -1037,14 +1037,14 @@ async fn execute_and_emit_streams_multipart_cbor_seq_and_protobuf_watches() {
         "expected raw PNG bytes in multipart frames"
     );
 
-    // 2. `s2 watch services take 2 every 10ms as cbor-seq` streams valid RFC 8742 CBOR items
+    // 2. `s2 watch system.service.inventory take 2 every 10ms as cbor-seq` streams valid RFC 8742 CBOR items
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
         &args(&[
             "watch",
-            "services",
+            "system.service.inventory",
             "take",
             "2",
             "every",
@@ -1063,19 +1063,19 @@ async fn execute_and_emit_streams_multipart_cbor_seq_and_protobuf_watches() {
     let mut cbor_frames = 0usize;
     while pos < out.len() {
         let item = decode_cbor_test_item(&out, &mut pos).expect("valid cbor-seq watch frame");
-        assert_eq!(item["domain"], "services");
+        assert_eq!(item["domain"], "system.service.inventory");
         cbor_frames += 1;
     }
     assert_eq!(cbor_frames, 2);
 
-    // 3. `s2 watch services take 2 every 10ms as protobuf` streams length-delimited Protobuf frames
+    // 3. `s2 watch system.service.inventory take 2 every 10ms as protobuf` streams length-delimited Protobuf frames
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
         &args(&[
             "watch",
-            "services",
+            "system.service.inventory",
             "take",
             "2",
             "every",
@@ -1107,7 +1107,7 @@ async fn cli_watch_audio_as_wav_writes_valid_patched_wav_file() {
 
     let (opts, action) = parse_cli_args(&args(&[
         "watch",
-        "audio",
+        "playback.samples",
         "take",
         "2",
         "within",
@@ -1166,7 +1166,7 @@ async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
     let mut err = Vec::new();
     let code = execute_and_emit_with_tty(
         &engine,
-        &args(&["watch", "audio", "as", "wav"]),
+        &args(&["watch", "playback.samples", "as", "wav"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1183,7 +1183,7 @@ async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
         "unexpected TTY error:\n{err_str}"
     );
     assert!(
-        err_str.contains("s2 watch audio as wav --out clip.wav"),
+        err_str.contains("s2 watch playback.samples as wav --out clip.wav"),
         "expected ready-to-run example:\n{err_str}"
     );
 
@@ -1192,7 +1192,7 @@ async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
     let mut err = Vec::new();
     let code = execute_and_emit_with_tty(
         &engine,
-        &args(&["watch", "screen.capture", "as", "mp4"]),
+        &args(&["watch", "display.capture", "as", "mp4"]),
         CliOptions {
             json: true,
             compact: true,
@@ -1318,7 +1318,7 @@ async fn cli_console_render_png_and_watch_stream() {
     let (opts, action) = parse_cli_args(&args(&[
         "--json",
         "watch",
-        "console",
+        "console.screen",
         "every",
         "100ms",
         "within",
@@ -1350,12 +1350,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         Arc::new(FixtureFleetProvider),
     ));
 
-    // 1. `s2 fleet` -> lists discovered fleet cards cleanly
+    // 1. `s2 peer.inventory` -> lists discovered fleet cards cleanly
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["fleet"]),
+        &args(&["peer.inventory"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1363,14 +1363,14 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
     .await;
     assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
     let fleet_txt = String::from_utf8(out).unwrap();
-    assert!(!fleet_txt.trim().is_empty(), "expected non-empty `s2 fleet` output");
+    assert!(!fleet_txt.trim().is_empty(), "expected non-empty `s2 peer.inventory` output");
 
-    // 2. `s2 fleet/all packages.updates` -> executes across fleet peers and formats cleanly
+    // 2. `s2 fleet/all package.updates` -> executes across fleet peers and formats cleanly
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["fleet/all", "packages.updates"]),
+        &args(&["fleet/all", "package.updates"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1383,12 +1383,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         "expected FLEET RESULT header, got:\n{fleet_pkgs}"
     );
 
-    // 3. `s2 fleet/all run update.run --dry-run` -> executes fleet fan-out & formats cleanly
+    // 3. `s2 fleet/all run update.apply --dry-run` -> executes fleet fan-out & formats cleanly
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["fleet/all", "run", "update.run", "--dry-run"]),
+        &args(&["fleet/all", "run", "update.apply", "--dry-run"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1401,12 +1401,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         "expected FLEET RESULT header, got:\n{fleet_upd}"
     );
 
-    // 3b. Local `s2 run update.run --dry-run` -> formats DRY-RUN receipt cleanly
+    // 3b. Local `s2 run update.apply --dry-run` -> formats DRY-RUN receipt cleanly
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["run", "update.run", "--dry-run"]),
+        &args(&["run", "update.apply", "--dry-run"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1415,16 +1415,16 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
     assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
     let local_upd = String::from_utf8(out).unwrap();
     assert!(
-        local_upd.contains("system.update.run") && local_upd.contains("DRY-RUN"),
-        "expected system.update.run DRY-RUN receipt, got:\n{local_upd}"
+        local_upd.contains("system.update.apply") && local_upd.contains("DRY-RUN"),
+        "expected system.update.apply DRY-RUN receipt, got:\n{local_upd}"
     );
 
-    // 4. `s2 packages` -> lists packages cleanly
+    // 4. `s2 package.inventory` -> lists packages cleanly
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["packages"]),
+        &args(&["system.package.inventory"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1433,7 +1433,7 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
     assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
     let pkgs_txt = String::from_utf8(out).unwrap();
     assert!(
-        pkgs_txt.contains("system.packages") || pkgs_txt.contains("NAME"),
+        pkgs_txt.contains("system.package.inventory") || pkgs_txt.contains("NAME"),
         "expected package table output, got:\n{pkgs_txt}"
     );
 
@@ -1501,22 +1501,30 @@ async fn bare_pulse_and_intent_help() {
 #[test]
 fn local_and_fleet_collection_nouns_share_the_typed_query() {
     for (noun, path, field) in [
-        ("batteries", "system.power.batteries", "id"),
-        ("thermals", "system.power.thermal", "sensor"),
-        ("conditions", "system.conditions", "id"),
-        ("packages", "system.packages", "id"),
-        ("updates", "system.packages.updates", "id"),
-        ("suggestions", "system.packages.suggestions", "id"),
-        ("diagnostics", "system.diagnostics", "category"),
+        ("system.power.battery.inventory", "system.power.battery.inventory", "id"),
+        ("system.thermal.readings", "system.thermal.readings", "sensor"),
+        ("system.condition.inventory", "system.condition.inventory", "id"),
+        ("system.package.inventory", "system.package.inventory", "id"),
+        ("system.package.updates", "system.package.updates", "id"),
+        ("system.package.suggestion.inventory", "system.package.suggestion.inventory", "id"),
+        ("system.diagnostics", "system.diagnostics", "category"),
     ] {
         for tail in ["".into(), "count".into(), format!("where {field} ne test orderby {field} take 2 select {field}")] {
             let input = format!("{noun} {tail} --json");
             let (opts, CliAction::Execute { tokens }) = parse_cli_args(&input.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap() else { panic!() };
             assert!(opts.json);
-            let S2Command::NamespaceGet { path: actual, query, .. } = parse_tokens(&tokens).unwrap() else { panic!("{input}") };
-            assert_eq!(actual.canonical, path);
-            assert_eq!(query.is_some(), !tail.is_empty());
-            let mut remote = args(&["lan/all"]);
+            match parse_tokens(&tokens).unwrap(){
+                S2Command::NamespaceGet{path:actual, query,..}=>{
+                    assert_eq!(actual.canonical,path);
+                    assert_eq!(query.is_some(),!tail.is_empty());
+                },
+                S2Command::Query(q)=>{
+                    assert_eq!(q.domain.name(),path);
+                    assert_eq!(q.wire_query==Default::default(),tail.is_empty());
+                },
+                other=>panic!("{input}: {other:?}"),
+            }
+            let mut remote = args(&["fleet/all"]);
             remote.extend(tokens);
             let S2Command::FleetExec { target_host, inner_cmd } = parse_tokens(&remote).unwrap() else { panic!() };
             assert_eq!(target_host, "all");
@@ -1533,7 +1541,7 @@ fn unattended_options_are_explicit_and_local() {
         (&["install", "--machine", "--user"], false),
         (&["logs", "--follow", "--tail", "0", "--log-dir", "logs"], true),
         (&["logs", "--tail", "-1"], false),
-        (&["history", "--since", "24h", "--db", "archive.db", "--domain", "memory", "--json"], true),
+        (&["history", "--since", "24h", "--db", "archive.db", "--domain", "memory.inventory", "--json"], true),
         (&["history", "--since", "0h"], false),
         (&["serve", "--no-log-file", "--log-dir", "logs"], false),
     ] {

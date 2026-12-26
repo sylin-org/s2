@@ -1,9 +1,9 @@
 //! Resolve opaque feature IDs on the target. Never take a package name or command from a caller.
-use crate::{PlatformAdapter, S2Error};
+use crate::{PackagesAdapter, S2Error};
 use s2_spec::{NamespaceReceipt, PackageSuggestion};
 use serde_json::json;
 
-const ACTION: &str = "system.packages.suggestions.install";
+const ACTION: &str = "system.package.suggestion.install";
 const INSPECT: &str = "s2 package.suggestion.inventory";
 
 fn select<'a>(
@@ -38,7 +38,7 @@ fn select<'a>(
 }
 
 pub(super) fn install(
-    adapter: &dyn PlatformAdapter,
+    adapter: &dyn PackagesAdapter,
     ids: &[String],
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
@@ -103,7 +103,7 @@ mod tests {
     fn typed_filter_and_install_plan_use_live_ids() {
         let engine = S2Engine::new(std::sync::Arc::new(FixtureAdapter));
         let S2Response::QueryResult { rows, .. } = engine
-            .execute_str("packages.suggestions where benefit=accelerate select id,name")
+            .execute_str("package.suggestion.inventory where benefit=accelerate select id,name")
             .unwrap()
         else {
             panic!()
@@ -113,7 +113,7 @@ mod tests {
         for selection in ["", "preview-jpeg", "preview-jpeg preview-jpeg"] {
             let S2Response::NamespaceReceipt(r) = engine
                 .execute_str(&format!(
-                    "run packages.suggestions.install {selection} --dry-run"
+                    "run package.suggestion.install {selection} --dry-run"
                 ))
                 .unwrap()
             else {
@@ -138,7 +138,7 @@ mod tests {
         ] {
             assert!(
                 engine
-                    .execute_str(&format!("run packages.suggestions.install {invalid}"))
+                    .execute_str(&format!("run package.suggestion.install {invalid}"))
                     .is_err()
             );
         }
@@ -154,7 +154,7 @@ mod tests {
         let S2Response::FleetResult {
             results, failures, ..
         } = engine
-            .execute_str("lan/all packages.suggestions where category=media")
+            .execute_str("fleet/all package.suggestion.inventory where category=media")
             .unwrap()
         else {
             panic!()

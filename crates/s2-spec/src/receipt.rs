@@ -1,4 +1,4 @@
-use crate::domains::ServiceStatus;
+use crate::ServiceStatus;
 use crate::impact::ServiceImpactPlan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

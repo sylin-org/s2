@@ -1,12 +1,10 @@
-use crate::domains::MachineCard;
+use crate::MachineCard;
 use crate::observation::CoverageState;
 use linqr_wire::{WireFilter, WireOp, WireQuery};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-/// Current wire protocol version for structured fleet `WireQuery` requests.
-pub const WIRE_QUERY_PROTOCOL_VERSION: u32 = 1;
 /// Explicit resource addressing in HTTP WireQuery envelopes.
 pub const RESOURCE_QUERY_PROTOCOL_VERSION: u32 = 2;
 
@@ -126,12 +124,18 @@ pub struct FleetAggregation {
     pub rows: Vec<Value>,
 }
 
-/// Versioned structured LinqR query envelope exchanged between fleet peers over `POST /api/v1/s2`.
+/// The same read-only envelope crosses HTTP, member IPC and fleet transports.
+/// Commands may use monikers. Structured traffic always names a catalog resource.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct VersionedWireQuery {
-    #[serde(default = "default_wire_query_version")]
-    pub version: u32,
-    pub domain: String,
+#[serde(deny_unknown_fields)]
+pub struct ResourceWireQuery {
+    #[serde(
+        default = "current_version",
+        deserialize_with = "require_current_version"
+    )]
+    version: u32,
+    #[serde(with = "canonical_resource")]
+    pub resource: crate::ResourcePath,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point_key: Option<String>,
     #[serde(default)]
@@ -140,20 +144,47 @@ pub struct VersionedWireQuery {
     pub details: bool,
 }
 
-pub fn default_wire_query_version() -> u32 {
-    WIRE_QUERY_PROTOCOL_VERSION
+const fn current_version() -> u32 {
+    RESOURCE_QUERY_PROTOCOL_VERSION
 }
-
-impl VersionedWireQuery {
+fn require_current_version<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    let v = u32::deserialize(de)?;
+    if v != RESOURCE_QUERY_PROTOCOL_VERSION {
+        return Err(serde::de::Error::custom(
+            "unsupported resource query version",
+        ));
+    }
+    Ok(v)
+}
+mod canonical_resource {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        resource: &crate::ResourcePath,
+        ser: S,
+    ) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(resource.name())
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<crate::ResourcePath, D::Error> {
+        let path = String::deserialize(de)?;
+        crate::ResourcePath::resolve(&path)
+            .filter(|r| r.name() == path)
+            .ok_or_else(|| {
+                serde::de::Error::custom("expected a canonical system.* catalog resource")
+            })
+    }
+}
+impl ResourceWireQuery {
     pub fn new(
-        domain: impl Into<String>,
+        resource: crate::ResourcePath,
         point_key: Option<String>,
         wire_query: WireQuery,
         details: bool,
     ) -> Self {
         Self {
-            version: WIRE_QUERY_PROTOCOL_VERSION,
-            domain: domain.into(),
+            version: current_version(),
+            resource,
             point_key,
             wire_query,
             details,
@@ -261,8 +292,28 @@ pub fn can_conclusively_prune_peer_for_vram(card: &MachineCard) -> Option<String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resource_wire_contract_is_canonical_and_unambiguous() {
+        let q = serde_json::json!({"resource":"system.service.inventory","wire_query":{}});
+        let request: super::ResourceWireQuery = serde_json::from_value(q.clone()).unwrap();
+        assert_eq!(request.resource, crate::ResourcePath::SERVICE_INVENTORY);
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["version"], 2);
+        assert_eq!(encoded["resource"], q["resource"]);
+        assert!(encoded.get("domain").is_none());
+        for invalid in [
+            serde_json::json!({"domain":"system.service.inventory"}),
+            serde_json::json!({"resource":"system.service.inventory","version":1}),
+            serde_json::json!({"resource":"service.inventory"}),
+            serde_json::json!({"resource":"system.unknown"}),
+            serde_json::json!({"resource":"system.service.inventory","cmd":"doctor"}),
+        ] {
+            assert!(serde_json::from_value::<super::ResourceWireQuery>(invalid).is_err())
+        }
+    }
+
     use super::*;
-    use crate::domains::{CardHealth, CardMode, CardTrust};
+    use crate::{CardHealth, CardMode, CardTrust};
     use serde_json::json;
 
     fn leaf(field: &str, op: WireOp, value: Value) -> WireFilter {

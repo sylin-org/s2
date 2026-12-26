@@ -1,4 +1,17 @@
 use super::*;
+use s2_spec::ResourcePath as Resource;
+
+/// An OS label is not necessarily a safe command argument. If it cannot be
+/// addressed as a single selector, offer the collection instead.
+pub(crate) fn inspect_item(resource: Resource, id: &str) -> String {
+    let name = resource.name();
+    let root = name.strip_suffix(".inventory").unwrap_or(name);
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)) {
+        format!("s2 {}[{id}]", root.trim_start_matches("system."))
+    } else {
+        format!("s2 {name}")
+    }
+}
 
 fn map_rule_severity(severity: linqr::policy::RuleSeverity, elevated_warn: bool) -> AnomalySeverity {
     match severity {
@@ -150,7 +163,7 @@ fn audit_memory_domain(
                     findings.push(AnomalyFinding {
                         code: v.code,
                         severity,
-                        domain: "memory".into(),
+                        domain: Resource::COMPUTE_MEMORY_INVENTORY.name().into(),
                         entity_id: row.id.clone(),
                         summary: format!(
                             "Memory pool `{}` ({:?}) is at {:.1}% capacity ({} MiB free of {} MiB)",
@@ -160,12 +173,12 @@ fn audit_memory_domain(
                             row.available_mb,
                             row.total_mb
                         ),
-                        inspect_cmd: format!("s2 memory {}", row.id),
+                        inspect_cmd: inspect_item(Resource::COMPUTE_MEMORY_INVENTORY, &row.id),
                     });
                 }
             }
             DomainAuditResult::available(
-                "memory",
+                Resource::COMPUTE_MEMORY_INVENTORY.name(),
                 source,
                 memory.len(),
                 observed_at_ms,
@@ -174,7 +187,7 @@ fn audit_memory_domain(
             )
         }
         Err(err) => DomainAuditResult::unavailable(
-            "memory",
+            Resource::COMPUTE_MEMORY_INVENTORY.name(),
             source,
             observed_at_ms,
             revision,
@@ -203,7 +216,7 @@ fn audit_storage_domain(
                     findings.push(AnomalyFinding {
                         code: v.code,
                         severity,
-                        domain: "storage".into(),
+                        domain: Resource::STORAGE_VOLUME_INVENTORY.name().into(),
                         entity_id: row.id.clone(),
                         summary: format!(
                             "Volume `{}` ({}) is {:.1}% full ({} MiB free)",
@@ -212,12 +225,12 @@ fn audit_storage_domain(
                             row.usage_ratio * 100.0,
                             row.available_mb
                         ),
-                        inspect_cmd: format!("s2 storage {}", row.id),
+                        inspect_cmd: inspect_item(Resource::STORAGE_VOLUME_INVENTORY, &row.id),
                     });
                 }
             }
             DomainAuditResult::available(
-                "storage",
+                Resource::STORAGE_VOLUME_INVENTORY.name(),
                 source,
                 storage.len(),
                 observed_at_ms,
@@ -226,7 +239,7 @@ fn audit_storage_domain(
             )
         }
         Err(err) => DomainAuditResult::unavailable(
-            "storage",
+            Resource::STORAGE_VOLUME_INVENTORY.name(),
             source,
             observed_at_ms,
             revision,
@@ -251,13 +264,13 @@ fn audit_devices_domain(
                         findings.push(AnomalyFinding {
                             code: v.code,
                             severity: map_rule_severity(v.severity, false),
-                            domain: "devices".into(),
+                            domain: Resource::DEVICE_INVENTORY.name().into(),
                             entity_id: row.id.clone(),
                             summary: format!(
                                 "Device `{}` has degraded driver binding (Win32 problem_code={}: {})",
                                 row.name, row.problem_code, row.problem_reason
                             ),
-                            inspect_cmd: format!("s2 device {}", row.id),
+                            inspect_cmd: inspect_item(Resource::DEVICE_INVENTORY, &row.id),
                         });
                     } else if v.code == "DEVICE_LINK_FULL_SPEED" {
                         let detail_suffix = row
@@ -269,7 +282,7 @@ fn audit_devices_domain(
                         findings.push(AnomalyFinding {
                             code: v.code,
                             severity: map_rule_severity(v.severity, true),
-                            domain: "devices".into(),
+                            domain: Resource::DEVICE_INVENTORY.name().into(),
                             entity_id: row.id.clone(),
                             summary: format!(
                                 "Device `{}` on {:?} negotiated {} Mbps below rated {} Mbps{}",
@@ -279,13 +292,13 @@ fn audit_devices_domain(
                                 row.bus.max_mbps.unwrap_or(0),
                                 detail_suffix
                             ),
-                            inspect_cmd: "s2 devices where bus.bottlenecked".into(),
+                            inspect_cmd: "s2 device.inventory where bus.bottlenecked".into(),
                         });
                     }
                 }
             }
             DomainAuditResult::available(
-                "devices",
+                Resource::DEVICE_INVENTORY.name(),
                 source,
                 devices.len(),
                 observed_at_ms,
@@ -294,7 +307,7 @@ fn audit_devices_domain(
             )
         }
         Err(err) => DomainAuditResult::unavailable(
-            "devices",
+            Resource::DEVICE_INVENTORY.name(),
             source,
             observed_at_ms,
             revision,
@@ -321,7 +334,7 @@ fn audit_sockets_domain(
                     findings.push(AnomalyFinding {
                         code: v.code,
                         severity: map_rule_severity(v.severity, true),
-                        domain: "sockets".into(),
+                        domain: Resource::NETWORK_SOCKET_INVENTORY.name().into(),
                         entity_id: row.id.clone(),
                         summary: format!(
                             "Sensitive port {}/{:?} ({}, pid {}) is exposed on {:?} ({})",
@@ -332,12 +345,12 @@ fn audit_sockets_domain(
                             row.exposure,
                             row.local_addr
                         ),
-                        inspect_cmd: format!("s2 sockets where port={}", row.port),
+                        inspect_cmd: format!("s2 network.socket.inventory where port={}", row.port),
                     });
                 }
             }
             DomainAuditResult::available(
-                "sockets",
+                Resource::NETWORK_SOCKET_INVENTORY.name(),
                 source,
                 sockets.len(),
                 observed_at_ms,
@@ -346,7 +359,7 @@ fn audit_sockets_domain(
             )
         }
         Err(err) => DomainAuditResult::unavailable(
-            "sockets",
+            Resource::NETWORK_SOCKET_INVENTORY.name(),
             source,
             observed_at_ms,
             revision,
@@ -375,18 +388,18 @@ fn audit_services_domain(
                     findings.push(AnomalyFinding {
                         code: v.code,
                         severity: map_rule_severity(v.severity, false),
-                        domain: "services".into(),
+                        domain: Resource::SERVICE_INVENTORY.name().into(),
                         entity_id: row.id.clone(),
                         summary: format!(
                             "Autostart service `{}` ({}) is down with non-zero exit_code={}{}",
                             row.id, row.display_name, row.exit_code, meaning_suffix
                         ),
-                        inspect_cmd: format!("s2 service {}", row.id),
+                        inspect_cmd: inspect_item(Resource::SERVICE_INVENTORY, &row.id),
                     });
                 }
             }
             DomainAuditResult::available(
-                "services",
+                Resource::SERVICE_INVENTORY.name(),
                 source,
                 services.len(),
                 observed_at_ms,
@@ -395,7 +408,7 @@ fn audit_services_domain(
             )
         }
         Err(err) => DomainAuditResult::unavailable(
-            "services",
+            Resource::SERVICE_INVENTORY.name(),
             source,
             observed_at_ms,
             revision,
@@ -468,7 +481,7 @@ pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(adapter: &T) -> Re
         }
         Err(err) => {
             results.push(DomainAuditResult::unavailable(
-                "memory",
+                Resource::COMPUTE_MEMORY_INVENTORY.name(),
                 source,
                 mem_ts,
                 None,
@@ -486,7 +499,7 @@ pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(adapter: &T) -> Re
         }
         Err(err) => {
             results.push(DomainAuditResult::unavailable(
-                "storage",
+                Resource::STORAGE_VOLUME_INVENTORY.name(),
                 source,
                 stor_ts,
                 None,
@@ -504,7 +517,7 @@ pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(adapter: &T) -> Re
         }
         Err(err) => {
             results.push(DomainAuditResult::unavailable(
-                "devices",
+                Resource::DEVICE_INVENTORY.name(),
                 source,
                 dev_ts,
                 None,
@@ -522,7 +535,7 @@ pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(adapter: &T) -> Re
         }
         Err(err) => {
             results.push(DomainAuditResult::unavailable(
-                "sockets",
+                Resource::NETWORK_SOCKET_INVENTORY.name(),
                 source,
                 sock_ts,
                 None,
@@ -540,7 +553,7 @@ pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(adapter: &T) -> Re
         }
         Err(err) => {
             results.push(DomainAuditResult::unavailable(
-                "services",
+                Resource::SERVICE_INVENTORY.name(),
                 source,
                 svc_ts,
                 None,

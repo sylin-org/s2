@@ -1,35 +1,86 @@
 #![forbid(unsafe_code)]
 
+pub mod catalog;
+pub use catalog::{Catalog, ResourcePath};
+pub mod context;
+pub mod contract;
+pub mod permits;
+pub use contract::{S2Error, S2OutputFormat, WireFormat};
 pub mod conditions;
 pub mod console;
-pub mod domains;
+pub mod discovery;
 pub mod fleet_query;
 pub mod impact;
-pub mod namespace;
-pub mod manifest;
 pub mod observation;
 pub mod operator;
+mod path;
+mod report;
 pub mod telemetry;
-pub use telemetry::{CapabilityGap, HistoricalSignal, ObservationEvidence, PowerCoverage, BatteryReading, ThermalReading, DiagnosticReading, PowerEvent, PowerInhibitor, PowerReadiness, PowerTelemetry};
+pub use telemetry::{
+    BatteryReading, CapabilityGap, DiagnosticReading, HistoricalSignal, ObservationEvidence,
+    PowerCoverage, PowerEvent, PowerInhibitor, PowerReadiness, PowerTelemetry, ThermalReading,
+};
 pub mod packages;
 pub mod policy;
 pub mod receipt;
-pub mod schema;
 pub mod setup;
 pub mod workload;
 
-pub use conditions::{Condition,ThermalPressure};
+pub use crate::context::compute::{
+    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, PressureLevel,
+    RawMemoryPoolAtom, round_ratio,
+};
+pub use crate::context::desktop::{
+    AudioChannelLayout, AudioDeviceRecord, AudioDirection, AudioSpectrumFrame, AudioSpectrumScalar,
+    ClipboardMimeEntry, DisplayCaptureOptions, DisplayColorMode, DisplayCompression,
+    DisplayMonitorRecord, DisplayPreviewFrame, DisplayPreviewScalar, SpectrumOptions,
+};
+pub use crate::context::device::{
+    BindingState, ConnectorType, DeviceBus, DeviceClass, DeviceExport, DevicePort, DeviceRecord,
+    PortForm, RawDeviceAtom, decode_cm_problem,
+};
+pub use crate::context::host::{
+    AdapterInfo, AnomalyFinding, AnomalySeverity, CardHealth, CardMode, CardTrust, DoctorReport,
+    ElevationLevel, HostDiff, HostSnapshot, MachineCard, ServiceDelta, ThisRollup,
+};
+pub use crate::context::meta::MetricSample;
+pub use crate::context::meta::{
+    CapabilityAvailability, CapabilityStatus, CapabilityTransition, ItemPropertySpec,
+    NamespaceAccess, NamespaceCapabilityRow, NamespaceDescriptor, NamespaceKind,
+    NamespaceSensitivity, ParamSpec, SystemEventRecord, ValueType,
+};
+pub use crate::context::network::{
+    ExplainReport, ExplainStep, ExposureScope, KoiPeerStub, KoiRouteInfo, KoiSpaceSummary,
+    RawSocketAtom, SocketBinding, SocketProto, SocketState, classify_ip_exposure,
+};
+pub use crate::context::runtime::{
+    ProcessRecord, ProcessStatus, RawProcessAtom, RawServiceAtom, ServiceCategory,
+    ServiceDependency, ServiceExposure, ServiceKind, ServiceRecord, ServiceRecoveryAction,
+    ServiceStartMode, ServiceStatus,
+};
+pub use crate::context::storage::{BusFamily, RawStorageVolumeAtom, StorageVolume};
+pub use conditions::{Condition, ThermalPressure};
 pub use console::*;
-pub use domains::*;
 pub use fleet_query::*;
 pub use impact::*;
-pub use namespace::*;
+pub use path::NamespacePath;
+pub use report::*;
+
+pub use context::desktop::{
+    console_descriptors, display_namespace_descriptors, normalize_color_token,
+    virtual_display_descriptor, wave1_namespace_descriptors,
+};
+pub use context::host::{system_name_descriptor, validate_hostname};
+pub use context::meta::system_events_descriptor;
+pub use context::packages::{packages_namespace_descriptors, update_namespace_descriptors};
+pub use context::power::power_namespace_descriptors;
+pub use context::runtime::{session_namespace_descriptors, substrate_namespace_descriptors};
+pub use discovery::*;
 pub use observation::*;
 pub use operator::*;
 pub use packages::*;
 pub use policy::*;
 pub use receipt::*;
-pub use schema::*;
 pub use setup::*;
 pub use workload::*;
 
@@ -349,8 +400,10 @@ mod tests {
 
         // Long CPU/GPU strings truncate cleanly to <= 48 chars
         let mut long_card = card.clone();
-        long_card.cpu_brand = "Intel(R) Xeon(R) Platinum 8490H Processor With Very Long Marketing Name".into();
-        long_card.gpu = "NVIDIA RTX 6000 Ada Generation Workstation Edition With Extra Labels".into();
+        long_card.cpu_brand =
+            "Intel(R) Xeon(R) Platinum 8490H Processor With Very Long Marketing Name".into();
+        long_card.gpu =
+            "NVIDIA RTX 6000 Ada Generation Workstation Edition With Extra Labels".into();
         let long_txt = long_card.to_mdns_txt();
         let long_decoded =
             MachineCard::from_mdns_txt("leo-desktop-01", "192.168.1.10", 7722, &long_txt)
@@ -365,7 +418,11 @@ mod tests {
         let schema = MachineCard::schema();
         let mode_col = schema.columns.iter().find(|c| c.path == ["mode"]).unwrap();
         assert_eq!(mode_col.variants, Some(&["local", "ro", "rw"][..]));
-        let health_col = schema.columns.iter().find(|c| c.path == ["health"]).unwrap();
+        let health_col = schema
+            .columns
+            .iter()
+            .find(|c| c.path == ["health"])
+            .unwrap();
         assert_eq!(
             health_col.variants,
             Some(&["ok", "attention", "indeterminate"][..])
@@ -380,7 +437,10 @@ mod tests {
             Some(&["available", "partial", "stale", "unavailable"][..])
         );
         let trust_col = schema.columns.iter().find(|c| c.path == ["trust"]).unwrap();
-        assert_eq!(trust_col.variants, Some(&["verified", "ambient", "local"][..]));
+        assert_eq!(
+            trust_col.variants,
+            Some(&["verified", "ambient", "local"][..])
+        );
     }
 
     #[test]
@@ -423,7 +483,8 @@ mod tests {
 
         // Even if someone encodes a Verified card to mDNS TXT, decoding always yields Ambient.
         let txt = verified_card.to_mdns_txt();
-        let decoded = MachineCard::from_mdns_txt("verified-node", "192.168.1.44", 7722, &txt).unwrap();
+        let decoded =
+            MachineCard::from_mdns_txt("verified-node", "192.168.1.44", 7722, &txt).unwrap();
         assert_eq!(decoded.trust, CardTrust::Ambient);
         assert!(decoded.https_url.is_empty());
 
@@ -485,7 +546,10 @@ mod tests {
             dram_used_mb: 8_000,
             vram_used_mb: 2_000,
             sockets: vec!["tcp 127.0.0.1:7722 (s2)".into()],
-            services: BTreeMap::from([("EventLog".into(), "up".into()), ("Spooler".into(), "down".into())]),
+            services: BTreeMap::from([
+                ("EventLog".into(), "up".into()),
+                ("Spooler".into(), "down".into()),
+            ]),
             process_names: BTreeMap::from([(100, "init".into()), (200, "old".into())]),
             anomaly_keys: vec!["services:SERVICE_NOT_CRASHED:Spooler".into()],
         };
@@ -503,7 +567,10 @@ mod tests {
                 "tcp 127.0.0.1:7722 (s2)".into(),
                 "tcp 0.0.0.0:8080 (nginx)".into(),
             ],
-            services: BTreeMap::from([("EventLog".into(), "up".into()), ("Spooler".into(), "up".into())]),
+            services: BTreeMap::from([
+                ("EventLog".into(), "up".into()),
+                ("Spooler".into(), "up".into()),
+            ]),
             process_names: BTreeMap::from([(100, "init".into()), (300, "nginx".into())]),
             anomaly_keys: Vec::new(),
         };
@@ -583,18 +650,18 @@ mod tests {
     #[test]
     fn namespace_path_parse_handles_canonical_monikers_singular_slash_and_brackets() {
         // Canonical & Wave-1/Wave-2 monikers
-        let p = NamespacePath::parse("audio.volume").unwrap();
-        assert_eq!(p.canonical, "system.audio.volume");
+        let p = NamespacePath::parse("playback.volume").unwrap();
+        assert_eq!(p.canonical, "system.audio.playback.volume");
         assert_eq!(p.collection, None);
         assert_eq!(p.item_key, None);
         assert_eq!(p.member, None);
 
         assert_eq!(
-            NamespacePath::parse("system.audio.volume").unwrap(),
+            NamespacePath::parse("system.audio.playback.volume").unwrap(),
             p
         );
         assert_eq!(
-            NamespacePath::parse("time.utc").unwrap().canonical,
+            NamespacePath::parse("clock.utc").unwrap().canonical,
             "system.clock.utc"
         );
         assert_eq!(
@@ -602,78 +669,83 @@ mod tests {
             "system.clock"
         );
         assert_eq!(
-            NamespacePath::parse("clip.mime").unwrap().canonical,
-            "system.clipboard.mime"
+            NamespacePath::parse("clipboard.formats").unwrap().canonical,
+            "system.clipboard.formats"
         );
         assert_eq!(
             NamespacePath::parse("clipboard").unwrap().canonical,
             "system.clipboard"
         );
         assert_eq!(
-            NamespacePath::parse("appearance.background.image").unwrap().canonical,
+            NamespacePath::parse("appearance.background.image")
+                .unwrap()
+                .canonical,
             "system.appearance.background.image"
         );
 
         // Wave-2 monikers registered from Day 1
-        assert_eq!(NamespacePath::parse("power").unwrap().canonical, "system.power");
-        assert_eq!(NamespacePath::parse("display").unwrap().canonical, "system.display");
-        assert_eq!(NamespacePath::parse("displays").unwrap().canonical, "system.display");
-        assert_eq!(NamespacePath::parse("screen").unwrap().canonical, "system.display");
-        assert_eq!(NamespacePath::parse("screens").unwrap().canonical, "system.display");
-        assert_eq!(NamespacePath::parse("network").unwrap().canonical, "system.network");
-        assert_eq!(NamespacePath::parse("net").unwrap().canonical, "system.network");
-        assert_eq!(NamespacePath::parse("notify").unwrap().canonical, "system.notify");
-
-        // Singular audio.device -> system.audio.devices, while .playback/.recording stay untouched
         assert_eq!(
-            NamespacePath::parse("audio.device").unwrap().canonical,
-            "system.audio.devices"
+            NamespacePath::parse("power").unwrap().canonical,
+            "system.power"
         );
         assert_eq!(
-            NamespacePath::parse("system.audio.device").unwrap().canonical,
-            "system.audio.devices"
+            NamespacePath::parse("display").unwrap().canonical,
+            "system.display"
+        );
+        for retired in [
+            "displays",
+            "screen",
+            "screens",
+            "network",
+            "net",
+            "notify",
+            "audio.device",
+            "audio.devices",
+            "time.utc",
+            "clip.mime",
+            "audio.volume",
+        ] {
+            assert!(NamespacePath::parse(retired).is_err(), "{retired}");
+        }
+        assert_eq!(
+            NamespacePath::parse("audio.inventory").unwrap().canonical,
+            "system.audio.inventory"
         );
         assert_eq!(
-            NamespacePath::parse("audio.device.playback").unwrap().canonical,
-            "system.audio.device.playback"
+            NamespacePath::parse("playback.default").unwrap().canonical,
+            "system.audio.playback.default"
         );
         assert_eq!(
-            NamespacePath::parse("system.audio.device.recording").unwrap().canonical,
-            "system.audio.device.recording"
+            NamespacePath::parse("recording.default").unwrap().canonical,
+            "system.audio.recording.default"
         );
-
-        // Slash-keyed collection items + member
-        let slash_member = NamespacePath::parse("audio.devices.playback/stereo-mix.volume").unwrap();
+        let slash_member = NamespacePath::parse("audio.playback/stereo-mix.volume").unwrap();
         assert_eq!(
             slash_member.canonical,
-            "system.audio.devices.playback/stereo-mix.volume"
+            "system.audio.playback/stereo-mix.volume"
         );
         assert_eq!(
             slash_member.collection.as_deref(),
-            Some("system.audio.devices.playback")
+            Some("system.audio.playback")
         );
         assert_eq!(slash_member.item_key.as_deref(), Some("stereo-mix"));
         assert_eq!(slash_member.member.as_deref(), Some("volume"));
 
         // Slash-keyed collection item without member
-        let slash_item = NamespacePath::parse("audio.devices.playback/stereo-mix").unwrap();
-        assert_eq!(
-            slash_item.canonical,
-            "system.audio.devices.playback/stereo-mix"
-        );
+        let slash_item = NamespacePath::parse("audio.playback/stereo-mix").unwrap();
+        assert_eq!(slash_item.canonical, "system.audio.playback/stereo-mix");
         assert_eq!(
             slash_item.collection.as_deref(),
-            Some("system.audio.devices.playback")
+            Some("system.audio.playback")
         );
         assert_eq!(slash_item.item_key.as_deref(), Some("stereo-mix"));
         assert_eq!(slash_item.member, None);
 
         // Bracket sugar produces identical canonical NamespacePath
-        let bracket_member =
-            NamespacePath::parse("audio.devices.playback[stereo-mix].volume").unwrap();
+        let bracket_member = NamespacePath::parse("audio.playback[stereo-mix].volume").unwrap();
         assert_eq!(bracket_member, slash_member);
 
-        let bracket_item = NamespacePath::parse("audio.devices.playback[stereo-mix]").unwrap();
+        let bracket_item = NamespacePath::parse("audio.playback[stereo-mix]").unwrap();
         assert_eq!(bracket_item, slash_item);
 
         // Invalid paths
@@ -685,13 +757,13 @@ mod tests {
             "foo.bar",
             "audio..volume",
             ".audio.volume",
-            "audio.devices.playback/",
-            "audio.devices.playback/a/b",
-            "audio.devices.playback/stereo-mix.",
-            "audio.devices.playback[]",
-            "audio.devices.playback[stereo-mix",
-            "audio.devices.playback[stereo-mix]volume",
-            "audio.devices.playback/a[b]",
+            "audio.playback/",
+            "audio.playback/a/b",
+            "audio.playback/stereo-mix.",
+            "audio.playback[]",
+            "audio.playback[stereo-mix",
+            "audio.playback[stereo-mix]volume",
+            "audio.playback/a[b]",
             "audio .volume",
         ] {
             assert!(
@@ -744,7 +816,12 @@ mod tests {
         assert_eq!(TrustRing::parse_str("bogus"), None);
 
         // Off ceiling denies everyone
-        for caller in [TrustRing::Off, TrustRing::Local, TrustRing::Mesh, TrustRing::Lan] {
+        for caller in [
+            TrustRing::Off,
+            TrustRing::Local,
+            TrustRing::Mesh,
+            TrustRing::Lan,
+        ] {
             assert!(!TrustRing::Off.allows(caller));
         }
 
@@ -774,11 +851,11 @@ mod tests {
 
         // Default TrustedMesh posture
         assert_eq!(
-            policy.effective_ceiling("system.audio.volume", PolicyVerb::Read, false),
+            policy.effective_ceiling("system.audio.playback.volume", PolicyVerb::Read, false),
             TrustRing::Mesh
         );
         assert_eq!(
-            policy.effective_ceiling("system.audio.volume", PolicyVerb::Write, false),
+            policy.effective_ceiling("system.audio.playback.volume", PolicyVerb::Write, false),
             TrustRing::Local
         );
         assert_eq!(
@@ -796,28 +873,32 @@ mod tests {
             TrustRing::Off
         );
         assert_eq!(
-            policy.effective_ceiling("system.clipboard.mime", PolicyVerb::Read, false),
+            policy.effective_ceiling("system.clipboard.formats", PolicyVerb::Read, false),
             TrustRing::Local
         );
         assert_eq!(
-            policy.effective_ceiling("system.audio.devices.recording", PolicyVerb::Read, false),
+            policy.effective_ceiling("system.audio.recording.inventory", PolicyVerb::Read, false),
             TrustRing::Local
         );
         assert_eq!(
-            policy.effective_ceiling("system.audio.devices.recording", PolicyVerb::Stream, false),
+            policy.effective_ceiling(
+                "system.audio.recording.inventory",
+                PolicyVerb::Stream,
+                false
+            ),
             TrustRing::Local
         );
         // Slash-keyed item strips `/item_key...` and matches longest prefix!
         assert_eq!(
             policy.effective_ceiling(
-                "system.audio.devices.recording/yeti.spectrum",
+                "system.audio.recording/yeti.spectrum",
                 PolicyVerb::Stream,
                 false
             ),
             TrustRing::Local
         );
         assert_eq!(
-            policy.effective_ceiling("system.audio.spectrum", PolicyVerb::Stream, false),
+            policy.effective_ceiling("system.audio.playback.spectrum", PolicyVerb::Stream, false),
             TrustRing::Mesh
         );
         assert_eq!(
@@ -826,35 +907,79 @@ mod tests {
         );
 
         // Check denials & allowances
-        assert!(policy
-            .check("system.audio.spectrum", PolicyVerb::Stream, TrustRing::Mesh, false)
-            .is_ok());
-        assert!(policy
-            .check("system.audio.spectrum", PolicyVerb::Stream, TrustRing::Lan, false)
-            .is_err());
-        assert!(policy
-            .check(
-                "system.audio.devices.recording/yeti.spectrum",
-                PolicyVerb::Stream,
-                TrustRing::Mesh,
-                false
-            )
-            .is_err());
+        assert!(
+            policy
+                .check(
+                    "system.audio.playback.spectrum",
+                    PolicyVerb::Stream,
+                    TrustRing::Mesh,
+                    false
+                )
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check(
+                    "system.audio.playback.spectrum",
+                    PolicyVerb::Stream,
+                    TrustRing::Lan,
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .check(
+                    "system.audio.recording/yeti.spectrum",
+                    PolicyVerb::Stream,
+                    TrustRing::Mesh,
+                    false
+                )
+                .is_err()
+        );
         // Under default TrustedMesh, power.reboot allows Local, denies Mesh & Lan
-        assert!(policy
-            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Local, false)
-            .is_ok());
-        assert!(policy
-            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Mesh, false)
-            .is_err());
+        assert!(
+            policy
+                .check(
+                    "system.power.reboot",
+                    PolicyVerb::Run,
+                    TrustRing::Local,
+                    false
+                )
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check(
+                    "system.power.reboot",
+                    PolicyVerb::Run,
+                    TrustRing::Mesh,
+                    false
+                )
+                .is_err()
+        );
         // Under TrustedMeshOps, verified Mesh callers can execute power actions while privacy rings remain Local/Off
         let ops_policy = CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
-        assert!(ops_policy
-            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Mesh, false)
-            .is_ok());
-        assert!(ops_policy
-            .check("system.power.reboot", PolicyVerb::Run, TrustRing::Lan, false)
-            .is_err());
+        assert!(
+            ops_policy
+                .check(
+                    "system.power.reboot",
+                    PolicyVerb::Run,
+                    TrustRing::Mesh,
+                    false
+                )
+                .is_ok()
+        );
+        assert!(
+            ops_policy
+                .check(
+                    "system.power.reboot",
+                    PolicyVerb::Run,
+                    TrustRing::Lan,
+                    false
+                )
+                .is_err()
+        );
         assert_eq!(
             ops_policy.effective_ceiling("system.display.capture", PolicyVerb::Read, false),
             TrustRing::Local
@@ -866,7 +991,7 @@ mod tests {
 
         // Read-only clamp forces Write and Run to Off while preserving Read & Stream
         assert_eq!(
-            policy.effective_ceiling("system.audio.volume", PolicyVerb::Write, true),
+            policy.effective_ceiling("system.audio.playback.volume", PolicyVerb::Write, true),
             TrustRing::Off
         );
         assert_eq!(
@@ -874,12 +999,19 @@ mod tests {
             TrustRing::Off
         );
         assert_eq!(
-            policy.effective_ceiling("system.audio.volume", PolicyVerb::Read, true),
+            policy.effective_ceiling("system.audio.playback.volume", PolicyVerb::Read, true),
             TrustRing::Mesh
         );
-        assert!(policy
-            .check("system.audio.volume", PolicyVerb::Write, TrustRing::Local, true)
-            .is_err());
+        assert!(
+            policy
+                .check(
+                    "system.audio.playback.volume",
+                    PolicyVerb::Write,
+                    TrustRing::Local,
+                    true
+                )
+                .is_err()
+        );
 
         // Longest-prefix precedence over shorter prefix
         let mut custom = CapabilityPolicy::for_posture(PolicyPosture::OpenLanRead);
@@ -900,48 +1032,86 @@ mod tests {
             },
         );
         custom.overrides.insert(
-            "system.audio.volume".into(),
+            "system.audio.playback.volume".into(),
             NamespaceRule {
                 read: Some(TrustRing::Lan),
                 ..Default::default()
             },
         );
         assert_eq!(
-            custom.effective_ceiling("system.audio.muted", PolicyVerb::Read, false),
+            custom.effective_ceiling("system.audio.playback.muted", PolicyVerb::Read, false),
             TrustRing::Local
         );
         assert_eq!(
-            custom.effective_ceiling("system.audio.volume", PolicyVerb::Read, false),
+            custom.effective_ceiling("system.audio.playback.volume", PolicyVerb::Read, false),
             TrustRing::Lan
         );
 
         // Exposure summary formatting
         assert_eq!(
-            policy.effective_exposure_summary("system.audio.volume", NamespaceAccess::Rw, false, false),
+            policy.effective_exposure_summary(
+                "system.audio.playback.volume",
+                NamespaceAccess::Rw,
+                false,
+                false
+            ),
             "r:mesh w:local"
         );
         assert_eq!(
-            policy.effective_exposure_summary("system.audio.spectrum", NamespaceAccess::Ro, true, false),
+            policy.effective_exposure_summary(
+                "system.audio.playback.spectrum",
+                NamespaceAccess::Ro,
+                true,
+                false
+            ),
             "stream:mesh"
         );
         assert_eq!(
-            policy.effective_exposure_summary("system.clipboard", NamespaceAccess::Rw, false, false),
+            policy.effective_exposure_summary(
+                "system.clipboard",
+                NamespaceAccess::Rw,
+                false,
+                false
+            ),
             "r:local w:local"
         );
         assert_eq!(
-            policy.effective_exposure_summary("system.power.reboot", NamespaceAccess::Exec, false, false),
+            policy.effective_exposure_summary(
+                "system.power.reboot",
+                NamespaceAccess::Exec,
+                false,
+                false
+            ),
             "run:local"
         );
     }
 
     #[test]
     fn audio_channel_layout_and_spectrum_options_validation() {
-        assert_eq!(AudioChannelLayout::parse_str("mono").unwrap(), AudioChannelLayout::Mono);
-        assert_eq!(AudioChannelLayout::parse_str("stereo").unwrap(), AudioChannelLayout::Stereo);
-        assert_eq!(AudioChannelLayout::parse_str("quad").unwrap(), AudioChannelLayout::Quad);
-        assert_eq!(AudioChannelLayout::parse_str("5.1").unwrap(), AudioChannelLayout::Surround51);
-        assert_eq!(AudioChannelLayout::parse_str("7.1").unwrap(), AudioChannelLayout::Surround71);
-        assert_eq!(AudioChannelLayout::parse_str("native").unwrap(), AudioChannelLayout::Native);
+        assert_eq!(
+            AudioChannelLayout::parse_str("mono").unwrap(),
+            AudioChannelLayout::Mono
+        );
+        assert_eq!(
+            AudioChannelLayout::parse_str("stereo").unwrap(),
+            AudioChannelLayout::Stereo
+        );
+        assert_eq!(
+            AudioChannelLayout::parse_str("quad").unwrap(),
+            AudioChannelLayout::Quad
+        );
+        assert_eq!(
+            AudioChannelLayout::parse_str("5.1").unwrap(),
+            AudioChannelLayout::Surround51
+        );
+        assert_eq!(
+            AudioChannelLayout::parse_str("7.1").unwrap(),
+            AudioChannelLayout::Surround71
+        );
+        assert_eq!(
+            AudioChannelLayout::parse_str("native").unwrap(),
+            AudioChannelLayout::Native
+        );
         assert!(AudioChannelLayout::parse_str("9.2").is_err());
 
         assert_eq!(AudioChannelLayout::Mono.channel_count(), Some(1));
@@ -952,8 +1122,14 @@ mod tests {
         assert_eq!(AudioChannelLayout::Native.channel_count(), None);
 
         assert_eq!(AudioChannelLayout::labels_for_count(1), vec!["mono"]);
-        assert_eq!(AudioChannelLayout::labels_for_count(2), vec!["left", "right"]);
-        assert_eq!(AudioChannelLayout::labels_for_count(4), vec!["fl", "fr", "rl", "rr"]);
+        assert_eq!(
+            AudioChannelLayout::labels_for_count(2),
+            vec!["left", "right"]
+        );
+        assert_eq!(
+            AudioChannelLayout::labels_for_count(4),
+            vec!["fl", "fr", "rl", "rr"]
+        );
         assert_eq!(
             AudioChannelLayout::labels_for_count(6),
             vec!["fl", "fr", "fc", "lfe", "rl", "rr"]
@@ -962,13 +1138,31 @@ mod tests {
             AudioChannelLayout::labels_for_count(8),
             vec!["fl", "fr", "fc", "lfe", "rl", "rr", "sl", "sr"]
         );
-        assert_eq!(AudioChannelLayout::labels_for_count(3), vec!["ch0", "ch1", "ch2"]);
+        assert_eq!(
+            AudioChannelLayout::labels_for_count(3),
+            vec!["ch0", "ch1", "ch2"]
+        );
 
-        assert_eq!(AudioChannelLayout::from_channel_count(1), AudioChannelLayout::Mono);
-        assert_eq!(AudioChannelLayout::from_channel_count(2), AudioChannelLayout::Stereo);
-        assert_eq!(AudioChannelLayout::from_channel_count(6), AudioChannelLayout::Surround51);
-        assert_eq!(AudioChannelLayout::from_channel_count(8), AudioChannelLayout::Surround71);
-        assert_eq!(AudioChannelLayout::from_channel_count(12), AudioChannelLayout::Native);
+        assert_eq!(
+            AudioChannelLayout::from_channel_count(1),
+            AudioChannelLayout::Mono
+        );
+        assert_eq!(
+            AudioChannelLayout::from_channel_count(2),
+            AudioChannelLayout::Stereo
+        );
+        assert_eq!(
+            AudioChannelLayout::from_channel_count(6),
+            AudioChannelLayout::Surround51
+        );
+        assert_eq!(
+            AudioChannelLayout::from_channel_count(8),
+            AudioChannelLayout::Surround71
+        );
+        assert_eq!(
+            AudioChannelLayout::from_channel_count(12),
+            AudioChannelLayout::Native
+        );
 
         let def = SpectrumOptions::default();
         assert_eq!(def.layout, AudioChannelLayout::Mono);
@@ -1003,11 +1197,26 @@ mod tests {
         assert_eq!(DisplayColorMode::default(), DisplayColorMode::Rgb);
         assert_eq!(DisplayColorMode::Rgb.as_str(), "rgb");
         assert_eq!(DisplayColorMode::Gray.as_str(), "gray");
-        assert_eq!(DisplayColorMode::parse_str("rgb").unwrap(), DisplayColorMode::Rgb);
-        assert_eq!(DisplayColorMode::parse_str("COLOR").unwrap(), DisplayColorMode::Rgb);
-        assert_eq!(DisplayColorMode::parse_str("gray").unwrap(), DisplayColorMode::Gray);
-        assert_eq!(DisplayColorMode::parse_str("grey").unwrap(), DisplayColorMode::Gray);
-        assert_eq!(DisplayColorMode::parse_str("grayscale").unwrap(), DisplayColorMode::Gray);
+        assert_eq!(
+            DisplayColorMode::parse_str("rgb").unwrap(),
+            DisplayColorMode::Rgb
+        );
+        assert_eq!(
+            DisplayColorMode::parse_str("COLOR").unwrap(),
+            DisplayColorMode::Rgb
+        );
+        assert_eq!(
+            DisplayColorMode::parse_str("gray").unwrap(),
+            DisplayColorMode::Gray
+        );
+        assert_eq!(
+            DisplayColorMode::parse_str("grey").unwrap(),
+            DisplayColorMode::Gray
+        );
+        assert_eq!(
+            DisplayColorMode::parse_str("grayscale").unwrap(),
+            DisplayColorMode::Gray
+        );
         assert!(DisplayColorMode::parse_str("cmyk").is_err());
 
         // DisplayCompression
@@ -1095,80 +1304,37 @@ mod tests {
                 .any(|c| c.path == ["encoder"])
         );
 
-        // NamespacePath::parse for display.*/screen.* & singular display.monitor
-        assert_eq!(
-            NamespacePath::parse("display.capture").unwrap().canonical,
-            "system.display.capture"
-        );
-        assert_eq!(
-            NamespacePath::parse("screen.capture").unwrap().canonical,
-            "system.display.capture"
-        );
-        assert_eq!(
-            NamespacePath::parse("screens.preview").unwrap().canonical,
-            "system.display.preview"
-        );
-        assert_eq!(
-            NamespacePath::parse("displays.preview").unwrap().canonical,
-            "system.display.preview"
-        );
-        assert_eq!(
-            NamespacePath::parse("display.monitor").unwrap().canonical,
-            "system.display.monitors"
-        );
-        assert_eq!(
-            NamespacePath::parse("screen.monitor").unwrap().canonical,
-            "system.display.monitors"
-        );
-        assert_eq!(
-            NamespacePath::parse("system.display.monitor").unwrap().canonical,
-            "system.display.monitors"
-        );
-        // Singular display.monitor followed by .member or /key is NOT remapped
-        assert_eq!(
-            NamespacePath::parse("display.monitor.primary").unwrap().canonical,
-            "system.display.monitor.primary"
-        );
-        assert_eq!(
-            NamespacePath::parse("display.monitor/mon-1").unwrap().canonical,
-            "system.display.monitor/mon-1"
-        );
-
-        // Per-monitor slash addressing: screen.capture/mon-2 & display.capture/mon-1
-        let slash_screen = NamespacePath::parse("screen.capture/mon-2").unwrap();
-        assert_eq!(slash_screen.canonical, "system.display.capture/mon-2");
-        assert_eq!(slash_screen.collection.as_deref(), Some("system.display.capture"));
-        assert_eq!(slash_screen.item_key.as_deref(), Some("mon-2"));
-        assert_eq!(slash_screen.member, None);
-        assert_eq!(slash_screen.display_capture_target(), Some((Some("mon-2"), false)));
-
-        let slash_disp = NamespacePath::parse("display.capture/mon-1").unwrap();
-        assert_eq!(slash_disp.canonical, "system.display.capture/mon-1");
-        assert_eq!(slash_disp.display_capture_target(), Some((Some("mon-1"), false)));
-
-        let slash_prev = NamespacePath::parse("screen.preview/mon-2").unwrap();
-        assert_eq!(slash_prev.canonical, "system.display.preview/mon-2");
-        assert_eq!(slash_prev.display_capture_target(), Some((Some("mon-2"), true)));
-
-        let keyed_cap = NamespacePath::parse("display.monitors/mon-1.capture").unwrap();
-        assert_eq!(keyed_cap.canonical, "system.display.monitors/mon-1.capture");
-        assert_eq!(keyed_cap.collection.as_deref(), Some("system.display.monitors"));
-        assert_eq!(keyed_cap.item_key.as_deref(), Some("mon-1"));
-        assert_eq!(keyed_cap.member.as_deref(), Some("capture"));
-        assert_eq!(keyed_cap.display_capture_target(), Some((Some("mon-1"), false)));
-
-        let keyed_prev = NamespacePath::parse("display.monitors[mon-2].preview").unwrap();
-        assert_eq!(keyed_prev.canonical, "system.display.monitors/mon-2.preview");
-        assert_eq!(keyed_prev.collection.as_deref(), Some("system.display.monitors"));
-        assert_eq!(keyed_prev.item_key.as_deref(), Some("mon-2"));
-        assert_eq!(keyed_prev.member.as_deref(), Some("preview"));
-        assert_eq!(keyed_prev.display_capture_target(), Some((Some("mon-2"), true)));
-
+        for retired in [
+            "screen.capture",
+            "screens.preview",
+            "displays.preview",
+            "display.monitor",
+            "display.capture/mon-1",
+            "display.monitors/mon-1.capture",
+        ] {
+            assert!(NamespacePath::parse(retired).is_err(), "{retired}");
+        }
+        for preview in [false, true] {
+            let leaf = if preview { "preview" } else { "capture" };
+            let path = NamespacePath::parse(&format!("display.{leaf}")).unwrap();
+            assert_eq!(path.display_capture_target(), Some((None, preview)));
+            let keyed = NamespacePath::parse(&format!("display/mon-1.{leaf}")).unwrap();
+            assert_eq!(
+                keyed,
+                NamespacePath::parse(&format!("system.display[mon-1].{leaf}")).unwrap()
+            );
+            assert_eq!(keyed.collection.as_deref(), Some("system.display"));
+            assert_eq!(keyed.member.as_deref(), Some(leaf));
+            assert_eq!(
+                keyed.display_capture_target(),
+                Some((Some("mon-1"), preview))
+            );
+        }
         // Descriptors helper
         let descs = display_namespace_descriptors("test/dxgi");
         assert_eq!(descs.len(), 4);
         assert_eq!(descs[0].namespace, "system.display");
-        assert_eq!(descs[1].namespace, "system.display.monitors");
+        assert_eq!(descs[1].namespace, "system.display.inventory");
         assert_eq!(descs[1].item_properties.len(), 2);
         assert_eq!(descs[1].item_properties[0].name, "capture");
         assert_eq!(descs[2].namespace, "system.display.capture");
@@ -1176,7 +1342,7 @@ mod tests {
         assert_eq!(descs[3].namespace, "system.display.preview");
         assert_eq!(
             descs[3].summary,
-            "Color thumbnail alias for system.display.capture width=320 mode=rgb."
+            Catalog::lookup("system.display.preview").unwrap().summary
         );
 
         // CapabilityPolicy default local privacy enforcement
@@ -1188,12 +1354,9 @@ mod tests {
             let policy = CapabilityPolicy::for_posture(posture);
             for ns in [
                 "system.display.capture",
-                "system.display.capture/mon-1",
-                "system.display.capture/mon-2",
                 "system.display.preview",
-                "system.display.preview/mon-2",
-                "system.display.monitors/mon-1.capture",
-                "system.display.monitors/mon-2.preview",
+                "system.display/mon-1.capture",
+                "system.display/mon-2.preview",
             ] {
                 assert_eq!(
                     policy.effective_ceiling(ns, PolicyVerb::Read, false),
@@ -1205,33 +1368,45 @@ mod tests {
                     TrustRing::Local,
                     "expected Local stream ceiling on `{ns}` for {posture}"
                 );
-                assert!(policy.check(ns, PolicyVerb::Read, TrustRing::Local, false).is_ok());
-                assert!(policy.check(ns, PolicyVerb::Read, TrustRing::Mesh, false).is_err());
-                assert!(policy.check(ns, PolicyVerb::Stream, TrustRing::Mesh, false).is_err());
+                assert!(
+                    policy
+                        .check(ns, PolicyVerb::Read, TrustRing::Local, false)
+                        .is_ok()
+                );
+                assert!(
+                    policy
+                        .check(ns, PolicyVerb::Read, TrustRing::Mesh, false)
+                        .is_err()
+                );
+                assert!(
+                    policy
+                        .check(ns, PolicyVerb::Stream, TrustRing::Mesh, false)
+                        .is_err()
+                );
             }
         }
         // Listing monitors remains governed by posture (Mesh under TrustedMesh)
         let def_policy = CapabilityPolicy::default();
         assert_eq!(
-            def_policy.effective_ceiling("system.display.monitors", PolicyVerb::Read, false),
+            def_policy.effective_ceiling("system.display.inventory", PolicyVerb::Read, false),
             TrustRing::Mesh
         );
     }
 
     #[test]
     fn system_events_record_monikers_and_descriptor() {
-        assert!(is_namespace_moniker("events"));
-        assert!(is_namespace_moniker("event"));
-        assert_eq!(expand_namespace_moniker("events"), Some("system.events"));
-        assert_eq!(expand_namespace_moniker("event"), Some("system.events"));
-        assert_eq!(monikers_for_namespace("system.events"), vec!["events", "event"]);
+        assert_eq!(
+            Catalog::resolve_path("events").unwrap().path,
+            "system.events"
+        );
+        assert!(Catalog::resolve_path("event").is_none());
 
         assert_eq!(
             NamespacePath::parse("events").unwrap().canonical,
             "system.events"
         );
         assert_eq!(
-            NamespacePath::parse("event").unwrap().canonical,
+            NamespacePath::parse("system.events").unwrap().canonical,
             "system.events"
         );
         assert_eq!(
@@ -1243,12 +1418,14 @@ mod tests {
         let cols: Vec<String> = schema.columns.iter().map(|c| c.path.join(".")).collect();
         assert_eq!(
             cols,
-            vec!["id", "ts_ms", "category", "event", "target", "detail", "source"]
+            vec![
+                "id", "ts_ms", "category", "event", "target", "detail", "source"
+            ]
         );
 
         let desc = system_events_descriptor("win32/events");
         assert_eq!(desc.namespace, "system.events");
-        assert_eq!(desc.monikers, "events,event");
+        assert_eq!(desc.monikers, "events");
         assert_eq!(desc.kind, NamespaceKind::Stream);
         assert_eq!(desc.access, NamespaceAccess::Ro);
         assert_eq!(desc.value_type, "stream<SystemEventRecord>");
@@ -1273,15 +1450,36 @@ mod tests {
                 TrustRing::Local,
                 "expected Local stream ceiling on system.file.read for {posture}"
             );
-            assert!(policy
-                .check("system.file.read", PolicyVerb::Stream, TrustRing::Local, false)
-                .is_ok());
-            assert!(policy
-                .check("system.file.read", PolicyVerb::Stream, TrustRing::Mesh, false)
-                .is_err());
-            assert!(policy
-                .check("system.file.read", PolicyVerb::Stream, TrustRing::Lan, false)
-                .is_err());
+            assert!(
+                policy
+                    .check(
+                        "system.file.read",
+                        PolicyVerb::Stream,
+                        TrustRing::Local,
+                        false
+                    )
+                    .is_ok()
+            );
+            assert!(
+                policy
+                    .check(
+                        "system.file.read",
+                        PolicyVerb::Stream,
+                        TrustRing::Mesh,
+                        false
+                    )
+                    .is_err()
+            );
+            assert!(
+                policy
+                    .check(
+                        "system.file.read",
+                        PolicyVerb::Stream,
+                        TrustRing::Lan,
+                        false
+                    )
+                    .is_err()
+            );
         }
     }
 }

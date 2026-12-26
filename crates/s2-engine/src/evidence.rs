@@ -3,7 +3,7 @@
 use super::*;
 use s2_spec::{
     CapabilityStatus, HistoricalSignal, ObservationEvidence as Evidence,
-    manifest::{self, Shape},
+    catalog::{Catalog,ResourceNode,Shape},
 };
 use std::collections::BTreeMap;
 
@@ -94,8 +94,8 @@ pub(super) fn support_source(t: &s2_spec::PowerTelemetry) -> &str {
     }
 }
 
-fn classify(n: &manifest::Node, r: &S2Response) -> Evidence {
-    let source = n.provider;
+fn classify(n: &ResourceNode, r: &S2Response) -> Evidence {
+    let source = n.path;
     let (basis, confidence) = match r {
         S2Response::NamespaceRead(report) => match &report.value {
             NamespaceValue::Null if n.path == "system.power.pending" => ("inapplicable", "high"),
@@ -165,7 +165,7 @@ impl S2Engine {
                     let data = power.get_or_insert_with(|| self.adapter.power_snapshot().ok());
                     if let Some((t, _)) = data {
                         let v = match name {
-                            "system.power.source" => crate::resource_models::source(t)
+                            "system.power.source" => s2_spec::context::power::source(t)
                                 .filter(|s| s != "unknown")
                                 .map(|_| true),
                             "system.power.external.online" => t.external_online,
@@ -284,7 +284,7 @@ impl S2Engine {
         details: bool,
         explicit: Option<Evidence>,
     ) -> S2Response {
-        let Some(n) = manifest::resolve(path) else {
+        let Some(n) = Catalog::resolve(path) else {
             return response;
         };
         let mut e = explicit.unwrap_or_else(|| classify(n, &response));

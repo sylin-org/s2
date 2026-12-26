@@ -1,24 +1,26 @@
 mod shell_sugar;
 mod watch_parse;
 
-use shell_sugar::{decode_with_s2_codec, is_query_clause_keyword, is_watch_clause_keyword, subcollection_schema};
+use s2_spec::{Catalog, catalog::Shape};
 pub use shell_sugar::resolve_schema_column;
-use watch_parse::{
-    parse_console_watch_clauses, parse_display_compression_value, parse_display_mode_value,
-    parse_display_watch_clauses, parse_display_width_value, parse_namespace_watch_clauses,
-    parse_spectrum_watch_clauses, parse_watch_clauses, parse_watch_command,
-    resolve_console_watch_target, resolve_display_watch_target, resolve_namespace_watch_target,
-    resolve_spectrum_watch_target,
+use shell_sugar::{
+    decode_with_s2_codec, is_query_clause_keyword, is_watch_clause_keyword, subcollection_schema,
 };
 pub use watch_parse::{
     is_file_image_token, parse_console_watch_query_str, parse_display_watch_query_str,
-    parse_namespace_watch_query_str, parse_pipeline_query_str, parse_spectrum_watch_query_str,
-    parse_watch_query_str,
+    parse_namespace_watch_query_str, parse_spectrum_watch_query_str, parse_watch_query_str,
+};
+use watch_parse::{
+    parse_display_compression_value, parse_display_mode_value, parse_display_width_value,
+    parse_watch_command, resolve_display_watch_target,
 };
 
-use crate::adapter::{HardwareAccel, S2Error};
-use crate::codec::{DecodedQuery, S2OutputFormat, WireFormat, codec_err_to_s2, s2_codec};
-use crate::pipeline_model::{
+#[cfg(feature = "media")]
+use crate::HardwareAccel;
+use crate::S2Error;
+use crate::codec::{DecodedQuery, S2OutputFormat, codec_err_to_s2, s2_codec};
+#[cfg(feature = "media")]
+use crate::pipeline::{
     PipelineSource, PipelineSpec, SignalSet, default_pipeline_audio_gain,
     default_pipeline_video_interval, validate_pipeline_slots,
 };
@@ -28,19 +30,18 @@ use crate::watch::{
     default_system_events_interval, default_watch_interval, serde_domain,
 };
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
-use linqr_wire::{WireFilter, WireQuery};
+use linqr_wire::WireQuery;
 use s2_spec::{
-    AudioChannelLayout, AudioDeviceRecord, AudioDirection, AudioSpectrumFrame, CanonicalDomain,
-    ClipboardMimeEntry, ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions,
-    DisplayColorMode, DisplayCompression, DisplayMonitorRecord, DisplayPreviewFrame, MachineCard,
-    MemoryPool, MetricSample, NamespaceCapabilityRow, NamespacePath, ProcessRecord,
-    ServiceDependency, ServiceRecord, ServiceVerb, SetupCategory, SocketBinding, SpectrumOptions,
-    StorageVolume, SystemEventRecord, WorkloadProfile, WorkloadSpec, is_namespace_moniker,
+    AudioChannelLayout, AudioDirection, AudioSpectrumFrame, DisplayCaptureOptions,
+    DisplayColorMode, DisplayCompression, DisplayPreviewFrame, NamespacePath, ResourcePath,
+    SetupCategory, SpectrumOptions, SystemEventRecord, WorkloadProfile, WorkloadSpec,
     parse_capacity_mb,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "media")]
+pub use watch_parse::parse_pipeline_query_str;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,7 +61,7 @@ pub struct HavingClause {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DomainQuery {
     #[serde(with = "serde_domain")]
-    pub domain: CanonicalDomain,
+    pub domain: ResourcePath,
     pub details: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub point_key: Option<String>,
@@ -77,7 +78,7 @@ pub struct DomainQuery {
 pub enum S2Command {
     Help,
     DescribeOverview,
-    DescribeDomain(#[serde(with = "serde_domain")] CanonicalDomain),
+    DescribeDomain(#[serde(with = "serde_domain")] ResourcePath),
     DescribeNamespace(NamespacePath),
     Ask(String),
     Batch {
@@ -107,11 +108,6 @@ pub enum S2Command {
         target_host: String,
         spec: WorkloadSpec,
     },
-    ServiceAction {
-        id: String,
-        verb: ServiceVerb,
-        dry_run: bool,
-    },
     NamespaceGet {
         path: NamespacePath,
         #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -139,59 +135,13 @@ pub enum S2Command {
     Query(DomainQuery),
 }
 
-/// Returns the LinqR entity schema for queryable canonical domains.
-pub fn schema_for_domain(domain: CanonicalDomain) -> Option<&'static Schema> {
-    match domain {
-        CanonicalDomain::Lan => Some(MachineCard::schema()),
-        CanonicalDomain::Capabilities => Some(NamespaceCapabilityRow::schema()),
-        CanonicalDomain::Memory => Some(MemoryPool::schema()),
-        CanonicalDomain::Storage => Some(StorageVolume::schema()),
-        CanonicalDomain::Devices => Some(DeviceRecord::schema()),
-        CanonicalDomain::Services => Some(ServiceRecord::schema()),
-        CanonicalDomain::Processes => Some(ProcessRecord::schema()),
-        CanonicalDomain::Sockets => Some(SocketBinding::schema()),
-        CanonicalDomain::Metrics => Some(MetricSample::schema()),
-        CanonicalDomain::This | CanonicalDomain::Card | CanonicalDomain::Doctor => None,
-    }
+pub fn schema_for_domain(resource: ResourcePath) -> Option<&'static Schema> {
+    Some(resource.node().schema?())
 }
 
-/// Returns the LinqR entity schema for queryable Tier-0 namespace collections.
-pub fn namespace_collection_schema(canonical: &str) -> Option<&'static Schema> {
-    match canonical {
-        "system.audio.devices"
-        | "system.audio.devices.playback"
-        | "system.audio.devices.recording" => Some(AudioDeviceRecord::schema()),
-        "system.clipboard.mime" => Some(ClipboardMimeEntry::schema()),
-        "system.display.monitors" => Some(DisplayMonitorRecord::schema()),
-        "system.console.vts" => Some(ConsoleVtRecord::schema()),
-        "system.power.telemetry" => Some(s2_spec::PowerTelemetry::schema()),
-        "system.power.thermal" => Some(s2_spec::ThermalReading::schema()),
-        "system.power.batteries" => Some(s2_spec::BatteryReading::schema()),
-        "system.power.coverage" => Some(s2_spec::PowerCoverage::schema()),
-        "system.capability.transitions" => Some(s2_spec::CapabilityTransition::schema()),
-        "system.conditions" => Some(s2_spec::Condition::schema()),
-        "system.diagnostics" => Some(s2_spec::DiagnosticReading::schema()),
-        "system.power.inhibitors" => Some(s2_spec::PowerInhibitor::schema()),
-        "system.power.readiness" => Some(s2_spec::PowerReadiness::schema()),
-        "system.power.history" => Some(s2_spec::PowerEvent::schema()),
-        "system.packages.suggestions" => Some(s2_spec::PackageSuggestion::schema()),
-        "system.packages" | "system.packages.updates" => Some(s2_spec::PackageRecord::schema()),
-        _ => None,
-    }
+pub fn namespace_collection_schema(path: &str) -> Option<&'static Schema> {
+    schema_for_domain(ResourcePath::resolve(path)?)
 }
-
-/// Returns `true` when `token` looks like a capability namespace path (contains `.`, `/`, `[`)
-/// or is a registered Tier-0 moniker (`audio`, `appearance`, `clock`/`time`, `clipboard`/`clip`,
-/// `power`, `display`/`displays`, `network`/`net`, `notify`).
-pub fn looks_like_namespace_token(token: &str) -> bool {
-    let trimmed = token.trim();
-    !trimmed.is_empty()
-        && (trimmed.contains('.')
-            || trimmed.contains('/')
-            || trimmed.contains('[')
-            || is_namespace_moniker(trimmed))
-}
-
 /// Formats valid field names for a schema into a compact error hint.
 pub fn valid_fields_hint(schema: &'static Schema) -> String {
     schema
@@ -209,7 +159,9 @@ pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
     if s.is_empty() {
         return Err(S2Error::Parse {
             message: "empty duration value".into(),
-            hint: "Use durations or frequencies like `500ms`, `.5s`, `2s`, `15hz`, `30hz`, or `60hz`.".into(),
+            hint:
+                "Use durations or frequencies like `500ms`, `.5s`, `2s`, `15hz`, `30hz`, or `60hz`."
+                    .into(),
         });
     }
 
@@ -234,7 +186,9 @@ pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
         if !micros.is_finite() || micros > (u64::MAX as f64) {
             return Err(S2Error::Parse {
                 message: format!("frequency `{raw}` is out of supported range"),
-                hint: "Use durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`.".into(),
+                hint:
+                    "Use durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`."
+                        .into(),
             });
         }
         return Ok(Duration::from_micros((micros as u64).max(1_000)));
@@ -258,7 +212,9 @@ pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
 
     let amount: f64 = num_str.trim().parse().map_err(|_| S2Error::Parse {
         message: format!("invalid numeric duration `{raw}`"),
-        hint: "Use positive durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`.".into(),
+        hint:
+            "Use positive durations or frequencies like `500ms`, `.5s`, `15hz`, `30hz`, or `60hz`."
+                .into(),
     })?;
     if !amount.is_finite() || amount <= 0.0 {
         return Err(S2Error::Parse {
@@ -350,19 +306,10 @@ pub fn parse_command_str(input: &str) -> Result<S2Command, S2Error> {
 
 /// Parses a domain-relative Shell-Native LINQ query string (e.g. from Web `?q=...`).
 pub fn parse_domain_query_str(
-    domain: CanonicalDomain,
+    domain: ResourcePath,
     query_str: &str,
 ) -> Result<DomainQuery, S2Error> {
-    let mut tokens = vec![domain.name().to_owned()];
-    tokens.extend(tokenize_command_str(query_str)?);
-    match parse_single_clause(&tokens)? {
-        S2Command::Query(q) => Ok(q),
-        other => Err(S2Error::Parse {
-            message: format!("expected query for `{}` but parsed `{other:?}`", domain.name()),
-            hint: "Use `[having <subcol>] [where <expr>] [orderby <field> [asc|desc]] [take <n>] [select <f1,f2>] [as <format>]`."
-                .into(),
-        }),
-    }
+    parse_domain_query(domain, &tokenize_command_str(query_str)?)
 }
 
 /// Parses CLI/Web argument tokens into a typed [`S2Command`].
@@ -464,20 +411,6 @@ fn parse_concurrent_or_single(tokens: &[String]) -> Result<S2Command, S2Error> {
     parse_single_clause(tokens)
 }
 
-// Expand only the query head. Keep e.g. `get updates` (update status) separate.
-fn collection_noun(head: &str) -> Option<&'static str> {
-    Some(match head.to_ascii_lowercase().as_str() {
-        "batteries" => "system.power.batteries",
-        "thermals" => "system.power.thermal",
-        "conditions" => "system.conditions",
-        "packages" => "system.packages",
-        "updates" => "system.packages.updates",
-        "suggestions" => "system.packages.suggestions",
-        "diagnostics" => "system.diagnostics",
-        _ => return None,
-    })
-}
-
 fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
     if tokens.is_empty() {
         return Ok(S2Command::Help);
@@ -505,34 +438,40 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return Ok(S2Command::Help);
     }
 
-    // Gear-2 Fleet fan-out: `fleet/<host_or_all> <rest...>` (and legacy `lan/<host_or_all>`)
-    if let Some(prefix_len) = if head.starts_with("fleet/") {
-        Some(6)
-    } else if head.starts_with("lan/") {
-        Some(4)
-    } else {
-        None
-    } {
-        let target_host = slice[0][prefix_len..].trim().to_owned();
+    if let Some(target_host) = slice[0].strip_prefix("fleet/") {
+        let target_host = target_host.trim().to_owned();
+        if target_host.contains('/')
+            || first_low == "this"
+            || tail.first().is_some_and(|t| t.starts_with("fleet/"))
+        {
+            return Err(S2Error::Parse {
+                message: "Expected a single fleet scope".into(),
+                hint: "Try `fleet/all host`.".into(),
+            });
+        }
         if target_host.is_empty() {
             return Err(S2Error::Parse {
                 message: "`fleet/<target>` requires a peer host name or `all`".into(),
-                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all packages.updates`, `s2 fleet/all run update.run --dry-run`, or `s2 fleet/test-popos get power`.".into(),
+                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all package.updates`, `s2 fleet/all run update.apply --dry-run`, or `s2 fleet/test-popos get power`.".into(),
             });
         }
-        if tail
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("suitable") || t.eq_ignore_ascii_case("recommend"))
-        {
+        if tail.first().is_some_and(|t| {
+            t.eq_ignore_ascii_case("suitable") || t.eq_ignore_ascii_case("recommend")
+        }) {
             return parse_workload_recommend(target_host, &tail[1..]);
         }
         let inner_cmd = if tail.is_empty() {
             "this".to_owned()
-        } else if let Some(path) = collection_noun(&tail[0]) {
-            let mut query = tail.to_vec();
-            query[0] = path.into();
-            join_shell_tokens(&query)
         } else {
+            let inner = if matches!(
+                tail[0].as_str(),
+                "global" | "scope=global" | "per_host" | "scope=per_host"
+            ) {
+                &tail[1..]
+            } else {
+                tail
+            };
+            parse_single_clause(inner)?;
             join_shell_tokens(tail)
         };
         return Ok(S2Command::FleetExec {
@@ -573,15 +512,13 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if tail.is_empty() {
             return Ok(S2Command::DescribeOverview);
         }
-        let target = &tail[0];
-        if looks_like_namespace_token(target) {
-            let path = parse_namespace_path(target)?;
-            return Ok(S2Command::DescribeNamespace(path));
+        if tail.len() != 1 {
+            return Err(S2Error::Parse {
+                message: "Expected one resource".into(),
+                hint: "Try `describe service.inventory`.".into(),
+            });
         }
-        let domain = CanonicalDomain::parse(target).ok_or_else(|| S2Error::UnknownDomain {
-            requested: target.clone(),
-        })?;
-        return Ok(S2Command::DescribeDomain(domain));
+        return describe_target(parse_namespace_path(&tail[0])?);
     }
 
     if head == "get" {
@@ -632,109 +569,26 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return parse_watch_command(tail);
     }
 
-    // Preserve v1 domain queries with positional keys/clauses. The v2
-    // summaries have explicit inventory paths and unambiguous bare reads.
-    if !tail.is_empty() && !head.contains(['.', '/', '['])
-        && let Some(domain)=CanonicalDomain::parse(&head)
-        && matches!(domain,CanonicalDomain::Services|CanonicalDomain::Memory|CanonicalDomain::Storage|CanonicalDomain::Processes|CanonicalDomain::Devices|CanonicalDomain::Metrics|CanonicalDomain::Sockets|CanonicalDomain::Capabilities)
-        && !matches!(head.as_str(),"gpu"|"cpu")
+    let path = parse_namespace_path(&slice[0])?;
+    if tail == ["describe"] {
+        return describe_target(path);
+    }
+    if tail.first().is_some_and(|t| t == "watch") {
+        let mut watch = vec![slice[0].clone()];
+        watch.extend_from_slice(&tail[1..]);
+        return parse_watch_command(&watch);
+    }
+    parse_namespace_get_tail(path, tail)
+}
+
+fn describe_target(path: NamespacePath) -> Result<S2Command, S2Error> {
+    if path.item_key.is_none()
+        && let Some(id) = ResourcePath::resolve(&path.canonical)
+        && id.node().schema.is_some()
     {
-        if domain==CanonicalDomain::Services && let Some(action)=try_parse_service_action(tail)? {return Ok(action)}
-        if tail[0]=="watch" {return parse_watch_clauses(domain,&tail[1..]).map(S2Command::Watch)}
-        if tail.get(1).is_some_and(|s|s=="watch"){
-          let mut args=vec![tail[0].clone()];args.extend_from_slice(&tail[2..]);
-          return parse_watch_clauses(domain,&args).map(S2Command::Watch);
-        }
-        if matches!(tail[0].as_str(),"describe"|"schema"){return Ok(S2Command::DescribeDomain(domain))}
-        return parse_domain_query(domain,tail).map(S2Command::Query)
+        return Ok(S2Command::DescribeDomain(id));
     }
-
-    // Bare Tier-0 Capability Namespace: `<ns> [linq_clauses... | mime_hint | describe | watch ...]`
-    let namespace = collection_noun(&head).unwrap_or(&slice[0]);
-    if looks_like_namespace_token(namespace) {
-        let path = parse_namespace_path(namespace)?;
-        if tail.len() == 1
-            && matches!(
-                tail[0].to_ascii_lowercase().as_str(),
-                "describe" | "schema"
-            )
-        {
-            return Ok(S2Command::DescribeNamespace(path));
-        }
-        if tail
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
-        {
-            if let Some((device_key, direction)) = resolve_spectrum_watch_target(&path)? {
-                return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
-                    .map(S2Command::Watch);
-            }
-            if let Some((monitor_key, is_preview)) = resolve_display_watch_target(&path) {
-                return parse_display_watch_clauses(monitor_key, is_preview, &tail[1..])
-                    .map(S2Command::Watch);
-            }
-            if let Some(console_target) = resolve_console_watch_target(&path) {
-                return parse_console_watch_clauses(console_target, &tail[1..])
-                    .map(S2Command::Watch);
-            }
-            if let Some(ns_target) = resolve_namespace_watch_target(&path) {
-                return parse_namespace_watch_clauses(ns_target, &tail[1..])
-                    .map(S2Command::Watch);
-            }
-        }
-        return parse_namespace_get_tail(path, tail);
-    }
-
-    let domain = CanonicalDomain::parse(&head).ok_or_else(|| S2Error::UnknownDomain {
-        requested: slice[0].clone(),
-    })?;
-    let effective_tail = strip_lan_cards_subnoun(domain, tail);
-
-    if effective_tail.len() == 1
-        && matches!(
-            effective_tail[0].to_ascii_lowercase().as_str(),
-            "describe" | "schema"
-        )
-    {
-        return Ok(S2Command::DescribeDomain(domain));
-    }
-
-    // Suffix `<domain> watch ...` or `<domain> <key> watch ...`
-    if effective_tail
-        .first()
-        .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
-    {
-        return parse_watch_clauses(domain, &effective_tail[1..]).map(S2Command::Watch);
-    }
-    if effective_tail
-        .get(1)
-        .is_some_and(|t| t.eq_ignore_ascii_case("watch"))
-        && !is_query_clause_keyword(&effective_tail[0])
-    {
-        let mut combined = Vec::with_capacity(effective_tail.len() - 1);
-        combined.push(effective_tail[0].clone());
-        combined.extend_from_slice(&effective_tail[2..]);
-        return parse_watch_clauses(domain, &combined).map(S2Command::Watch);
-    }
-
-    match domain {
-        CanonicalDomain::This => {
-            if effective_tail.is_empty() {
-                Ok(S2Command::HostRollup)
-            } else {
-                parse_single_clause(effective_tail)
-            }
-        }
-        CanonicalDomain::Card => Ok(S2Command::Card),
-        CanonicalDomain::Doctor => Ok(S2Command::Doctor),
-        CanonicalDomain::Services => {
-            if let Some(action) = try_parse_service_action(effective_tail)? {
-                return Ok(action);
-            }
-            parse_domain_query(domain, effective_tail).map(S2Command::Query)
-        }
-        _ => parse_domain_query(domain, effective_tail).map(S2Command::Query),
-    }
+    Ok(S2Command::DescribeNamespace(path))
 }
 
 /// Parses a workload `max_age` value accepting either plain integer seconds (`60`, `300`)
@@ -744,8 +598,9 @@ pub fn parse_workload_max_age_secs(raw: &str) -> Result<u64, S2Error> {
     if trimmed.is_empty() {
         return Err(S2Error::Parse {
             message: "empty `max_age` value".into(),
-            hint: "Specify seconds or a duration like `max_age=60`, `max_age=60s`, or `max_age=5m`."
-                .into(),
+            hint:
+                "Specify seconds or a duration like `max_age=60`, `max_age=60s`, or `max_age=5m`."
+                    .into(),
         });
     }
     if let Ok(secs) = trimmed.parse::<u64>() {
@@ -776,10 +631,10 @@ pub fn parse_workload_bool(key: &str, raw: &str) -> Result<bool, S2Error> {
 fn workload_duration(value: &str) -> Option<u64> {
     let value = value.to_ascii_lowercase();
     let (digits, scale) = match value.as_bytes().last()? {
-        b's' => (&value[..value.len()-1], 1),
-        b'm' => (&value[..value.len()-1], 60),
-        b'h' => (&value[..value.len()-1], 3600),
-        b'd' => (&value[..value.len()-1], 86400),
+        b's' => (&value[..value.len() - 1], 1),
+        b'm' => (&value[..value.len() - 1], 60),
+        b'h' => (&value[..value.len() - 1], 3600),
+        b'd' => (&value[..value.len() - 1], 86400),
         _ => (value.as_str(), 1),
     };
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -790,7 +645,7 @@ fn workload_duration(value: &str) -> Option<u64> {
 }
 
 fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Command, S2Error> {
-    const EXAMPLES_HINT: &str = "Examples: `s2 lan/all suitable inference vram=12GiB ram=16GiB`, `s2 suitable encoding vram=4GiB`, `s2 lan/all suitable build cores=8 ram=16GiB disk=20GiB`.";
+    const EXAMPLES_HINT: &str = "Examples: `s2 fleet/all suitable inference vram=12GiB ram=16GiB`, `s2 suitable encoding vram=4GiB`, `s2 fleet/all suitable build cores=8 ram=16GiB disk=20GiB`.";
 
     let Some(raw_profile) = args.first() else {
         return Err(S2Error::Parse {
@@ -813,9 +668,7 @@ fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Co
     for tok in &args[1..] {
         let Some((raw_key, raw_val)) = tok.split_once('=') else {
             return Err(S2Error::Parse {
-                message: format!(
-                    "expected `key=value` workload parameter, got `{tok}`"
-                ),
+                message: format!("expected `key=value` workload parameter, got `{tok}`"),
                 hint: format!(
                     "Supported parameters: vram, ram, cores, disk, duration, max_age, split, allow_unverified. {EXAMPLES_HINT}"
                 ),
@@ -888,7 +741,9 @@ fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Co
 fn parse_namespace_path(raw: &str) -> Result<NamespacePath, S2Error> {
     NamespacePath::parse(raw).map_err(|message| S2Error::Parse {
         message,
-        hint: "Use canonical `system.*` paths or Tier-0 monikers (audio, appearance, clock/time, clipboard/clip, power, display, network/net, notify, events/event).".into(),
+        hint: Catalog::suggest_removed(raw)
+            .map(|h| format!("Did you mean '{h}'?"))
+            .unwrap_or_else(|| "Use `s2 describe` to list resources.".into()),
     })
 }
 
@@ -896,7 +751,8 @@ fn parse_namespace_get(tail: &[String]) -> Result<S2Command, S2Error> {
     let Some(raw_ns) = tail.first() else {
         return Err(S2Error::Parse {
             message: "`get` requires a capability namespace path".into(),
-            hint: "Try `s2 get audio.volume`, `s2 get clock`, or `s2 capabilities`.".into(),
+            hint: "Try `s2 get audio.playback.volume`, `s2 get clock`, or `s2 capability.inventory`."
+                .into(),
         });
     };
     let path = parse_namespace_path(raw_ns)?;
@@ -904,6 +760,41 @@ fn parse_namespace_get(tail: &[String]) -> Result<S2Command, S2Error> {
 }
 
 fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Command, S2Error> {
+    let node = Catalog::resolve(&path).expect("validated target");
+    if path.item_key.is_none() {
+        let id = ResourcePath::resolve(node.path).unwrap();
+        if node.shape == Shape::Inventory {
+            return parse_domain_query(id, tail).map(S2Command::Query);
+        }
+        if node.shape == Shape::Root
+            && let Some(list) = Catalog::lookup(&format!("{}.inventory", node.path))
+            && let Some(schema) = list.schema
+        {
+            for pair in tail
+                .windows(2)
+                .filter(|p| p[0].eq_ignore_ascii_case("where"))
+            {
+                let field = pair[1]
+                    .split(['=', '<', '>', '!'])
+                    .next()
+                    .unwrap_or_default();
+                if schema().columns.iter().any(|c| c.path == [field])
+                    && !node
+                        .schema
+                        .is_some_and(|f| f().columns.iter().any(|c| c.path == [field]))
+                {
+                    return Err(S2Error::Parse {
+                        message: format!("unknown field '{field}' on {}", node.path),
+                        hint: format!(
+                            "did you mean '{} {}'?",
+                            list.path.trim_start_matches("system."),
+                            join_shell_tokens(tail)
+                        ),
+                    });
+                }
+            }
+        }
+    }
     // Display capture/preview reads delegate options & `as <format>` through `s2_codec()`.
     if let Some((_, is_preview)) = resolve_display_watch_target(&path) {
         let mut opts = if is_preview {
@@ -912,7 +803,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             DisplayCaptureOptions::default()
         };
 
-        // Support optional positional shorthand (`get screen.capture 320 gray`) before codec decode.
+        // Support optional positional shorthand (`get display.capture 320 gray`) before codec decode.
         let mut folded = Vec::with_capacity(tail.len());
         let mut set_width = false;
         let mut set_mode = false;
@@ -920,8 +811,17 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
         while idx < tail.len() {
             let tok = &tail[idx];
             let low = tok.to_ascii_lowercase();
-            if matches!(low.as_str(), "as" | "--as" | "format" | "width" | "--width" | "mode" | "--mode" | "compression" | "--compression")
-            {
+            if matches!(
+                low.as_str(),
+                "as" | "--as"
+                    | "format"
+                    | "width"
+                    | "--width"
+                    | "mode"
+                    | "--mode"
+                    | "compression"
+                    | "--compression"
+            ) {
                 folded.push(tok.clone());
                 if let Some(val) = tail.get(idx + 1) {
                     if matches!(low.as_str(), "width" | "--width") {
@@ -957,7 +857,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             }
         }
 
-        let decoded = decode_with_s2_codec("display.capture", DisplayPreviewFrame::schema(), &folded)?;
+        let decoded = decode_with_s2_codec(node.path, DisplayPreviewFrame::schema(), &folded)?;
         if let Some(raw_w) = decoded.clauses.value("width") {
             opts.width = Some(parse_display_width_value(raw_w)?);
         }
@@ -980,7 +880,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
         });
     }
 
-    if tail.is_empty() || (tail==["--details"] && s2_spec::manifest::resolve(&path).is_some_and(|n| n.shape==s2_spec::manifest::Shape::Root)) {
+    if tail.is_empty() || (tail == ["--details"] && node.shape == Shape::Root) {
         return Ok(S2Command::NamespaceGet {
             path,
             mime_hint: None,
@@ -991,35 +891,20 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
         });
     }
 
-    if let Some(n)=s2_spec::manifest::resolve(&path)
-        && (path.item_key.is_none() || n.shape==s2_spec::manifest::Shape::Table)
-        && let Some((entity,schema))=crate::resources::schema(n.path)
+    if (path.item_key.is_none() || node.shape == Shape::Table)
+        && let Some(schema) = node.schema
     {
-        if let Some(d)=crate::resources::core(n.path)
-            && tail.iter().any(|s|s.eq_ignore_ascii_case("having") || s.eq_ignore_ascii_case("without")){
-            return parse_domain_query(d,tail).map(S2Command::Query);
-        }
-        let (query,details,output_format)=parse_schema_query_clauses(entity,schema,tail)?;
-        return Ok(S2Command::NamespaceGet{path,mime_hint:None,query:Some(query),details,capture_opts:None,output_format});
-    }
-
-    // Typed namespace collections delegate full Shell-Native LINQ + `as <format>` to `s2_codec()`.
-    if path.item_key.is_none()
-        && let Some(schema) = namespace_collection_schema(&path.canonical)
-    {
-        let (wire_query, details, output_format) =
-            parse_schema_query_clauses(&path.canonical, schema, tail)?;
+        let (query, details, output_format) =
+            parse_schema_query_clauses(node.path, schema(), tail)?;
         return Ok(S2Command::NamespaceGet {
             path,
             mime_hint: None,
-            query: Some(wire_query),
+            query: Some(query),
             details,
             capture_opts: None,
             output_format,
         });
     }
-
-    // Scalar/subtree/blob namespace reads accept optional `details`, `as <format>`, and/or a MIME hint.
     let mut details = false;
     let mut mime_hint: Option<String> = None;
     let mut output_format: Option<S2OutputFormat> = None;
@@ -1035,7 +920,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             idx += 1;
             let val = tail.get(idx).ok_or_else(|| S2Error::Parse {
                 message: format!("`{tok}` requires an output format or MIME type"),
-                hint: "Example: `s2 get clipboard as image/png` or `as json`.".into(),
+                hint: "Example: `s2 get clipboard.content as image/png` or `as json`.".into(),
             })?;
             let fmt = S2OutputFormat::parse(val)?;
             output_format = Some(fmt);
@@ -1074,7 +959,7 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             idx += 1;
             let val = tail.get(idx).ok_or_else(|| S2Error::Parse {
                 message: "`--mime` requires a media type value".into(),
-                hint: "Example: `s2 get clipboard --mime image/png`.".into(),
+                hint: "Example: `s2 get clipboard.content --mime image/png`.".into(),
             })?;
             mime_hint = Some(val.clone());
             idx += 1;
@@ -1085,12 +970,17 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
             if val.trim().is_empty() {
                 return Err(S2Error::Parse {
                     message: "empty MIME hint value".into(),
-                    hint: "Example: `s2 get clipboard image/png`.".into(),
+                    hint: "Example: `s2 get clipboard.content image/png`.".into(),
                 });
             }
             mime_hint = Some(val.trim().to_owned());
             idx += 1;
-        } else if mime_hint.is_none() && !tok.starts_with('-') {
+        } else if matches!(
+            path.canonical.as_str(),
+            "system.clipboard.content"
+        ) && mime_hint.is_none()
+            && !tok.starts_with('-')
+        {
             mime_hint = Some(tok.clone());
             idx += 1;
         } else {
@@ -1101,6 +991,9 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
         }
     }
 
+    if mime_hint.is_some() && path.canonical=="system.clipboard" {
+        return Err(S2Error::Parse{message:"Clipboard status has no MIME payload".into(),hint:"Use `s2 get clipboard.content` with the requested MIME type.".into()});
+    }
     Ok(S2Command::NamespaceGet {
         path,
         mime_hint,
@@ -1115,7 +1008,8 @@ fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error> {
     let Some(raw_ns) = tail.first() else {
         return Err(S2Error::Parse {
             message: "`set` requires a capability namespace path and value".into(),
-            hint: "Example: `s2 set audio.volume 0.5` or `s2 set appearance.theme dark`.".into(),
+            hint: "Example: `s2 set audio.playback.volume 0.5` or `s2 set appearance.theme dark`."
+                .into(),
         });
     };
     let path = parse_namespace_path(raw_ns)?;
@@ -1130,7 +1024,10 @@ fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error> {
     }
     if args.is_empty() {
         return Err(S2Error::Parse {
-            message: format!("`set {}` requires at least one value argument", path.canonical),
+            message: format!(
+                "`set {}` requires at least one value argument",
+                path.canonical
+            ),
             hint: format!("Inspect parameters with `s2 describe {}`.", path.canonical),
         });
     }
@@ -1180,18 +1077,6 @@ fn parse_schema_query_clauses(
     ))
 }
 
-fn strip_lan_cards_subnoun(domain: CanonicalDomain, tail: &[String]) -> &[String] {
-    if domain == CanonicalDomain::Lan
-        && tail
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("cards") || t.eq_ignore_ascii_case("card"))
-    {
-        &tail[1..]
-    } else {
-        tail
-    }
-}
-
 fn join_shell_tokens(tokens: &[String]) -> String {
     tokens
         .iter()
@@ -1214,58 +1099,7 @@ fn is_dry_run_flag(tok: &str) -> bool {
     )
 }
 
-/// Supports both `[this] service <id> <verb> [--dry-run|plan]` and `[this] service <verb> <id> [--dry-run|plan]`.
-fn try_parse_service_action(tail: &[String]) -> Result<Option<S2Command>, S2Error> {
-    if tail.is_empty() || is_query_clause_keyword(&tail[0]) {
-        return Ok(None);
-    }
-
-    let mut dry_run = false;
-    let mut positional = Vec::new();
-    for tok in tail {
-        if is_dry_run_flag(tok) {
-            dry_run = true;
-        } else {
-            positional.push(tok.as_str());
-        }
-    }
-
-    if positional.len() == 1 && ServiceVerb::parse(positional[0]).is_some() {
-        return Err(S2Error::Parse {
-            message: format!("service verb `{}` requires a service id", positional[0]),
-            hint: format!("Try `s2 service <id> {} --dry-run`.", positional[0]),
-        });
-    }
-
-    if positional.len() == 2 {
-        if let Some(verb) = ServiceVerb::parse(positional[0]) {
-            return Ok(Some(S2Command::ServiceAction {
-                id: positional[1].to_owned(),
-                verb,
-                dry_run,
-            }));
-        }
-        if let Some(verb) = ServiceVerb::parse(positional[1]) {
-            return Ok(Some(S2Command::ServiceAction {
-                id: positional[0].to_owned(),
-                verb,
-                dry_run,
-            }));
-        }
-    }
-
-    if dry_run && positional.len() != 2 {
-        return Err(S2Error::Parse {
-            message: "service mutation requires `<id>` and `<start|stop|restart|enable|disable>`"
-                .into(),
-            hint: "Try `s2 service Spooler restart --dry-run`.".into(),
-        });
-    }
-
-    Ok(None)
-}
-
-fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<DomainQuery, S2Error> {
+fn parse_domain_query(domain: ResourcePath, tokens: &[String]) -> Result<DomainQuery, S2Error> {
     let schema = schema_for_domain(domain).ok_or_else(|| S2Error::Query {
         domain: domain.name().to_owned(),
         message: format!("domain `{}` does not accept row queries", domain.name()),
@@ -1273,90 +1107,41 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
     })?;
     let domain_name = domain.name();
 
-    let mut details = false;
-    let mut point_key: Option<String> = None;
-    let mut idx = 0usize;
-
-    // Optional leading `[details]` and `[<point_key>]` in either order before query clauses.
-    while idx < tokens.len() {
-        let low = tokens[idx].to_ascii_lowercase();
-        if matches!(low.as_str(), "details" | "--details") {
-            details = true;
-            idx += 1;
-        } else if point_key.is_none() && !is_query_clause_keyword(&tokens[idx]) {
-            point_key = Some(tokens[idx].clone());
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-
-    let mut clauses = tokens[idx..].to_vec();
+    let mut clauses = tokens.to_vec();
     let mut negated = false;
-    if let Some(i) = clauses.windows(2).position(|pair| pair[0].eq_ignore_ascii_case("without")
-        && subcollection_schema(&pair[1]).0.is_some()) {
+    if let Some(i) = clauses.windows(2).position(|pair| {
+        pair[0].eq_ignore_ascii_case("without") && subcollection_schema(&pair[1]).0.is_some()
+    }) {
         clauses[i] = "having".into();
         negated = true;
     }
     let decoded = decode_with_s2_codec(domain_name, schema, &clauses)?;
     reject_disallowed_clauses(&decoded, &["details", "having", "as"])?;
 
-    details |= decoded.clauses.has_flag("details");
+    let details = decoded.clauses.has_flag("details");
     let output_format = parse_as_clause(&decoded)?;
-    let mut wire_query = decoded.query.clone();
+    let wire_query = decoded.query.clone();
     let mut having: Option<HavingClause> = None;
 
     for nested in decoded.clauses.nested_all("having") {
         match (domain, nested.target.as_str()) {
-            (CanonicalDomain::Memory, "memory") if !negated => {
-                // `memory having pools where ...` scopes directly onto MemoryPool.
-                if let Some(sub_filter) = nested.query.query.filter.clone() {
-                    wire_query.filter = match wire_query.filter.take() {
-                        Some(existing) => Some(WireFilter::And {
-                            and: vec![existing, sub_filter],
-                        }),
-                        None => Some(sub_filter),
-                    };
-                }
-            }
-            (CanonicalDomain::Devices, "exports")
-            | (CanonicalDomain::Services, "dependencies" | "processes")
-            | (CanonicalDomain::Processes, "sockets") => {
+            (ResourcePath::DEVICE_INVENTORY, "system.device/k.exports")
+            | (
+                ResourcePath::SERVICE_INVENTORY,
+                "system.service/k.dependencies" | "system.process.inventory",
+            )
+            | (ResourcePath::PROCESS_INVENTORY, "system.network.socket.inventory") => {
                 having = Some(HavingClause {
                     negated,
                     subcollection: nested.target.clone(),
                     wire_query: nested.query.query.clone(),
                 });
             }
-            (CanonicalDomain::Memory, other) => {
-                return Err(S2Error::Query {
-                    domain: domain_name.to_owned(),
-                    message: format!("unknown sub-collection `{other}` on `memory`"),
-                    hint: "Valid sub-collections for `memory`: pools.".into(),
-                });
-            }
-            (CanonicalDomain::Devices, other) => {
-                return Err(S2Error::Query {
-                    domain: domain_name.to_owned(),
-                    message: format!("unknown sub-collection `{other}` on `devices`"),
-                    hint: "Valid sub-collections for `devices`: exports.".into(),
-                });
-            }
-            (CanonicalDomain::Services, other) => {
-                return Err(S2Error::Query {
-                    domain: domain_name.to_owned(),
-                    message: format!("unknown sub-collection `{other}` on `services`"),
-                    hint: "Valid sub-collections for `services`: dependencies, processes.".into(),
-                });
-            }
             (_, other) => {
                 return Err(S2Error::Query {
-                    domain: domain_name.to_owned(),
-                    message: format!(
-                        "domain `{domain_name}` does not have sub-collection `{other}`"
-                    ),
-                    hint: "Only `memory` (`having pools`), `devices` (`having exports`), services (dependencies or processes) and processes (sockets) support `having`."
-                        .into(),
+                    domain: domain_name.into(),
+                    message: format!("no relationship to {other}"),
+                    hint: "Try `service.inventory having dependencies where target=example`".into(),
                 });
             }
         }
@@ -1365,7 +1150,7 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
     Ok(DomainQuery {
         domain,
         details,
-        point_key,
+        point_key: None,
         having,
         wire_query,
         output_format,
@@ -1381,10 +1166,13 @@ fn parse_as_clause(decoded: &DecodedQuery) -> Result<Option<S2OutputFormat>, S2E
 }
 
 fn reject_disallowed_clauses(decoded: &DecodedQuery, allowed: &[&str]) -> Result<(), S2Error> {
-    decoded.clauses.reject_unhandled(allowed).map_err(|message| S2Error::Parse {
-        message,
-        hint: format!("Supported host clauses here: {}", allowed.join(", ")),
-    })
+    decoded
+        .clauses
+        .reject_unhandled(allowed)
+        .map_err(|message| S2Error::Parse {
+            message,
+            hint: format!("Supported host clauses here: {}", allowed.join(", ")),
+        })
 }
 
 #[cfg(test)]

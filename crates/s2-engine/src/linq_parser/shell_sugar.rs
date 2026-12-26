@@ -31,10 +31,12 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
         }
 
         // A bare child predicate ends at the next outer clause.
-        if low == "having" && let Some(child) = tokens.get(idx + 1) {
-            out.extend([tok.clone(), child.clone()]);
-            idx += 2;
+        if low == "having"
+            && let Some(child) = tokens.get(idx + 1)
+        {
             let (name, schema) = subcollection_schema(child);
+            out.extend([tok.clone(), name.unwrap_or(child).to_string()]);
+            idx += 2;
             let (start, end, next) = match tokens.get(idx).map(String::as_str) {
                 Some("(") => {
                     let end = find_matching_close_paren(tokens, idx);
@@ -60,7 +62,10 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
             out.push(tok.clone());
             idx += 1;
             // In first sort position count names a measure, never a terminal.
-            if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("count")) {
+            if tokens
+                .get(idx)
+                .is_some_and(|t| t.eq_ignore_ascii_case("count"))
+            {
                 out.push(r#""count""#.into());
                 idx += 1;
             }
@@ -84,7 +89,9 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
             continue;
         }
 
-        let (key, inline) = tok.split_once('=').map_or((tok.as_str(), None), |(k, v)| (k, Some(v)));
+        let (key, inline) = tok
+            .split_once('=')
+            .map_or((tok.as_str(), None), |(k, v)| (k, Some(v)));
         if let Some(key) = normalize_kv_clause_name(&key.to_ascii_lowercase())
             && let Some(value) = inline.or_else(|| tokens.get(idx + 1).map(String::as_str))
         {
@@ -102,19 +109,31 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
 }
 
 pub(super) fn subcollection_schema(sub: &str) -> (Option<&'static str>, Option<&'static Schema>) {
-    match sub.to_ascii_lowercase().as_str() {
-        "pools" | "memory" => (Some("memory"), Some(MemoryPool::schema())),
-        "exports" => (Some("exports"), Some(DeviceExport::schema())),
-        "sockets" => (Some("sockets"), Some(SocketBinding::schema())),
-        "processes" => (Some("processes"), Some(ProcessRecord::schema())),
-        "dependencies" | "deps" => (Some("services.dependencies"), Some(ServiceDependency::schema())),
-        _ => (None, None),
-    }
+    let target = match sub {
+        "exports" => "system.device/k.exports",
+        "dependencies" => "system.service/k.dependencies",
+        "process.inventory" => "system.process.inventory",
+        "socket.inventory" => "system.network.socket.inventory",
+        _ => return (None, None),
+    };
+    (Some(target), namespace_collection_schema(target))
 }
 
 fn normalize_kv_clause_name(low: &str) -> Option<&'static str> {
-    const KEYS: &[&str] = &["width", "mode", "compression", "bins", "layout", "channels",
-        "gain", "hw", "bitrate", "audio", "video", "loop"];
+    const KEYS: &[&str] = &[
+        "width",
+        "mode",
+        "compression",
+        "bins",
+        "layout",
+        "channels",
+        "gain",
+        "hw",
+        "bitrate",
+        "audio",
+        "video",
+        "loop",
+    ];
     let key = low.strip_prefix("--").unwrap_or(low);
     KEYS.iter().copied().find(|k| *k == key)
 }
@@ -130,6 +149,7 @@ fn normalize_kv_clause_value(clause: &str, raw: &str) -> String {
         "layout" | "channels" => AudioChannelLayout::parse_str(raw)
             .map(|l| l.as_str().to_owned())
             .unwrap_or_else(|_| raw.to_owned()),
+        #[cfg(feature = "media")]
         "hw" => HardwareAccel::parse_str(raw)
             .map(|h| h.as_str().to_owned())
             .unwrap_or_else(|_| raw.to_owned()),
@@ -227,13 +247,22 @@ fn normalize_where_slice(entity: &str, schema: &'static Schema, slice: &[String]
             _ => tok,
         };
         let boundary = matches!(low.as_str(), "and" | "or" | "not" | "(" | "&&" | "||" | "!");
-        let bare = field && !boundary && matches!(next.as_deref(), None | Some("and" | "or" | "&&" | "||" | ")"));
-        if bare && !tok.contains(['=', '<', '>', '~'])
+        let bare = field
+            && !boundary
+            && matches!(
+                next.as_deref(),
+                None | Some("and" | "or" | "&&" | "||" | ")")
+            );
+        if bare
+            && !tok.contains(['=', '<', '>', '~'])
             && let Ok((_, col)) = resolve_schema_column(schema, entity, tok)
             && col.ty == ColType::Bool
         {
             out.push(format!("{tok}=true"));
-        } else if field && (needs_quotes(token) || token.contains([',','(',')'])) && let Some(pos) = token.find(['=', '<', '>', '~']) {
+        } else if field
+            && (needs_quotes(token) || token.contains([',', '(', ')']))
+            && let Some(pos) = token.find(['=', '<', '>', '~'])
+        {
             // The shell strips quotes from inline values containing spaces.
             let pos = pos + 1 + usize::from(token[pos + 1..].starts_with(['=', '>']));
             out.push(format!("{}{}", &token[..pos], quote_literal(&token[pos..])));
@@ -247,7 +276,10 @@ fn normalize_where_slice(entity: &str, schema: &'static Schema, slice: &[String]
 }
 
 fn needs_quotes(tok: &str) -> bool {
-    tok.is_empty() || tok.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\''))
+    tok.is_empty()
+        || tok
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\''))
 }
 
 fn quote_literal(tok: &str) -> String {
@@ -366,11 +398,7 @@ pub fn resolve_schema_column(
         });
     }
 
-    let entity = if domain == "services.dependencies" {
-        "dependencies"
-    } else {
-        domain
-    };
+    let entity = domain;
     let candidate = crate::codec::COLUMN_ALIASES
         .iter()
         .find(|(name, alias, _)| entity == *name && alias.eq_ignore_ascii_case(trimmed))

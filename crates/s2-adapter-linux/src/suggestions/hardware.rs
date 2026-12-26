@@ -1,6 +1,6 @@
 //! Optional diagnostics based only on local kernel evidence. No device opens,
 //! probes that wake drives, package database refreshes or tuning actions.
-use crate::namespaces::command_in_path;
+use crate::command::command_in_path;
 use s2_spec::{PackageManagerInfo, PackageSuggestion};
 use std::{
     fs,
@@ -109,7 +109,7 @@ impl Hardware {
                 && has_bus("nvme")
                 && value(disk.join("device/transport")) == "pcie";
         }
-        h.wired = entries(&sys.join("class/net")).any(|dir| crate::operator::wired_device(&dir));
+        h.wired = entries(&sys.join("class/net")).any(|dir| crate::power::wired_device(&dir));
         h.power = entries(&sys.join("class/powercap")).any(|zone| zone.join("energy_uj").is_file())
             || entries(&sys.join("class/power_supply")).any(|s| {
                 value(s.join("type")) == "Battery"
@@ -256,7 +256,7 @@ fn recommend(
             "ethtool",
             "ethtool",
             "power",
-            "system.power.wol",
+            "system.power.wake_on_lan.inventory",
             "A wired adapter is present. Read driver support and current magic-packet wake settings without changing them.",
         );
     }
@@ -276,7 +276,7 @@ fn recommend(
 pub(super) fn collect(manager: &PackageManagerInfo) -> Vec<PackageSuggestion> {
     recommend(manager, &Hardware::observe(Path::new("/")), |helper| {
         if helper == "ethtool" {
-            return crate::operator::ethtool_command().is_some();
+            return crate::power::ethtool_command().is_some();
         }
         if helper.ends_with(".so") {
             return has_driver(helper);

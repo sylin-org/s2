@@ -1,4 +1,4 @@
-use crate::adapter::{PlatformAdapter, S2Error};
+use crate::adapter::{S2Error, SystemAdapter};
 use crate::codec::S2OutputFormat;
 #[cfg(feature = "media")]
 use crate::display::{DisplayCaptureSubscription, DisplayStreamPacket};
@@ -8,8 +8,9 @@ use crate::linq_parser::S2Command;
 pub use crate::linq_parser::parse_namespace_watch_query_str;
 use crate::permits::permit_for_ring;
 #[cfg(feature = "media")]
+use crate::pipeline::PipelineSpec;
+#[cfg(feature = "media")]
 use crate::pipeline::{stream_file_image_raw, stream_file_media_raw};
-use crate::pipeline_model::PipelineSpec;
 use crate::{S2Engine, S2Response};
 use futures_core::Stream;
 use futures_util::{StreamExt, stream};
@@ -19,15 +20,15 @@ use linqr::prelude::{LinqSource, Permit};
 use linqr_stream::{CompleteSnapshot, KeyedChange, KeyedView};
 #[cfg(feature = "media")]
 use linqr_wire::AuthorizedRule;
-use linqr_wire::{AllOrError, KeyedSelection, Questions};
 use linqr_wire::WireQuery;
+use linqr_wire::{AllOrError, KeyedSelection, Questions};
 #[cfg(feature = "media")]
 use s2_spec::AudioSpectrumFrame;
 use s2_spec::{
-    AudioDirection, BindingState, CanonicalDomain, CapabilityPolicy, ConsoleDiffEvent,
-    ConsoleScreen, DeviceClass, DisplayCaptureOptions, NamespacePath, NamespaceValue,
-    S2StreamEvent, ServiceStartMode, ServiceStatus, SocketProto, SocketState, SpectrumOptions,
-    StreamEventKind, SystemEventRecord, TrustRing,
+    AudioDirection, BindingState, ConsoleDiffEvent, ConsoleScreen, DeviceClass,
+    DisplayCaptureOptions, NamespacePath, NamespaceValue, ResourcePath, S2StreamEvent,
+    ServiceStartMode, ServiceStatus, SocketProto, SocketState, SpectrumOptions, StreamEventKind,
+    SystemEventRecord, TrustRing,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -62,13 +63,13 @@ pub fn default_console_watch_interval() -> Duration {
 pub(crate) mod serde_domain {
     use super::*;
 
-    pub fn serialize<S: Serializer>(domain: &CanonicalDomain, ser: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(domain: &ResourcePath, ser: S) -> Result<S::Ok, S::Error> {
         ser.serialize_str(domain.name())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<CanonicalDomain, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<ResourcePath, D::Error> {
         let raw = String::deserialize(de)?;
-        CanonicalDomain::parse(&raw)
+        ResourcePath::resolve(&raw)
             .ok_or_else(|| serde::de::Error::custom(format!("unknown canonical domain `{raw}`")))
     }
 }
@@ -102,7 +103,7 @@ mod opt_duration_ms {
     }
 }
 
-/// Target audio device/direction and FFT options for `watch audio.spectrum` streams.
+/// Target audio device/direction and FFT options for `watch audio.playback.spectrum` streams.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpectrumWatchTarget {
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -117,18 +118,18 @@ impl SpectrumWatchTarget {
     pub fn policy_namespace(&self) -> String {
         match (&self.device_key, self.direction) {
             (Some(id), AudioDirection::Playback) => {
-                format!("system.audio.devices.playback/{id}.spectrum")
+                format!("system.audio.playback/{id}.spectrum")
             }
             (Some(id), AudioDirection::Recording) => {
-                format!("system.audio.devices.recording/{id}.spectrum")
+                format!("system.audio.recording/{id}.spectrum")
             }
-            (None, AudioDirection::Recording) => "system.audio.devices.recording".into(),
-            (None, AudioDirection::Playback) => "system.audio.spectrum".into(),
+            (None, AudioDirection::Recording) => "system.audio.recording.spectrum".into(),
+            (None, AudioDirection::Playback) => "system.audio.playback.spectrum".into(),
         }
     }
 }
 
-/// Target monitor and capture options for `watch screen.capture` / `watch display.capture` / `watch display.preview` streams.
+/// Target monitor and capture options for `watch display.capture` / `watch display.capture` / `watch display.preview` streams.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayWatchTarget {
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -143,8 +144,8 @@ impl DisplayWatchTarget {
     /// Returns the canonical policy namespace evaluated for this display stream target.
     pub fn policy_namespace(&self) -> String {
         match (&self.monitor_key, self.is_preview) {
-            (Some(id), false) => format!("system.display.capture/{id}"),
-            (Some(id), true) => format!("system.display.preview/{id}"),
+            (Some(id), false) => format!("system.display/{id}.capture"),
+            (Some(id), true) => format!("system.display/{id}.preview"),
             (None, false) => "system.display.capture".into(),
             (None, true) => "system.display.preview".into(),
         }
@@ -162,14 +163,14 @@ impl ConsoleWatchTarget {
     /// Returns the canonical policy namespace evaluated for this console watch target.
     pub fn policy_namespace(&self) -> String {
         match &self.vt_key {
-            Some(id) => format!("system.console/{id}"),
-            None => "system.console".into(),
+            Some(id) => format!("system.console/{id}.screen"),
+            None => "system.console.screen".into(),
         }
     }
 }
 
 /// Target Tier-0 capability namespace for reactive OS-pushed state/topology watch streams
-/// (`system.audio.devices`, `system.display.monitors`, `system.appearance`, `system.clipboard`).
+/// (`system.audio.inventory`, `system.display.inventory`, `system.appearance`, `system.clipboard`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceWatchTarget {
     pub canonical: String,
@@ -182,15 +183,15 @@ impl NamespaceWatchTarget {
     }
 
     /// Returns the canonical OS event-bus namespace key passed to
-    /// [`crate::adapter::PlatformAdapter::wait_namespace_event`].
+    /// [`crate::adapter::DesktopAdapter::wait_namespace_event`].
     pub fn event_bus_namespace(&self) -> &str {
         match self.canonical.as_str() {
-            "system.audio.devices"
-            | "system.audio.devices.playback"
-            | "system.audio.devices.recording" => "system.audio.devices",
-            "system.display.monitors" => "system.display.monitors",
+            "system.audio.inventory"
+            | "system.audio.playback.inventory"
+            | "system.audio.recording.inventory" => "system.audio.inventory",
+            "system.display.inventory" => "system.display.inventory",
             "system.appearance" => "system.appearance",
-            "system.clipboard" | "system.clipboard.mime" => "system.clipboard",
+            "system.clipboard" | "system.clipboard.formats" => "system.clipboard",
             other => other,
         }
     }
@@ -198,20 +199,16 @@ impl NamespaceWatchTarget {
     /// Returns the canonical namespace path used to fetch snapshot rows via `NamespaceGet`.
     pub fn fetch_canonical(&self) -> &str {
         match self.canonical.as_str() {
-            "system.clipboard" => "system.clipboard.mime",
+            "system.clipboard" => "system.clipboard.formats",
             other => other,
         }
     }
 
     /// Returns the registered `s2_codec()` entity name if this namespace exposes a typed schema.
     pub fn codec_entity(&self) -> Option<&'static str> {
-        match self.canonical.as_str() {
-            "system.audio.devices.playback" => Some("system.audio.devices.playback"),
-            "system.audio.devices.recording" => Some("system.audio.devices.recording"),
-            _ => crate::codec::s2_codec()
-                .codec()
-                .resolve_entity(self.fetch_canonical()),
-        }
+        ResourcePath::resolve(self.fetch_canonical())
+            .filter(|resource| resource.node().schema.is_some())
+            .map(ResourcePath::name)
     }
 }
 
@@ -228,7 +225,7 @@ pub struct WatchSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporal: Option<Temporal>,
     #[serde(with = "serde_domain")]
-    pub domain: CanonicalDomain,
+    pub domain: ResourcePath,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub point_key: Option<String>,
     #[serde(default)]
@@ -254,13 +251,14 @@ pub struct WatchSpec {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub console: Option<ConsoleWatchTarget>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[cfg(feature = "media")]
     pub pipeline: Option<PipelineSpec>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub output_format: Option<S2OutputFormat>,
 }
 
 impl WatchSpec {
-    pub fn new(domain: CanonicalDomain) -> Self {
+    pub fn new(domain: ResourcePath) -> Self {
         Self {
             temporal: None,
             domain,
@@ -274,113 +272,63 @@ impl WatchSpec {
             display: None,
             namespace: None,
             console: None,
+            #[cfg(feature = "media")]
             pipeline: None,
             output_format: None,
         }
     }
 
     pub fn for_spectrum(target: SpectrumWatchTarget) -> Self {
+        let path = match target.direction {
+            AudioDirection::Playback => "system.audio.playback.spectrum",
+            AudioDirection::Recording => "system.audio.recording.spectrum",
+        };
         Self {
-            temporal: None,
-            domain: CanonicalDomain::Capabilities,
-            point_key: None,
-            wire_query: WireQuery::default(),
-            take: None,
-            within: None,
             interval: default_spectrum_interval(),
-            no_initial: false,
             spectrum: Some(target),
-            display: None,
-            namespace: None,
-            console: None,
-            pipeline: None,
-            output_format: None,
+            ..Self::new(ResourcePath::resolve(path).expect("spectrum resource"))
         }
     }
 
     pub fn for_display(target: DisplayWatchTarget) -> Self {
-        Self {
-            temporal: None,
-            domain: CanonicalDomain::Capabilities,
-            point_key: None,
-            wire_query: WireQuery::default(),
-            take: None,
-            within: None,
-            interval: default_display_watch_interval(),
-            no_initial: false,
-            spectrum: None,
-            display: Some(target),
-            namespace: None,
-            console: None,
-            pipeline: None,
-            output_format: None,
-        }
-    }
-
-    pub fn for_namespace(target: NamespaceWatchTarget) -> Self {
-        let interval = if target.canonical == "system.events" {
-            default_system_events_interval()
-        } else if target.canonical == crate::transitions::DOMAIN {
-            crate::transitions::DEFAULT_INTERVAL
+        let path = if target.is_preview {
+            "system.display.preview"
         } else {
-            default_watch_interval()
+            "system.display.capture"
         };
         Self {
-            temporal: None,
-            domain: CanonicalDomain::Capabilities,
-            point_key: None,
-            wire_query: WireQuery::default(),
-            take: None,
-            within: None,
-            interval,
-            no_initial: false,
-            spectrum: None,
-            display: None,
-            namespace: Some(target),
-            console: None,
-            pipeline: None,
-            output_format: None,
+            interval: default_display_watch_interval(),
+            display: Some(target),
+            ..Self::new(ResourcePath::resolve(path).expect("display resource"))
         }
     }
 
     pub fn for_console(target: ConsoleWatchTarget) -> Self {
         Self {
-            temporal: None,
-            domain: CanonicalDomain::Capabilities,
-            point_key: None,
-            wire_query: WireQuery::default(),
-            take: None,
-            within: None,
             interval: default_console_watch_interval(),
-            no_initial: false,
-            spectrum: None,
-            display: None,
-            namespace: None,
             console: Some(target),
-            pipeline: None,
-            output_format: None,
+            ..Self::new(ResourcePath::resolve("system.console.screen").expect("console resource"))
         }
     }
 
+    #[cfg(feature = "media")]
     pub fn for_pipeline(pipeline: PipelineSpec) -> Self {
-        let output_format = Some(pipeline.output);
-        let take = pipeline.take;
-        let within = pipeline.within;
+        // Label a composition by its first live input. Each source retains its own grant.
+        let domain = pipeline
+            .sources
+            .iter()
+            .find_map(|source| {
+                let path = s2_spec::NamespacePath::parse(&source.policy_target()).ok()?;
+                ResourcePath::resolve(s2_spec::Catalog::resolve(&path)?.path)
+            })
+            .unwrap_or_else(|| ResourcePath::resolve("system.display").expect("media resource"));
         Self {
-            temporal: None,
-            domain: CanonicalDomain::Capabilities,
-            point_key: None,
-            wire_query: WireQuery::default(),
-            take,
-            within,
+            output_format: Some(pipeline.output),
+            take: pipeline.take,
+            within: pipeline.within,
             interval: default_display_watch_interval(),
-            no_initial: false,
-            spectrum: None,
-            display: None,
-            namespace: None,
-            console: None,
             pipeline: Some(pipeline),
-            output_format,
+            ..Self::new(domain)
         }
     }
 }
@@ -442,8 +390,17 @@ pub fn stream_watch(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    // The direct streaming entry point also accepts programmatically built specs.
+    if let Err(e) = crate::mcp::check_command_policy(
+        &engine,
+        &crate::S2Command::Watch(spec.clone()),
+        engine.caller_ring,
+        engine.caller_read_only,
+    ) {
+        return watch_error(e);
+    }
     #[cfg(not(feature = "media"))]
-    if spec.pipeline.is_some() || spec.display.is_some() || spec.spectrum.is_some() {
+    if spec.display.is_some() || spec.spectrum.is_some() {
         return watch_error(S2Error::Adapter(
             "Capture and playback require the media feature".into(),
         ));
@@ -522,7 +479,5 @@ pub(crate) use inventory::{Selection, WatchHubs, inventory_stream};
 pub use inventory::{stream_namespace_events, stream_system_events};
 mod media;
 pub use media::watch_console_stream;
-#[cfg(feature = "media")]
-pub(crate) use media::{frame_filter, matches_frame};
 #[cfg(feature = "media")]
 pub use media::{stream_audio_spectrum, stream_display_capture, stream_display_raw};

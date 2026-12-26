@@ -57,7 +57,7 @@ struct SystemEventsBaseline {
 }
 
 fn capture_system_events_baseline(
-    adapter: &dyn PlatformAdapter,
+    adapter: &dyn SystemAdapter,
     include_audio: bool,
 ) -> SystemEventsBaseline {
     let monitors = adapter.namespace_display_monitors().ok().map(|rows| {
@@ -223,7 +223,7 @@ impl EventViews {
         changes!(
             monitors,
             "display.monitor",
-            "display.monitors",
+            "display.inventory",
             |old: Option<MonitorSnap>, new: Option<MonitorSnap>| match (old, new) {
                 (None, Some(m)) => (
                     "connect",
@@ -321,8 +321,8 @@ impl EventViews {
         );
         changes!(
             audio_devices,
-            "audio.device",
-            "audio.devices",
+            "audio.inventory",
+            "audio.inventory",
             |old: Option<AudioDeviceSnap>, new: Option<AudioDeviceSnap>| match (old, new) {
                 (None, Some(a)) => (
                     if a.connected { "connect" } else { "changed" },
@@ -369,11 +369,7 @@ pub fn stream_system_events(engine: Arc<S2Engine>, spec: WatchSpec) -> WatchStre
         )?;
         let selection = Selection::with_permit(
             &spec.wire_query,
-            permit_for_ring(
-                CanonicalDomain::Capabilities,
-                engine.caller_ring,
-                &engine.policy(),
-            ),
+            s2_spec::permits::permit_for_authorized_source(engine.caller_ring),
         )?;
         let adapter = engine.adapter().clone();
         let interval = spec.interval.max(Duration::from_millis(250));
@@ -393,7 +389,7 @@ pub fn stream_system_events(engine: Arc<S2Engine>, spec: WatchSpec) -> WatchStre
 
 async fn system_pump(
     weak: WeakGroup<SystemEventRecord>,
-    adapter: Arc<dyn PlatformAdapter>,
+    adapter: Arc<dyn SystemAdapter>,
     mut rx: Option<broadcast::Receiver<SystemEventRecord>>,
     interval: Duration,
 ) -> Result<(), S2Error> {
@@ -435,7 +431,7 @@ async fn system_pump(
             counter += 1;
             g.baseline(vec![SystemEventRecord{
                 id:format!("ev-{ts}-{counter}"),ts_ms:ts,category:"system".into(),event:"ready".into(),target:"system.events".into(),
-                detail:"Monitoring OS events (audio.device, display.monitor, appearance, service, device, socket)".into(),
+                detail:"Monitoring OS events (audio.inventory, display.monitor, appearance, service, device, socket)".into(),
                 source:adapter.info().adapter_id,
             }])?;
             continue;
@@ -455,9 +451,9 @@ async fn system_pump(
 }
 
 /// Starts a reactive OS-pushed event stream over a watchable Tier-0 capability namespace
-/// (`system.events`, `system.audio.devices`, `system.display.monitors`, `system.appearance`, `system.clipboard`).
+/// (`system.events`, `system.audio.inventory`, `system.display.inventory`, `system.appearance`, `system.clipboard`).
 ///
-/// Uses [`crate::adapter::PlatformAdapter::wait_namespace_event`] between ticks so OS-pushed
+/// Uses [`crate::adapter::DesktopAdapter::wait_namespace_event`] between ticks so OS-pushed
 /// notifications wake the diff loop immediately without busy-polling, and dispatches
 /// `system.events` to the multiplexed [`stream_system_events`] stream.
 pub fn stream_namespace_events(
@@ -468,7 +464,7 @@ pub fn stream_namespace_events(
         return Box::pin(stream::once(async {
             Err(S2Error::Parse {
                 message: "missing namespace target in watch specification".into(),
-                hint: "Try `s2 watch events`, `s2 watch audio.devices`, `s2 watch display.monitors`, `s2 watch appearance`, or `s2 watch clipboard`.".into(),
+                hint: "Try `s2 watch events`, `s2 watch audio.inventory`, `s2 watch display.inventory`, `s2 watch appearance`, or `s2 watch clipboard`.".into(),
             })
         }));
     };

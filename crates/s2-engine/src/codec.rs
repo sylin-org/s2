@@ -7,15 +7,8 @@
 //! (JSON, NDJSON, CBOR, CBOR-Seq, Protobuf v3, SSE).
 
 use crate::adapter::S2Error;
-use linqr::entity::Queryable;
 use linqr_codec::{Clause, Codec, CodecErgonomics, CodecError};
-use s2_spec::{
-    AudioDeviceRecord, AudioSpectrumScalar, ClipboardMimeEntry, ConsoleVtRecord, DeviceExport,
-    DeviceRecord, DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool,
-    MetricSample, NamespaceCapabilityRow, PackageRecord, ProcessRecord, ServiceDependency,
-    ServiceRecord, SocketBinding, StorageVolume, SystemEventRecord,
-};
-use serde::{Deserialize, Serialize};
+use s2_spec::{Catalog, PolicyVerb, ResourcePath, TrustRing};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -38,96 +31,10 @@ pub fn bump_policy_epoch() -> u64 {
 }
 
 pub(super) const COLUMN_ALIASES: &[(&str, &str, &str)] = &[
-    ("processes", "pid", "id"),
-    ("dependencies", "target", "target_id"),
-    ("dependencies", "service", "service_id"),
+    ("system.process.inventory", "pid", "id"),
+    ("system.service/k.dependencies", "target", "target_id"),
+    ("system.service/k.dependencies", "service", "service_id"),
 ];
-
-// Keep each schema and its typed permit constructor together.
-struct RegisteredEntity {
-    name: &'static str,
-    aliases: &'static [&'static str],
-    schema: &'static linqr::entity::Schema,
-    describe: fn(&crate::S2Engine, s2_spec::CanonicalDomain, &str) -> serde_json::Value,
-}
-
-fn registry() -> &'static [RegisteredEntity] {
-    fn entity<T: Queryable>(name: &'static str, aliases: &'static [&'static str]) -> RegisteredEntity {
-        RegisteredEntity {
-            name, aliases, schema: T::schema(), describe: crate::S2Engine::permitted_tool::<T>,
-        }
-    }
-    static ENTITIES: OnceLock<Vec<RegisteredEntity>> = OnceLock::new();
-    ENTITIES.get_or_init(|| {
-        vec![
-            // ---- Queryable S² Core Domains & Sub-Collections ----
-            entity::<ProcessRecord>("processes", &[]),
-            entity::<ServiceRecord>("services", &[]),
-            entity::<ServiceDependency>("dependencies", &["deps"]),
-            entity::<DeviceRecord>("devices", &[]),
-            entity::<DeviceExport>("exports", &[]),
-            entity::<MemoryPool>("memory", &["pools"]),
-            entity::<StorageVolume>("storage", &[]),
-            entity::<SocketBinding>("sockets", &[]),
-            entity::<MetricSample>("metrics", &[]),
-            entity::<MachineCard>("lan", &[]),
-            entity::<NamespaceCapabilityRow>("capabilities", &[]),
-            // ---- Tier-0 Capability Collections & Reactive Streams ----
-            entity::<AudioDeviceRecord>("system.audio.devices", &[
-                    "audio.devices",
-                    "system.audio.devices.playback",
-                    "system.audio.devices.recording",
-                ]),
-            entity::<ClipboardMimeEntry>("system.clipboard.mime", &["clipboard.mime"]),
-            entity::<DisplayMonitorRecord>("system.display.monitors", &[
-                    "display.monitors",
-                    "display.monitor",
-                    "screen.monitors",
-                    "screen.monitor",
-                ]),
-            entity::<ConsoleVtRecord>("system.console.vts", &["console.vts", "tty.vts"]),
-            entity::<s2_spec::PowerTelemetry>("system.power.telemetry", &["power.telemetry"]),
-            entity::<s2_spec::ThermalReading>("system.power.thermal", &["power.thermal"]),
-            entity::<s2_spec::BatteryReading>("system.power.batteries", &["power.batteries"]),
-            entity::<s2_spec::PowerCoverage>("system.power.coverage", &["power.coverage"]),
-            entity::<s2_spec::Condition>("system.conditions", &["conditions"]),
-            entity::<s2_spec::DiagnosticReading>("system.diagnostics", &["diagnostics"]),
-            entity::<s2_spec::PowerInhibitor>("system.power.inhibitors", &["power.inhibitors"]),
-            entity::<s2_spec::PowerReadiness>("system.power.readiness", &["power.readiness"]),
-            entity::<s2_spec::PowerEvent>("system.power.history", &["power.history"]),
-            entity::<s2_spec::PackageSuggestion>("system.packages.suggestions", &["packages.suggestions", "pkg.suggestions", "package.suggestions"]),
-            entity::<PackageRecord>("system.packages", &[
-                    "packages",
-                    "package",
-                    "pkg",
-                    "system.packages.updates",
-                    "packages.updates",
-                    "pkg.updates",
-                ]),
-            entity::<AudioSpectrumScalar>("audio.spectrum", &["system.audio.spectrum"]),
-            entity::<DisplayPreviewScalar>("display.capture", &[
-                    "system.display.capture",
-                    "screen.capture",
-                    "display.preview",
-                    "system.display.preview",
-                    "screen.preview",
-                ]),
-            entity::<s2_spec::CapabilityTransition>("system.capability.transitions", &["capability.transitions"]),
-            entity::<SystemEventRecord>("system.events", &["events", "event"]),
-            entity::<crate::resource_models::Battery>("system.power.battery", &[]),
-            entity::<crate::resource_models::Battery>("system.power.battery.inventory", &[]),
-            entity::<crate::resource_models::Endpoint>("system.audio.playback", &[]),
-            entity::<crate::resource_models::Endpoint>("system.audio.recording", &[]),
-            entity::<crate::resource_models::Power>("system.power", &[]),
-            entity::<crate::resource_models::Cpu>("system.compute.cpu", &[]),
-            entity::<s2_spec::SessionEntry>("system.session.inventory", &[]),
-            entity::<s2_spec::PackageManagerInfo>("system.package.manager.inventory", &[]),
-            entity::<s2_spec::WolNicInfo>("system.power.wake_on_lan.inventory", &[]),
-            entity::<s2_spec::WolCacheEntry>("system.power.wake_on_lan.cache", &[]),
-            entity::<crate::resource_models::InventorySummary>("resource_summary", &[]),
-        ]
-    })
-}
 
 /// Returns S²'s process-wide, load-once hot [`HotCodecCache`].
 ///
@@ -141,8 +48,10 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             case_insensitive_string_ops: true,
             normalize_enum_hyphens: true,
         });
-        for &RegisteredEntity { name: entity, aliases, schema, .. } in registry() {
-            builder = builder.schema(entity, aliases, schema);
+        for node in Catalog::nodes() {
+            let Some(schema)=node.schema.map(|f|f()) else {continue};
+            let entity=node.path;
+            builder=builder.schema(entity,&[],schema);
             // Only expose a short name if it uniquely identifies this nested column.
             for column in &schema.columns {
                 if let [_, .., leaf] = column.path.as_slice()
@@ -192,93 +101,7 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
 
 /// Unified output format negotiated via S²'s `as <format>` clause.
 ///
-/// Encompasses structured [`WireFormat`] encodings (JSON, NDJSON, CBOR,
-/// CBOR-Seq, Protobuf v3, Proto3 schema, SSE, Multipart MJPEG/PNG), direct
-/// image MIME payloads (`image/png`, `image/jpeg`), and live media streams
-/// (`audio/wav`, `audio/aac`, `audio/mpeg`, `video/mp4`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum S2OutputFormat {
-    TextPlain,
-    TextAnsi,
-    ImagePng,
-    ImageJpeg,
-    AudioWav,
-    AudioAac,
-    AudioMp3,
-    VideoMp4,
-    Wire(WireFormat),
-}
-
-impl S2OutputFormat {
-    /// Parses a short alias or canonical MIME type for `as <format>`.
-    pub fn parse(raw: &str) -> Result<Self, S2Error> {
-        let base = raw
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        match base.as_str() {
-            "text/plain" | "text" | "plain" | "txt" => Ok(Self::TextPlain),
-            "text/x-ansi" | "ansi" => Ok(Self::TextAnsi),
-            "png" | "image/png" => Ok(Self::ImagePng),
-            "jpeg" | "jpg" | "image/jpeg" => Ok(Self::ImageJpeg),
-            "wav" | "wave" | "audio/wav" | "audio/x-wav" => Ok(Self::AudioWav),
-            "aac" | "audio/aac" | "audio/mp4" => Ok(Self::AudioAac),
-            "mp3" | "audio/mpeg" | "audio/mp3" => Ok(Self::AudioMp3),
-            "mp4" | "video/mp4" | "h264" | "fmp4" => Ok(Self::VideoMp4),
-            _ => WireFormat::parse(&base).map(Self::Wire).ok_or_else(|| S2Error::Parse {
-                message: format!("unsupported output format `{raw}`"),
-                hint: "Supported `as` formats: json, ndjson, cbor, cbor-seq, protobuf (pb), proto, sse, multipart (mjpeg, multipart/x-mixed-replace), text/plain, text/x-ansi, png (image/png), jpeg (image/jpeg), wav (audio/wav), aac (audio/aac), mp3 (audio/mpeg), mp4 (video/mp4, h264, fmp4)."
-                    .into(),
-            }),
-        }
-    }
-
-    /// Returns the canonical HTTP `Content-Type` MIME string for this format.
-    pub const fn as_mime(self) -> &'static str {
-        match self {
-            Self::TextPlain => "text/plain; charset=utf-8",
-            Self::TextAnsi => "text/x-ansi; charset=utf-8",
-            Self::ImagePng => "image/png",
-            Self::ImageJpeg => "image/jpeg",
-            Self::AudioWav => "audio/wav",
-            Self::AudioAac => "audio/aac",
-            Self::AudioMp3 => "audio/mpeg",
-            Self::VideoMp4 => "video/mp4",
-            Self::Wire(w) => w.as_mime(),
-        }
-    }
-
-    /// Extracts the underlying [`WireFormat`] if this is a structured wire format.
-    pub const fn as_wire_format(self) -> Option<WireFormat> {
-        match self {
-            Self::Wire(w) => Some(w),
-            Self::TextPlain
-            | Self::TextAnsi
-            | Self::ImagePng
-            | Self::ImageJpeg
-            | Self::AudioWav
-            | Self::AudioAac
-            | Self::AudioMp3
-            | Self::VideoMp4 => None,
-        }
-    }
-
-    /// Returns `true` when the caller explicitly requested lossy JPEG (`as image/jpeg` / `as jpeg`).
-    pub const fn prefers_jpeg(self) -> bool {
-        matches!(self, Self::ImageJpeg)
-    }
-
-    /// Returns `true` when this output format is a continuous audio or video media container/stream.
-    pub const fn is_media_stream(self) -> bool {
-        matches!(
-            self,
-            Self::AudioWav | Self::AudioAac | Self::AudioMp3 | Self::VideoMp4
-        )
-    }
-}
+pub use s2_spec::S2OutputFormat;
 
 /// Converts a span- and typo-rich [`CodecError`] into a clean [`S2Error::Parse`].
 pub fn codec_err_to_s2(err: CodecError) -> S2Error {
@@ -301,7 +124,10 @@ pub fn codec_err_to_s2(err: CodecError) -> S2Error {
                 hint.push_str(&format!("Valid entities: {}.", valid_entities.join(", ")));
             }
             S2Error::Parse {
-                message: format!("unknown entity `{entity}` at bytes {}..{}", span.start, span.end),
+                message: format!(
+                    "unknown entity `{entity}` at bytes {}..{}",
+                    span.start, span.end
+                ),
                 hint: hint.trim().to_owned(),
             }
         }
@@ -380,7 +206,8 @@ pub fn codec_err_to_s2(err: CodecError) -> S2Error {
             hint,
         } => S2Error::Parse {
             message: format!("{message} (bytes {}..{})", span.start, span.end),
-            hint: hint.unwrap_or_else(|| "Check query syntax with `s2 help` or `s2 describe`.".into()),
+            hint: hint
+                .unwrap_or_else(|| "Check query syntax with `s2 help` or `s2 describe`.".into()),
         },
         CodecError::InvalidClauseValue {
             clause,
@@ -443,37 +270,41 @@ pub fn codec_err_to_s2(err: CodecError) -> S2Error {
 }
 
 impl crate::S2Engine {
-    /// Resolve aliases through the same registry used by the shell decoder.
     pub fn describe_tool_for_entity(&self, entity: &str) -> Option<serde_json::Value> {
-        use s2_spec::*;
-        if entity == "card" {
-            return Some(self.permitted_tool::<MachineCard>(CanonicalDomain::Card, entity));
-        }
-        let name = crate::codec::s2_codec().codec().resolve_entity(entity)?;
-        let domain = match name {
-            "dependencies" => CanonicalDomain::Services,
-            "exports" => CanonicalDomain::Devices,
-            _ => CanonicalDomain::parse(name).unwrap_or(CanonicalDomain::Capabilities),
+        let resource = ResourcePath::resolve(entity)?;
+        let n = resource.node();
+        let policy = self.policy();
+        let verb = if n.verbs.contains(&PolicyVerb::Read) {
+            PolicyVerb::Read
+        } else {
+            PolicyVerb::Stream
         };
-        if domain == CanonicalDomain::Capabilities && name != "capabilities" {
-            let source = match entity {
-                "system.audio.devices.recording" | "system.audio.devices.playback" => entity,
-                "system.packages.updates" | "packages.updates" | "pkg.updates" => "system.packages.updates",
-                "display.preview" | "system.display.preview" | "screen.preview" => "system.display.preview",
-                _ => match name {
-                "display.capture" => "system.display.capture",
-                "audio.spectrum" => "system.audio.spectrum",
-                _ => name,
-                },
-            };
-            if !self.policy().effective_ceiling(source, PolicyVerb::Read, self.caller_read_only)
-                .allows(self.caller_ring)
-            {
-                return None;
+        if !policy
+            .effective_ceiling(n.path, verb, self.caller_read_only)
+            .allows(self.caller_ring)
+        {
+            return None;
+        }
+        let mut tool = n.describe?(
+            resource,
+            self.caller_ring,
+            &policy,
+            crate::DEFAULT_WIRE_LIMITS,
+        );
+        if self.caller_ring != TrustRing::Local {
+            // Projection-only fields are masked and must not be advertised as operands.
+            let hidden: Vec<_> = tool["inputSchema"]["x-linqr-entity"]["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, field)| field["x-linqr-usages"] == serde_json::json!(["project"]))
+                .map(|(name, _)| name.clone())
+                .collect();
+            if !hidden.is_empty() {
+                crate::context::hide_projection_only(&mut tool, &hidden);
             }
         }
-        let entry = registry().iter().find(|entry| entry.name == name)?;
-        Some((entry.describe)(self, domain, name))
+        Some(tool)
     }
 
     /// Describe only columns offered to this caller, without changing the shared hot codec.
@@ -481,9 +312,13 @@ impl crate::S2Engine {
         let mut descriptor = self.codec_descriptor();
         for entity in &mut descriptor.entities {
             let tool = self.describe_tool_for_entity(&entity.name);
-            entity.columns.retain(|column| tool.as_ref().is_some_and(|tool| {
-                tool["inputSchema"]["x-linqr-entity"]["properties"].get(&column.name).is_some()
-            }));
+            entity.columns.retain(|column| {
+                tool.as_ref().is_some_and(|tool| {
+                    tool["inputSchema"]["x-linqr-entity"]["properties"]
+                        .get(&column.name)
+                        .is_some()
+                })
+            });
         }
         descriptor
     }
@@ -496,11 +331,14 @@ mod tests {
     #[test]
     fn disallowed_field_hints_use_only_clause_permitted_fields() {
         for (valid_fields, expected_hint) in [
-            (vec!["id".into(), "name".into()], "Valid fields for `where`: id, name"),
+            (
+                vec!["id".into(), "name".into()],
+                "Valid fields for `where`: id, name",
+            ),
             (vec![], "Remove the `where` clause."),
         ] {
             let err = codec_err_to_s2(CodecError::DisallowedField {
-                entity: "processes".into(),
+                entity: "system.process.inventory".into(),
                 field: "command".into(),
                 clause: "where",
                 valid_fields,
@@ -511,7 +349,7 @@ mod tests {
             };
             assert_eq!(
                 message,
-                "field `command` is not allowed in `where` on `processes` (bytes 6..13)"
+                "field `command` is not allowed in `where` on `system.process.inventory` (bytes 6..13)"
             );
             assert_eq!(hint, expected_hint);
         }
@@ -522,43 +360,25 @@ mod tests {
         let cache = s2_codec();
         let desc = cache.codec().describe();
 
-        for entity in [
-            "processes",
-            "services",
-            "dependencies",
-            "devices",
-            "exports",
-            "memory",
-            "storage",
-            "sockets",
-            "metrics",
-            "lan",
-            "capabilities",
-            "system.audio.devices",
-            "system.clipboard.mime",
-            "system.display.monitors",
-            "audio.spectrum",
-            "display.capture",
-            "system.events",
-        ] {
-            assert!(
-                cache.codec().schema(entity).is_some(),
-                "expected registered entity `{entity}`"
+        for node in Catalog::nodes() {
+            assert_eq!(
+                cache.codec().schema(node.path).is_some(),
+                node.schema.is_some(),
+                "{}",
+                node.path
             );
         }
-
-        // Verify key aliases resolve cleanly
-        assert_eq!(cache.codec().resolve_entity("audio.devices"), Some("system.audio.devices"));
-        assert_eq!(cache.codec().resolve_entity("clipboard.mime"), Some("system.clipboard.mime"));
-        assert_eq!(cache.codec().resolve_entity("display.monitors"), Some("system.display.monitors"));
-        assert_eq!(cache.codec().resolve_entity("screen.monitors"), Some("system.display.monitors"));
-        assert_eq!(cache.codec().resolve_entity("screen.capture"), Some("display.capture"));
-        assert_eq!(cache.codec().resolve_entity("display.preview"), Some("display.capture"));
-        assert_eq!(cache.codec().resolve_entity("screen.preview"), Some("display.capture"));
-        assert_eq!(cache.codec().resolve_entity("pools"), Some("memory"));
-        assert_eq!(cache.codec().resolve_entity("deps"), Some("dependencies"));
-        assert_eq!(cache.codec().resolve_entity("events"), Some("system.events"));
-        assert_eq!(cache.codec().resolve_entity("event"), Some("system.events"));
+        for alias in [
+            "pools",
+            "deps",
+            "event",
+            "lan",
+            "processes",
+            "services",
+            "screen.capture",
+        ] {
+            assert!(cache.codec().resolve_entity(alias).is_none(), "{alias}");
+        }
 
         // Verify declared host clauses
         assert!(desc.clauses.len() >= 13);
@@ -567,14 +387,25 @@ mod tests {
             .iter()
             .find(|c| c.name == "compression")
             .expect("compression clause");
-        assert_eq!(comp.allowed_values, vec!["auto", "lossless", "lossy", "none"]);
+        assert_eq!(
+            comp.allowed_values,
+            vec!["auto", "lossless", "lossy", "none"]
+        );
 
         // Hot cache decodes & hits on second call
         let first = cache
-            .decode_hot("processes", "where name = s2.exe take 5 as protobuf", 0)
+            .decode_hot(
+                "system.process.inventory",
+                "where name = s2.exe take 5 as protobuf",
+                0,
+            )
             .unwrap();
         let second = cache
-            .decode_hot("processes", "where name = s2.exe take 5 as protobuf", 0)
+            .decode_hot(
+                "system.process.inventory",
+                "where name = s2.exe take 5 as protobuf",
+                0,
+            )
             .unwrap();
         assert_eq!(first, second);
         assert_eq!(first.clauses.value("as"), Some("protobuf"));
@@ -584,7 +415,7 @@ mod tests {
         // Proto3 schema generation works for registered entities
         let proto = cache
             .codec()
-            .proto_schema("processes", Some("s2.v1"))
+            .proto_schema("system.process.inventory", Some("s2.v1"))
             .expect("proto3 schema");
         assert!(proto.contains("syntax = \"proto3\";"));
         assert!(proto.contains("package s2.v1;"));
@@ -659,23 +490,65 @@ mod tests {
         );
         assert_eq!(S2OutputFormat::ImagePng.as_mime(), "image/png");
         assert_eq!(S2OutputFormat::ImageJpeg.as_mime(), "image/jpeg");
-        assert_eq!(S2OutputFormat::parse("wav").unwrap(), S2OutputFormat::AudioWav);
-        assert_eq!(S2OutputFormat::parse("wave").unwrap(), S2OutputFormat::AudioWav);
-        assert_eq!(S2OutputFormat::parse("audio/wav").unwrap(), S2OutputFormat::AudioWav);
-        assert_eq!(S2OutputFormat::parse("audio/x-wav").unwrap(), S2OutputFormat::AudioWav);
+        assert_eq!(
+            S2OutputFormat::parse("wav").unwrap(),
+            S2OutputFormat::AudioWav
+        );
+        assert_eq!(
+            S2OutputFormat::parse("wave").unwrap(),
+            S2OutputFormat::AudioWav
+        );
+        assert_eq!(
+            S2OutputFormat::parse("audio/wav").unwrap(),
+            S2OutputFormat::AudioWav
+        );
+        assert_eq!(
+            S2OutputFormat::parse("audio/x-wav").unwrap(),
+            S2OutputFormat::AudioWav
+        );
         assert_eq!(S2OutputFormat::AudioWav.as_mime(), "audio/wav");
-        assert_eq!(S2OutputFormat::parse("aac").unwrap(), S2OutputFormat::AudioAac);
-        assert_eq!(S2OutputFormat::parse("audio/aac").unwrap(), S2OutputFormat::AudioAac);
-        assert_eq!(S2OutputFormat::parse("audio/mp4").unwrap(), S2OutputFormat::AudioAac);
+        assert_eq!(
+            S2OutputFormat::parse("aac").unwrap(),
+            S2OutputFormat::AudioAac
+        );
+        assert_eq!(
+            S2OutputFormat::parse("audio/aac").unwrap(),
+            S2OutputFormat::AudioAac
+        );
+        assert_eq!(
+            S2OutputFormat::parse("audio/mp4").unwrap(),
+            S2OutputFormat::AudioAac
+        );
         assert_eq!(S2OutputFormat::AudioAac.as_mime(), "audio/aac");
-        assert_eq!(S2OutputFormat::parse("mp3").unwrap(), S2OutputFormat::AudioMp3);
-        assert_eq!(S2OutputFormat::parse("audio/mpeg").unwrap(), S2OutputFormat::AudioMp3);
-        assert_eq!(S2OutputFormat::parse("audio/mp3").unwrap(), S2OutputFormat::AudioMp3);
+        assert_eq!(
+            S2OutputFormat::parse("mp3").unwrap(),
+            S2OutputFormat::AudioMp3
+        );
+        assert_eq!(
+            S2OutputFormat::parse("audio/mpeg").unwrap(),
+            S2OutputFormat::AudioMp3
+        );
+        assert_eq!(
+            S2OutputFormat::parse("audio/mp3").unwrap(),
+            S2OutputFormat::AudioMp3
+        );
         assert_eq!(S2OutputFormat::AudioMp3.as_mime(), "audio/mpeg");
-        assert_eq!(S2OutputFormat::parse("mp4").unwrap(), S2OutputFormat::VideoMp4);
-        assert_eq!(S2OutputFormat::parse("video/mp4").unwrap(), S2OutputFormat::VideoMp4);
-        assert_eq!(S2OutputFormat::parse("h264").unwrap(), S2OutputFormat::VideoMp4);
-        assert_eq!(S2OutputFormat::parse("fmp4").unwrap(), S2OutputFormat::VideoMp4);
+        assert_eq!(
+            S2OutputFormat::parse("mp4").unwrap(),
+            S2OutputFormat::VideoMp4
+        );
+        assert_eq!(
+            S2OutputFormat::parse("video/mp4").unwrap(),
+            S2OutputFormat::VideoMp4
+        );
+        assert_eq!(
+            S2OutputFormat::parse("h264").unwrap(),
+            S2OutputFormat::VideoMp4
+        );
+        assert_eq!(
+            S2OutputFormat::parse("fmp4").unwrap(),
+            S2OutputFormat::VideoMp4
+        );
         assert_eq!(S2OutputFormat::VideoMp4.as_mime(), "video/mp4");
         assert!(S2OutputFormat::AudioWav.is_media_stream());
         assert!(S2OutputFormat::VideoMp4.is_media_stream());

@@ -711,7 +711,7 @@ mod tests {
             port,
             "/api/v1/s2",
             &ExecBody {
-                cmd: "this services count",
+                cmd: "this system.service.inventory count",
             },
             Duration::from_secs(2),
             Duration::from_secs(2),
@@ -720,7 +720,7 @@ mod tests {
 
         let received_req = handle.join().expect("server thread");
         assert!(received_req.starts_with("POST /api/v1/s2 HTTP/1.1\r\n"));
-        assert!(received_req.contains("\"cmd\":\"this services count\""));
+        assert!(received_req.contains("\"cmd\":\"this system.service.inventory count\""));
         assert_eq!(got, expected);
     }
 
@@ -880,8 +880,16 @@ mod tests {
             let (port, worker) = spawn_single_response_server(reply.as_bytes().to_vec());
             let limit = Duration::from_secs(2);
             let (kind, _) = send_http_request_classified(
-                "GET", "127.0.0.1", port, "/", None, "*/*", limit, limit,
-            ).unwrap_err();
+                "GET",
+                "127.0.0.1",
+                port,
+                "/",
+                None,
+                "*/*",
+                limit,
+                limit,
+            )
+            .unwrap_err();
             assert_eq!(kind, FleetFailureKind::InvalidResponse);
             worker.join().unwrap();
         }

@@ -257,7 +257,7 @@ mod tests {
                     requires_elevation: true,
                     elevation_tool: "sudo".into(),
                     impact_without: "Local CLI and localhost web console work normally.".into(),
-                    unlocks: "LAN mDNS discovery and remote `s2 lan` fleet queries.".into(),
+                    unlocks: "LAN mDNS discovery and remote `s2 peer.inventory` fleet queries.".into(),
                     detected_detail: "firewall.service active; 7722/tcp blocked".into(),
                     native_commands: vec!["sudo nixos-rebuild switch".into()],
                     config_snippet: Some(

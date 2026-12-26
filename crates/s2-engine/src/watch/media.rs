@@ -14,7 +14,7 @@ struct ConsoleWatchState {
 /// Starts a demand-activated incremental virtual console diff stream (`system.console`).
 ///
 /// Zero background threads and 0% idle load when dropped. Polls
-/// [`PlatformAdapter::namespace_console_screen`] at `spec.interval` (default `500ms`,
+/// [`DesktopAdapter::namespace_console_screen`] at `spec.interval` (default `500ms`,
 /// clamped to a `100ms` floor), emits an initial `full: true` [`ConsoleDiffEvent`] (unless
 /// `spec.no_initial` is set), and subsequently emits **only** when [`ConsoleScreen::diff_from`]
 /// detects changed rows, dimensions, active state, or cursor movement.
@@ -22,11 +22,24 @@ pub fn watch_console_stream(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<ConsoleDiffEvent, S2Error>> + Send>> {
+    if let Some(target) = spec
+        .console
+        .as_ref()
+        .map(ConsoleWatchTarget::policy_namespace)
+        && let Err(e) = engine.check_policy(
+            &target,
+            s2_spec::PolicyVerb::Stream,
+            engine.caller_ring,
+            engine.caller_read_only,
+        )
+    {
+        return Box::pin(stream::once(async move { Err(e) }));
+    }
     let Some(target) = spec.console.clone() else {
         return Box::pin(stream::once(async {
             Err(S2Error::Parse {
                 message: "missing console target in watch specification".into(),
-                hint: "Try `s2 watch console` or `s2 watch console/tty1`.".into(),
+                hint: "Try `s2 watch console.screen` or `s2 watch console/tty1.screen`.".into(),
             })
         }));
     };
@@ -137,11 +150,7 @@ mod capture {
         }
         Selection::with_permit(
             &query,
-            permit_for_ring(
-                CanonicalDomain::Capabilities,
-                engine.caller_ring,
-                &engine.policy(),
-            ),
+            s2_spec::permits::permit_for_authorized_source(engine.caller_ring),
         )
     }
 
@@ -190,6 +199,19 @@ mod capture {
         engine: Arc<S2Engine>,
         spec: WatchSpec,
     ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+        if let Some(target) = spec
+            .spectrum
+            .as_ref()
+            .map(SpectrumWatchTarget::policy_namespace)
+            && let Err(e) = engine.check_policy(
+                &target,
+                s2_spec::PolicyVerb::Stream,
+                engine.caller_ring,
+                engine.caller_read_only,
+            )
+        {
+            return Box::pin(stream::once(async move { Err(e) }));
+        }
         let deadline = spec.within.map(|d| tokio::time::Instant::now() + d);
         let target = match spec.spectrum.clone() {
             Some(t) => t,
@@ -197,7 +219,7 @@ mod capture {
                 return Box::pin(stream::once(async {
                     Err(S2Error::Parse {
                         message: "missing audio spectrum target in watch specification".into(),
-                        hint: "Try `s2 watch audio.spectrum bins=24 layout=mono`.".into(),
+                        hint: "Try `s2 watch audio.playback.spectrum bins=24 layout=mono`.".into(),
                     })
                 }));
             }
@@ -209,7 +231,7 @@ mod capture {
                 Err(e) => return Box::pin(stream::once(async move { Err(e) })),
             };
         let (sub, pending_err) = match engine.audio_tap_hub().subscribe_analyzed(
-            engine.adapter(),
+            &engine.media_adapter(),
             target.device_key.as_deref(),
             target.direction,
         ) {
@@ -298,7 +320,7 @@ mod capture {
                 let ev = S2StreamEvent {
                     seq: st.seq,
                     timestamp_ms: frame.ts_ms,
-                    domain: "system.audio.spectrum".to_owned(),
+                    domain: "system.audio.playback.spectrum".to_owned(),
                     event,
                     key: frame.device_id,
                     changed_fields: Vec::new(),
@@ -309,43 +331,7 @@ mod capture {
         }))
     }
 
-    pub(crate) fn frame_filter<T: Queryable>(
-        query: Option<&WireQuery>,
-    ) -> Result<Option<AuthorizedRule<T>>, S2Error> {
-        frame_filter_for_ring(query, TrustRing::Local)
-    }
-
-    fn frame_filter_for_ring<T: Queryable>(
-        query: Option<&WireQuery>,
-        ring: TrustRing,
-    ) -> Result<Option<AuthorizedRule<T>>, S2Error> {
-        let Some(query) = query else { return Ok(None) };
-        let predicate = WireQuery {
-            select: None,
-            ..query.clone()
-        };
-        if predicate == WireQuery::default() {
-            return Ok(None);
-        }
-        permit_for_ring::<T>(
-            CanonicalDomain::Capabilities,
-            ring,
-            &CapabilityPolicy::default(),
-        )
-        .compile(&predicate)
-        .map(Some)
-        .map_err(|e| query_error(T::NAME, e))
-    }
-
-    pub(crate) fn matches_frame<T: Queryable>(
-        filter: Option<&AuthorizedRule<T>>,
-        scalar: impl FnOnce() -> T,
-    ) -> Result<bool, S2Error> {
-        match filter {
-            None => Ok(true),
-            Some(rule) => rule.matches(&scalar()).map_err(|e| query_error(T::NAME, e)),
-        }
-    }
+    use s2_media::filter::{frame_filter_for_ring, matches_frame};
 
     fn serialize_display_packet(
         packet: &DisplayStreamPacket,
@@ -381,11 +367,32 @@ mod capture {
         engine: Arc<S2Engine>,
         spec: WatchSpec,
     ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
+        if let Some(target) = spec
+            .display
+            .as_ref()
+            .map(DisplayWatchTarget::policy_namespace)
+            && let Err(e) = engine.check_policy(
+                &target,
+                s2_spec::PolicyVerb::Stream,
+                engine.caller_ring,
+                engine.caller_read_only,
+            )
+        {
+            return Box::pin(stream::once(async move { Err(e) }));
+        }
         if let Some(ref pipeline) = spec.pipeline {
+            if let Err(e) = crate::mcp::check_pipeline_policy(
+                &engine,
+                pipeline,
+                engine.caller_ring,
+                engine.caller_read_only,
+            ) {
+                return Box::pin(stream::once(async move { Err(e) }));
+            }
             if let Some((path, width, mode)) = pipeline.single_file_image() {
                 let prefer_jpeg = pipeline.output.prefers_jpeg();
                 return stream_file_image_raw(
-                    Arc::clone(engine.adapter()),
+                    engine.media_adapter(),
                     path.to_owned(),
                     width,
                     mode,
@@ -397,7 +404,7 @@ mod capture {
             if let Some((path, width, mode, loop_media)) = pipeline.single_file_media_visual() {
                 let prefer_jpeg = pipeline.output.prefers_jpeg();
                 return stream_file_media_raw(
-                    Arc::clone(engine.adapter()),
+                    engine.media_adapter(),
                     path.to_owned(),
                     width,
                     mode,
@@ -416,7 +423,7 @@ mod capture {
                 return Box::pin(stream::once(async {
                     Err(S2Error::Parse {
                         message: "missing display target in watch specification".into(),
-                        hint: "Try `s2 watch screen.capture width=256 mode=rgb every 500ms`."
+                        hint: "Try `s2 watch display.capture width=256 mode=rgb every 500ms`."
                             .into(),
                     })
                 }));
@@ -429,7 +436,7 @@ mod capture {
         };
         let prefer_jpeg = spec.output_format.is_some_and(S2OutputFormat::prefers_jpeg);
         let (sub, pending_err) = match engine.display_capture_hub().subscribe(
-            engine.adapter(),
+            &engine.media_adapter(),
             target.monitor_key.as_deref(),
             target.options,
             prefer_jpeg,

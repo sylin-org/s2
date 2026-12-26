@@ -20,7 +20,7 @@ use console_ui::{
 use routes::{
     all_canonical_domain_names, build_watch_url, describe_codec_handler, describe_proto_handler,
     koi_handler, lan_tile_handler, mcp_handler, policy_get_handler, policy_put_handler,
-    s2_v1_get_handler, s2_v1_post_handler,
+    s2_get_handler, s2_post_handler,
 };
 use s2_engine::{S2Engine, S2Error, WatchSpec};
 use s2_spec::{PolicyDenial, TrustRing};
@@ -81,12 +81,12 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/ui/kit/settings.js", get(settings_js_handler))
         .route("/ui/app.js", get(app_js_handler))
         .route("/ui/assets/s2-mascot.png", get(mascot_png_handler))
-        .route("/api/v1/s2", get(s2_v1_get_handler).post(s2_v1_post_handler))
+        .route("/api/v1/s2", get(s2_get_handler).post(s2_post_handler))
         .route("/api/v1/policy", get(policy_get_handler).put(policy_put_handler))
         .route("/api/v1/tile/{target}", get(lan_tile_handler))
         .route("/api/v1/koi", get(koi_handler))
         .route("/api/v1/codec", get(describe_codec_handler))
-        .route("/api/v1/proto/{*entity}", get(describe_proto_handler))
+        .route("/api/v1/proto/{resource}", get(describe_proto_handler))
         .route("/mcp", post(mcp_handler))
         .with_state(state)
 }
@@ -156,7 +156,7 @@ pub async fn serve_observed(
     let posture = engine.policy().posture;
 
     eprintln!(
-        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode}, posture={posture})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/v1/s2?c=card | /api/v1/s2?c=describe | /api/v1/s2?c=watch%20services",
+        "S² Semantic Substrate Web Adapter v{}\n  listening : http://{bound}\n  adapter   : {} ({:?}, mode={mode}, posture={posture})\n  browser   : http://{bound}/   (Accept: text/html)\n  agents    : curl http://{bound}/ | /api/v1/s2?c=card | /api/v1/s2?c=describe | /api/v1/s2?c=watch%20system.service.inventory",
         env!("CARGO_PKG_VERSION"),
         info.adapter_id,
         info.elevation,
@@ -277,7 +277,7 @@ impl ApiError {
                 let mut body = ErrorBody::simple(
                     "unknown_domain",
                     format!("unknown domain `{requested}`"),
-                    "Inspect GET /api/v1/s2?c=describe for all available domains and aliases.",
+                    "Inspect GET /api/v1/s2?c=describe for all available resources and monikers.",
                 );
                 body.available_domains = Some(all_canonical_domain_names());
                 Self::new(StatusCode::NOT_FOUND, body)
@@ -303,7 +303,7 @@ impl ApiError {
                     "capability_unavailable",
                     format!("capability `{namespace}` is unavailable on `{host}`: {reason}"),
                     if siblings.is_empty() {
-                        "List active capabilities via GET /api/v1/s2?c=capabilities.".into()
+                        "List active capabilities via GET /api/v1/s2?c=capability.inventory.".into()
                     } else {
                         format!("Available sibling capabilities: {}", siblings.join(", "))
                     },

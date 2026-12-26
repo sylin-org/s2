@@ -9,7 +9,8 @@ use super::{
     MONITOR_QUERY_TIMEOUT, detect_display_env, emit_tty_osc_color, finalize_monitors, parse_ppm_p6,
     run_display_cmd,
 };
-use crate::namespaces::{AppearanceBackend, LinuxNamespaceProbe, command_in_path};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
+use crate::command::command_in_path;
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 

@@ -98,7 +98,7 @@ fn parse_clipboard_set_tokens(tokens: &[String]) -> Option<(NamespacePath, Vec<S
         return None;
     }
     let path = NamespacePath::parse(&slice[1]).ok()?;
-    if !matches!(path.canonical.as_str(),"system.clipboard"|"system.clipboard.content") {
+    if path.canonical!="system.clipboard.content" {
         return None;
     }
     let mut dry_run = false;
@@ -163,7 +163,7 @@ fn try_execute_clipboard_set(
             Err(err) => {
                 return Some(Err((
                     format!("failed to read stdin: {err}"),
-                    Some("Pipe input via stdin, e.g. `cat img.png | s2 set clipboard - image/png`.".into()),
+                    Some("Pipe input via stdin, e.g. `cat img.png | s2 set clipboard.content - image/png`.".into()),
                 )));
             }
         };
@@ -267,7 +267,7 @@ fn try_parse_describe_proto(tokens: &[String]) -> Option<String> {
         return None;
     }
 
-    let entity = if let Some(domain) = CanonicalDomain::parse(target) {
+    let entity = if let Some(domain) = ResourcePath::resolve(target) {
         domain.name().to_owned()
     } else if let Ok(path) = NamespacePath::parse(target) {
         path.canonical

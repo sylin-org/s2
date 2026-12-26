@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use linqr_codec::wire::{cbor, protobuf};
 use linqr_wire::WireQuery;
 use s2_engine::{S2Command, S2Response, parse_command_str};
-use s2_spec::{CanonicalDomain, KoiSpaceSummary, NamespaceValue, StreamEventKind};
+use s2_spec::{ResourcePath, KoiSpaceSummary, NamespaceValue, StreamEventKind};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -204,7 +204,7 @@ async fn root_content_negotiation_json_manifest_and_html_console() {
     assert!(eps["GET /api/v1/tile/{target}"].is_string());
     assert!(eps["GET /api/v1/koi"].is_string());
     assert!(eps["GET /api/v1/codec"].is_string());
-    assert!(eps["GET /api/v1/proto/{entity}"].is_string());
+    assert!(eps["GET /api/v1/proto/{resource}"].is_string());
     assert!(eps["POST /mcp"].is_string());
     assert!(manifest["linq_grammar"].as_str().unwrap().contains("where"));
     assert!(manifest["next_step"].as_str().unwrap().contains("/api/v1/s2"));
@@ -269,24 +269,24 @@ async fn root_content_negotiation_json_manifest_and_html_console() {
     assert!(html_res.body.contains("data-view=\"ask\""));
     assert!(html_res.body.contains("_s2._tcp.local."));
     assert!(html_res.body.contains("data-cmd=\"card\""));
-    assert!(html_res.body.contains("data-cmd=\"lan cards\""));
-    assert!(html_res.body.contains("data-cmd=\"lan cards where dram_mb lt 8192 count\""));
-    assert!(html_res.body.contains("data-cmd=\"lan/all doctor\""));
-    assert!(html_res.body.contains("data-cmd=\"devices where bus.bottlenecked\""));
+    assert!(html_res.body.contains("data-cmd=\"peer.inventory\""));
+    assert!(html_res.body.contains("data-cmd=\"peer.inventory where dram_mb lt 8192 count\""));
+    assert!(html_res.body.contains("data-cmd=\"fleet/all doctor\""));
+    assert!(html_res.body.contains("data-cmd=\"system.device.inventory where bus.bottlenecked\""));
     assert!(
         html_res
             .body
-            .contains("data-cmd=\"devices having exports where domain=storage\"")
+            .contains("data-cmd=\"system.device.inventory having exports where domain=storage\"")
     );
     assert!(
         html_res
             .body
-            .contains("data-cmd=\"services where status=up and exposure=wildcard\"")
+            .contains("data-cmd=\"system.service.inventory where status=up and exposure=wildcard\"")
     );
     assert!(
         html_res
             .body
-            .contains("data-cmd=\"services having dependencies where target=RpcSs\"")
+            .contains("data-cmd=\"system.service.inventory having dependencies where target=RpcSs\"")
     );
 }
 
@@ -349,27 +349,21 @@ async fn help_describe_and_ask_cold_discovery_routes() {
 
     // GET /api/v1/s2?c=describe%20services
     let svc_res =
-        http_request(srv.addr, "GET", &s2_get_url("describe services"), &[], None).await;
+        http_request(srv.addr, "GET", &s2_get_url("describe system.service.inventory"), &[], None).await;
     assert_eq!(svc_res.status, 200);
     let desc: Value = serde_json::from_str(&svc_res.body).unwrap();
     assert_eq!(desc["kind"], "describe_domain");
-    assert_eq!(desc["domain"], "services");
+    assert_eq!(desc["domain"], "system.service.inventory");
     assert_eq!(desc["verbs"].as_array().unwrap().len(), 5);
     assert!(desc["json_schema"].is_object());
 
-    // GET /api/v1/s2?c=describe%20nonexistent -> 404 JSON with available_domains
+    // Unknown resources report a parse error with a next command.
     let missing =
         http_request(srv.addr, "GET", &s2_get_url("describe nonexistent"), &[], None).await;
-    assert_eq!(missing.status, 404);
-    let err: Value = serde_json::from_str(&missing.body).unwrap();
-    assert_eq!(err["kind"], "unknown_domain");
-    assert!(
-        err["available_domains"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d == "services")
-    );
+    assert_eq!(missing.status,400);
+    let err:Value=serde_json::from_str(&missing.body).unwrap();
+    assert_eq!(err["kind"],"parse");
+    assert!(err["hint"].as_str().unwrap().contains("describe"));
 
     // GET /api/v1/s2?c=ask%20gpu%20vram
     let ask_get = http_request(srv.addr, "GET", &s2_get_url("ask gpu vram"), &[], None).await;
@@ -378,13 +372,13 @@ async fn help_describe_and_ask_cold_discovery_routes() {
     assert_eq!(ask_v["cold_inert"], true);
     assert!(!ask_v["matches"].as_array().unwrap().is_empty());
 
-    // POST /api/v1/s2 {"c":"ask gpu vram"}
+    // POST /api/v1/s2 {"cmd":"ask gpu vram"}
     let ask_post = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"ask gpu vram"}"#),
+        Some(r#"{"cmd":"ask gpu vram"}"#),
     )
     .await;
     assert_eq!(ask_post.status, 200);
@@ -414,11 +408,11 @@ async fn this_rollup_doctor_domain_queries_and_point_lookups() {
     assert_eq!(doc_v["coverage"]["state"], "available");
     assert!(doc_v["anomaly_count"].as_u64().unwrap() >= 3);
 
-    // GET /api/v1/s2?c=services%20where%20status=up
+    // GET /api/v1/s2?c=system.service.inventory%20where%20status=up
     let q_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("services where status=up"),
+        &s2_get_url("system.service.inventory where status=up"),
         &[],
         None,
     )
@@ -426,14 +420,14 @@ async fn this_rollup_doctor_domain_queries_and_point_lookups() {
     assert_eq!(q_res.status, 200);
     let q_v: Value = serde_json::from_str(&q_res.body).unwrap();
     assert_eq!(q_v["kind"], "query_result");
-    assert_eq!(q_v["domain"], "services");
+    assert_eq!(q_v["domain"], "system.service.inventory");
     assert_eq!(q_v["count"], 3);
 
-    // Projection & sort query: services where status=up orderby id asc take 1 select id,category
+    // Projection & sort query: system.service.inventory where status=up orderby id asc take 1 select id,category
     let ind_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("services where status=up orderby id asc take 1 select id,category"),
+        &s2_get_url("system.service.inventory where status=up orderby id asc take 1 select id,category"),
         &[],
         None,
     )
@@ -446,20 +440,18 @@ async fn this_rollup_doctor_domain_queries_and_point_lookups() {
 
     // O(1) point lookup: GET /api/v1/s2?c=services%20EventLog
     let pt_res =
-        http_request(srv.addr, "GET", &s2_get_url("services EventLog"), &[], None).await;
+        http_request(srv.addr, "GET", &s2_get_url("service/EventLog"), &[], None).await;
     assert_eq!(pt_res.status, 200);
     let pt_v: Value = serde_json::from_str(&pt_res.body).unwrap();
-    assert_eq!(pt_v["kind"], "query_result");
-    assert_eq!(pt_v["domain"], "services");
-    assert_eq!(pt_v["count"], 1);
-    assert_eq!(pt_v["details"], true);
-    assert_eq!(pt_v["rows"][0]["id"], "EventLog");
+    assert_eq!(pt_v["kind"], "namespace_read");
+    assert_eq!(pt_v["namespace"],"system.service/EventLog");
+    assert_eq!(pt_v["value"]["entries"]["id"], "EventLog");
 
     // Missing point lookup -> 404 JSON
     let nf_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("services NoSuchService"),
+        &s2_get_url("service/NoSuchService"),
         &[],
         None,
     )
@@ -475,10 +467,10 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
 
     // 1. Shell-Native LINQ `c`/`cmd` string (clean `this`-free default & explicit `this` compat)
     for cmd in [
-        "services where status=up orderby id asc take 1",
-        "this services where status=up orderby id asc take 1",
+        "system.service.inventory where status=up orderby id asc take 1",
+        "this system.service.inventory where status=up orderby id asc take 1",
     ] {
-        let cmd_body = json!({"c": cmd}).to_string();
+        let cmd_body = json!({"cmd": cmd}).to_string();
         let cmd_res = http_request(
             srv.addr,
             "POST",
@@ -490,14 +482,14 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
         assert_eq!(cmd_res.status, 200);
         let cmd_v: Value = serde_json::from_str(&cmd_res.body).unwrap();
         assert_eq!(cmd_v["kind"], "query_result");
-        assert_eq!(cmd_v["domain"], "services");
+        assert_eq!(cmd_v["domain"], "system.service.inventory");
         assert_eq!(cmd_v["count"], 1);
         assert_eq!(cmd_v["rows"][0]["id"], "Dhcp");
     }
 
-    // 2. Direct `linqr_wire::WireQuery` JSON AST (both `wire_query` and `query`/`protocol_version` aliases)
+    // 2. Direct `linqr_wire::WireQuery` JSON AST
     let wire_body = json!({
-        "domain": "devices",
+        "resource": "system.device.inventory",
         "point_key": null,
         "wire_query": {
             "filter": { "field": "bus.bottlenecked", "op": "eq", "value": true },
@@ -516,34 +508,34 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     assert_eq!(wire_res.status, 200);
     let wire_v: Value = serde_json::from_str(&wire_res.body).unwrap();
     assert_eq!(wire_v["kind"], "query_result");
-    assert_eq!(wire_v["domain"], "devices");
+    assert_eq!(wire_v["domain"], "system.device.inventory");
     assert_eq!(wire_v["count"], 2);
     assert_eq!(wire_v["rows"][0]["id"], "usb-ssd-1");
     assert_eq!(wire_v["rows"][1]["id"], "net-0");
 
-    let alias_wire_body = json!({
-        "protocol_version": s2_spec::WIRE_QUERY_PROTOCOL_VERSION,
-        "domain": "memory",
-        "query": { "take": 1, "select": ["id"] }
+    let memory_wire_body = json!({
+        "version": s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION,
+        "resource": "system.compute.memory.inventory",
+        "wire_query": { "take": 1, "select": ["id"] }
     })
     .to_string();
-    let alias_wire_res = http_request(
+    let memory_wire_res = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(&alias_wire_body),
+        Some(&memory_wire_body),
     )
     .await;
-    assert_eq!(alias_wire_res.status, 200, "body: {}", alias_wire_res.body);
-    let alias_wire_v: Value = serde_json::from_str(&alias_wire_res.body).unwrap();
-    assert_eq!(alias_wire_v["kind"], "query_result");
-    assert_eq!(alias_wire_v["domain"], "memory");
-    assert_eq!(alias_wire_v["count"], 1);
+    assert_eq!(memory_wire_res.status, 200, "body: {}", memory_wire_res.body);
+    let memory_wire_v: Value = serde_json::from_str(&memory_wire_res.body).unwrap();
+    assert_eq!(memory_wire_v["kind"], "query_result");
+    assert_eq!(memory_wire_v["domain"], "system.compute.memory.inventory");
+    assert_eq!(memory_wire_v["count"], 1);
 
     // Showcase relation & exposure queries via POST /api/v1/s2
     let storage_exp_body =
-        json!({"cmd": "devices having exports where domain=storage"}).to_string();
+        json!({"cmd": "system.device.inventory having exports where domain=storage"}).to_string();
     let storage_exp_res = http_request(
         srv.addr,
         "POST",
@@ -557,7 +549,7 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     assert_eq!(storage_exp_v["count"], 2);
 
     let dep_body =
-        json!({"cmd": "services having dependencies where target=RpcSs"}).to_string();
+        json!({"cmd": "system.service.inventory having dependencies where target=RpcSs"}).to_string();
     let dep_res = http_request(
         srv.addr,
         "POST",
@@ -571,7 +563,7 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     assert_eq!(dep_v["count"], 2);
 
     let wildcard_body =
-        json!({"cmd": "services where status=up and exposure=wildcard"}).to_string();
+        json!({"cmd": "system.service.inventory where status=up and exposure=wildcard"}).to_string();
     let wildcard_res = http_request(
         srv.addr,
         "POST",
@@ -586,7 +578,7 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     assert_eq!(wildcard_v["rows"][0]["id"], "RpcSs");
 
     // 3. Watch command on POST /api/v1/s2 -> 400 pointing cleanly to GET /api/v1/s2?c=watch...
-    let watch_body = json!({"c": "watch services take 2 within 3s"}).to_string();
+    let watch_body = json!({"cmd": "watch system.service.inventory take 2 within 3s"}).to_string();
     let watch_res = http_request(
         srv.addr,
         "POST",
@@ -602,11 +594,11 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
         watch_v["watch_url"]
             .as_str()
             .unwrap()
-            .starts_with("/api/v1/s2?c=watch%20services")
+            .starts_with("/api/v1/s2?c=watch%20system.service.inventory")
     );
 
     // 4. Dry-run service mutation (including blast radius) & `also` concurrent batch via POST /api/v1/s2
-    let dry_body = json!({"c": "service RpcSs stop --dry-run"}).to_string();
+    let dry_body = json!({"cmd": "run service/RpcSs.stop --dry-run"}).to_string();
     let dry_res = http_request(
         srv.addr,
         "POST",
@@ -622,7 +614,7 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     assert_eq!(dry_v["blast_radius_count"], 1);
     assert_eq!(dry_v["blast_radius"], json!(["Dhcp"]));
 
-    let also_body = json!({"c": "memory also storage"}).to_string();
+    let also_body = json!({"cmd": "system.compute.memory.inventory also system.storage.volume.inventory"}).to_string();
     let also_res = http_request(
         srv.addr,
         "POST",
@@ -659,7 +651,7 @@ async fn sse_watch_streams_valid_json_frames() {
     let res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch services where status=up take 2 within 3s every 100ms"),
+        &s2_get_url("watch system.service.inventory where status=up take 2 within 3s every 100ms"),
         &[("Accept", "text/event-stream")],
         None,
     )
@@ -691,7 +683,7 @@ async fn sse_watch_streams_valid_json_frames() {
         res.body
     );
     assert_eq!(event_kinds, vec!["snapshot", "snapshot", "done"]);
-    assert_eq!(data_frames[0]["domain"], "services");
+    assert_eq!(data_frames[0]["domain"], "system.service.inventory");
     assert_eq!(data_frames[0]["seq"], 1);
     assert_eq!(data_frames[1]["seq"], 2);
     assert_eq!(data_frames[0]["row"]["status"], "up");
@@ -701,7 +693,7 @@ async fn sse_watch_streams_valid_json_frames() {
     let changes_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch services changes_only within 80ms every 25ms"),
+        &s2_get_url("watch system.service.inventory changes_only within 80ms every 25ms"),
         &[("Accept", "text/event-stream")],
         None,
     )
@@ -715,7 +707,7 @@ async fn sse_watch_streams_valid_json_frames() {
 
     // Non-watchable domain (`this`) returns structured 400 JSON error
     let bad_watch =
-        http_request(srv.addr, "GET", &s2_get_url("watch this"), &[], None).await;
+        http_request(srv.addr, "GET", &s2_get_url("watch host"), &[], None).await;
     assert_eq!(bad_watch.status, 400);
     let bw_v: Value = serde_json::from_str(&bad_watch.body).unwrap();
     assert_eq!(bw_v["kind"], "query");
@@ -744,18 +736,18 @@ async fn lan_cards_queries_and_fleet_exec_capability_pruning() {
     let srv = spawn_fleet_server(ServeOptions::default()).await;
 
     // GET /api/v1/s2?c=lan returns all 3 fixture peers
-    let all_res = http_request(srv.addr, "GET", &s2_get_url("lan"), &[], None).await;
+    let all_res = http_request(srv.addr, "GET", &s2_get_url("peer.inventory"), &[], None).await;
     assert_eq!(all_res.status, 200);
     let all_v: Value = serde_json::from_str(&all_res.body).unwrap();
     assert_eq!(all_v["kind"], "query_result");
-    assert_eq!(all_v["domain"], "lan");
+    assert_eq!(all_v["domain"], "system.peer.inventory");
     assert_eq!(all_v["count"], 3);
 
     // GET /api/v1/s2?c=lan%20cards%20where%20dram_mb%20lt%208192 returns stone-topaz-butte
     let filt_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("lan cards where dram_mb lt 8192"),
+        &s2_get_url("peer.inventory where dram_mb lt 8192"),
         &[],
         None,
     )
@@ -763,7 +755,7 @@ async fn lan_cards_queries_and_fleet_exec_capability_pruning() {
     assert_eq!(filt_res.status, 200);
     let filt_v: Value = serde_json::from_str(&filt_res.body).unwrap();
     assert_eq!(filt_v["kind"], "query_result");
-    assert_eq!(filt_v["domain"], "lan");
+    assert_eq!(filt_v["domain"], "system.peer.inventory");
     assert_eq!(filt_v["count"], 1);
     assert_eq!(filt_v["rows"][0]["id"], "stone-topaz-butte");
 
@@ -771,7 +763,7 @@ async fn lan_cards_queries_and_fleet_exec_capability_pruning() {
     let cnt_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("lan cards where dram_mb lt 8192 count"),
+        &s2_get_url("peer.inventory where dram_mb lt 8192 count"),
         &[],
         None,
     )
@@ -779,11 +771,11 @@ async fn lan_cards_queries_and_fleet_exec_capability_pruning() {
     assert_eq!(cnt_res.status, 200);
     let cnt_v: Value = serde_json::from_str(&cnt_res.body).unwrap();
     assert_eq!(cnt_v["kind"], "scalar_count");
-    assert_eq!(cnt_v["domain"], "lan");
+    assert_eq!(cnt_v["domain"], "system.peer.inventory");
     assert_eq!(cnt_v["count"], 1);
 
     // POST /api/v1/s2 with capability-pruned VRAM query across fleet
-    let fleet_body = json!({"c": "lan/all memory where medium=vram"}).to_string();
+    let fleet_body = json!({"cmd": "fleet/all system.compute.memory.inventory where medium=vram"}).to_string();
     let fleet_res = http_request(
         srv.addr,
         "POST",
@@ -820,13 +812,13 @@ async fn package_suggestions_are_readable_and_plannable_while_locked() {
     let srv = spawn_fleet_server(ServeOptions {
         read_only: true, ..ServeOptions::default()
     }).await;
-    let get = http_request(srv.addr, "GET", "/api/v1/s2?c=packages.suggestions", &[], None).await;
+    let get = http_request(srv.addr, "GET", "/api/v1/s2?c=package.suggestion.inventory", &[], None).await;
     assert_eq!(get.status, 200, "{}", get.body);
     let rows: Value = serde_json::from_str(&get.body).unwrap();
     assert_eq!(rows["rows"][0]["id"], "preview-jpeg");
-    let cmd = "run packages.suggestions.install preview-jpeg";
+    let cmd = "run package.suggestion.install preview-jpeg";
     let plan = http_request(srv.addr, "GET",
-        "/api/v1/s2?c=run%20packages.suggestions.install%20preview-jpeg%20--dry-run",
+        "/api/v1/s2?c=run%20package.suggestion.install%20preview-jpeg%20--dry-run",
         &[], None).await;
     assert_eq!(plan.status, 200, "{}", plan.body);
     let receipt: Value = serde_json::from_str(&plan.body).unwrap();
@@ -859,7 +851,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(manifest["mode"], "ro");
 
     // Non-dry-run service mutation -> 403 Forbidden
-    let mut_body = json!({"c": "service Spooler restart"}).to_string();
+    let mut_body = json!({"cmd": "run service/Spooler.restart"}).to_string();
     let mut_res = http_request(
         srv.addr,
         "POST",
@@ -877,7 +869,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     );
 
     // Batched mutation -> 403 Forbidden
-    let batch_body = json!({"c": "card then service Spooler restart"}).to_string();
+    let batch_body = json!({"cmd": "card then run service/Spooler.restart"}).to_string();
     let batch_res = http_request(
         srv.addr,
         "POST",
@@ -891,7 +883,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(batch_v["kind"], "read_only");
 
     // Fleet mutation -> 403 Forbidden
-    let lan_mut_body = json!({"c": "lan/test-01 service Spooler restart"}).to_string();
+    let lan_mut_body = json!({"cmd": "fleet/test-01 run service/Spooler.restart"}).to_string();
     let lan_mut_res = http_request(
         srv.addr,
         "POST",
@@ -905,7 +897,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(lan_mut_v["kind"], "read_only");
 
     // Dry-run mutation plan -> 200 OK
-    let dry_body = json!({"c": "service Spooler restart --dry-run"}).to_string();
+    let dry_body = json!({"cmd": "run service/Spooler.restart --dry-run"}).to_string();
     let dry_res = http_request(
         srv.addr,
         "POST",
@@ -920,8 +912,8 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(dry_v["dry_run"], true);
 
     // Read/card/snapshot/lan commands remain allowed in read-only mode
-    for cmd in ["card", "this card", "snapshot", "lan cards", "lan/all doctor"] {
-        let body = json!({"c": cmd}).to_string();
+    for cmd in ["card", "this card", "snapshot", "peer.inventory", "fleet/all doctor"] {
+        let body = json!({"cmd": cmd}).to_string();
         let res = http_request(
             srv.addr,
             "POST",
@@ -1026,14 +1018,14 @@ async fn lan_mcp_discovery_reflects_permitted_domains_and_fields() {
             .unwrap();
         assert_eq!(exec["annotations"]["readOnlyHint"], true);
         assert_eq!(exec["annotations"]["destructiveHint"], false);
-        let domains = exec["_meta"]["s2/domains"].as_array().unwrap();
-        assert_eq!(domains.contains(&json!("processes")), allowed);
+        let domains = exec["_meta"]["s2/resources"].as_array().unwrap();
+        assert_eq!(domains.contains(&json!("system.process.inventory")), allowed);
     }
     let result = lan_mcp_request(
         srv.addr,
         "tools/call",
         json!({
-            "name":"s2_discover", "arguments":{"mode":"describe","domain":"processes"}
+            "name":"s2_discover", "arguments":{"mode":"describe","resource":"system.process.inventory"}
         }),
     )
     .await;
@@ -1064,7 +1056,7 @@ async fn lan_mcp_structured_exec_veils_paths_and_denies_predicates() {
             srv.addr,
             "tools/call",
             json!({
-                "name":"s2_exec", "arguments":{"domain":"processes","wire_query":query}
+                "name":"s2_exec", "arguments":{"resource":"system.process.inventory","wire_query":query}
             }),
         )
     };
@@ -1082,7 +1074,7 @@ async fn lan_mcp_structured_exec_veils_paths_and_denies_predicates() {
     .await;
     let error = mcp_payload(&denied, true);
     assert_eq!(error["kind"], "query");
-    assert_eq!(error["domain"], "processes");
+    assert_eq!(error["domain"], "system.process.inventory");
 }
 
 #[tokio::test]
@@ -1110,7 +1102,7 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
         "method": "initialize",
         "params": {
             "protocolVersion": "2025-03-26",
-            "capabilities": {},
+            "system.capability.inventory": {},
             "clientInfo": { "name": "http-test", "version": "0.1.0" }
         }
     })
@@ -1204,7 +1196,7 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
         "method": "tools/call",
         "params": {
             "name": "s2_exec",
-            "arguments": { "cmd": "service Spooler restart" }
+            "arguments": { "cmd": "run service/Spooler.restart" }
         }
     })
     .to_string();
@@ -1225,7 +1217,7 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
         "method": "tools/call",
         "params": {
             "name": "s2_exec",
-            "arguments": { "cmd": "service Spooler restart --dry-run" }
+            "arguments": { "cmd": "run service/Spooler.restart --dry-run" }
         }
     })
     .to_string();
@@ -1254,11 +1246,11 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
 
     // 1. GET /api/v1/s2?c=capabilities returns Wave-1 descriptors
     let caps_res =
-        http_request(srv_rw.addr, "GET", &s2_get_url("capabilities"), &[], None).await;
+        http_request(srv_rw.addr, "GET", &s2_get_url("system.capability.inventory"), &[], None).await;
     assert_eq!(caps_res.status, 200);
     let caps_v: Value = serde_json::from_str(&caps_res.body).unwrap();
     assert_eq!(caps_v["kind"], "query_result");
-    assert_eq!(caps_v["domain"], "capabilities");
+    assert_eq!(caps_v["domain"], "system.capability.inventory");
     let cap_names: Vec<&str> = caps_v["rows"]
         .as_array()
         .expect("capabilities rows")
@@ -1266,10 +1258,10 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
         .filter_map(|r| r["namespace"].as_str())
         .collect();
     for expected in [
-        "system.audio.volume",
+        "system.audio.playback.volume",
         "system.appearance.theme",
         "system.clock.sync",
-        "system.clipboard.mime",
+        "system.clipboard.formats",
     ] {
         assert!(
             cap_names.contains(&expected),
@@ -1281,7 +1273,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     let caps_filt = http_request(
         srv_rw.addr,
         "GET",
-        &s2_get_url("capabilities where access=exec select namespace"),
+        &s2_get_url("system.capability.inventory where access=exec select namespace"),
         &[],
         None,
     )
@@ -1294,7 +1286,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     let vol_res = http_request(
         srv_rw.addr,
         "GET",
-        &s2_get_url("get audio.volume"),
+        &s2_get_url("get audio.playback.volume"),
         &[],
         None,
     )
@@ -1302,7 +1294,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     assert_eq!(vol_res.status, 200);
     assert!(vol_res.body.contains("\"kind\":\"namespace_read\""));
     let vol_v: Value = serde_json::from_str(&vol_res.body).unwrap();
-    assert_eq!(vol_v["namespace"], "system.audio.volume");
+    assert_eq!(vol_v["namespace"], "system.audio.playback.volume");
     assert_eq!(vol_v["value"]["type"], "float");
     assert_eq!(vol_v["value"]["value"], 0.72);
 
@@ -1310,7 +1302,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     let devs_res = http_request(
         srv_rw.addr,
         "GET",
-        &s2_get_url("get audio.devices.playback select id,name"),
+        &s2_get_url("get audio.playback.inventory select id,name"),
         &[],
         None,
     )
@@ -1318,7 +1310,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     assert_eq!(devs_res.status, 200);
     let devs_v: Value = serde_json::from_str(&devs_res.body).unwrap();
     assert_eq!(devs_v["kind"], "query_result");
-    assert_eq!(devs_v["domain"], "system.audio.devices.playback");
+    assert_eq!(devs_v["domain"], "system.audio.playback.inventory");
     let rows = devs_v["rows"].as_array().expect("playback rows");
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].as_object().unwrap().len(), 2);
@@ -1376,19 +1368,19 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     assert_eq!(clip_json_v["namespace"], "system.clipboard.content");
     assert_eq!(clip_json_v["value"]["type"], "blob");
 
-    // 5. POST /api/v1/s2 set clipboard --dry-run succeeds in --read-only mode
+    // 5. POST /api/v1/s2 set clipboard.content --dry-run succeeds in --read-only mode
     let set_dry = http_request(
         srv_ro.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"set clipboard \"hello\"","dry_run":true}"#),
+        Some(r#"{"cmd":"set clipboard.content \"hello\"","dry_run":true}"#),
     )
     .await;
     assert_eq!(set_dry.status, 200, "body: {}", set_dry.body);
     let set_dry_v: Value = serde_json::from_str(&set_dry.body).unwrap();
     assert_eq!(set_dry_v["kind"], "namespace_receipt");
-    assert_eq!(set_dry_v["namespace"], "system.clipboard");
+    assert_eq!(set_dry_v["namespace"], "system.clipboard.content");
     assert_eq!(set_dry_v["dry_run"], true);
     assert_eq!(set_dry_v["outcome"], "planned_dry_run");
 
@@ -1398,7 +1390,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"set clipboard \"hello\""}"#),
+        Some(r#"{"cmd":"set clipboard.content \"hello\""}"#),
     )
     .await;
     assert_eq!(set_live_ro.status, 403);
@@ -1411,7 +1403,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"set audio.devices.playback/stereo-mix.volume 0.42"}"#),
+        Some(r#"{"cmd":"set playback/stereo-mix.volume 0.42"}"#),
     )
     .await;
     assert_eq!(put_vol.status, 200, "body: {}", put_vol.body);
@@ -1426,7 +1418,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run clock.sync ntp.service.org","dry_run":true}"#),
+        Some(r#"{"cmd":"run clock.sync ntp.service.org","dry_run":true}"#),
     )
     .await;
     assert_eq!(sync_dry.status, 200, "body: {}", sync_dry.body);
@@ -1443,7 +1435,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run clock.sync ntp.service.org"}"#),
+        Some(r#"{"cmd":"run clock.sync ntp.service.org"}"#),
     )
     .await;
     assert_eq!(sync_live_ro.status, 403);
@@ -1529,7 +1521,7 @@ async fn host_origin_core_telemetry_policy_and_policy_path_hardening_work() {
             ("Content-Type", "application/json"),
             ("Origin", "null"),
         ],
-        Some(r#"{"c":"this"}"#),
+        Some(r#"{"cmd":"this"}"#),
     )
     .await;
     assert_eq!(evil_origin_post.status, 403, "body: {}", evil_origin_post.body);
@@ -1553,7 +1545,7 @@ async fn host_origin_core_telemetry_policy_and_policy_path_hardening_work() {
     let lan_procs = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("processes take 2"),
+        &s2_get_url("system.process.inventory take 2"),
         &[("X-Forwarded-For", "192.168.1.250")],
         None,
     )
@@ -1569,7 +1561,7 @@ async fn host_origin_core_telemetry_policy_and_policy_path_hardening_work() {
             ("Content-Type", "application/json"),
             ("X-Forwarded-For", "192.168.1.250"),
         ],
-        Some(r#"{"version":1,"domain":"processes","wire_query":{}}"#),
+        Some(r#"{"version":2,"resource":"system.process.inventory","wire_query":{}}"#),
     )
     .await;
     assert_eq!(lan_wire.status, 403, "body: {}", lan_wire.body);
@@ -1619,11 +1611,11 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     assert_eq!(pol_v["read_only_clamp"], false);
     assert_eq!(pol_v["caller_ring"], "local");
     assert_eq!(
-        pol_v["policy"]["overrides"]["system.audio.spectrum"]["stream"],
+        pol_v["policy"]["overrides"]["system.audio.playback.spectrum"]["stream"],
         "mesh"
     );
     assert_eq!(
-        pol_v["policy"]["overrides"]["system.audio.devices.recording"]["stream"],
+        pol_v["policy"]["overrides"]["system.audio.recording.inventory"]["stream"],
         "local"
     );
     assert_eq!(
@@ -1632,7 +1624,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     );
 
     // 2. Simulated Lan caller is denied (403 policy_denied) on clipboard, recording tap,
-    //    audio.spectrum, POST /api/v1/s2 get clipboard, POST /mcp get clipboard, and PUT /api/v1/policy
+    //    audio.playback.spectrum, POST /api/v1/s2 get clipboard, POST /mcp get clipboard, and PUT /api/v1/policy
     let lan_clip = http_request(
         srv.addr,
         "GET",
@@ -1652,7 +1644,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     let lan_rec = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio.devices.recording/mic-1.spectrum take 1 within 1s"),
+        &s2_get_url("watch recording/mic-1.spectrum take 1 within 1s"),
         &lan_headers,
         None,
     )
@@ -1667,7 +1659,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     let lan_spec_denied = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio.spectrum bins=8 layout=mono every 20ms take 2"),
+        &s2_get_url("watch audio.playback.spectrum bins=8 layout=mono every 20ms take 2"),
         &lan_headers,
         None,
     )
@@ -1675,7 +1667,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     assert_eq!(lan_spec_denied.status, 403, "body: {}", lan_spec_denied.body);
     let lan_spec_v: Value = serde_json::from_str(&lan_spec_denied.body).unwrap();
     assert_eq!(lan_spec_v["kind"], "policy_denied");
-    assert_eq!(lan_spec_v["namespace"], "system.audio.spectrum");
+    assert_eq!(lan_spec_v["namespace"], "system.audio.playback.spectrum");
     assert_eq!(lan_spec_v["verb"], "stream");
     assert_eq!(lan_spec_v["required_ring"], "mesh");
     assert_eq!(lan_spec_v["caller_ring"], "lan");
@@ -1688,7 +1680,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
             ("Content-Type", "application/json"),
             ("X-Forwarded-For", "192.168.1.250"),
         ],
-        Some(r#"{"c":"get clipboard"}"#),
+        Some(r#"{"cmd":"get clipboard"}"#),
     )
     .await;
     assert_eq!(lan_exec_denied.status, 403);
@@ -1734,7 +1726,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
             ("Content-Type", "application/json"),
             ("X-Forwarded-For", "192.168.1.250"),
         ],
-        Some(r#"{"namespace":"system.audio.spectrum","stream":"lan"}"#),
+        Some(r#"{"namespace":"system.audio.playback.spectrum","stream":"lan"}"#),
     )
     .await;
     assert_eq!(lan_put_policy.status, 403, "body: {}", lan_put_policy.body);
@@ -1743,26 +1735,26 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     assert_eq!(lan_put_v["required_ring"], "local");
     assert_eq!(lan_put_v["caller_ring"], "lan");
 
-    // 3. Local caller updates `system.audio.spectrum` `stream: "lan"` -> Lan caller is now allowed!
+    // 3. Local caller updates `system.audio.playback.spectrum` `stream: "lan"` -> Lan caller is now allowed!
     let local_put = http_request(
         srv.addr,
         "PUT",
         "/api/v1/policy",
         &[("Content-Type", "application/json")],
-        Some(r#"{"namespace":"system.audio.spectrum","stream":"lan"}"#),
+        Some(r#"{"namespace":"system.audio.playback.spectrum","stream":"lan"}"#),
     )
     .await;
     assert_eq!(local_put.status, 200, "body: {}", local_put.body);
     let local_put_v: Value = serde_json::from_str(&local_put.body).unwrap();
     assert_eq!(
-        local_put_v["policy"]["overrides"]["system.audio.spectrum"]["stream"],
+        local_put_v["policy"]["overrides"]["system.audio.playback.spectrum"]["stream"],
         "lan"
     );
 
     let lan_spec_ok = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio.spectrum bins=8 layout=mono every 20ms take 2 within 3s"),
+        &s2_get_url("watch audio.playback.spectrum bins=8 layout=mono every 20ms take 2 within 3s"),
         &[
             ("Accept", "text/event-stream"),
             ("X-Forwarded-For", "192.168.1.250"),
@@ -1795,7 +1787,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
         lan_spec_ok.body
     );
     for frame in &mono_data {
-        assert_eq!(frame["domain"], "system.audio.spectrum");
+        assert_eq!(frame["domain"], "system.audio.playback.spectrum");
         assert_eq!(frame["row"]["bins"], 8);
         assert_eq!(frame["row"]["layout"], "mono");
         assert_eq!(frame["row"]["bands"].as_array().unwrap().len(), 8);
@@ -1805,7 +1797,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     let stereo_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio.spectrum bins=3 layout=stereo every 20ms take 2 within 3s"),
+        &s2_get_url("watch audio.playback.spectrum bins=3 layout=stereo every 20ms take 2 within 3s"),
         &[("Accept", "text/event-stream")],
         None,
     )
@@ -1865,7 +1857,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"set audio.volume 0.5"}"#),
+        Some(r#"{"cmd":"set audio.playback.volume 0.5"}"#),
     )
     .await;
     assert_eq!(ro_write_clamped.status, 403);
@@ -1894,13 +1886,13 @@ fn parse_png_ihdr(bytes: &[u8]) -> (u32, u32, u8) {
 async fn display_http_images_json_and_per_monitor_endpoints_work() {
     let srv = spawn_fixture_server().await;
 
-    // 1. GET /api/v1/s2?c=display.monitors returns 200 with fixture monitors
+    // 1. GET /api/v1/s2?c=display.inventory returns 200 with fixture monitors
     let mons_res =
-        http_request(srv.addr, "GET", &s2_get_url("display.monitors"), &[], None).await;
+        http_request(srv.addr, "GET", &s2_get_url("display.inventory"), &[], None).await;
     assert_eq!(mons_res.status, 200, "body: {}", mons_res.body);
     let mons_v: Value = serde_json::from_str(&mons_res.body).unwrap();
     assert_eq!(mons_v["kind"], "query_result");
-    assert_eq!(mons_v["domain"], "system.display.monitors");
+    assert_eq!(mons_v["domain"], "system.display.inventory");
     let mon_rows = mons_v["rows"].as_array().expect("monitors rows");
     assert_eq!(mon_rows.len(), 2);
     assert_eq!(mon_rows[0]["id"], "mon-1");
@@ -2012,11 +2004,11 @@ async fn display_http_images_json_and_per_monitor_endpoints_work() {
     assert!(gh > 0);
     assert_eq!(g_color, 0, "expected grayscale PNG color type 0");
 
-    // 4a. Clean per-monitor slash addressing: screen.capture/mon-2 width=192
+    // 4a. Clean per-monitor slash addressing: display/mon-2.capture width=192
     let screen_mon2 = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("screen.capture/mon-2 width=192"),
+        &s2_get_url("display/mon-2.capture width=192"),
         &[("Accept", "image/png")],
         None,
     )
@@ -2031,11 +2023,11 @@ async fn display_http_images_json_and_per_monitor_endpoints_work() {
     assert!(sm2h > 0);
     assert_eq!(sm2_color, 2);
 
-    // 4b. Per-monitor preview: display.monitors/mon-2.preview with Accept: image/png
+    // 4b. Per-monitor preview: display/mon-2.preview with Accept: image/png
     let mon2_png = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("display.monitors/mon-2.preview"),
+        &s2_get_url("display/mon-2.preview"),
         &[("Accept", "image/png")],
         None,
     )
@@ -2179,11 +2171,11 @@ async fn display_sse_stream_and_policy_enforcement_work() {
     }
     assert_eq!(frames[2].1["reason"], "complete");
 
-    // 3. Per-monitor SSE via `screen.capture/mon-2`, `display.monitors/mon-2.capture`, and `select ...`
+    // 3. Per-monitor SSE via `display/mon-2.capture`, `display/mon-2.capture`, and `select ...`
     let screen_mon2_sse = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch screen.capture/mon-2 width=128 every 20ms take 1 within 3s"),
+        &s2_get_url("watch display/mon-2.capture width=128 every 20ms take 1 within 3s"),
         &[("Accept", "text/event-stream")],
         None,
     )
@@ -2198,7 +2190,7 @@ async fn display_sse_stream_and_policy_enforcement_work() {
         srv.addr,
         "GET",
         &s2_get_url(
-            "watch display.monitors/mon-2.capture width=128 every 20ms take 1 within 3s",
+            "watch display/mon-2.capture width=128 every 20ms take 1 within 3s",
         ),
         &[("Accept", "text/event-stream")],
         None,
@@ -2214,7 +2206,7 @@ async fn display_sse_stream_and_policy_enforcement_work() {
         srv.addr,
         "GET",
         &s2_get_url(
-            "watch display.capture/mon-2 every 20ms take 1 within 3s select luma,dominant_color,motion",
+            "watch display/mon-2.capture every 20ms take 1 within 3s select luma,dominant_color,motion",
         ),
         &[("Accept", "text/event-stream")],
         None,
@@ -2335,7 +2327,7 @@ fn parse_multipart_parts(
 async fn codec_describe_and_proto_schema_endpoints_work() {
     let srv = spawn_fixture_server().await;
 
-    // 0. Root manifest advertises /api/v1/codec & /api/v1/proto/{entity}
+    // 0. Root manifest advertises /api/v1/codec & /api/v1/proto/{resource}
     let root_res = http_request(
         srv.addr,
         "GET",
@@ -2347,7 +2339,7 @@ async fn codec_describe_and_proto_schema_endpoints_work() {
     assert_eq!(root_res.status, 200);
     let manifest: Value = serde_json::from_str(&root_res.body).unwrap();
     assert!(manifest["endpoints"]["GET /api/v1/codec"].is_string());
-    assert!(manifest["endpoints"]["GET /api/v1/proto/{entity}"].is_string());
+    assert!(manifest["endpoints"]["GET /api/v1/proto/{resource}"].is_string());
 
     // 1. GET /api/v1/codec -> descriptor (entities, clauses), stats, display_encoders
     let codec_res = http_request(srv.addr, "GET", "/api/v1/codec", &[], None).await;
@@ -2356,9 +2348,9 @@ async fn codec_describe_and_proto_schema_endpoints_work() {
     let entities = codec_v["descriptor"]["entities"]
         .as_array()
         .expect("descriptor.entities array");
-    assert!(entities.iter().any(|e| e["name"] == "processes"));
-    assert!(entities.iter().any(|e| e["name"] == "services"));
-    assert!(entities.iter().any(|e| e["name"] == "display.capture"));
+    assert!(entities.iter().any(|e| e["name"] == "system.process.inventory"));
+    assert!(entities.iter().any(|e| e["name"] == "system.service.inventory"));
+    assert!(entities.iter().any(|e| e["name"] == "system.display.capture"));
     let clauses = codec_v["descriptor"]["clauses"]
         .as_array()
         .expect("descriptor.clauses array");
@@ -2371,9 +2363,9 @@ async fn codec_describe_and_proto_schema_endpoints_work() {
     assert!(encoders.iter().any(|e| e == "rust/deflate-png"));
     assert!(encoders.iter().any(|e| e == "rust/raw-png"));
 
-    // 2. GET /api/v1/proto/processes -> 200 OK text/x-protobuf; charset=utf-8
+    // 2. GET /api/v1/proto/system.process.inventory -> 200 OK text/x-protobuf; charset=utf-8
     let proto_res =
-        http_request(srv.addr, "GET", "/api/v1/proto/processes", &[], None).await;
+        http_request(srv.addr, "GET", "/api/v1/proto/system.process.inventory", &[], None).await;
     assert_eq!(proto_res.status, 200, "body: {}", proto_res.body);
     assert_eq!(
         proto_res.headers.get("content-type").map(String::as_str),
@@ -2393,19 +2385,19 @@ async fn codec_describe_and_proto_schema_endpoints_work() {
     let avail = err_v["available_entities"]
         .as_array()
         .expect("available_entities list");
-    assert!(avail.iter().any(|e| e == "processes"));
-    assert!(avail.iter().any(|e| e == "services"));
+    assert!(avail.iter().any(|e| e == "system.process.inventory"));
+    assert!(avail.iter().any(|e| e == "system.service.inventory"));
 }
 
 #[tokio::test]
 async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     let srv = spawn_fixture_server().await;
 
-    // 1. GET /api/v1/s2?c=processes%20take%203&as=cbor -> valid RFC 8949 CBOR array of 3 rows
+    // 1. GET /api/v1/s2?c=system.process.inventory%20take%203&as=cbor -> valid RFC 8949 CBOR array of 3 rows
     let cbor_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url_with("processes take 3", "as=cbor"),
+        &s2_get_url_with("system.process.inventory take 3", "as=cbor"),
         &[],
         None,
     )
@@ -2426,7 +2418,7 @@ async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     let svc_cbor = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("services take 3 as cbor"),
+        &s2_get_url("system.service.inventory take 3 as cbor"),
         &[],
         None,
     )
@@ -2441,11 +2433,11 @@ async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     assert_eq!(svc_consumed, svc_cbor.body_bytes.len());
     assert_eq!(svc_decoded.as_array().unwrap().len(), 3);
 
-    // 2. GET /api/v1/s2?c=processes%20take%203%20as%20protobuf -> valid Protobuf v3 ProcessRecordBatch
+    // 2. GET /api/v1/s2?c=system.process.inventory%20take%203%20as%20protobuf -> valid Protobuf v3 ProcessRecordBatch
     let pb_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("processes take 3 as protobuf"),
+        &s2_get_url("system.process.inventory take 3 as protobuf"),
         &[],
         None,
     )
@@ -2475,7 +2467,7 @@ async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     let svc_pb = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("services take 3 as protobuf"),
+        &s2_get_url("system.service.inventory take 3 as protobuf"),
         &[],
         None,
     )
@@ -2497,7 +2489,7 @@ async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     let accept_pb = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("processes take 2"),
+        &s2_get_url("system.process.inventory take 2"),
         &[("Accept", "application/x-protobuf")],
         None,
     )
@@ -2509,13 +2501,13 @@ async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     );
     assert!(!accept_pb.body_bytes.is_empty());
 
-    // 4. POST /api/v1/s2 with `c: "processes take 2 as protobuf"`
+    // 4. POST /api/v1/s2 with `c: "system.process.inventory take 2 as protobuf"`
     let exec_pb = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"processes take 2 as protobuf"}"#),
+        Some(r#"{"cmd":"system.process.inventory take 2 as protobuf"}"#),
     )
     .await;
     assert_eq!(exec_pb.status, 200);
@@ -2529,7 +2521,7 @@ async fn domain_binary_wire_outputs_cbor_and_protobuf_work() {
     let proto_q = http_request(
         srv.addr,
         "GET",
-        &s2_get_url_with("processes", "as=proto"),
+        &s2_get_url_with("system.process.inventory", "as=proto"),
         &[],
         None,
     )
@@ -2701,7 +2693,7 @@ async fn watch_binary_cbor_seq_and_protobuf_streams_work() {
     let cbor_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch metrics every 20ms take 2 within 3s as cbor-seq"),
+        &s2_get_url("watch system.metric.inventory every 20ms take 2 within 3s as cbor-seq"),
         &[],
         None,
     )
@@ -2726,7 +2718,7 @@ async fn watch_binary_cbor_seq_and_protobuf_streams_work() {
     }
     assert_eq!(cbor_items.len(), 2);
     for item in &cbor_items {
-        assert_eq!(item["domain"], "metrics");
+        assert_eq!(item["domain"], "system.metric.inventory");
         assert!(item["row"]["id"].is_string());
     }
 
@@ -2734,7 +2726,7 @@ async fn watch_binary_cbor_seq_and_protobuf_streams_work() {
     let pb_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch metrics every 20ms take 2 within 3s as protobuf"),
+        &s2_get_url("watch system.metric.inventory every 20ms take 2 within 3s as protobuf"),
         &[],
         None,
     )
@@ -2898,7 +2890,7 @@ async fn system_events_sse_binary_and_proto_endpoints_work() {
     let accept_cbor = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch event take 1 within 1s"),
+        &s2_get_url("watch events take 1 within 1s"),
         &[("Accept", "application/cbor-seq")],
         None,
     )
@@ -2959,11 +2951,11 @@ async fn capability_transitions_stream_encodings_and_policy() {
 async fn tier0_namespace_watches_and_clipboard_policy_work() {
     let srv = spawn_fixture_server().await;
 
-    // 1. watch audio.devices -> 200 SSE with fixture audio device snapshot
+    // 1. watch audio.inventory -> 200 SSE with fixture audio device snapshot
     let audio_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio.devices take 1 within 1s"),
+        &s2_get_url("watch audio.inventory take 1 within 1s"),
         &[("Accept", "text/event-stream")],
         None,
     )
@@ -2983,15 +2975,15 @@ async fn tier0_namespace_watches_and_clipboard_policy_work() {
         "unexpected audio SSE sequence, body:\n{}",
         audio_res.body
     );
-    assert_eq!(audio_frames[0].1["domain"], "system.audio.devices");
+    assert_eq!(audio_frames[0].1["domain"], "system.audio.inventory");
     assert!(audio_frames[0].1["row"]["id"].is_string());
     assert!(audio_frames[0].1["row"]["name"].is_string());
 
-    // Alias `watch audio` also works (including protobuf binary framing)
+    // Inventory watches also work (including protobuf binary framing)
     let audio_pb = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio take 1 within 1s as protobuf"),
+        &s2_get_url("watch audio.inventory take 1 within 1s as protobuf"),
         &[],
         None,
     )
@@ -3005,11 +2997,11 @@ async fn tier0_namespace_watches_and_clipboard_policy_work() {
         protobuf::decode_varint(&audio_pb.body_bytes).expect("audio protobuf varint");
     assert_eq!(vlen + (msg_len as usize), audio_pb.body_bytes.len());
 
-    // 2. watch display.monitors -> 200 SSE with fixture monitor snapshot
+    // 2. watch display.inventory -> 200 SSE with fixture monitor snapshot
     let mon_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch display.monitors take 1 within 1s"),
+        &s2_get_url("watch display.inventory take 1 within 1s"),
         &[("Accept", "text/event-stream")],
         None,
     )
@@ -3020,10 +3012,10 @@ async fn tier0_namespace_watches_and_clipboard_policy_work() {
     assert_eq!(
         mon_events,
         vec!["snapshot", "done"],
-        "unexpected display.monitors SSE sequence, body:\n{}",
+        "unexpected display.inventory SSE sequence, body:\n{}",
         mon_res.body
     );
-    assert_eq!(mon_frames[0].1["domain"], "system.display.monitors");
+    assert_eq!(mon_frames[0].1["domain"], "system.display.inventory");
     assert_eq!(mon_frames[0].1["row"]["id"], "mon-1");
     assert!(mon_frames[0].1["row"]["width"].as_u64().unwrap() > 0);
 
@@ -3059,11 +3051,11 @@ async fn tier0_namespace_watches_and_clipboard_policy_work() {
     assert_eq!(clip_v["verb"], "stream");
     assert_eq!(clip_v["required_ring"], "off");
 
-    // `system.clipboard.mime` also enforces stream=Off under default policy
+    // `system.clipboard.formats` also enforces stream=Off under default policy
     let clip_mime_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch system.clipboard.mime take 1"),
+        &s2_get_url("watch system.clipboard.formats take 1"),
         &[],
         None,
     )
@@ -3071,7 +3063,7 @@ async fn tier0_namespace_watches_and_clipboard_policy_work() {
     assert_eq!(clip_mime_res.status, 403, "body: {}", clip_mime_res.body);
     let cm_v: Value = serde_json::from_str(&clip_mime_res.body).unwrap();
     assert_eq!(cm_v["kind"], "policy_denied");
-    assert_eq!(cm_v["namespace"], "system.clipboard.mime");
+    assert_eq!(cm_v["namespace"], "system.clipboard.formats");
     assert_eq!(cm_v["verb"], "stream");
 }
 
@@ -3113,11 +3105,11 @@ async fn codec_describe_includes_media_codecs_and_active_taps() {
 async fn watch_audio_as_wav_streams_valid_riff_wav_and_enforces_policy() {
     let srv = spawn_fixture_server().await;
 
-    // 1. Local caller streaming `watch audio take 2 within 1s as wav` gets valid RIFF/WAV + PCM bytes
+    // 1. Local caller streaming `watch playback.samples take 2 within 1s as wav` gets valid RIFF/WAV + PCM bytes
     let wav_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio take 2 within 1s as wav"),
+        &s2_get_url("watch playback.samples take 2 within 1s as wav"),
         &[],
         None,
     )
@@ -3148,10 +3140,17 @@ async fn watch_audio_as_wav_streams_valid_riff_wav_and_enforces_policy() {
     assert_eq!(&wav_res.body_bytes[8..16], b"WAVEfmt ");
     assert_eq!(&wav_res.body_bytes[36..40], b"data");
 
-    // 2. Query-param `?as=wav` and `audio/playback` alias also stream valid WAV
+    // An output preference must never turn inventory access into sample capture.
+    let inventory = http_request(
+        srv.addr, "GET", &s2_get_url_with("watch playback.inventory take 1 within 1s", "as=wav"),
+        &[], None,
+    ).await;
+    assert_eq!(inventory.status, 400);
+
+    // 2. Both the output parameter and command format stream valid WAV.
     for url in [
-        s2_get_url_with("watch audio take 1 within 1s", "as=wav"),
-        s2_get_url("watch audio/playback take 1 within 1s as wav"),
+        s2_get_url_with("watch playback.samples take 1 within 1s", "as=wav"),
+        s2_get_url("watch playback.samples take 1 within 1s as wav"),
     ] {
         let res = http_request(srv.addr, "GET", &url, &[], None).await;
         assert_eq!(res.status, 200, "{url} body: {}", res.body);
@@ -3165,11 +3164,11 @@ async fn watch_audio_as_wav_streams_valid_riff_wav_and_enforces_policy() {
         assert_eq!(&res.body_bytes[36..40], b"data");
     }
 
-    // 3. Simulated remote `Lan` caller requesting `watch audio/mic as wav` is strictly denied (403)
+    // 3. Simulated remote `Lan` caller requesting `watch recording.samples as wav` is strictly denied (403)
     let mic_denied = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio/mic as wav"),
+        &s2_get_url("watch recording.samples as wav"),
         &[("X-Forwarded-For", "192.168.1.250")],
         None,
     )
@@ -3177,14 +3176,14 @@ async fn watch_audio_as_wav_streams_valid_riff_wav_and_enforces_policy() {
     assert_eq!(mic_denied.status, 403, "body: {}", mic_denied.body);
     let den_v: Value = serde_json::from_str(&mic_denied.body).unwrap();
     assert_eq!(den_v["kind"], "policy_denied");
-    assert_eq!(den_v["namespace"], "system.audio.devices.recording");
+    assert_eq!(den_v["namespace"], "system.audio.recording.samples");
     assert_eq!(den_v["verb"], "stream");
     assert_eq!(den_v["caller_ring"], "lan");
 
     let rec_denied = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch audio.devices.recording as wav"),
+        &s2_get_url("watch recording.samples as wav"),
         &[("X-Forwarded-For", "192.168.1.250")],
         None,
     )
@@ -3192,7 +3191,7 @@ async fn watch_audio_as_wav_streams_valid_riff_wav_and_enforces_policy() {
     assert_eq!(rec_denied.status, 403, "body: {}", rec_denied.body);
     let rec_v: Value = serde_json::from_str(&rec_denied.body).unwrap();
     assert_eq!(rec_v["kind"], "policy_denied");
-    assert_eq!(rec_v["namespace"], "system.audio.devices.recording");
+    assert_eq!(rec_v["namespace"], "system.audio.recording.samples");
 }
 
 #[tokio::test]
@@ -3276,8 +3275,8 @@ async fn watch_display_capture_as_mp4_enforces_local_policy_and_routes_cleanly()
     for url in [
         s2_get_url("watch display.capture width=640 every 30hz as mp4"),
         s2_get_url_with("watch display.capture width=640 every 30hz", "as=mp4"),
-        s2_get_url("watch screen.capture/mon-1 width=640 + audio/playback as mp4"),
-        s2_get_url("watch screen.capture width=640 every 30hz + audio as mp4"),
+        s2_get_url("watch display/mon-1.capture width=640 + playback.samples as mp4"),
+        s2_get_url("watch display.capture width=640 every 30hz + playback.samples as mp4"),
     ] {
         let res = http_request(srv.addr, "GET", &url, &[], None).await;
         assert_eq!(res.status, 501, "{url} body: {}", res.body);
@@ -3296,7 +3295,7 @@ async fn watch_display_capture_as_mp4_enforces_local_policy_and_routes_cleanly()
     let combo_denied = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch screen.capture width=640 every 30hz + audio as mp4"),
+        &s2_get_url("watch display.capture width=640 every 30hz + playback.samples as mp4"),
         &[("X-Forwarded-For", "192.168.1.250")],
         None,
     )
@@ -3376,9 +3375,9 @@ async fn watch_hw_bitrate_and_file_media_pipeline_params_validate_and_enforce_po
 
     // 3. File media pipelines strictly enforce `system.file.read` local ring for LAN callers
     for cmd in [
-        "watch 'file://./clip.mkv' hw=auto bitrate=4M as mp4",
-        "watch 'file://./clip.mkv' audio=off video=on loop=true hw=on bitrate=2.5M as mp4",
-        "watch 'file://./clip.mkv' width=640 audio=on loop=true hw=off bitrate=1500k as mp4",
+        "watch 'file://./clipboard.mkv' hw=auto bitrate=4M as mp4",
+        "watch 'file://./clipboard.mkv' audio=off video=on loop=true hw=on bitrate=2.5M as mp4",
+        "watch 'file://./clipboard.mkv' width=640 audio=on loop=true hw=off bitrate=1500k as mp4",
     ] {
         let lan_file = http_request(
             srv.addr,
@@ -3445,13 +3444,13 @@ async fn setup_endpoint_and_exec_setup_return_report_and_validate_category() {
         bad_res.body
     );
 
-    // 4. POST /api/v1/s2 {"c": "setup"} works seamlessly
+    // 4. POST /api/v1/s2 {"cmd": "setup"} works seamlessly
     let exec_res = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"setup"}"#),
+        Some(r#"{"cmd":"setup"}"#),
     )
     .await;
     assert_eq!(exec_res.status, 200, "body: {}", exec_res.body);
@@ -3465,7 +3464,11 @@ async fn setup_endpoint_and_exec_setup_return_report_and_validate_category() {
 async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
     struct DegradedServicesAdapter;
 
-    impl s2_engine::PlatformAdapter for DegradedServicesAdapter {
+    use s2_engine::{
+        HostAdapter, ComputeAdapter, StorageAdapter, DeviceAdapter, RuntimeAdapter,
+        NetworkAdapter, PowerAdapter, PackagesAdapter, DesktopAdapter, MetaAdapter,
+    };
+    impl HostAdapter for DegradedServicesAdapter {
         fn info(&self) -> s2_spec::AdapterInfo {
             s2_spec::AdapterInfo {
                 adapter_id: "fixture/degraded-http".into(),
@@ -3476,6 +3479,7 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
                 capabilities: vec!["procfs".into(), "systemd".into()],
             }
         }
+
         fn host_facts(&self) -> Result<s2_engine::HostFacts, S2Error> {
             Ok(s2_engine::HostFacts {
                 hostname: "degraded-node".into(),
@@ -3490,32 +3494,41 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
                 uptime_secs: 42,
             })
         }
+    }
+
+    impl ComputeAdapter for DegradedServicesAdapter {
         fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
             Ok(Vec::new())
         }
+    }
+
+    impl StorageAdapter for DegradedServicesAdapter {
         fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
             Ok(Vec::new())
         }
+    }
+
+    impl DeviceAdapter for DegradedServicesAdapter {
         fn devices(
             &self,
         ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
             Ok((Vec::new(), Vec::new()))
         }
+    }
+
+    impl RuntimeAdapter for DegradedServicesAdapter {
         fn services(&self, _: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
             Err(S2Error::Adapter("dbus permission denied".into()))
         }
+
         fn service_dependencies(&self) -> Result<Vec<s2_spec::ServiceDependency>, S2Error> {
             Ok(Vec::new())
         }
+
         fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
             Ok(Vec::new())
         }
-        fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
-            Ok(Vec::new())
-        }
-        fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
-            Ok(Vec::new())
-        }
+
         fn service_verb(
             &self,
             id: &str,
@@ -3523,10 +3536,33 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
             _: bool,
         ) -> Result<s2_spec::MutationReceipt, S2Error> {
             Err(S2Error::NotFound {
-                domain: "services".into(),
+                domain: "system.service.inventory".into(),
                 id: id.into(),
             })
         }
+    }
+
+    impl NetworkAdapter for DegradedServicesAdapter {
+        fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl PowerAdapter for DegradedServicesAdapter {}
+
+    impl PackagesAdapter for DegradedServicesAdapter {}
+
+    impl DesktopAdapter for DegradedServicesAdapter {}
+
+    impl MetaAdapter for DegradedServicesAdapter {
+        fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl s2_engine::MediaAdapter for DegradedServicesAdapter {
+        fn media_host(&self) -> String { s2_engine::HostAdapter::info(self).adapter_id }
+
     }
 
     let engine = Arc::new(S2Engine::new(Arc::new(DegradedServicesAdapter)));
@@ -3572,7 +3608,9 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
 
 #[tokio::test]
 async fn remote_mutations_require_verified_identity_and_explicit_authorization() {
-    let srv = spawn_fixture_server().await;
+    let engine=Arc::new(S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider)));
+    engine.set_policy(s2_spec::CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead));
+    let srv=spawn_server(engine,ServeOptions::default()).await;
     let lan_headers = [
         ("Content-Type", "application/json"),
         ("X-Forwarded-For", "192.168.1.250"),
@@ -3584,7 +3622,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"service Spooler stop"}"#),
+        Some(r#"{"cmd":"run service/Spooler.stop"}"#),
     )
     .await;
     assert_eq!(live_stop.status, 403, "body: {}", live_stop.body);
@@ -3596,7 +3634,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"service Spooler stop --dry-run"}"#),
+        Some(r#"{"cmd":"run service/Spooler.stop --dry-run"}"#),
     )
     .await;
     assert_eq!(dry_stop.status, 200, "body: {}", dry_stop.body);
@@ -3607,7 +3645,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"lan/peer-a service Spooler stop"}"#),
+        Some(r#"{"cmd":"fleet/peer-a run service/Spooler.stop"}"#),
     )
     .await;
     assert_eq!(lan_proxy.status, 403, "body: {}", lan_proxy.body);
@@ -3628,7 +3666,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"service Spooler stop"}"#),
+        Some(r#"{"cmd":"run service/Spooler.stop"}"#),
     )
     .await;
     assert_eq!(still_blocked.status, 403, "body: {}", still_blocked.body);
@@ -3637,23 +3675,39 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
 
 #[tokio::test]
 async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconciliation() {
-    let srv = spawn_fleet_server(ServeOptions::default()).await;
+    let engine=Arc::new(S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider)));
+    engine.set_policy(s2_spec::CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead));
+    let srv=spawn_server(engine,ServeOptions::default()).await;
 
-    let v2 = json!({"version":2,"domain":"playback.inventory","wire_query":{"select":["id"],"take":1}});
+    for (body,status) in [
+        (json!({"version":1,"resource":"system.service.inventory"}),426),
+        (json!({"domain":"system.service.inventory","wire_query":{}}),400),
+        (json!({"resource":"service.inventory","wire_query":{}}),400),
+        (json!({"cmd":"card","resource":"system.host.card"}),400),
+        (json!({"c":"card"}),400),
+    ] {
+        let response=http_request(srv.addr,"POST","/api/v1/s2",&[("Content-Type","application/json")],Some(&body.to_string())).await;
+        assert_eq!(response.status,status,"{body}");
+    }
+    let hidden=http_request(srv.addr,"GET","/api/v1/proto/system.process.inventory",&[("X-Forwarded-For","192.168.1.251")],None).await;
+    assert_eq!(hidden.status,404);
+    assert!(!hidden.body.contains("exe_path"));
+
+    let v2 = json!({"version":2,"resource":"system.audio.playback.inventory","wire_query":{"select":["id"],"take":1}});
     let reply = http_request(srv.addr,"POST","/api/v1/s2",&[("Content-Type","application/json")],Some(&v2.to_string())).await;
     assert_eq!(reply.status,200,"{}",reply.body);
     let result:Value=serde_json::from_str(&reply.body).unwrap();
     assert_eq!(result["domain"],"system.audio.playback.inventory");
     assert_eq!(result["count"],1);
-    for domain in ["recording.inventory","recording.default","audio","clipboard.content","console.screen"]{
-        let body=json!({"version":2,"domain":domain}).to_string();
+    for domain in ["system.audio.recording.inventory","system.audio.recording.default","system.audio","system.clipboard.content","system.console.screen"]{
+        let body=json!({"version":2,"resource":domain}).to_string();
         let denied=http_request(srv.addr,"POST","/api/v1/s2",&[("Content-Type","application/json"),("X-Forwarded-For","192.168.1.251")],Some(&body)).await;
         assert_eq!(denied.status,403,"{domain}: {}",denied.body);
     }
-    // 1. Versioned WireQuery v1 succeeds on POST /api/v1/s2
-    let v1_body = json!({
-        "version": s2_spec::WIRE_QUERY_PROTOCOL_VERSION,
-        "domain": "services",
+    // 1. Versioned WireQuery v2 succeeds on POST /api/v1/s2
+    let service_body = json!({
+        "version": s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION,
+        "resource": "system.service.inventory",
         "wire_query": {
             "filter": { "field": "status", "op": "eq", "value": "up" },
             "order_by": [{ "field": "working_set_mb", "dir": "desc" }],
@@ -3663,25 +3717,25 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
         "details": false
     })
     .to_string();
-    let v1_res = http_request(
+    let service_res = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(&v1_body),
+        Some(&service_body),
     )
     .await;
-    assert_eq!(v1_res.status, 200, "body: {}", v1_res.body);
-    let v1_json: Value = serde_json::from_str(&v1_res.body).unwrap();
-    assert_eq!(v1_json["kind"], "query_result");
-    assert_eq!(v1_json["count"], 2);
-    assert_eq!(v1_json["rows"][0]["id"], "EventLog");
-    assert_eq!(v1_json["rows"][1]["id"], "RpcSs");
+    assert_eq!(service_res.status, 200, "body: {}", service_res.body);
+    let service_json: Value = serde_json::from_str(&service_res.body).unwrap();
+    assert_eq!(service_json["kind"], "query_result");
+    assert_eq!(service_json["count"], 2);
+    assert_eq!(service_json["rows"][0]["id"], "EventLog");
+    assert_eq!(service_json["rows"][1]["id"], "RpcSs");
 
     // 2. Unsupported version 99 -> HTTP 426 Upgrade Required + kind: "unsupported_version"
     let v99_body = json!({
         "version": 99,
-        "domain": "services",
+        "resource": "system.service.inventory",
         "wire_query": {}
     })
     .to_string();
@@ -3702,7 +3756,7 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
     let local_caps = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("capabilities where namespace=system.display.capture"),
+        &s2_get_url("system.capability.inventory where namespace=system.display.capture"),
         &[],
         None,
     )
@@ -3715,7 +3769,7 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
     let lan_caps = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("capabilities where namespace=system.display.capture"),
+        &s2_get_url("system.capability.inventory where namespace=system.display.capture"),
         &[("X-Forwarded-For", "192.168.1.99")],
         None,
     )
@@ -3734,13 +3788,13 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
             ("Content-Type", "application/json"),
             ("X-Forwarded-For", "192.168.1.99"),
         ],
-        Some(r#"{"c":"describe display.capture"}"#),
+        Some(r#"{"cmd":"capability.inventory where namespace=system.display.capture"}"#),
     )
     .await;
     assert_eq!(lan_desc.status, 200, "body: {}", lan_desc.body);
     let lan_desc_v: Value = serde_json::from_str(&lan_desc.body).unwrap();
-    assert_eq!(lan_desc_v["status"], "permission_denied");
-    assert_eq!(lan_desc_v["caller_permitted"], false);
+    assert_eq!(lan_desc_v["rows"][0]["status"], "permission_denied");
+    assert_eq!(lan_desc_v["rows"][0]["caller_permitted"], false);
 
     // 4. Read-only daemon clamps Exec actions to permission_denied while keeping Rw readable
     let ro_srv = spawn_fleet_server(ServeOptions {
@@ -3751,7 +3805,7 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
     let ro_sync = http_request(
         ro_srv.addr,
         "GET",
-        &s2_get_url("capabilities where namespace=system.clock.sync"),
+        &s2_get_url("system.capability.inventory where namespace=system.clock.sync"),
         &[],
         None,
     )
@@ -3765,7 +3819,7 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
     let ro_vol = http_request(
         ro_srv.addr,
         "GET",
-        &s2_get_url("capabilities where namespace=system.audio.volume"),
+        &s2_get_url("system.capability.inventory where namespace=system.audio.playback.volume"),
         &[],
         None,
     )
@@ -3780,7 +3834,7 @@ async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconcil
 #[tokio::test]
 async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
     use s2_engine::{FleetProvider, classify_s2_error_for_fleet};
-    use s2_spec::{CardMode, FleetFailureKind, MachineCard, VersionedWireQuery};
+    use s2_spec::{CardMode, FleetFailureKind, MachineCard, ResourceWireQuery};
 
     struct SinglePeerFixtureFleet;
 
@@ -3801,14 +3855,9 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
         fn remote_wire_query(
             &self,
             _peer: &MachineCard,
-            req: &VersionedWireQuery,
+            req: &ResourceWireQuery,
         ) -> Result<S2Response, (FleetFailureKind, String)> {
-            let domain = CanonicalDomain::parse(&req.domain).ok_or_else(|| {
-                (
-                    FleetFailureKind::QueryError,
-                    format!("unknown domain `{}`", req.domain),
-                )
-            })?;
+            let domain = req.resource;
             S2Engine::new(Arc::new(s2_engine::FixtureAdapter))
                 .execute_wire_query_with_details(
                     domain,
@@ -3837,7 +3886,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
 
     let query_tail =
         "where status=up orderby working_set_mb desc take 2 select id,status,working_set_mb";
-    let full_cmd = format!("services {query_tail}");
+    let full_cmd = format!("system.service.inventory {query_tail}");
 
     // Surface 1: Local S2Engine::execute_str
     let local_rows = match engine.execute_str(&full_cmd).unwrap() {
@@ -3858,7 +3907,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
     assert_eq!(get_v["rows"], Value::Array(expected_rows.clone()));
 
     // Surface 2b: HTTP POST /api/v1/s2 (c)
-    let exec_cmd_body = json!({"c": full_cmd}).to_string();
+    let exec_cmd_body = json!({"cmd": full_cmd}).to_string();
     let exec_cmd_res = http_request(
         addr,
         "POST",
@@ -3872,9 +3921,9 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
     assert_eq!(exec_cmd_v["rows"], Value::Array(expected_rows.clone()));
 
     // Surface 2c: HTTP POST /api/v1/s2 (versioned WireQuery)
-    let parsed_dq = parse_domain_query_str(CanonicalDomain::Services, query_tail).unwrap();
-    let wire_body = serde_json::to_string(&VersionedWireQuery::new(
-        "services",
+    let parsed_dq = parse_domain_query_str(ResourcePath::SERVICE_INVENTORY, query_tail).unwrap();
+    let wire_body = serde_json::to_string(&ResourceWireQuery::new(
+        ResourcePath::SERVICE_INVENTORY,
         None,
         parsed_dq.wire_query,
         false,
@@ -3917,7 +3966,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
     let mcp_payload: Value = serde_json::from_str(mcp_text).unwrap();
     assert_eq!(mcp_payload["rows"], Value::Array(expected_rows.clone()));
 
-    // Surface 4: Watch initial snapshot (`watch services where status=up orderby working_set_mb desc take 2 select id,status,working_set_mb`)
+    // Surface 4: Watch initial snapshot (`watch system.service.inventory where status=up orderby working_set_mb desc take 2 select id,status,working_set_mb`)
     let watch_spec = match parse_command_str(&format!("watch {full_cmd} within 2s")).unwrap() {
         S2Command::Watch(s) => s,
         other => panic!("expected Watch, got {other:?}"),
@@ -3931,8 +3980,8 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
     }
     assert_eq!(watch_rows, expected_rows);
 
-    // Surface 5: Fleet fixture (`lan/all ...` AND `lan/all global ...`)
-    match engine.execute_str(&format!("lan/all {full_cmd}")).unwrap() {
+    // Surface 5: Fleet fixture (`fleet/all ...` AND `fleet/all global ...`)
+    match engine.execute_str(&format!("fleet/all {full_cmd}")).unwrap() {
         S2Response::FleetResult {
             results, failures, ..
         } => {
@@ -3947,7 +3996,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
     }
 
     match engine
-        .execute_str(&format!("lan/all global {full_cmd}"))
+        .execute_str(&format!("fleet/all global {full_cmd}"))
         .unwrap()
     {
         S2Response::FleetResult {
@@ -3970,7 +4019,7 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
     use s2_spec::{
         CardHealth, CardMode, CardTrust, CoverageState, FleetFailureKind, MachineCard,
         MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
-        VersionedWireQuery,
+        ResourceWireQuery,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -4045,7 +4094,7 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
                 },
             );
             S2Response::QueryResult {
-                domain: "memory".into(),
+                domain: "system.compute.memory.inventory".into(),
                 archetype: "pool_and_claims".into(),
                 count: 2,
                 total_unfiltered: 2,
@@ -4087,7 +4136,7 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
             }
             self.remote_wire_query(
                 peer,
-                &VersionedWireQuery::new(cmd, None, WireQuery::default(), true),
+                &ResourceWireQuery::new(ResourcePath::resolve(cmd).unwrap(), None, WireQuery::default(), true),
             )
             .map_err(|(_, msg)| S2Error::Adapter(msg))
         }
@@ -4099,7 +4148,7 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
         fn remote_wire_query(
             &self,
             peer: &MachineCard,
-            _req: &VersionedWireQuery,
+            _req: &ResourceWireQuery,
         ) -> Result<S2Response, (FleetFailureKind, String)> {
             match peer.id.as_str() {
                 "peer-a" => Ok(Self::pools_resp(18)),
@@ -4138,11 +4187,11 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
         ..ServeOptions::default()
     }).await;
 
-    // 1. GET /api/v1/s2?c=lan/all%20suitable%20inference%20vram=12GiB%20ram=16GiB
+    // 1. GET /api/v1/s2?c=fleet/all%20suitable%20inference%20vram=12GiB%20ram=16GiB
     let get_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("lan/all suitable inference vram=12GiB ram=16GiB"),
+        &s2_get_url("fleet/all suitable inference vram=12GiB ram=16GiB"),
         &[],
         None,
     )
@@ -4154,13 +4203,13 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
         other => panic!("expected WorkloadRecommendation, got {other:?}"),
     };
 
-    // 2. POST /api/v1/s2 {"c":"lan/all suitable inference vram=12GiB ram=16GiB"}
+    // 2. POST /api/v1/s2 {"cmd":"fleet/all suitable inference vram=12GiB ram=16GiB"}
     let exec_res = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"lan/all suitable inference vram=12GiB ram=16GiB"}"#),
+        Some(r#"{"cmd":"fleet/all suitable inference vram=12GiB ram=16GiB"}"#),
     )
     .await;
     assert_eq!(exec_res.status, 200, "body: {}", exec_res.body);
@@ -4177,7 +4226,7 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
         "method": "tools/call",
         "params": {
             "name": "s2_exec",
-            "arguments": { "cmd": "lan/all suitable inference vram=12GiB ram=16GiB" }
+            "arguments": { "cmd": "fleet/all suitable inference vram=12GiB ram=16GiB" }
         }
     })
     .to_string();
@@ -4355,7 +4404,7 @@ async fn web_console_get_formats_sse_watch_and_local_privacy_ring() {
             .starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
     );
 
-    // 6. Slash-keyed VT and LinqR console.vts collection
+    // 6. Slash-keyed VT and LinqR console.inventory collection
     let tty2_res =
         http_request(srv.addr, "GET", &s2_get_url("console/tty2.screen"), &[], None).await;
     assert_eq!(tty2_res.status, 200, "body: {}", tty2_res.body);
@@ -4365,7 +4414,7 @@ async fn web_console_get_formats_sse_watch_and_local_privacy_ring() {
     let vts_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("console.vts where active=true"),
+        &s2_get_url("console.inventory where active=true"),
         &[],
         None,
     )
@@ -4379,7 +4428,7 @@ async fn web_console_get_formats_sse_watch_and_local_privacy_ring() {
     let sse_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch console every 100ms within 250ms"),
+        &s2_get_url("watch console.screen every 100ms within 250ms"),
         &[],
         None,
     )
@@ -4406,7 +4455,7 @@ async fn web_console_get_formats_sse_watch_and_local_privacy_ring() {
     let sse_tty2 = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("watch console/tty2 every 100ms within 250ms"),
+        &s2_get_url("watch console/tty2.screen every 100ms within 250ms"),
         &[],
         None,
     )
@@ -4419,8 +4468,8 @@ async fn web_console_get_formats_sse_watch_and_local_privacy_ring() {
     for cmd in [
         "console",
         "console/tty1",
-        "watch console",
-        "watch console/tty1",
+        "watch console.screen",
+        "watch console/tty1.screen",
     ] {
         let denied = http_request(
             srv.addr,
@@ -4476,7 +4525,7 @@ async fn fleet_wall_tile_endpoint_returns_pixel_console_telemetry_and_enforces_l
                 vram_mb,
                 storage_gb: 512,
                 storage_buses: vec!["nvme".into()],
-                caps: vec!["memory".into(), "display".into(), "console".into()],
+                caps: vec!["system.compute.memory.inventory".into(), "display".into(), "console".into()],
                 health: CardHealth::Ok,
                 anomalies: 0,
                 coverage: CoverageState::Available,
@@ -4499,7 +4548,7 @@ async fn fleet_wall_tile_endpoint_returns_pixel_console_telemetry_and_enforces_l
                 Self::peer_card(
                     "peer-tty",
                     CardTrust::Verified,
-                    "https://s2.peer-tty.internal",
+                    "https://s2.peer-console.internal",
                     "none",
                     0,
                 ),
@@ -4509,8 +4558,8 @@ async fn fleet_wall_tile_endpoint_returns_pixel_console_telemetry_and_enforces_l
 
         fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
             match (peer.id.as_str(), cmd) {
-                ("peer-gui", "display.monitors") => Ok(S2Response::QueryResult {
-                    domain: "system.display.monitors".into(),
+                ("peer-gui", "display.inventory") => Ok(S2Response::QueryResult {
+                    domain: "system.display.inventory".into(),
                     archetype: "display_monitors".into(),
                     count: 1,
                     total_unfiltered: 1,
@@ -4519,8 +4568,8 @@ async fn fleet_wall_tile_endpoint_returns_pixel_console_telemetry_and_enforces_l
                     evidence: None,
                     applied_wire_query: WireQuery::default(),
                 }),
-                ("peer-tty", "display.monitors") => Ok(S2Response::QueryResult {
-                    domain: "system.display.monitors".into(),
+                ("peer-tty", "display.inventory") => Ok(S2Response::QueryResult {
+                    domain: "system.display.inventory".into(),
                     archetype: "display_monitors".into(),
                     count: 0,
                     total_unfiltered: 0,
@@ -4714,9 +4763,9 @@ fn web_ui_console_renderer_presets_and_zero_innerhtml_invariants() {
     assert!(!INDEX_HTML.contains("jsdelivr.net"));
 
     // 2. HTML presets, watch option, and 6-channel Live aggregate label
-    assert!(INDEX_HTML.contains("data-cmd=\"console\""));
-    assert!(INDEX_HTML.contains("data-cmd=\"console.vts\""));
-    assert!(INDEX_HTML.contains("<option value=\"console\">console</option>"));
+    assert!(INDEX_HTML.contains("data-cmd=\"console.screen\""));
+    assert!(INDEX_HTML.contains("data-cmd=\"console.inventory\""));
+    assert!(INDEX_HTML.contains("<option value=\"console.screen\">console</option>"));
     assert!(INDEX_HTML.contains("0 / 6 active"));
 
     // 3. CSS terminal, toolbar, statusbar, cursor, and 16-color VGA ANSI classes
@@ -4785,7 +4834,7 @@ async fn runtime_safety_lock_toggles_localhost_only_and_never_overrides_forced_r
     assert_eq!(manifest["effective_read_only"], true);
 
     // Live mutation blocked with 403 kind="locked"
-    let stop_body = json!({"c": "service Spooler stop"}).to_string();
+    let stop_body = json!({"cmd": "run service/Spooler.stop"}).to_string();
     let locked_mut = http_request(
         srv.addr,
         "POST",
@@ -4799,7 +4848,7 @@ async fn runtime_safety_lock_toggles_localhost_only_and_never_overrides_forced_r
     assert_eq!(locked_v["kind"], "locked");
 
     // --dry-run preview remains permitted while locked
-    let dry_body = json!({"c": "service Spooler stop --dry-run"}).to_string();
+    let dry_body = json!({"cmd": "run service/Spooler.stop --dry-run"}).to_string();
     let dry_res = http_request(
         srv.addr,
         "POST",
@@ -4962,7 +5011,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run system.power.reboot","dry_run":true}"#),
+        Some(r#"{"cmd":"run system.power.reboot","dry_run":true}"#),
     )
     .await;
     assert_eq!(dry_reboot.status, 200, "body: {}", dry_reboot.body);
@@ -4978,7 +5027,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"run system.power.reboot"}"#),
     )
     .await;
     assert_eq!(locked_reboot.status, 403, "body: {}", locked_reboot.body);
@@ -5001,7 +5050,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"run system.power.reboot"}"#),
     )
     .await;
     assert_eq!(live_reboot.status, 200, "body: {}", live_reboot.body);
@@ -5026,7 +5075,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run system.power.reboot","dry_run":true}"#),
+        Some(r#"{"cmd":"run system.power.reboot","dry_run":true}"#),
     )
     .await;
     assert_eq!(ro_dry.status, 200, "body: {}", ro_dry.body);
@@ -5036,7 +5085,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"run system.power.reboot"}"#),
     )
     .await;
     assert_eq!(ro_live.status, 403, "body: {}", ro_live.body);
@@ -5119,15 +5168,15 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
     let wol_res = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("get power.wol.cache"),
+        &s2_get_url("get power.wake_on_lan.cache"),
         &[],
         None,
     )
     .await;
     assert_eq!(wol_res.status, 200, "body: {}", wol_res.body);
     let wol_v: Value = serde_json::from_str(&wol_res.body).unwrap();
-    assert_eq!(wol_v["namespace"], "system.power.wol.cache");
-    let entries = wol_v["value"]["entries"]["entries"]
+    assert_eq!(wol_v["domain"], "system.power.wake_on_lan.cache");
+    let entries = wol_v["rows"]
         .as_array()
         .expect("entries array");
     assert!(
@@ -5143,7 +5192,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run power.wake node-zero","dry_run":true}"#),
+        Some(r#"{"cmd":"run power.wake node-zero","dry_run":true}"#),
     )
     .await;
     assert_eq!(dry_wake.status, 200, "body: {}", dry_wake.body);
@@ -5160,7 +5209,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run power.wake node-zero","dry_run":false}"#),
+        Some(r#"{"cmd":"run power.wake node-zero","dry_run":false}"#),
     )
     .await;
     assert_eq!(locked_wake.status, 403, "body: {}", locked_wake.body);
@@ -5176,20 +5225,20 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
             ("Content-Type", "application/json"),
             ("X-Forwarded-For", "192.168.1.250"),
         ],
-        Some(r#"{"c":"run power.wake node-zero"}"#),
+        Some(r#"{"cmd":"run power.wake node-zero"}"#),
     )
     .await;
     assert_eq!(lan_wake.status, 403, "body: {}", lan_wake.body);
     let lan_v: Value = serde_json::from_str(&lan_wake.body).unwrap();
     assert_eq!(lan_v["kind"], "policy_denied");
 
-    // 5. Opportunistic learning via POST /api/v1/s2 {"c": "fleet/peer-wol get power"}
+    // 5. Opportunistic learning via POST /api/v1/s2 {"cmd": "fleet/peer-wol get power"}
     let peer_power = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"fleet/peer-wol get power"}"#),
+        Some(r#"{"cmd":"fleet/peer-wol get power"}"#),
     )
     .await;
     assert_eq!(peer_power.status, 200, "body: {}", peer_power.body);
@@ -5197,14 +5246,14 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
     let wol_after = http_request(
         srv.addr,
         "GET",
-        &s2_get_url("get power.wol.cache"),
+        &s2_get_url("get power.wake_on_lan.cache"),
         &[],
         None,
     )
     .await;
     assert_eq!(wol_after.status, 200);
     let wol_after_v: Value = serde_json::from_str(&wol_after.body).unwrap();
-    let after_entries = wol_after_v["value"]["entries"]["entries"]
+    let after_entries = wol_after_v["rows"]
         .as_array()
         .expect("entries array");
     assert!(
@@ -5219,7 +5268,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"c":"run power.wake peer-wol","dry_run":true}"#),
+        Some(r#"{"cmd":"run power.wake peer-wol","dry_run":true}"#),
     )
     .await;
     assert_eq!(peer_dry_wake.status, 200, "body: {}", peer_dry_wake.body);
@@ -5270,7 +5319,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &mesh_headers,
-        Some(r#"{"c":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"run system.power.reboot"}"#),
     )
     .await;
     assert_eq!(denied_before.status, 403, "body: {}", denied_before.body);
@@ -5313,7 +5362,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &mesh_headers,
-        Some(r#"{"c":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"run system.power.reboot"}"#),
     )
     .await;
     assert_eq!(mesh_reboot.status, 200, "body: {}", mesh_reboot.body);
@@ -5342,7 +5391,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"run system.power.reboot"}"#),
     )
     .await;
     assert_eq!(lan_reboot.status, 403, "body: {}", lan_reboot.body);
@@ -5355,7 +5404,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"run power.wake node-zero"}"#),
+        Some(r#"{"cmd":"run power.wake node-zero"}"#),
     )
     .await;
     assert_eq!(lan_wake.status, 403, "body: {}", lan_wake.body);
@@ -5401,11 +5450,11 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     assert_eq!(card_v["kind"], "card");
     assert!(card_v["id"].is_string());
 
-    // 3. GET /api/v1/s2?c=packages%20where%20name%20~%20open -> 200 JSON filtered packages
+    // 3. GET /api/v1/s2?c=system.package.inventory%20where%20name%20~%20open -> 200 JSON filtered packages
     let pkgs = http_request(
         srv.addr,
         "GET",
-        "/api/v1/s2?c=packages%20where%20name%20~%20open",
+        "/api/v1/s2?c=system.package.inventory%20where%20name%20~%20open",
         &[],
         None,
     )
@@ -5413,7 +5462,7 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     assert_eq!(pkgs.status, 200, "body: {}", pkgs.body);
     let pkgs_v: Value = serde_json::from_str(&pkgs.body).unwrap();
     assert_eq!(pkgs_v["kind"], "query_result");
-    assert_eq!(pkgs_v["domain"], "system.packages");
+    assert_eq!(pkgs_v["domain"], "system.package.inventory");
     let rows = pkgs_v["rows"].as_array().expect("rows array");
     assert!(!rows.is_empty(), "expected open* packages in fixture: {pkgs_v}");
     assert!(
@@ -5430,11 +5479,11 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     assert_eq!(upd_v["kind"], "namespace_read");
     assert_eq!(upd_v["node_kind"], "subtree");
 
-    // 5. GET /api/v1/s2?c=run%20update.run%20--dry-run -> 200 planned_dry_run
+    // 5. GET /api/v1/s2?c=run%20update.apply%20--dry-run -> 200 planned_dry_run
     let dry_upd = http_request(
         srv.addr,
         "GET",
-        "/api/v1/s2?c=run%20update.run%20--dry-run",
+        "/api/v1/s2?c=run%20update.apply%20--dry-run",
         &[],
         None,
     )
@@ -5442,7 +5491,7 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     assert_eq!(dry_upd.status, 200, "body: {}", dry_upd.body);
     let dry_upd_v: Value = serde_json::from_str(&dry_upd.body).unwrap();
     assert_eq!(dry_upd_v["kind"], "namespace_receipt");
-    assert_eq!(dry_upd_v["namespace"], "system.update.run");
+    assert_eq!(dry_upd_v["namespace"], "system.update.apply");
     assert_eq!(dry_upd_v["dry_run"], true);
     assert_eq!(dry_upd_v["outcome"], "planned_dry_run");
 
@@ -5617,13 +5666,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         ("X-Forwarded-For", "192.168.1.250"),
     ];
 
-    // 1. Live `run update.run scope=software` is blocked with 403 `locked` while locked
+    // 1. Live `run update.apply scope=software` is blocked with 403 `locked` while locked
     let locked_run = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"c":"run update.run scope=software"}"#),
+        Some(r#"{"cmd":"run update.apply scope=software"}"#),
     )
     .await;
     assert_eq!(locked_run.status, 403, "body: {}", locked_run.body);
@@ -5636,13 +5685,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"c":"run update.run scope=software","dry_run":true}"#),
+        Some(r#"{"cmd":"run update.apply scope=software","dry_run":true}"#),
     )
     .await;
     assert_eq!(dry_field.status, 200, "body: {}", dry_field.body);
     let dry_v: Value = serde_json::from_str(&dry_field.body).unwrap();
     assert_eq!(dry_v["kind"], "namespace_receipt");
-    assert_eq!(dry_v["namespace"], "system.update.run");
+    assert_eq!(dry_v["namespace"], "system.update.apply");
     assert_eq!(dry_v["dry_run"], true);
     assert_eq!(dry_v["outcome"], "planned_dry_run");
 
@@ -5652,7 +5701,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"c":"fleet/all run update.run --dry-run"}"#),
+        Some(r#"{"cmd":"fleet/all run update.apply --dry-run"}"#),
     )
     .await;
     assert_eq!(fleet_dry.status, 200, "body: {}", fleet_dry.body);
@@ -5666,13 +5715,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"cmd":"packages where name ~ open"}"#),
+        Some(r#"{"cmd":"system.package.inventory where name ~ open"}"#),
     )
     .await;
     assert_eq!(pkgs.status, 200, "body: {}", pkgs.body);
     let pkgs_v: Value = serde_json::from_str(&pkgs.body).unwrap();
     assert_eq!(pkgs_v["kind"], "query_result");
-    assert_eq!(pkgs_v["domain"], "system.packages");
+    assert_eq!(pkgs_v["domain"], "system.package.inventory");
 
     // 5. Unverified LAN caller is blocked with 403 `policy_denied`
     let lan_before = http_request(
@@ -5680,7 +5729,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"run update.run scope=software"}"#),
+        Some(r#"{"cmd":"run update.apply scope=software"}"#),
     )
     .await;
     assert_eq!(lan_before.status, 403, "body: {}", lan_before.body);
@@ -5688,7 +5737,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
     assert_eq!(lan_before_v["kind"], "policy_denied");
     assert_eq!(lan_before_v["caller_ring"], "lan");
 
-    // 6. Unlock locally via PUT /api/v1/policy -> localhost live `run update.run scope=software` succeeds
+    // 6. Unlock locally via PUT /api/v1/policy -> localhost live `run update.apply scope=software` succeeds
     let unlock = http_request(
         srv.addr,
         "PUT",
@@ -5704,13 +5753,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"c":"run update.run scope=software"}"#),
+        Some(r#"{"cmd":"run update.apply scope=software"}"#),
     )
     .await;
     assert_eq!(live_run.status, 200, "body: {}", live_run.body);
     let live_v: Value = serde_json::from_str(&live_run.body).unwrap();
     assert_eq!(live_v["kind"], "namespace_receipt");
-    assert_eq!(live_v["namespace"], "system.update.run");
+    assert_eq!(live_v["namespace"], "system.update.apply");
     assert_eq!(live_v["dry_run"], false);
 
     // 7. Unverified LAN caller is STILL blocked 403 `policy_denied` even when unlocked
@@ -5719,11 +5768,30 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"c":"run update.run scope=software"}"#),
+        Some(r#"{"cmd":"run update.apply scope=software"}"#),
     )
     .await;
     assert_eq!(lan_after.status, 403, "body: {}", lan_after.body);
     let lan_after_v: Value = serde_json::from_str(&lan_after.body).unwrap();
     assert_eq!(lan_after_v["kind"], "policy_denied");
     assert_eq!(lan_after_v["caller_ring"], "lan");
+}
+
+#[test]
+fn console_presets_use_operator_grammar() {
+    for line in APP_JS.lines().map(str::trim) {
+        let cmd = if line.starts_with("{ id:") {
+            line.split_once("domain: \"").map(|(_,tail)|tail)
+        } else {
+            line.strip_prefix('"').filter(|s|s.starts_with("fleet/all "))
+        };
+        if let Some(tail) = cmd {
+            let cmd = tail.split('"').next().unwrap();
+            s2_engine::parse_command_str(cmd).unwrap_or_else(|err| panic!("{cmd}: {err}"));
+        }
+    }
+    for tail in INDEX_HTML.split("data-cmd=\"").skip(1) {
+        let cmd = tail.split('"').next().unwrap();
+        s2_engine::parse_command_str(cmd).unwrap_or_else(|err| panic!("{cmd}: {err}"));
+    }
 }

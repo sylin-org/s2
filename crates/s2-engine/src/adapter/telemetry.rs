@@ -14,29 +14,32 @@ pub trait AuditSource: HostIdentity {
     fn services(&self) -> Result<Vec<ServiceRecord>, S2Error>;
 }
 
-impl<T: PlatformAdapter + ?Sized> HostIdentity for T {
+impl<T: HostAdapter + ?Sized> HostIdentity for T {
     fn info(&self) -> AdapterInfo {
-        PlatformAdapter::info(self)
+        HostAdapter::info(self)
     }
     fn host_facts(&self) -> Result<HostFacts, S2Error> {
-        PlatformAdapter::host_facts(self)
+        HostAdapter::host_facts(self)
     }
 }
 
-impl<T: PlatformAdapter + ?Sized> AuditSource for T {
+impl<T: ?Sized> AuditSource for T
+where
+    T: ComputeAdapter + StorageAdapter + DeviceAdapter + NetworkAdapter + RuntimeAdapter,
+{
     fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
-        PlatformAdapter::memory_pools(self)
+        ComputeAdapter::memory_pools(self)
     }
     fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
-        PlatformAdapter::storage_volumes(self)
+        StorageAdapter::storage_volumes(self)
     }
     fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
-        PlatformAdapter::devices(self)
+        DeviceAdapter::devices(self)
     }
     fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
-        PlatformAdapter::sockets(self)
+        NetworkAdapter::sockets(self)
     }
     fn services(&self) -> Result<Vec<ServiceRecord>, S2Error> {
-        PlatformAdapter::services(self, None)
+        RuntimeAdapter::services(self, None)
     }
 }

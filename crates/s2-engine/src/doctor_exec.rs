@@ -1,6 +1,8 @@
 use crate::{
     HostAuditBundle, S2Engine, S2Error, S2Response, capture_host_snapshot, collect_host_audit,
 };
+use crate::adapter::inspect_item;
+use s2_spec::ResourcePath as Resource;
 use s2_spec::{
     DoctorReport, ExplainReport, ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, MutationReceipt,
     ServiceStatus, SocketState,
@@ -18,8 +20,8 @@ impl S2Engine {
     pub(super) fn execute_explain(&self, target: &str) -> Result<S2Response, S2Error> {
         let trimmed = target.trim();
         let target_low = trimmed.to_ascii_lowercase();
-        for domain in ["explain", "services", "processes", "sockets", "memory", "storage", "devices"] {
-            self.check_policy(&format!("system.telemetry.{domain}"), s2_spec::PolicyVerb::Read,
+        for domain in ["system.host.explain","system.service.inventory","system.process.inventory","system.network.socket.inventory","system.compute.memory.inventory","system.storage.volume.inventory","system.device.inventory"]{
+            self.check_policy(domain, s2_spec::PolicyVerb::Read,
                 self.caller_ring, self.caller_read_only)?;
         }
         let local = self.caller_ring == s2_spec::TrustRing::Local;
@@ -274,7 +276,7 @@ impl S2Engine {
                 let has_finding = doctor
                     .findings
                     .iter()
-                    .any(|f| f.domain == "sockets" && f.entity_id == sock.id);
+                    .any(|f| f.domain == Resource::NETWORK_SOCKET_INVENTORY.name() && f.entity_id == sock.id);
                 let pid_label = sock
                     .pid
                     .map_or_else(|| "unprivileged".to_owned(), |p| p.to_string());
@@ -292,7 +294,7 @@ impl S2Engine {
                         pid_label
                     ),
                 });
-                push_unique_cmd(&mut inspect_cmds, format!("s2 sockets where port={}", sock.port));
+                push_unique_cmd(&mut inspect_cmds, format!("s2 system.network.socket.inventory where port={}", sock.port));
             }
         }
         if !missing_expected_ports.is_empty() {
@@ -312,7 +314,7 @@ impl S2Engine {
             });
             push_unique_cmd(
                 &mut inspect_cmds,
-                format!("s2 sockets where port={}", missing_expected_ports[0]),
+                format!("s2 system.network.socket.inventory where port={}", missing_expected_ports[0]),
             );
         }
 
@@ -342,7 +344,7 @@ impl S2Engine {
                     svc.dependents_running
                 ),
             });
-            push_unique_cmd(&mut inspect_cmds, format!("s2 service {}", svc.id));
+            push_unique_cmd(&mut inspect_cmds, inspect_item(Resource::SERVICE_INVENTORY, &svc.id));
         }
 
         for proc in &matched_processes {
@@ -360,7 +362,7 @@ impl S2Engine {
                     proc.name, proc.id, proc.working_set_mb, proc.threads
                 ),
             });
-            push_unique_cmd(&mut inspect_cmds, format!("s2 process {}", proc.id));
+            push_unique_cmd(&mut inspect_cmds, inspect_item(Resource::PROCESS_INVENTORY, &proc.id.to_string()));
         }
 
         let matched_any_vertical = !matched_sockets.is_empty()
@@ -379,7 +381,7 @@ impl S2Engine {
             });
         }
 
-        if self.check_policy("system.conditions", s2_spec::PolicyVerb::Read,
+        if self.check_policy("system.condition.inventory", s2_spec::PolicyVerb::Read,
             self.caller_ring, self.caller_read_only).is_ok() {
             for condition in crate::conditions::observe(self.adapter.as_ref()) {
                 if matches!(condition.severity.as_str(), "warning" | "critical" | "error") {
@@ -389,7 +391,7 @@ impl S2Engine {
                         status: "attention".into(),
                         detail: format!("{} is {} ({})", condition.id, condition.state, condition.evidence),
                     });
-                    push_unique_cmd(&mut inspect_cmds, "s2 conditions".into());
+                    push_unique_cmd(&mut inspect_cmds, "s2 condition.inventory".into());
                 }
             }
         }
@@ -399,15 +401,15 @@ impl S2Engine {
             matched_sockets.iter().map(|s| s.id.as_str()).collect();
         let mut doctor_step_count = 0usize;
         for finding in &doctor.findings {
-            let affects_entity = (finding.domain == "services"
+            let affects_entity = (finding.domain == Resource::SERVICE_INVENTORY.name()
                 && matched_service_ids.contains(&finding.entity_id))
-                || (finding.domain == "sockets"
+                || (finding.domain == Resource::NETWORK_SOCKET_INVENTORY.name()
                     && matched_socket_ids.contains(finding.entity_id.as_str()))
                 || matches_any_term(&finding.entity_id, &match_terms)
                 || matches_any_term(&finding.summary, &match_terms);
             let is_host_bottleneck = matches!(
-                finding.domain.as_str(),
-                "storage" | "devices" | "memory"
+                Resource::resolve(&finding.domain),
+                Some(Resource::STORAGE_VOLUME_INVENTORY | Resource::DEVICE_INVENTORY | Resource::COMPUTE_MEMORY_INVENTORY)
             );
 
             if affects_entity || is_host_bottleneck {
@@ -436,7 +438,7 @@ impl S2Engine {
             .count();
 
         if let Some(service) = down_service {
-            let next = format!("s2 service {}", service.id);
+            let next = inspect_item(Resource::SERVICE_INVENTORY, &service.id);
             inspect_cmds.retain(|s| s != &next);
             inspect_cmds.insert(0, next);
         }

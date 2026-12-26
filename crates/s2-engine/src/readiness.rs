@@ -1,6 +1,6 @@
 //! Read-only power guidance. No wake packets, diagnostic scans, background
 //! sampling, or implicit changes to admission or execution policy.
-use crate::{PlatformAdapter, S2Error, conditions::PowerConditions};
+use crate::{PowerAdapter, S2Error, conditions::PowerConditions};
 use s2_spec::{PowerEvent, PowerInhibitor, PowerReadiness, PowerStatus, PowerTelemetry};
 
 use linqr::prelude::{Queryable, Rule};
@@ -33,12 +33,12 @@ impl crate::S2Engine {
     }
 }
 
-pub(super) fn observe(adapter: &dyn PlatformAdapter) -> Result<PowerReadiness, S2Error> {
+pub(super) fn observe(adapter: &(impl PowerAdapter + ?Sized)) -> Result<PowerReadiness, S2Error> {
     snapshot(adapter).map(|s| s.0)
 }
 
 fn snapshot(
-    adapter: &dyn PlatformAdapter,
+    adapter: &(impl PowerAdapter + ?Sized),
 ) -> Result<(PowerReadiness, Vec<s2_spec::ThermalReading>, PowerTelemetry), S2Error> {
     let telemetry = adapter.power_telemetry()?;
     let power = telemetry
@@ -53,7 +53,7 @@ fn snapshot(
     Ok((result, readings, power.clone()))
 }
 
-pub(super) fn conditions(adapter: &dyn PlatformAdapter) -> (PowerReadiness, PowerConditions) {
+pub(super) fn conditions(adapter: &(impl PowerAdapter + ?Sized)) -> (PowerReadiness, PowerConditions) {
     // An unavailable source must not hide observations from independent probes.
     let power = adapter
         .power_telemetry()
@@ -65,7 +65,7 @@ pub(super) fn conditions(adapter: &dyn PlatformAdapter) -> (PowerReadiness, Powe
 }
 
 pub(super) fn collect(
-    adapter: &dyn PlatformAdapter,
+    adapter: &(impl PowerAdapter + ?Sized),
     power: &PowerTelemetry,
 ) -> (
     PowerReadiness,
@@ -105,7 +105,7 @@ pub(super) fn collect(
 }
 
 pub(super) fn coverage(
-    adapter: &dyn PlatformAdapter,
+    adapter: &(impl PowerAdapter + ?Sized),
 ) -> Result<Vec<s2_spec::PowerCoverage>, S2Error> {
     let (r, thermal, power) = snapshot(adapter)?;
     let mut rows = coverage_rows(&r, &thermal, &power.backend);

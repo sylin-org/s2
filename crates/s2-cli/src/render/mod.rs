@@ -5,28 +5,37 @@ use tables::{
     format_receipt_outcome, format_scalar_value, format_signed_mib, format_table_cell,
     format_uptime, is_numeric_column, render_table, trim_trailing_newline, truncate_cell, yes_no,
 };
-mod domains;
-pub use domains::render_setup;
-use domains::{
-    render_ask, render_batch, render_card, render_describe_domain, render_describe_overview,
-    render_diff, render_doctor, render_explain, render_fleet_result, render_help,
-    render_host_rollup, render_mutation, render_query_result, render_snapshot,
-    render_watch_summary, render_workload_recommendation,
+mod card;
+mod doctor;
+mod explain;
+mod fleet;
+mod inventory;
+mod receipt;
+mod summary;
+
+use card::{render_card, render_host_rollup};
+use doctor::render_doctor;
+use explain::render_explain;
+use fleet::{render_diff, render_fleet_result, render_snapshot, render_workload_recommendation};
+pub use inventory::render_binary_wire_summary;
+use inventory::{query_result_next_line, render_namespace_read, render_query_result};
+use receipt::{render_batch, render_mutation, render_namespace_receipt};
+pub use summary::render_setup;
+use summary::{
+    render_ask, render_describe_domain, render_describe_namespace, render_describe_overview,
+    render_help, render_watch_summary,
 };
-mod namespaces;
-pub use namespaces::render_binary_wire_summary;
-use namespaces::{render_describe_namespace, render_namespace_read, render_namespace_receipt};
 
 use s2_engine::{
     AskResponse, BatchMode, FleetHostFailure, FleetHostResponse, HelpGuide, PipelineSource,
     S2Error, S2Response, WatchSpec, namespace_collection_schema, schema_for_domain,
 };
 use s2_spec::{
-    AnomalyFinding, AnomalySeverity, AudioDirection, CanonicalDomain, CardHealth, ConsoleDiffEvent,
-    CoverageState, DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation,
-    FleetOrderScope, FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, MachineCard,
-    MutationReceipt, NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue,
-    ReceiptOutcome, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
+    AnomalyFinding, AnomalySeverity, AudioDirection, CardHealth, ConsoleDiffEvent, CoverageState,
+    DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation, FleetOrderScope,
+    FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, MachineCard, MutationReceipt,
+    NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome,
+    ResourcePath, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
     ThisRollup, WorkloadRecommendationReport,
 };
 use serde_json::{Value, json};
@@ -73,17 +82,29 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::QueryResult {
             domain,
             archetype,
-            count,
             total_unfiltered,
             rows,
             details,
             applied_wire_query,
-            evidence,
+            ..
+        }
+        | S2Response::QueryPage {
+            domain,
+            archetype,
+            total_unfiltered,
+            rows,
+            details,
+            applied_wire_query,
+            ..
         } => {
+            let count = match resp {
+                S2Response::QueryResult { count, .. } => *count,
+                _ => rows.len(),
+            };
             let mut result = render_query_result(
                 domain,
                 archetype,
-                *count,
+                count,
                 *total_unfiltered,
                 rows,
                 *details
@@ -91,7 +112,10 @@ pub fn render_response(resp: &S2Response) -> String {
                     || applied_wire_query.group_by.is_some(),
                 applied_wire_query.select.as_deref(),
             );
-            if let Some(e) = evidence {
+            if let S2Response::QueryResult {
+                evidence: Some(e), ..
+            } = resp
+            {
                 result.push_str(&format!(
                     "\nevidence  {} · {} confidence · {} · {} ms UTC",
                     e.basis, e.confidence, e.source, e.observed_at_ms
@@ -108,33 +132,21 @@ pub fn render_response(resp: &S2Response) -> String {
                         last.state, last.source, last.observed_at_ms
                     ));
                 }
+                result.push('\n');
+            } else if let S2Response::QueryPage {
+                has_more,
+                next_cursor,
+                ..
+            } = resp
+            {
+                let _ = write!(result, "\nhas_more: {has_more}");
+                if let Some(cursor) = next_cursor {
+                    let _ = write!(result, "\nnext_cursor: {cursor}");
+                }
+                result.push('\n');
             }
+            result.push_str(&query_result_next_line(domain, rows));
             result
-        }
-        S2Response::QueryPage {
-            domain,
-            archetype,
-            total_unfiltered,
-            rows,
-            details,
-            next_cursor,
-            has_more,
-            applied_wire_query,
-        } => {
-            let mut out = render_query_result(
-                domain,
-                archetype,
-                rows.len(),
-                *total_unfiltered,
-                rows,
-                *details,
-                applied_wire_query.select.as_deref(),
-            );
-            let _ = write!(out, "\nhas_more: {has_more}");
-            if let Some(cursor) = next_cursor {
-                let _ = write!(out, "\nnext_cursor: {cursor}");
-            }
-            out
         }
         S2Response::ScalarCount { domain, count } => format!("COUNT ({domain}): {count}"),
         S2Response::ScalarExists { domain, exists } => format!("EXISTS ({domain}): {exists}"),
@@ -220,7 +232,7 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 "error": format!("unknown domain `{requested}`"),
                 "kind": "unknown_domain",
                 "requested": requested,
-                "hint": "Run `s2 describe` to list all domains and aliases.",
+                "hint": "Run `s2 describe` to list all resources and monikers.",
             }),
             S2Error::NotFound { domain, id } => json!({
                 "error": format!("entity `{id}` not found in domain `{domain}`"),
@@ -242,10 +254,10 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 "reason": reason,
                 "siblings": siblings,
                 "hint": if siblings.is_empty() {
-                    "Run `s2 capabilities` to list active host capabilities.".to_owned()
+                    "Run `s2 capability.inventory` to list active host capabilities.".to_owned()
                 } else {
                     format!(
-                        "Available siblings: {}. Inspect one with `s2 describe {}` or run `s2 capabilities`.",
+                        "Available siblings: {}. Inspect one with `s2 describe {}` or run `s2 capability.inventory`.",
                         siblings.join(", "),
                         siblings[0]
                     )
@@ -279,7 +291,7 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 hint,
             } => format!("error: query on `{domain}`: {message}\nhint : {hint}"),
             S2Error::UnknownDomain { requested } => format!(
-                "error: unknown domain `{requested}`\nhint : run `s2 describe` to see available domains and aliases"
+                "error: unknown domain `{requested}`\nhint : run `s2 describe` to see available resources and monikers"
             ),
             S2Error::NotFound { domain, id } => format!(
                 "error: entity `{id}` not found in domain `{domain}`\nhint : run `s2 {domain}` to list available entities"
@@ -293,14 +305,14 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 if siblings.is_empty() {
                     format!(
                         "error: capability `{namespace}` unavailable on `{host}`: {reason}\n\
-                         hint : run `s2 capabilities` to list active host capabilities or `s2 describe` for domains"
+                         hint : run `s2 capability.inventory` to list active host capabilities or `s2 describe` for domains"
                     )
                 } else {
                     let first = &siblings[0];
                     format!(
                         "error: capability `{namespace}` unavailable on `{host}`: {reason}\n\
                          available siblings: {}\n\
-                         hint : inspect a sibling with `s2 describe {first}` or run `s2 capabilities`",
+                         hint : inspect a sibling with `s2 describe {first}` or run `s2 capability.inventory`",
                         siblings.join(", ")
                     )
                 }

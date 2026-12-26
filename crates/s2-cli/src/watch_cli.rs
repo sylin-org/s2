@@ -6,7 +6,7 @@ fn watch_entity_name(spec: &WatchSpec) -> &str {
     } else if spec.display.is_some() {
         "display.capture"
     } else if spec.spectrum.is_some() {
-        "audio.spectrum"
+        "audio.playback.spectrum"
     } else if let Some(ref ns) = spec.namespace {
         ns.canonical.as_str()
     } else {
@@ -151,17 +151,17 @@ async fn stream_watch_media_pipeline<W: Write, E: Write>(
     if opts.out_path.is_none() && !opts.raw && stdout_is_tty {
         let ext = media_output_extension(output);
         let example = match output {
-            S2OutputFormat::AudioWav => "s2 watch audio as wav --out clip.wav",
-            S2OutputFormat::AudioAac => "s2 watch audio as aac --out clip.aac",
-            S2OutputFormat::AudioMp3 => "s2 watch audio as mp3 --out clip.mp3",
-            S2OutputFormat::VideoMp4 => "s2 watch screen.capture as mp4 --out clip.mp4",
-            _ => "s2 watch audio as wav --out clip.wav",
+            S2OutputFormat::AudioWav => "s2 watch playback.samples as wav --out clip.wav",
+            S2OutputFormat::AudioAac => "s2 watch playback.samples as aac --out clipboard.aac",
+            S2OutputFormat::AudioMp3 => "s2 watch playback.samples as mp3 --out clipboard.mp3",
+            S2OutputFormat::VideoMp4 => "s2 watch display.capture as mp4 --out clip.mp4",
+            _ => "s2 watch playback.samples as wav --out clip.wav",
         };
         let msg = format!(
             "binary media stream ({mime}) requires --out <file> or --raw (or pipe stdout)"
         );
         let hint = format!(
-            "Record to a file with `--out clip.{ext}` (e.g. `{example}`) or pass `--raw` / pipe stdout."
+            "Record to a file with `--out clipboard.{ext}` (e.g. `{example}`) or pass `--raw` / pipe stdout."
         );
         let formatted = render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
         let _ = writeln!(stderr, "{formatted}");

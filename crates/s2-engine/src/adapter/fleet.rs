@@ -42,7 +42,7 @@ pub fn classify_s2_error_for_fleet(err: &S2Error) -> FleetFailureKind {
     }
 }
 
-/// Fleet discovery & Gear-2 remote execution seam (mDNS `lan cards` + HTTP `lan/<target>` fan-out).
+/// Fleet discovery & Gear-2 remote execution seam (mDNS `lan cards` + HTTP `fleet/<target>` fan-out).
 pub trait FleetProvider: Send + Sync + 'static {
     /// Gear-1 zero-TCP discovery of peer [`MachineCard`]s (e.g. via mDNS TXT records).
     fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error>;
@@ -64,18 +64,18 @@ pub trait FleetProvider: Send + Sync + 'static {
     /// Gear-2 targeted remote execution of an S² command against a discovered peer.
     fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error>;
 
-    /// Returns `true` when this provider supports versioned structured [`VersionedWireQuery`]
+    /// Returns `true` when this provider supports versioned structured [`ResourceWireQuery`]
     /// execution via [`FleetProvider::remote_wire_query`].
     fn supports_wire_query(&self) -> bool {
         false
     }
 
-    /// Gear-2 targeted remote execution of a versioned structured [`VersionedWireQuery`]
+    /// Gear-2 targeted remote execution of a versioned structured [`ResourceWireQuery`]
     /// against a discovered peer, returning explicit [`FleetFailureKind`] classifications on error.
     fn remote_wire_query(
         &self,
         peer: &MachineCard,
-        _req: &VersionedWireQuery,
+        _req: &ResourceWireQuery,
     ) -> Result<S2Response, (FleetFailureKind, String)> {
         Err((
             FleetFailureKind::TransportError,

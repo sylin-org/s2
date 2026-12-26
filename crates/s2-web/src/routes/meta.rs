@@ -4,10 +4,10 @@ use axum::Json;
 use axum::extract::{Path, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use s2_engine::{ActiveTapSummary, CodecDescriptor, HotCodecStats, S2Error};
+use s2_engine::{ActiveTapSummary, CodecDescriptor, HotCodecStats};
 use s2_spec::{
-    CanonicalDomain, CapabilityPolicy, NamespacePath, NamespaceRule, PolicyDenial, PolicyPosture,
-    PolicyVerb, TrustRing,
+    CapabilityPolicy, NamespacePath, NamespaceRule, PolicyDenial, PolicyPosture, PolicyVerb,
+    ResourcePath, TrustRing,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -15,15 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 pub(crate) fn all_canonical_domain_names() -> Vec<&'static str> {
-    CanonicalDomain::ALL.iter().map(|d| d.name()).collect()
-}
-
-pub(super) fn parse_domain_or_404(raw: &str) -> Result<CanonicalDomain, ApiError> {
-    CanonicalDomain::parse(raw).ok_or_else(|| {
-        ApiError::from_s2(S2Error::UnknownDomain {
-            requested: raw.to_owned(),
-        })
-    })
+    ResourcePath::all().map(|d| d.name()).collect()
 }
 
 pub(crate) fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
@@ -34,11 +26,11 @@ pub(crate) fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             "GET /api/v1/s2?c=<cmd>",
-            "Unified single-flow S² read/query/dry-run/stream gateway (also accepts ?cmd=, ?as=, ?wire=, ?format=, ?mime=): executes any read-only S² command (help, describe, ask, this, card, doctor, setup, capabilities, explain, lan/fleet, suitable, domain/namespace queries, packages, update, raw image/console blobs) and streams `watch ...` commands directly (SSE, multipart/x-mixed-replace, fMP4, WAV/AAC/MP3, NDJSON, CBOR-Seq, Protobuf); rejects live mutations with 405 Method Not Allowed (CSRF-safe)",
+            "Read a command with ?c= or stream a watch. Live mutations require POST.",
         ),
         (
             "POST /api/v1/s2",
-            "Unified single-flow S² executor accepting JSON {\"c\": \"...\"} (or {\"cmd\": \"...\"}, optional \"dry_run\": bool, \"as\"/\"format\": \"...\") OR structured VersionedWireQuery {\"version\": 1, \"domain\": \"...\", \"wire_query\": {...}} for local & fleet reads, queries, --dry-run plans, and live mutations (enforces 4-ring trust policy, runtime safety lock, and --read-only clamp)",
+            r#"Send {"cmd":"doctor"} or {"resource":"system.service.inventory","wire_query":{}}. Mutations require caller permission and an unlocked server."#,
         ),
         (
             "GET /api/v1/policy",
@@ -61,7 +53,7 @@ pub(crate) fn endpoint_map() -> BTreeMap<&'static str, &'static str> {
             "Cold hot-codec manifest: registered LinqR entities, clauses, hot cache hit/miss stats, display encoders, media codecs, and active taps",
         ),
         (
-            "GET /api/v1/proto/{entity}",
+            "GET /api/v1/proto/{resource}",
             "Zero-protoc generated syntax=\"proto3\" schema (text/x-protobuf; package s2.v1) for any registered S² entity (including `events` for SystemEventRecord)",
         ),
         (
@@ -85,8 +77,11 @@ pub(crate) async fn describe_codec_handler(
     connect_info: MaybeConnectInfo,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let ring = resolve_caller_ring_and_validate(&state.engine, connect_info, &headers, false).await?;
-    let engine = state.engine.for_caller(ring, state.is_effective_read_only());
+    let ring =
+        resolve_caller_ring_and_validate(&state.engine, connect_info, &headers, false).await?;
+    let engine = state
+        .engine
+        .for_caller(ring, state.is_effective_read_only());
     Ok(Json(DescribeCodecResponse {
         descriptor: engine.permitted_codec_descriptor(),
         stats: state.engine.codec_stats(),
@@ -98,25 +93,31 @@ pub(crate) async fn describe_codec_handler(
 
 pub(crate) async fn describe_proto_handler(
     State(state): State<AppState>,
-    Path(raw_entity): Path<String>,
+    Path(entity): Path<String>,
+    connect_info: MaybeConnectInfo,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let entity = raw_entity.trim().trim_start_matches('/');
-    match state.engine.proto_schema(entity) {
+    let ring =
+        resolve_caller_ring_and_validate(&state.engine, connect_info, &headers, false).await?;
+    let engine = state
+        .engine
+        .for_caller(ring, state.is_effective_read_only());
+    match engine.proto_schema(&entity) {
         Ok(proto) => Ok((
             [(header::CONTENT_TYPE, "text/x-protobuf; charset=utf-8")],
             proto,
         )
             .into_response()),
         Err(_) => {
-            let entities: Vec<String> = state
-                .engine
-                .codec_descriptor()
+            let entities: Vec<String> = engine
+                .permitted_codec_descriptor()
                 .entities
                 .into_iter()
+                .filter(|e| !e.columns.is_empty())
                 .map(|e| e.name)
                 .collect();
             let hint = format!(
-                "Registered entities: {}. Inspect GET /api/v1/codec for aliases and schemas.",
+                "Registered entities: {}. Inspect GET /api/v1/codec for resource schemas.",
                 entities.join(", ")
             );
             let mut body = ErrorBody::simple(
@@ -130,7 +131,9 @@ pub(crate) async fn describe_proto_handler(
     }
 }
 
-pub(crate) async fn koi_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+pub(crate) async fn koi_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
     let summary = run_engine_blocking(state.engine, |eng| Ok(eng.koi_space_summary())).await?;
     Ok(Json(summary))
 }
@@ -256,7 +259,7 @@ pub(crate) async fn policy_put_handler(
     let Json(val) = payload.map_err(|rej| {
         ApiError::from_json_rejection(
             rej,
-            "Send JSON {\"posture\": \"trusted_mesh\"}, {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}, or {\"policy\": {...}}.",
+            "Send JSON {\"posture\": \"trusted_mesh\"}, {\"namespace\": \"system.audio.playback.spectrum\", \"stream\": \"lan\"}, or {\"policy\": {...}}.",
         )
     })?;
     let Some(obj) = val.as_object() else {
@@ -356,7 +359,7 @@ pub(crate) async fn policy_put_handler(
             return Err(ApiError::bad_request(
                 "parse",
                 "`namespace` must be a non-empty string",
-                "Example: {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}.",
+                "Example: {\"namespace\": \"system.audio.playback.spectrum\", \"stream\": \"lan\"}.",
             ));
         };
         let canonical_ns = NamespacePath::parse(raw_ns)
@@ -384,7 +387,7 @@ pub(crate) async fn policy_put_handler(
         return Err(ApiError::bad_request(
             "parse",
             "PUT /api/v1/policy requires at least one of `locked`, `posture`, `namespace`, `defaults`, or `policy`",
-            "Example: {\"locked\": true}, {\"posture\": \"trusted_mesh\"}, or {\"namespace\": \"system.audio.spectrum\", \"stream\": \"lan\"}.",
+            "Example: {\"locked\": true}, {\"posture\": \"trusted_mesh\"}, or {\"namespace\": \"system.audio.playback.spectrum\", \"stream\": \"lan\"}.",
         ));
     }
 

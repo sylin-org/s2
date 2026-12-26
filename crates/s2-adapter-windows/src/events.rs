@@ -638,11 +638,11 @@ mod tests {
     #[test]
     fn unit_wake_domain_namespace_matching() {
         assert_eq!(
-            wake_domain_for_namespace("system.audio.devices"),
+            wake_domain_for_namespace("system.audio.inventory"),
             Some(WakeDomain::Audio)
         );
         assert_eq!(
-            wake_domain_for_namespace("system.audio.device.playback"),
+            wake_domain_for_namespace("system.audio.playback.default"),
             Some(WakeDomain::Audio)
         );
         assert_eq!(
@@ -653,7 +653,7 @@ mod tests {
             wake_domain_for_namespace("system.appearance.theme"),
             Some(WakeDomain::Appearance)
         );
-        assert_eq!(wake_domain_for_namespace("system.display.monitors"), None);
+        assert_eq!(wake_domain_for_namespace("system.display.inventory"), None);
         assert_eq!(wake_domain_for_namespace("system.clipboard"), None);
     }
 
@@ -666,7 +666,7 @@ mod tests {
         let hub_wait = Arc::clone(&hub);
         let waiter = std::thread::spawn(move || {
             let t0 = Instant::now();
-            let woke = hub_wait.wait_namespace("system.audio.devices", Duration::from_secs(2));
+            let woke = hub_wait.wait_namespace("system.audio.inventory", Duration::from_secs(2));
             (woke, t0.elapsed())
         });
 
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(received2.source, "windows/registry");
 
         // 3. Timeout path returns `false` cleanly when no event fires.
-        assert!(!hub.wait_namespace("system.audio.devices", Duration::from_millis(10)));
+        assert!(!hub.wait_namespace("system.audio.inventory", Duration::from_millis(10)));
     }
 
     #[test]

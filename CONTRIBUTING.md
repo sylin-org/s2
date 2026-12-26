@@ -1,77 +1,50 @@
 # Contributing to S²
 
-Contributions are welcome, especially OS/distro audits, sub-adapters for Linux compositors or init systems, FreeBSD desktop support, and macOS porting work. See [docs/adapters/README.md](docs/adapters/README.md) for current platform coverage and open contribution gaps, and [docs/adapters/ADAPTER_PLAYBOOK.md](docs/adapters/ADAPTER_PLAYBOOK.md) for the step-by-step audit and adapter guide (including copy-paste prompts for coding agents).
+Start with a small reproducible question. Include the command, expected observation, actual evidence and a synthetic fixture. Use the [adapter playbook](docs/adapters/ADAPTER_PLAYBOOK.md) for platform gaps and [private reporting](SECURITY.md#reporting-security-issues) for security issues.
 
-## Prerequisites and workspace setup
+## Build a standalone checkout
 
-Install Rust 1.92 or newer with Cargo and Clippy. The first build fetches the Git revisions pinned in the [manifest](Cargo.toml). LinqR uses `63866c2` and `koi-wire` uses `df9d75fb`. [Cargo.lock](Cargo.lock) records both full commits.
+Use Rust 1.92 or newer, Edition 2024, Cargo and Clippy. Windows uses MSVC. Linux and FreeBSD builds can run natively or through the [local release script](CONTINUATION.md#release-builds).
 
 ```sh
 git clone https://github.com/sylin-org/s2.git
 cd s2
-cargo build --locked
+cargo build --locked -p s2-cli
 ```
-
-Use `cargo build --release -p s2-cli` for a native release binary. On Linux,
-install the static target with `rustup target add x86_64-unknown-linux-musl`.
-On FreeBSD, use `pkg install rust` or rustup. On Windows, use the MSVC toolchain.
 
 ### Local LinqR development
 
-Skip this step for S²-only changes. To test edits in a sibling `../LinqR`
-checkout, copy the [patch template](.cargo/config.toml.example) into place
-from the S² root. If you have a local Cargo config, merge its settings first.
+The [workspace](Cargo.toml) consumes LinqR 0.3.0 and koi-wire 2.2.0 from crates.io. A normal build needs no sibling checkout. Reproduce a suspected upstream issue in isolation with the locked version. Keep local experiments and path overrides out of submissions. Review lockfile changes for accidental source or feature changes.
 
-```sh
-cp -i .cargo/config.toml.example .cargo/config.toml
-cargo build
-cargo tree -p s2-engine -i linqr
+## Choose the owner
+
+- Follow the [module map](CONTINUATION.md#where-to-change-query-behavior). Add a resource to the owning [context](crates/s2-spec/src/context/) and its engine handler. Preserve the [grammar](docs/namespaces/STANDARD.md) and update the [manifest](docs/namespaces/MANIFEST.md).
+- Implement a native probe in the corresponding adapter module. Compose focused traits through `SystemAdapter`. Keep the shared DSP, image and muxing code in [s2-media](crates/s2-media/src/).
+- Keep unsafe code inside the reviewed Win32 FFI boundary. Prefer existing Rust facilities. The default CLI and engine stay free of SQLite and native TLS dependencies. Keep `linqr/verify` in development builds.
+- Run external commands with argument arrays, deadlines and bounded output. Do not invent a value for missing data. For a new watch, test cancellation, overflow, rebaseline and shutdown.
+- Check each source before acquisition. Exercise both allowed and denied rings through the [public interfaces](docs/CODEC.md). Keep secrets and row payloads out of traces, fixtures and issue reports.
+
+## Verification
+
+Run the following from the repository root. On Windows, keep native media tests single-threaded.
+
+```powershell
+$env:RUST_TEST_THREADS = "1"
+cargo test -p s2-engine --test architecture_boundaries --locked
+cargo test --workspace --locked
+cargo test -p s2-cli --features history --locked
+cargo test -p s2-engine --no-default-features --locked
+cargo test -p s2-engine --features history --locked history
+cargo test -p s2-engine --test verify_rules --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p s2-engine --no-default-features --all-targets --locked -- -D warnings
+cargo clippy -p s2-cli --target x86_64-unknown-linux-musl --locked -- -D warnings
+cargo clippy -p s2-cli --target x86_64-unknown-freebsd --locked -- -D warnings
+.\scripts\build-release.ps1 -Check
 ```
 
-In PowerShell, use `Copy-Item .cargo/config.toml.example .cargo/config.toml -Confirm`.
-Check that the tree shows your local path. The override is ignored by Git,
-but Cargo can rewrite the tracked lockfile. Before submitting, disable the
-patch, review `git diff -- Cargo.lock` and revert only local source changes.
-Run `cargo build --locked` again and confirm the tree shows the pinned Git revision.
+Use `rustup target add x86_64-unknown-linux-musl x86_64-unknown-freebsd` if the cross-target standard libraries are missing. Verify [CI](.github/workflows/ci.yml) and [release](.github/workflows/release.yml) expectations before proposing packaging changes.
 
-## Engineering invariants
+## Submit evidence
 
-For any change to a public path, moniker, query domain, or stream source, use the [namespace review checklist](docs/namespaces/STANDARD.md#review-checklist-for-every-future-change). Check the [runtime manifest](docs/namespaces/MANIFEST.md) for collisions and record any change of meaning. Update the Rust registry and manifest together. The catalog test checks their paths in both directions.
-
-1. Memory safety (`#![forbid(unsafe_code)]`): keep `#![forbid(unsafe_code)]` in every crate outside the isolated Win32 FFI modules in `crates/s2-adapter-windows`. On Linux and FreeBSD, prefer pure Rust over `/proc`, `/sys`, Unix domain sockets, or bounded subprocesses.
-2. Zero dependency bloat: do not add third-party crates when stdlib or a small focused helper suffices.
-3. Fail honest, never fabricate: never invent metrics, fake PIDs (`0`), or pretend a headless host has audio or displays. Report explicit boundaries (`capability_unavailable` with sibling hints) or omit unsupported capabilities cleanly.
-4. Cross-platform compilation: `s2-adapter-linux` and `s2-adapter-freebsd` must compile and unit-test on Windows, Linux, and FreeBSD. Gate OS-specific stdlib calls under `#[cfg(unix)]` with clean non-Unix stubs.
-5. 0% idle load: capture, audio taps, event bridges, and encoders must activate on demand and tear down when the last subscriber disconnects.
-6. Privacy defaults: sensitive namespaces (`system.display.capture`, `system.display.preview`, `system.console`, `system.audio.devices.recording`, `system.file.read`, `system.clipboard`) default to `TrustRing::Local` (and `stream=off` for clipboard).
-7. Zero secrets or hardware PII in git: sanitize hostnames, usernames, home paths, LAN IPs, serial numbers, and tokens in fixtures and docs. Never commit real desktop screenshots or audio recordings.
-
-## Verification gates before opening a PR
-
-The [CI workflow](.github/workflows/ci.yml) runs these checks on branch pushes
-and pull requests. Keep the workspace suite serial to avoid concurrent Windows
-media driver calls.
-
-```sh
-cargo test --locked --workspace -- --test-threads=1
-cargo test --locked -p s2-engine --no-default-features -- --test-threads=1
-cargo test --locked -p s2-engine --features history history -- --test-threads=1
-cargo test --locked -p s2-engine --test verify_rules
-cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
-```
-
-CI also runs strict Clippy for Linux musl and FreeBSD. On Windows, run
-`.\scripts\build-release.ps1 -Check` to check and build all three targets.
-The [release workflow](.github/workflows/release.yml) uses that script on
-`v*` tag pushes. It checks for lockfile drift before publishing the three
-x86_64 binaries and their SHA-256 checksums.
-
-For changes to [MCP](crates/s2-engine/src/mcp.rs), test discovery and execution
-over both transports with the same caller ring. For [inventory watches](crates/s2-engine/src/watch/inventory.rs),
-verify that two subscribers share one poll and retain separate permits.
-
-## Adapter and quirk-fix checklist
-
-- Keep parsing, normalization, and framing in pure functions covered by sanitized golden-fixture unit tests.
-- Record every real-hardware quirk once in `docs/adapters/<os>.md` using the 5-field ledger format and update the summary row in `docs/adapters/README.md`.
-- Include the sanitized Setup Compatibility Report in your issue or PR description.
+State the user-visible behavior and the affected context. Include test counts, any ignored tests, native systems exercised and cross-build results separately. Document adapter quirks in the [OS lessons](docs/adapters/README.md) with their regression tests. Remove identifiers, private paths, tokens, screenshots and audio before sharing a report.

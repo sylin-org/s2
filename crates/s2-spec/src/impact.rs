@@ -1,4 +1,4 @@
-use crate::domains::{ServiceDependency, ServiceRecord, ServiceStatus};
+use crate::{ServiceDependency, ServiceRecord, ServiceStatus};
 use crate::observation::CoverageState;
 use crate::receipt::ServiceVerb;
 use linqr::prelude::*;
@@ -351,7 +351,7 @@ pub fn plan_service_impact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::{
+    use crate::{
         RawServiceAtom, ServiceExposure, ServiceKind, ServiceRecoveryAction, ServiceStartMode,
     };
 

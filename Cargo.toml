@@ -5,6 +5,7 @@ members = [
     "crates/s2-adapter-windows",
     "crates/s2-adapter-linux",
     "crates/s2-adapter-freebsd",
+    "crates/s2-media",
     "crates/s2-engine",
     "crates/s2-fleet",
     "crates/s2-web",
@@ -12,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -23,6 +24,7 @@ s2-spec = { path = "crates/s2-spec" }
 s2-adapter-windows = { path = "crates/s2-adapter-windows" }
 s2-adapter-linux = { path = "crates/s2-adapter-linux" }
 s2-adapter-freebsd = { path = "crates/s2-adapter-freebsd" }
+s2-media = { path = "crates/s2-media" }
 s2-engine = { path = "crates/s2-engine" }
 s2-fleet = { path = "crates/s2-fleet" }
 s2-web = { path = "crates/s2-web" }

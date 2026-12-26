@@ -9,10 +9,8 @@ use super::{
     MONITOR_QUERY_TIMEOUT, default_scale, emit_tty_osc_color, finalize_monitors, parse_ppm_p6,
     run_display_cmd, sanitize_refresh_hz, sanitize_scale,
 };
-use crate::namespaces::{
-    AppearanceBackend, CMD_TIMEOUT, LinuxNamespaceProbe, PROBE_TIMEOUT, command_in_path,
-    run_cmd_capture,
-};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
+use crate::command::{CMD_TIMEOUT, PROBE_TIMEOUT, command_in_path, run_cmd_capture};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 use serde::Deserialize;

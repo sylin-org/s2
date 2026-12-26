@@ -4,25 +4,19 @@ pub mod adapter;
 pub mod ask;
 pub mod codec;
 #[cfg(feature = "media")]
-pub mod display;
-#[cfg(feature = "media")]
-pub mod dsp;
-#[cfg(feature = "media")]
-pub mod fmp4;
+pub use s2_media::{display, dsp, fmp4, pipeline, HardwareAccel, MediaAdapter};
 #[cfg(feature = "history")]
 pub mod history;
 pub mod linq_parser;
 pub mod mcp;
-#[path = "pipeline/model.rs"]
-pub mod pipeline_model;
 pub mod operator;
-#[cfg(feature = "media")]
-pub mod pipeline;
+#[cfg(all(feature = "media", test))]
+mod pipeline_tests;
 mod suggestions;
 pub mod diagnostics;
 pub mod battery;
-mod resource_models;
-mod resources;
+mod context;
+pub use context::ResourceRequest;
 mod evidence;
 mod transitions;
 mod gaps;
@@ -33,17 +27,17 @@ pub mod watch;
 mod doctor_exec;
 #[cfg(feature = "fleet")]
 mod fleet_exec;
-mod namespace_exec;
 pub mod permits;
-mod query_exec;
 mod workload_exec;
 
 #[cfg(feature = "media")]
 pub use adapter::{AudioEncoderSession, EncodedAudioChunk, EncodedVideoChunk, MediaFileOpenOptions, MediaFileProbe, MediaFilePacket, MediaFileReaderSession, VideoEncoderSession, VideoEncodeOptions};
 pub use adapter::{
     DomainAuditResult, FixtureAdapter,
-    FixtureFleetProvider, FleetProvider, HardwareAccel, HostAuditBundle, HostFacts,
-    NoopFleetProvider, PlatformAdapter, S2Error,
+    FixtureFleetProvider, FleetProvider, HostAuditBundle, HostFacts,
+    NoopFleetProvider, HostAdapter, ComputeAdapter, StorageAdapter, DeviceAdapter, RuntimeAdapter,
+    NetworkAdapter, PowerAdapter, PackagesAdapter, DesktopAdapter, MetaAdapter, SystemAdapter,
+    S2Error,
     aggregate_doctor_report, assemble_machine_card, assemble_machine_card_with_policy,
     assemble_this_rollup, capture_host_snapshot, classify_s2_error_for_fleet, collect_host_audit,
     enrich_machine_card_with_koi, evaluate_doctor, evaluate_doctor_with_provenance,
@@ -75,11 +69,13 @@ pub use fmp4::{
     align_even_dims, annex_b_to_avcc, extract_sps_pps, f32_pcm_to_i16le_bytes,
     patch_wav_header_sizes, rgb24_to_nv12, split_annex_b_nals, wav_streaming_header,
 };
+#[cfg(feature = "media")]
+pub use linq_parser::parse_pipeline_query_str;
 pub use linq_parser::{
     BatchMode, DomainQuery, HavingClause, S2Command, is_file_image_token,
-    looks_like_namespace_token, namespace_collection_schema, parse_command_str,
+    namespace_collection_schema, parse_command_str,
     parse_console_watch_query_str, parse_display_watch_query_str, parse_domain_query_str,
-    parse_duration, parse_namespace_watch_query_str, parse_pipeline_query_str,
+    parse_duration, parse_namespace_watch_query_str,
     parse_spectrum_watch_query_str, parse_tokens, parse_watch_query_str, parse_workload_bool,
     parse_workload_max_age_secs, resolve_schema_column, schema_for_domain, tokenize_command_str,
     valid_fields_hint,
@@ -112,9 +108,8 @@ pub use watch::{
 use futures_core::Stream;
 use linqr::entity::{Queryable, Schema};
 use linqr_wire::{WireLimits, WireQuery};
-use query_exec::finish_typed_wire_query;
 use s2_spec::{
-    AdapterInfo, AudioDirection, CanonicalDomain, CapabilityPolicy, CardMode, DisplayCaptureOptions,
+    AdapterInfo, AudioDirection, ResourcePath, CapabilityPolicy, CardMode, DisplayCaptureOptions,
     DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation, FleetFailureKind,
     FleetOrderScope, FleetPeerOutcome, HostDiff, HostSnapshot, KoiSpaceSummary, MachineCard,
     MutationReceipt, NamespaceAccess, NamespaceDescriptor, NamespaceKind, NamespacePath,
@@ -127,7 +122,7 @@ use serde_json::Value;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Generous default limits so unfiltered collection queries (`s2 services`, `s2 processes`)
+/// Generous default limits so unfiltered collection queries (`s2 service.inventory`, `s2 process.inventory`)
 /// do not silently truncate unless the caller explicitly specifies `take`.
 pub const DEFAULT_WIRE_LIMITS: WireLimits = WireLimits {
     default_take: 1_000,
@@ -249,7 +244,7 @@ pub struct S2Engine {
     watch_hubs: Arc<watch::WatchHubs>,
     caller_ring: TrustRing,
     caller_read_only: bool,
-    adapter: Arc<dyn PlatformAdapter>,
+    adapter: Arc<dyn SystemAdapter>,
     fleet: Arc<dyn FleetProvider>,
     policy: Arc<RwLock<CapabilityPolicy>>,
     #[cfg(feature = "media")]
@@ -266,19 +261,19 @@ pub struct S2Engine {
 }
 
 impl S2Engine {
-    pub fn new(adapter: Arc<dyn PlatformAdapter>) -> Self {
+    pub fn new(adapter: Arc<dyn SystemAdapter>) -> Self {
         Self::with_fleet(adapter, Arc::new(NoopFleetProvider))
     }
 
     pub fn with_fleet(
-        adapter: Arc<dyn PlatformAdapter>,
+        adapter: Arc<dyn SystemAdapter>,
         fleet: Arc<dyn FleetProvider>,
     ) -> Self {
         Self::with_fleet_and_policy(adapter, fleet, CapabilityPolicy::default())
     }
 
     pub fn with_fleet_and_policy(
-        adapter: Arc<dyn PlatformAdapter>,
+        adapter: Arc<dyn SystemAdapter>,
         fleet: Arc<dyn FleetProvider>,
         policy: CapabilityPolicy,
     ) -> Self {
@@ -339,7 +334,12 @@ impl S2Engine {
         }
     }
 
-    pub fn adapter(&self) -> &Arc<dyn PlatformAdapter> {
+    #[cfg(feature = "media")]
+    pub fn media_adapter(&self) -> Arc<dyn MediaAdapter> {
+        self.adapter.clone()
+    }
+
+    pub fn adapter(&self) -> &Arc<dyn SystemAdapter> {
         &self.adapter
     }
 
@@ -383,13 +383,13 @@ impl S2Engine {
             .map_err(|d| S2Error::PolicyDenied(Box::new(d)))
     }
 
-    /// Returns the demand-activated shared [`AudioTapHub`] backing `watch audio.spectrum`.
+    /// Returns the demand-activated shared [`AudioTapHub`] backing `watch audio.playback.spectrum`.
     #[cfg(feature = "media")]
     pub fn audio_tap_hub(&self) -> &Arc<AudioTapHub> {
         &self.audio_tap_hub
     }
 
-    /// Returns the demand-activated shared [`DisplayCaptureHub`] backing `watch screen.capture` / `watch display.capture`.
+    /// Returns the demand-activated shared [`DisplayCaptureHub`] backing `watch display.capture` / `watch display.capture`.
     #[cfg(feature = "media")]
     pub fn display_capture_hub(&self) -> &Arc<DisplayCaptureHub> {
         &self.display_capture_hub
@@ -408,7 +408,7 @@ impl S2Engine {
         spec: PipelineSpec,
     ) -> Result<MediaPipelineSubscription, S2Error> {
         self.media_pipeline_hub
-            .subscribe(&self.adapter, &self.audio_tap_hub, &spec)
+            .subscribe(&self.media_adapter(), &self.audio_tap_hub, &spec)
     }
 
     /// Advertises audio/video media codecs and muxers available on this host adapter.
@@ -443,7 +443,17 @@ impl S2Engine {
 
     /// Generates a standards-compliant `syntax = "proto3";` schema for a registered S² entity.
     pub fn proto_schema(&self, entity: &str) -> Result<String, S2Error> {
-        let entity = resources::codec_entity(entity);
+        // A protobuf schema has fixed field numbers. Never emit a full schema
+        // when this caller can discover only a subset of its fields.
+        let unknown = || S2Error::UnknownDomain { requested: entity.to_owned() };
+        let resource = s2_spec::ResourcePath::resolve(entity).ok_or_else(unknown)?;
+        let entity = resource.name();
+        let tool=self.describe_tool_for_entity(entity).ok_or_else(unknown)?;
+        let fields=&tool["inputSchema"]["x-linqr-entity"]["properties"];
+        let schema=self.codec_descriptor().entities.into_iter().find(|e|e.name==entity).ok_or_else(unknown)?;
+        if schema.columns.iter().any(|c| fields.get(&c.name).is_none()) {
+            return Err(unknown());
+        }
         s2_codec()
             .codec()
             .proto_schema(entity, Some("s2.v1"))
@@ -461,7 +471,7 @@ impl S2Engine {
     ) -> Result<Vec<u8>, S2Error> {
         match format {
             WireFormat::Protobuf => {
-                let schema = s2_codec().codec().schema(resources::codec_entity(entity))
+                let schema = s2_codec().codec().schema(context::codec_entity(entity))
                     .ok_or_else(|| S2Error::UnknownDomain { requested: entity.into() })?;
                 linqr_codec::wire::protobuf::encode_protobuf_rows(schema, rows).map_err(codec_err_to_s2)
             }
@@ -490,23 +500,8 @@ impl S2Engine {
         HelpGuide {
             name: "s2".into(),
             summary: "Check this machine, investigate problems and manage your fleet.".into(),
-            grammar: "s2 [this|lan/<host>] <domain> [key] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
-            domains: vec![
-                "this".into(),
-                "card".into(),
-                "lan".into(),
-                "doctor".into(),
-                "capabilities".into(),
-                "memory".into(),
-                "storage".into(),
-                "devices".into(),
-                "services".into(),
-                "processes".into(),
-                "sockets".into(),
-                "metrics".into(),
-                "batteries".into(), "thermals".into(), "conditions".into(),
-                "packages".into(), "updates".into(), "suggestions".into(), "diagnostics".into(),
-            ],
+            grammar: "s2 [this|fleet/<host>] <domain> [key] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
+            domains:s2_spec::Catalog::nodes().map(|n|n.path.to_owned()).collect(),
             operators: vec![
                 "=".into(),
                 "eq".into(),
@@ -532,8 +527,8 @@ impl S2Engine {
                 "explain <service-or-route>".into(),
                 "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
                 "snapshot [path] | diff <path>".into(),
-                "lan/<host|all> <cmd>".into(),
-                "lan/<host|all> suitable <inference|encoding|build> [vram=12GiB] [ram=16GiB] [cores=8] [disk=20GiB] [duration=2h]".into(),
+                "fleet/<host|all> <cmd>".into(),
+                "fleet/<host|all> suitable <inference|encoding|build> [vram=12GiB] [ram=16GiB] [cores=8] [disk=20GiB] [duration=2h]".into(),
             ],
             combinators: vec![
                 "then (sequential / mutate-then-watch)".into(),
@@ -541,15 +536,15 @@ impl S2Engine {
             ],
             examples: vec![
                 "s2 this".into(),
-                "s2 describe devices".into(),
+                "s2 describe system.device.inventory".into(),
                 "s2 ask \"gpu vram\"".into(),
-                "s2 memory having pools where medium=vram and available_mb ge 4096".into(),
-                "s2 services where status=up select id,category,description take 10".into(),
-                "s2 lan/all suitable inference vram=12GiB ram=16GiB".into(),
+                "s2 system.compute.memory.inventory having pools where medium=vram and available_mb ge 4096".into(),
+                "s2 system.service.inventory where status=up select id,category,description take 10".into(),
+                "s2 fleet/all suitable inference vram=12GiB ram=16GiB".into(),
             ],
             web_api: vec![
                 "GET /api/v1/s2?c=this | GET /api/v1/s2?c=describe%20<domain> | GET /api/v1/s2?c=<domain>%20where%20...".into(),
-                "GET /api/v1/s2?c=lan/all%20suitable%20inference%20vram=12GiB%20ram=16GiB".into(),
+                "GET /api/v1/s2?c=fleet/all%20suitable%20inference%20vram=12GiB%20ram=16GiB".into(),
                 "POST /api/v1/s2 {\"c\":\"...\"} | POST /api/v1/s2 {\"version\":1,\"domain\":\"<domain>\",\"wire_query\":{...}}".into(),
                 "GET /api/v1/s2?c=watch%20<domain> (SSE) | GET/PUT /api/v1/policy | POST /mcp".into(),
             ],
@@ -563,7 +558,7 @@ impl S2Engine {
     }
 
     /// Cold schema, enum variants, verbs, and JSON Schema for a single canonical domain.
-    pub fn describe_domain(&self, domain: CanonicalDomain) -> DomainDescriptor {
+    pub fn describe_domain(&self, domain: ResourcePath) -> DomainDescriptor {
         self.permitted_domain(domain)
     }
 
@@ -609,23 +604,9 @@ impl S2Engine {
                 Ok(S2Response::DescribeNamespace(self.describe_namespace(&path)?))
             }
             S2Command::Ask(q) => Ok(S2Response::Ask(self.ask(&q))),
-            S2Command::HostRollup => {
-                let rollup = assemble_this_rollup(self.adapter.as_ref())?;
-                Ok(S2Response::HostRollup(rollup))
-            }
-            S2Command::Card => {
-                let policy = self.policy();
-                let mut card = assemble_machine_card_with_policy(
-                    self.adapter.as_ref(),
-                    CardMode::Local,
-                    0,
-                    &policy,
-                )?;
-                let koi = self.koi_space_summary();
-                enrich_machine_card_with_koi(&mut card, &koi);
-                Ok(S2Response::Card(card))
-            }
-            S2Command::Doctor => Ok(S2Response::Doctor(self.run_doctor()?)),
+            S2Command::HostRollup =>self.execute_wire_query(ResourcePath::HOST,WireQuery::default(),None),
+            S2Command::Card=>self.execute_wire_query(ResourcePath::HOST_CARD,WireQuery::default(),None),
+            S2Command::Doctor=>self.execute_wire_query(ResourcePath::HOST_AUDIT,WireQuery::default(),None),
             S2Command::Setup { category } => Ok(S2Response::Setup(self.setup_check(category)?)),
             S2Command::Explain(target) => self.execute_explain(&target),
             S2Command::Snapshot { path } => self.execute_snapshot(path),
@@ -642,11 +623,6 @@ impl S2Engine {
             #[cfg(not(feature = "fleet"))]
             S2Command::FleetExec { .. } | S2Command::WorkloadRecommend { .. } => {
                 Err(S2Error::Adapter("Fleet execution requires the fleet feature".into()))
-            }
-            S2Command::ServiceAction { id, verb, dry_run } => {
-                let mut receipt = self.adapter.service_verb(&id, verb, dry_run)?;
-                self.enrich_receipt_horizontal_routes(&id, &mut receipt);
-                Ok(S2Response::Mutation(receipt))
             }
             S2Command::NamespaceGet {
                 path,
@@ -667,13 +643,13 @@ impl S2Engine {
                 path,
                 args,
                 dry_run,
-            } => self.execute_namespace_set(&path, &args, dry_run),
+            } => self.execute(ResourceRequest::Write{path:&path,args:&args,blob:None,dry:dry_run}),
             S2Command::NamespaceRun {
                 path,
                 args,
                 dry_run,
-            } => self.normalized_run(&path, &args, dry_run),
-            S2Command::Watch(spec) => Ok(S2Response::WatchRequired(spec)),
+            } => self.execute(ResourceRequest::Run{path:&path,args:&args,dry:dry_run}),
+            S2Command::Watch(spec) => self.execute(ResourceRequest::Watch(Box::new(spec))),
             S2Command::Query(dq) => self.execute_domain_query(dq),
             S2Command::Batch { mode, clauses } => self.execute_batch(mode, clauses),
         }

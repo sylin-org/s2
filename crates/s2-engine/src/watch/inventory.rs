@@ -8,11 +8,7 @@ impl<T: Queryable> Selection<T> {
     pub(crate) fn new(query: &WireQuery) -> Result<Self, S2Error> {
         Self::with_permit(
             query,
-            permit_for_ring(
-                CanonicalDomain::Capabilities,
-                TrustRing::Local,
-                &CapabilityPolicy::default(),
-            ),
+            s2_spec::permits::permit_for_authorized_source(TrustRing::Local),
         )
     }
     pub(super) fn with_permit(
@@ -123,17 +119,10 @@ fn prepare_inventory(
     read_only: bool,
 ) -> Result<Prepared, S2Error> {
     let policy = engine.policy();
-    let domain = if spec.namespace.is_some() {
-        CanonicalDomain::Capabilities
-    } else {
-        spec.domain
-    };
-    if spec.namespace.is_none() && domain != CanonicalDomain::Capabilities {
-        let target = format!("system.telemetry.{}", domain.name());
-        for verb in [s2_spec::PolicyVerb::Read, s2_spec::PolicyVerb::Stream] {
-            policy
-                .check(&target, verb, ring, read_only)
-                .map_err(|d| S2Error::PolicyDenied(Box::new(d)))?;
+    let domain=spec.domain;
+    if spec.namespace.is_none() {
+        for verb in [s2_spec::PolicyVerb::Read,s2_spec::PolicyVerb::Stream]{
+            engine.check_policy(domain.name(),verb,ring,read_only)?;
         }
     }
     let q = &spec.wire_query;
@@ -154,8 +143,9 @@ fn prepare_inventory(
     use s2_spec::*;
     if let Some(target) = spec.namespace.clone() {
         let name = target.fetch_canonical();
-        let provider = manifest::lookup(name).map_or(name, |node| node.provider);
-        for source in [target.policy_namespace(), name, provider] {
+        let domain=ResourcePath::resolve(name).ok_or_else(||query_error(name,"Unknown watch target"))?;
+
+        for source in [target.policy_namespace(), name] {
             for verb in [PolicyVerb::Read, PolicyVerb::Stream] {
                 engine.check_policy(source, verb, ring, read_only)?;
             }
@@ -165,7 +155,7 @@ fn prepare_inventory(
         let interval = spec.interval.max(Duration::from_millis(10));
         let stream_name = match target.canonical.as_str() {
             "system.clipboard" => Some("system.clipboard"),
-            "system.packages.updates" => Some("system.packages.updates"),
+            "system.package.updates" => Some("system.package.updates"),
             _ => target.codec_entity(),
         };
         macro_rules! shared_inventory_reader {
@@ -191,68 +181,67 @@ fn prepare_inventory(
             };
         }
         return match name {
-            "system.conditions" => shared_inventory_reader!(
+            "system.condition.inventory" => shared_inventory_reader!(
                 conditions,
                 crate::conditions::observe(adapter.as_ref()),
                 |r| r.id.clone()
             ),
-            "system.clipboard.mime" => {
+            "system.clipboard.formats" => {
                 shared_inventory_reader!(clipboard, adapter.namespace_clipboard_mimes()?, |r| r
                     .mime
                     .clone())
             }
-            "system.display.monitors" => {
+            "system.display.inventory" => {
                 shared_inventory_reader!(monitors, adapter.namespace_display_monitors()?, |r| r
                     .id
                     .clone())
             }
-            "system.console.vts" => {
+            "system.console.inventory" => {
                 shared_inventory_reader!(consoles, adapter.namespace_console_vts()?, |r| r
                     .id
                     .clone())
             }
-            "system.audio.devices" => shared_inventory_reader!(
+            "system.audio.inventory" => shared_inventory_reader!(
                 audio,
                 engine.audio_inventory(target.fetch_canonical())?,
                 |r| r.id.clone()
             ),
-            "system.audio.devices.playback" => shared_inventory_reader!(
+            "system.audio.playback.inventory" => shared_inventory_reader!(
                 playback,
                 engine.audio_inventory(target.fetch_canonical())?,
                 |r| r.id.clone()
             ),
-            "system.audio.devices.recording" => shared_inventory_reader!(
+            "system.audio.recording.inventory" => shared_inventory_reader!(
                 recording,
                 engine.audio_inventory(target.fetch_canonical())?,
                 |r| r.id.clone()
             ),
-            "system.packages" => {
+            "system.package.inventory" => {
                 shared_inventory_reader!(packages, adapter.namespace_packages()?, |r| r.id.clone())
             }
-            "system.packages.updates" => {
+            "system.package.updates" => {
                 shared_inventory_reader!(updates, adapter.namespace_package_updates()?, |r| r
                     .id
                     .clone())
             }
-            "system.packages.suggestions" => {
+            "system.package.suggestion.inventory" => {
                 shared_inventory_reader!(suggestions, adapter.package_suggestions()?, |r| r
                     .id
                     .clone())
             }
-            "system.power.batteries" => shared_inventory_reader!(
+            "system.power.battery.inventory" => shared_inventory_reader!(
                 batteries,
-                adapter
-                    .batteries()
-                    .ok_or_else(|| S2Error::CapabilityUnavailable {
-                        namespace: "system.power.batteries".into(),
-                        host: adapter.info().adapter_id,
-                        reason: "System battery inventory is unavailable.".into(),
-                        siblings: vec!["system.power.telemetry".into()]
-                    })?,
-                |r| r.id.clone()
+                adapter.batteries().ok_or_else(|| S2Error::CapabilityUnavailable{
+                    namespace:"system.power.battery.inventory".into(), host:adapter.info().adapter_id,
+                    reason:"System battery inventory is unavailable.".into(),siblings:vec!["system.power".into()]
+                })?.iter().map(s2_spec::context::power::Battery::pack).collect::<Vec<_>>(),
+                |r| r.id.clone().expect("battery packs carry their source id"), &["id"]
             ),
-            "system.power.telemetry" => table!(telemetry, adapter.power_telemetry()?, backend),
-            "system.power.thermal" => table!(
+            "system.power" => table!(telemetry, {
+                let(t,packs)=adapter.power_snapshot()?;
+                vec![s2_spec::context::power::Power::new(&t,packs.as_deref(),&adapter.power_status()?)]
+            }, backend),
+            "system.thermal.readings" => table!(
                 thermal,
                 adapter.thermal_readings(),
                 backend,
@@ -275,7 +264,7 @@ fn prepare_inventory(
             ),
             "system.power.readiness" => shared_inventory_reader!(
                 readiness,
-                vec![crate::readiness::observe(adapter.as_ref())?],
+                vec![adapter.power_readiness()?],
                 |_| PowerReadiness::NAME.into(),
                 &[]
             ),
@@ -304,7 +293,7 @@ fn prepare_inventory(
                 table!(managers, adapter.package_managers()?, name)
             }
             "system.power.wake_on_lan.inventory" => {
-                table!(nics, adapter.power_status()?.wol_nics, interface)
+                table!(nics, adapter.wol_nics()?, interface)
             }
             "system.power.wake_on_lan.cache" => table!(cache, engine.wol_cache().list(), hostname),
             "system.appearance" | "system.update" => {
@@ -317,15 +306,15 @@ fn prepare_inventory(
         };
     }
     match spec.domain {
-        CanonicalDomain::Lan => {
+        ResourcePath::PEER_INVENTORY => {
             inventory!(MachineCard, engine.fleet().discover_cards()?, |r| matches(
                 &r.id
             ))
         }
-        CanonicalDomain::Memory => {
+        ResourcePath::COMPUTE_MEMORY_INVENTORY => {
             inventory!(MemoryPool, adapter.memory_pools()?, |r| matches(&r.id))
         }
-        CanonicalDomain::Storage => {
+        ResourcePath::STORAGE_VOLUME_INVENTORY => {
             inventory!(StorageVolume, adapter.storage_volumes()?, |r| matches(
                 &r.id
             ) || point
@@ -334,13 +323,13 @@ fn prepare_inventory(
                     .id
                     .eq_ignore_ascii_case(k.trim_end_matches(['\\', ':']))))
         }
-        CanonicalDomain::Devices => {
+        ResourcePath::DEVICE_INVENTORY => {
             inventory!(DeviceRecord, adapter.devices()?.0, |r| matches(&r.id))
         }
-        CanonicalDomain::Metrics => {
+        ResourcePath::METRIC_INVENTORY => {
             inventory!(MetricSample, adapter.metrics()?, |r| matches(&r.id))
         }
-        CanonicalDomain::Capabilities => inventory!(
+        ResourcePath::CAPABILITY_INVENTORY => inventory!(
             NamespaceCapabilityRow,
             engine
                 .reconciled_capabilities(ring, read_only)
@@ -361,7 +350,7 @@ fn fetch_namespace_watch_tick(
     let fetch_canonical = target.fetch_canonical();
     let path = NamespacePath::parse(fetch_canonical).map_err(|message| S2Error::Parse {
         message,
-        hint: "Use a canonical watchable namespace such as `system.audio.devices`, `system.display.monitors`, `system.appearance`, or `system.clipboard`.".into(),
+        hint: "Use a canonical watchable namespace such as `system.audio.inventory`, `system.display.inventory`, `system.appearance`, or `system.clipboard`.".into(),
     })?;
 
     // Subtree / scalar namespace (e.g. `system.appearance`): emit a single keyed object row.
@@ -432,8 +421,8 @@ pub(crate) struct WatchHubs {
     packages: Samplers<s2_spec::PackageRecord>,
     updates: Samplers<s2_spec::PackageRecord>,
     suggestions: Samplers<s2_spec::PackageSuggestion>,
-    batteries: Samplers<s2_spec::BatteryReading>,
-    telemetry: Samplers<s2_spec::PowerTelemetry>,
+    batteries: Samplers<s2_spec::context::power::Battery>,
+    telemetry: Samplers<s2_spec::context::power::Power>,
     thermal: Samplers<s2_spec::ThermalReading>,
     coverage: Samplers<s2_spec::PowerCoverage>,
     inhibitors: Samplers<s2_spec::PowerInhibitor>,
@@ -692,7 +681,7 @@ async fn sample<T: Queryable + Clone + PartialEq + Send + Sync + 'static>(
     interval: Duration,
     read: impl Fn() -> Result<Vec<T>, S2Error> + Send + Sync + 'static,
     key: fn(&T) -> String,
-    service: Option<(Arc<dyn PlatformAdapter>, Option<String>)>,
+    service: Option<(Arc<dyn SystemAdapter>, Option<String>)>,
 ) -> Result<(), S2Error> {
     let read = Arc::new(read);
     let mut view = KeyedView::new(MAX_WATCH_ROWS);
@@ -773,7 +762,7 @@ fn shared_inventory(
     for verb in [PolicyVerb::Read, PolicyVerb::Stream] {
         policy
             .check(
-                &format!("system.telemetry.{}", d.name()),
+                d.name(),
                 verb,
                 ring,
                 read_only,
@@ -798,13 +787,13 @@ fn shared_inventory(
         }};
     }
     match d {
-        CanonicalDomain::Services => watch!(
+        ResourcePath::SERVICE_INVENTORY => watch!(
             services,
             move || adapter.services(point.as_deref()),
             |r| r.id.clone(),
             Some((adapter.clone(), None))
         ),
-        CanonicalDomain::Processes => watch!(
+        ResourcePath::PROCESS_INVENTORY => watch!(
             processes,
             move || {
                 let mut rows = adapter.processes()?;
@@ -816,7 +805,7 @@ fn shared_inventory(
             |r| r.id.to_string(),
             None
         ),
-        CanonicalDomain::Sockets => watch!(
+        ResourcePath::NETWORK_SOCKET_INVENTORY => watch!(
             sockets,
             move || {
                 let mut rows = adapter.sockets()?;
@@ -888,7 +877,7 @@ pub(crate) fn inventory_stream(
     if spec.namespace.is_none()
         && matches!(
             spec.domain,
-            CanonicalDomain::Services | CanonicalDomain::Processes | CanonicalDomain::Sockets
+            ResourcePath::SERVICE_INVENTORY | ResourcePath::PROCESS_INVENTORY | ResourcePath::NETWORK_SOCKET_INVENTORY
         )
     {
         return shared_inventory(&engine, &spec, ring, read_only).unwrap_or_else(watch_error);

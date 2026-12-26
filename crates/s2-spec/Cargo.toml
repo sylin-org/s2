@@ -11,3 +11,5 @@ linqr.workspace = true
 linqr-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+linqr-codec.workspace = true

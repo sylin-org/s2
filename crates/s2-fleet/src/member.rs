@@ -1,7 +1,8 @@
 //! Koi owns the authenticated network connection. This client never dials
 //! a peer address and waits for an exact, target-bound ACK before sending HTTP.
-use super::{KoiBridge, S2Response, http_client};
+use super::{KoiBridge, http_client};
 use koi_wire::{Coverage, TrustState, member, sanitize_dns_label};
+use s2_engine::S2Response;
 use s2_spec::FleetFailureKind;
 use std::{io, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -25,10 +26,17 @@ fn denied() -> io::Error {
 
 /// The workload evaluator requests unmodified detail rows for exactly these domains.
 #[cfg(any(windows, test))]
-pub fn workload_read(query: &s2_spec::VersionedWireQuery) -> bool {
-    if query.version == s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION && query.point_key.is_none() {
-        return matches!(
-            query.domain.as_str(),
+pub fn workload_read(query: &s2_spec::ResourceWireQuery) -> bool {
+    use s2_spec::ResourcePath as R;
+    if query.point_key.is_some() {
+        return false;
+    }
+    match query.resource {
+        R::COMPUTE_MEMORY_INVENTORY | R::STORAGE_VOLUME_INVENTORY => {
+            query.details && query.wire_query == Default::default()
+        }
+        resource => matches!(
+            resource.name(),
             "system.metric.inventory"
                 | "system.power.battery"
                 | "system.power.battery.inventory"
@@ -40,17 +48,31 @@ pub fn workload_read(query: &s2_spec::VersionedWireQuery) -> bool {
                 | "system.power.history"
                 | "system.power.inhibitors"
                 | "system.power.coverage"
-        );
+        ),
     }
-    matches!(query.domain.as_str(), "memory" | "storage")
-        && *query == s2_spec::VersionedWireQuery::new(&query.domain, None, Default::default(), true)
 }
 
 #[test]
 fn broker_limits_workload_reads_to_evaluator_shapes() {
-    for domain in ["memory", "storage", "packages", "services"] {
-        let mut q = s2_spec::VersionedWireQuery::new(domain, None, Default::default(), true);
-        assert_eq!(workload_read(&q), matches!(domain, "memory" | "storage"));
+    for domain in [
+        "system.compute.memory.inventory",
+        "system.storage.volume.inventory",
+        "system.package.inventory",
+        "system.service.inventory",
+    ] {
+        let mut q = s2_spec::ResourceWireQuery::new(
+            s2_spec::ResourcePath::resolve(domain).unwrap(),
+            None,
+            Default::default(),
+            true,
+        );
+        assert_eq!(
+            workload_read(&q),
+            matches!(
+                domain,
+                "system.compute.memory.inventory" | "system.storage.volume.inventory"
+            )
+        );
         q.point_key = Some("other".into());
         assert!(!workload_read(&q));
     }
@@ -72,58 +94,57 @@ pub fn suggestion_read(body: &[u8]) -> Option<Vec<u8>> {
     if request.cmd.contains([';', '\n', '\r', '\0']) {
         return None;
     }
-    match s2_engine::parse_command_str(&request.cmd).ok()? {
+    let command = s2_engine::parse_command_str(&request.cmd).ok()?;
+    let resource = match command {
         s2_engine::S2Command::NamespaceGet {
             path,
             output_format: None,
             mime_hint: None,
             capture_opts: None,
             ..
-        } if (path.collection.as_deref() == Some("system.conditions")
-            && path.item_key.is_some())
-            || matches!(
-                path.canonical.as_str(),
-                "system.condition.inventory"
-                    | "system.package.suggestion.inventory"
-                    | "system.thermal.readings"
-            )
-            || path.canonical == "system.power.battery"
-            || path.canonical.starts_with("system.power.battery.")
-                && s2_spec::manifest::resolve(&path).is_some()
-            || path.collection.as_deref() == Some("system.power.battery")
-                && s2_spec::manifest::resolve(&path).is_some()
-            || matches!(
-                path.canonical.as_str(),
-                "system.conditions"
-                    | "system.packages.suggestions"
-                    | "system.power.telemetry"
-                    | "system.power.batteries"
-                    | "system.power.thermal"
-                    | "system.power.coverage"
-                    | "system.power.inhibitors"
-                    | "system.power.history"
-                    | "system.power.readiness"
-                    | "system.diagnostics"
-            ) && path.item_key.is_none() =>
-        {
-            serde_json::to_vec(&request).ok()
+        } => s2_spec::Catalog::resolve(&path)?.path,
+        s2_engine::S2Command::Query(q) if q.having.is_none() && q.output_format.is_none() => {
+            q.domain.name()
         }
-        _ => None,
+        _ => return None,
+    };
+    if resource.starts_with("system.power.battery.")
+        || matches!(
+            resource,
+            "system.power.battery"
+                | "system.condition.inventory"
+                | "system.package.suggestion.inventory"
+                | "system.power"
+                | "system.power.source"
+                | "system.thermal.readings"
+                | "system.power.coverage"
+                | "system.power.inhibitors"
+                | "system.power.history"
+                | "system.power.readiness"
+                | "system.diagnostics"
+        )
+    {
+        serde_json::to_vec(&request).ok()
+    } else {
+        None
     }
 }
 
 #[test]
 fn broker_admits_only_supported_read_collections() {
     for (cmd, allowed) in [
-        ("conditions where severity=warning select id,state", true),
-        ("conditions/thermal.pressure --details", true),
+        (
+            "system.condition.inventory where severity=warning select id,state",
+            true,
+        ),
+        ("condition[thermal.pressure] --details", true),
         ("conditions; run power.suspend", false),
         ("run conditions", false),
-        ("power.telemetry select source", true),
+        ("power select source", true),
         ("power.coverage select capability,state", true),
-        ("power.thermal select temperature_c", true),
-        ("power.batteries select health_percent", true),
-        ("run power.batteries", false),
+        ("thermal.readings select temperature_c", true),
+        ("power.battery.inventory select health", true),
+        ("run power.battery.inventory", false),
         ("battery.inventory select charge", true),
         ("battery.present", true),
         ("recording.inventory", false),
@@ -138,17 +159,23 @@ fn broker_admits_only_supported_read_collections() {
         ("diagnostics where category=storage", true),
         ("run power.suspend", false),
         ("diagnostics; run power.shutdown", false),
-        ("packages.suggestions where category=media select id", true),
-        ("packages.suggestions; run packages.install foo", false),
-        ("run packages.suggestions.install --dry-run", false),
-        ("run packages.suggestions.install", false),
-        ("lan/all packages.suggestions", false),
+        (
+            "package.suggestion.inventory where category=media select id",
+            true,
+        ),
+        (
+            "package.suggestion.inventory; run package.install foo",
+            false,
+        ),
+        ("run package.suggestion.install --dry-run", false),
+        ("run package.suggestion.install", false),
+        ("fleet/all package.suggestion.inventory", false),
         ("packages", false),
     ] {
         let body = serde_json::to_vec(&serde_json::json!({"cmd": cmd})).unwrap();
         assert_eq!(suggestion_read(&body).is_some(), allowed, "{cmd}");
     }
-    assert!(suggestion_read(br#"{"cmd":"packages.suggestions","other":1}"#).is_none());
+    assert!(suggestion_read(br#"{"cmd":"package.suggestion.inventory","other":1}"#).is_none());
 }
 
 #[cfg(unix)]
@@ -185,8 +212,8 @@ async fn exchange(
         if opened.as_ref().is_err_and(|e| e.raw_os_error() == Some(5))
             && (body == br#"{"cmd":"card"}"#
                 || suggestion_read(body).is_some()
-                || serde_json::from_slice::<s2_spec::VersionedWireQuery>(body)
-                    .is_ok_and(|q| q.domain == "metrics" || workload_read(&q)))
+                || serde_json::from_slice::<s2_spec::ResourceWireQuery>(body)
+                    .is_ok_and(|q| workload_read(&q)))
         {
             let name = fqdn.split('.').nth(1).ok_or_else(denied)?;
             let local = tokio::time::timeout(

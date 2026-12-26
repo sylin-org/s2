@@ -1,5 +1,9 @@
 # FreeBSD adapter lessons and capability decisions (`s2-adapter-freebsd`)
 
+The [provider modules](../../crates/s2-adapter-freebsd/src/) implement the [context traits](../../crates/s2-engine/src/adapter/platform/). Keep OSS discovery in `audio.rs` and console evidence in `console.rs`. Preserve explicit limits on screen visibility and device access.
+
+The observations below record specific configurations. Use the [resource manifest](../namespaces/MANIFEST.md) to find the current address and [the playbook](ADAPTER_PLAYBOOK.md) to reproduce a finding.
+
 - Adapter ID: `freebsd/sysctl+zfs+rcd`
 - Verified hardware target: `node-freebsd` (FreeBSD 15.2-RELEASE `amd64`, Dell Wyse 5070 thin client, Intel Pentium Silver J5005 4c/4t, 8 GiB DRAM, 64 GB SATA Flash `ada0`, ZFS `zroot` with 12 datasets + `/boot/efi`, Intel UHD Graphics 605 `vgapci0`, Realtek GbE `re0` `1000baseT <full-duplex>`, Intel CNVi WiFi `iwm0`, Realtek ALC225 OSS audio `pcm0`/`pcm1`/`pcm2`, `rc.d` init, `koi` local mesh `https://s2.node-freebsd.internal`, `lightdm` + `Xorg`)
 - Execution approach: `#![forbid(unsafe_code)]`, zero third-party dependencies, compiles and unit-tests on Windows, Linux, and FreeBSD (`cargo test --workspace`), driven by batched `sysctl`, `zpool`, `geom`, `pciconf`, `ifconfig`, `service`/`rc.d`, `sockstat`, `/dev/sndstat`, and `mixer` with bounded subprocess timeouts.
@@ -17,7 +21,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-freebsd/src/identity.r
 | `pciconf_topology` | Advertised (`identity.rs`) | PCI device inventory via `pciconf -lv` joined with `ifconfig -a` NIC link speed/duplex/status and `geom` disk exports (`devices.rs`) |
 | `rc_d` | Advertised (`identity.rs`) | Native `rc.d` service catalog (`service -e`/`-l`), `# PROVIDE:`/`# REQUIRE:` dependency graph, transitive blast radius, dry-run plans, `0600` PID-file `ps` fallback, and `daemon(8)` supervisor child aggregation (`services.rs`) |
 | `sockstat_sockets` | Advertised (`identity.rs`) | Live listening and connected TCP/UDP socket table via `sockstat -46l`/`-46c` with real PIDs and command names even for unprivileged callers (`sockets.rs`) |
-| `oss_mixer` | Advertised (`identity.rs`) | Native FreeBSD OSS audio via `/dev/sndstat`, `mixer -f /dev/mixer<N>`, and `sysctl hw.snd.default_unit` (omitted when zero `pcm*` endpoints exist) (`namespaces.rs`) |
+| `oss_mixer` | Advertised (`identity.rs`) | Native FreeBSD OSS audio via `/dev/sndstat`, `mixer -f /dev/mixer<N>`, and `sysctl hw.snd.default_unit` (omitted when zero `pcm*` endpoints exist) (`audio.rs`) |
 
 ## Recorded lessons
 
@@ -34,7 +38,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-freebsd/src/identity.r
 ### 2. Multi-dataset ZFS pools inflate storage capacity 10x-12x in `df -kT`
 
 - OS quirk / trap: default FreeBSD ZFS-on-root installations create ~12 datasets sharing one physical zpool (`zroot/ROOT/default`, `zroot/home`, `zroot/tmp`, `zroot/usr/ports`, `zroot/usr/src`, `zroot/var/audit`, `zroot/var/crash`, `zroot/var/log`, `zroot/var/mail`, `zroot/var/tmp`, etc.). Every dataset row in `df -kT` reports the full pool size.
-- Observed live symptom: on `node-freebsd` (one 64 GB SATA flash `ada0` backing `zroot`), summing `df -kT` rows without deduplication multiplies reported storage 12x (`58 GiB` to `~700 GiB`) and clutters `s2 storage` with a dozen duplicate rows.
+- Observed live symptom: on `node-freebsd` (one 64 GB SATA flash `ada0` backing `zroot`), summing `df -kT` rows without deduplication multiplies reported storage 12x (`58 GiB` to `~700 GiB`) and clutters `s2 storage.volume.inventory` with a dozen duplicate rows.
 - Adapter decision: group all `zfs` rows by pool name (`dataset.split('/').next()`), collapse each pool into one `StorageVolume` anchored at `/` (or shortest mount path), read authoritative pool size and free bytes from `zpool list -Hp -o name,size,alloc,free`, enrich the label with the physical GEOM disk model plus `(zfs: N datasets)`, and set `vss_capable = true` for native ZFS snapshots. Skip pseudo-filesystems (`devfs`, `fdescfs`, `procfs`, `tmpfs`, `linprocfs`, `linsysfs`, `nullfs`).
 - Capability handle: `zfs_pool_dedup`
 - Code and test anchor:
@@ -77,32 +81,32 @@ Declared cold (no hardware probing) in `crates/s2-adapter-freebsd/src/identity.r
   1. Unlike Linux `/proc/<root-pid>/fd/*` (`EACCES` for non-root callers), FreeBSD's `sockstat -46l` and `sockstat -46c` report real PIDs and command names (`sshd`, `koi`, `suzu`) even for unprivileged users.
   2. FreeBSD's kernel Open Sound System (OSS) exposes audio hardware directly via `/dev/sndstat`, `/dev/mixer<N>`, and `sysctl hw.snd.default_unit` without requiring PulseAudio or PipeWire.
 - Observed live symptom: on `node-freebsd` as unprivileged user `test`, all 9 listening sockets resolved with real PIDs (`sshd=2753`, `koi=18729`, `suzu=17929`), and `s2 get system.audio` discovered all 3 endpoints (`pcm0` Realtek ALC225 `vol=0.85`, `pcm1` Line-out, `pcm2` Intel Gemini Lake HDMI/DP) straight from OSS even with no desktop user logged in.
-- Adapter decision: use `sockstat -46l`/`-46c` as the primary socket source (normalizing `*` to `0.0.0.0`/`::` wildcard exposure), and implement `system.audio` directly over `/dev/sndstat` and `mixer` (`freebsd/oss-mixer`), omitting `system.audio*` from `s2 capabilities` on headless hosts with zero `pcm*` devices.
+- Adapter decision: use `sockstat -46l`/`-46c` as the primary socket source (normalizing `*` to `0.0.0.0`/`::` wildcard exposure), and implement `system.audio` directly over `/dev/sndstat` and `mixer` (`freebsd/oss-mixer`), omitting `system.audio*` from `s2 capability.inventory` on headless hosts with zero `pcm*` devices.
 - Capability handle: `sockstat_sockets`, `oss_mixer`
 - Code and test anchor:
   - `crates/s2-adapter-freebsd/src/sockets.rs`: `parse_sockstat_output`, `merge_sockstat_tables`, `read_sockets`
-  - `crates/s2-adapter-freebsd/src/namespaces.rs`: `parse_sndstat`, `parse_mixer_output`, `read_audio_state`
+  - `crates/s2-adapter-freebsd/src/audio.rs`: `parse_sndstat`, `parse_freebsd_mixer`, `build_oss_audio_devices`
   - Unit tests: `parses_freebsd_sockstat_listen_and_connected_tables`, `parses_sndstat_mixer_and_plans_oss_dry_run_mutations`, `honest_capability_catalog_omits_audio_when_sndstat_empty_and_omits_desktop_theme`
 
 ### 7. FreeBSD same-UID `SO_REUSEPORT` forces unprivileged mDNS onto `udp6 *:5353` only
 
 - OS quirk / trap: when a privileged service such as `root koi` already holds `udp4 *:5353`, FreeBSD's BSD `SO_REUSEPORT` UID check prevents an unprivileged user's `mdns-sd` process from sharing `udp4 *:5353`. `mdns-sd` falls back to binding only `udp6 *:5353`, and `ServiceInfo::get_addrs_on_intf(intf)` emits only AAAA (`fd1c:...` ULA) records on that IPv6 interface even when `s2 serve` binds IPv4 `0.0.0.0:7722`.
-- Observed live symptom: on `node-freebsd` with `root koi` running and `ifconfig_re0_ipv6="inet6 accept_rtadv"`, `s2 lan cards` on Windows discovered `node-freebsd` over IPv6 multicast with `address = fd1c:be13:...`, causing `s2 lan/node-freebsd storage` to time out against port `7722`. Passing an explicit IPv4-only address without `.enable_addr_auto()` caused `mdns-sd` to drop announcements completely on `udp6 *:5353`.
-- Adapter decision: keep `.enable_addr_auto()` in `s2-fleet/src/advertise.rs` so mDNS stays reachable over whichever IP family bound port `5353`, and embed an `ip4=<lan-ipv4>` hint in the mDNS TXT record discovered via a zero-packet UDP route lookup (`UdpSocket::connect`). On the browser side (`s2-fleet/src/lib.rs`), promote a valid non-loopback `ip4` TXT hint whenever mDNS resolves only an IPv6 address, and never let a later IPv6-only resolution overwrite an existing IPv4 peer card. On the 7-node fleet, `node-freebsd` resolves over its IPv4 LAN address and answers `s2 lan/node-freebsd storage`, `memory`, and `doctor` with zero failures.
+- Observed live symptom: on `node-freebsd` with `root koi` running and `ifconfig_re0_ipv6="inet6 accept_rtadv"`, `s2 peer.inventory` on Windows discovered `node-freebsd` over IPv6 multicast with `address = fd1c:be13:...`, causing `s2 fleet/node-freebsd storage` to time out against port `7722`. Passing an explicit IPv4-only address without `.enable_addr_auto()` caused `mdns-sd` to drop announcements completely on `udp6 *:5353`.
+- Adapter decision: keep `.enable_addr_auto()` in `s2-fleet/src/advertise.rs` so mDNS stays reachable over whichever IP family bound port `5353`, and embed an `ip4=<lan-ipv4>` hint in the mDNS TXT record discovered via a zero-packet UDP route lookup (`UdpSocket::connect`). On the browser side (`s2-fleet/src/card.rs`), promote a valid non-loopback `ip4` TXT hint whenever mDNS resolves only an IPv6 address, and never let a later IPv6-only resolution overwrite an existing IPv4 peer card. On the 7-node fleet, `node-freebsd` resolves over its IPv4 LAN address and answers `s2 fleet/node-freebsd storage`, `memory`, and `doctor` with zero failures.
 - Capability handle: `s2-fleet` mDNS cross-OS dual-stack advertisement (`ip4` TXT hint)
 - Code and test anchor:
   - `crates/s2-fleet/src/advertise.rs`: `detect_primary_lan_ipv4`, `build_service_info`
-  - `crates/s2-fleet/src/lib.rs`: `service_info_to_card`, `browse_mdns_cards`
+  - `crates/s2-fleet/src/card.rs` (`service_info_to_card`) and `crates/s2-fleet/src/discovery.rs` (`browse_mdns_cards`)
   - Unit test: `ipv6_only_service_info_uses_txt_ip4_hint`
 
 ### 8. FreeBSD 15.2 `vt(4)` removed `syscons` `vidcontrol -p` (`CONS_SCRSHOT`)
 
 - OS quirk / trap: legacy FreeBSD `syscons(4)` allowed dumping virtual terminal screen contents via `vidcontrol -p </dev/ttyv0` (`CONS_SCRSHOT`). Modern FreeBSD (`kern.vty: vt`, default on FreeBSD 15.2) removed `-p` from `vidcontrol` and does not expose a general read-only text screen-buffer dump device equivalent to Linux `/dev/vcsa*`.
 - Observed live symptom: live probing on `node-freebsd` (FreeBSD 15.2-RELEASE, `kern.vty: vt`) returned `vidcontrol: illegal option -- p`.
-- Adapter decision: do not shell out to `vidcontrol -p` or fabricate console contents on FreeBSD `vt(4)`. Leave `PlatformAdapter::namespace_console_vts` and `namespace_console_screen` returning `CapabilityUnavailable` (`Unsupported`) on FreeBSD.
+- Adapter decision: do not shell out to `vidcontrol -p` or fabricate console contents on FreeBSD `vt(4)`. Leave `DesktopAdapter::namespace_console_vts` and `namespace_console_screen` returning `CapabilityUnavailable` (`Unsupported`) on FreeBSD.
 - Capability handle: `system.console` *(unsupported on `vt(4)`)*
 - Code and test anchor:
-  - `crates/s2-engine/src/adapter.rs`: default `PlatformAdapter::namespace_console_screen` / `namespace_console_vts`
+  - `crates/s2-engine/src/adapter/platform/desktop.rs`: default `DesktopAdapter::namespace_console_screen` / `namespace_console_vts`
 
 ### 9. Cold-cache `service -e` (`rcorder`) >5s timeout surfaced as `Indeterminate`
 
@@ -112,4 +116,4 @@ Declared cold (no hardware probing) in `crates/s2-adapter-freebsd/src/identity.r
 - Capability handle: `rc_d`, `observation_coverage`
 - Code and test anchor:
   - `crates/s2-adapter-freebsd/src/services.rs`: `read_services`
-  - `crates/s2-engine/src/adapter.rs`: `collect_host_audit`, `aggregate_doctor_report`
+  - `crates/s2-engine/src/adapter/audit.rs`: `collect_host_audit`, `aggregate_doctor_report`

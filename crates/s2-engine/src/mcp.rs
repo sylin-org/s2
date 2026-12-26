@@ -1,10 +1,10 @@
 //! Synchronous MCP dispatch shared by newline-delimited stdio and HTTP.
-use crate::{S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str};
-use linqr_wire::WireQuery;
-use crate::pipeline_model::{PipelineSource, PipelineSpec};
 #[cfg(feature = "fleet")]
 use crate::parse_fleet_scope_prefix;
-use s2_spec::{CanonicalDomain, PolicyDenial, PolicyVerb, TrustRing};
+#[cfg(feature = "media")]
+use crate::pipeline::PipelineSpec;
+use crate::{S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str};
+use s2_spec::{PolicyDenial, PolicyVerb, ResourcePath, TrustRing};
 use serde_json::{Value, json};
 
 const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -79,7 +79,7 @@ pub fn handle_mcp_jsonrpc(
                 id,
                 json!({
                     "protocolVersion": protocol_version,
-                    "capabilities": {
+                    "system.capability.inventory": {
                         "tools": {}
                     },
                     "serverInfo": {
@@ -95,7 +95,13 @@ pub fn handle_mcp_jsonrpc(
             id,
             mcp_tools_list_payload(engine, safety.effective_read_only),
         )),
-        "tools/call" => Some(handle_mcp_tools_call(engine, safety, caller_ring, id, params)),
+        "tools/call" => Some(handle_mcp_tools_call(
+            engine,
+            safety,
+            caller_ring,
+            id,
+            params,
+        )),
         _ => Some(mcp_jsonrpc_error(
             id,
             MCP_ERR_METHOD_NOT_FOUND,
@@ -110,7 +116,7 @@ fn mcp_tools_list_payload(engine: &S2Engine, read_only: bool) -> Value {
         "tools": [
             {
                 "name": "s2_discover",
-                "description": "Cold zero-I/O S² discovery: help, domain schemas/enums, or intent lookup.",
+                "description": "Find resources, schemas and commands.",
                 "annotations": {
                     "readOnlyHint": true,
                     "destructiveHint": false,
@@ -123,40 +129,44 @@ fn mcp_tools_list_payload(engine: &S2Engine, read_only: bool) -> Value {
                             "type": "string",
                             "enum": ["help", "describe", "ask"]
                         },
-                        "domain": {
+                        "resource": {
                             "type": "string",
-                            "description": "Optional domain for mode=describe (e.g. devices, services, memory)"
+                            "description": "Resource to describe, e.g. playback.inventory"
                         },
                         "intent": {
                             "type": "string",
                             "description": "Goal for mode=ask"
                         }
                     },
-                    "required": ["mode"]
+                    "additionalProperties":false,"required": ["mode"]
                 }
             },
             {
                 "name": "s2_exec",
-                "_meta": {"s2/domains":engine.wire_domains()},
-                "description": "Run a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'service Spooler restart --dry-run') or structured wire_query.",
+                "_meta": {"s2/resources":engine.wire_resources()},
+                "description": "Run a command or a structured query.",
                 "annotations": {
                     "readOnlyHint": read_only,
                     "destructiveHint": !read_only
                 },
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties":false,
+                    "oneOf":[{"required":["cmd"],"maxProperties":1},{"required":["resource"]}],
                     "properties": {
+                        "version":{"type":"integer","const":s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION},
+                        "details":{"type":"boolean"},
                         "cmd": {
                             "type": "string",
-                            "description": "Shell-Native LINQ command"
+                            "description": "Command"
                         },
-                        "domain": {
+                        "resource": {
                             "type": "string",
-                            "description": "Target domain for wire_query"
+                            "description": "Catalog path or moniker"
                         },
                         "point_key": {
                             "type": "string",
-                            "description": "Optional O(1) key lookup"
+                            "description": "Inventory key"
                         },
                         "wire_query": {
                             "type": "object",
@@ -207,7 +217,9 @@ fn handle_mcp_tools_call(
     };
 
     let result = match name {
-        "s2_discover" => call_mcp_s2_discover(engine, args, caller_ring, safety.effective_read_only),
+        "s2_discover" => {
+            call_mcp_s2_discover(engine, args, caller_ring, safety.effective_read_only)
+        }
         "s2_exec" => call_mcp_s2_exec(engine, safety, caller_ring, args),
         _ => mcp_tool_error(&format!(
             "unknown tool `{name}`; available tools: s2_discover, s2_exec"
@@ -217,7 +229,18 @@ fn handle_mcp_tools_call(
     mcp_jsonrpc_result(id, result)
 }
 
-fn call_mcp_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>, caller_ring: TrustRing, read_only: bool) -> Value {
+fn call_mcp_s2_discover(
+    engine: &S2Engine,
+    args: &serde_json::Map<String, Value>,
+    caller_ring: TrustRing,
+    read_only: bool,
+) -> Value {
+    if args
+        .keys()
+        .any(|k| !matches!(k.as_str(), "mode" | "resource" | "intent"))
+    {
+        return mcp_tool_error("Expected mode, resource or intent.");
+    }
     let Some(mode) = args.get("mode").and_then(Value::as_str) else {
         return mcp_tool_error(
             "missing required `mode` argument; expected one of: \"help\", \"describe\", \"ask\"",
@@ -227,50 +250,28 @@ fn call_mcp_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>
     match mode.trim().to_ascii_lowercase().as_str() {
         "help" => mcp_tool_response(&S2Response::Help(engine.help())),
         "describe" => {
-            let domain_arg = args
-                .get("domain")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            if let Some(raw) = domain_arg
-                && CanonicalDomain::parse(raw).is_none()
-                && let Ok(path) = s2_spec::NamespacePath::parse(raw)
-                && s2_spec::manifest::resolve(&path).is_some()
-            {
-                return match engine.describe_namespace_for_caller(&path, caller_ring, read_only) {
-                    Ok(d) => {
-                        let permitted = d.availability.caller_permitted;
-                        let response = S2Response::DescribeNamespace(d);
-                        if !permitted {
-                            return mcp_tool_response(&response);
-                        }
-                        let entity = crate::resources::codec_entity(&path.canonical);
-                        let Some(tool) = engine.describe_tool_for_entity(entity) else {
-                            return mcp_tool_response(&response);
-                        };
-                        match serde_json::to_value(response) {
-                            Ok(mut value) => {
-                                value["wire_tool"] = tool;
-                                mcp_tool_ok(value.to_string())
-                            }
-                            Err(err) => mcp_tool_error(&err.to_string()),
-                        }
-                    }
-                    Err(e) => mcp_tool_s2_error(&e),
+            let Some(value) = args.get("resource") else {
+                return mcp_tool_response(&S2Response::DescribeOverview(
+                    engine.describe_overview(),
+                ));
+            };
+            let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return mcp_tool_error("Expected a resource path.");
+            };
+            if let Some(id) = ResourcePath::resolve(raw).filter(|id| id.node().schema.is_some()) {
+                return match engine.discover_domain(id) {
+                    Ok(value) => mcp_tool_ok(value.to_string()),
+                    Err(err) => mcp_tool_error(&err.to_string()),
                 };
             }
-            match domain_arg {
-                Some(raw_domain) => match CanonicalDomain::parse(raw_domain) {
-                    Some(cd) => match engine.discover_domain(cd) {
-                        Ok(value) => mcp_tool_ok(value.to_string()),
-                        Err(err) => mcp_tool_error(&err.to_string()),
-                    },
-                    None => mcp_tool_s2_error(&S2Error::UnknownDomain {
-                        requested: raw_domain.to_owned(),
-                    }),
-                },
-                None => mcp_tool_response(&S2Response::DescribeOverview(engine.describe_overview())),
+            let Ok(path) = s2_spec::NamespacePath::parse(raw) else {
+                return mcp_tool_s2_error(&S2Error::UnknownDomain {
+                    requested: raw.to_owned(),
+                });
+            };
+            match engine.describe_namespace_for_caller(&path, caller_ring, read_only) {
+                Ok(d) => mcp_tool_response(&S2Response::DescribeNamespace(d)),
+                Err(e) => mcp_tool_s2_error(&e),
             }
         }
         "ask" => {
@@ -294,8 +295,7 @@ fn call_mcp_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>
 
 pub fn command_contains_mutation(cmd: &S2Command) -> bool {
     match cmd {
-        S2Command::ServiceAction { dry_run: false, .. }
-        | S2Command::NamespaceSet { dry_run: false, .. }
+        S2Command::NamespaceSet { dry_run: false, .. }
         | S2Command::NamespaceRun { dry_run: false, .. } => true,
         S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
         #[cfg(feature = "fleet")]
@@ -317,10 +317,11 @@ pub fn watch_policy_target(spec: &WatchSpec) -> String {
     } else if let Some(ref ns) = spec.namespace {
         ns.policy_namespace().to_owned()
     } else {
-        format!("system.telemetry.{}", spec.domain.name())
+        spec.domain.name().to_owned()
     }
 }
 
+#[cfg(feature = "media")]
 pub fn check_pipeline_policy(
     engine: &S2Engine,
     pipeline: &PipelineSpec,
@@ -329,13 +330,6 @@ pub fn check_pipeline_policy(
 ) -> Result<(), S2Error> {
     for target in pipeline.policy_targets() {
         engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)?;
-    }
-    for source in &pipeline.sources {
-        if let PipelineSource::Audio { direction, device_key, .. } = source {
-            let role = direction.as_str();
-            let key = device_key.as_ref().map_or(String::new(), |id| format!("/{id}"));
-            engine.check_policy(&format!("system.audio.{role}{key}.samples"), PolicyVerb::Stream, caller_ring, read_only)?;
-        }
     }
     Ok(())
 }
@@ -368,9 +362,7 @@ pub fn check_command_policy(
     caller_ring: TrustRing,
     read_only: bool,
 ) -> Result<(), S2Error> {
-    let telemetry = |domain: &str| engine.check_policy(
-        &format!("system.telemetry.{domain}"), PolicyVerb::Read, caller_ring, read_only,
-    );
+    let read = |domain: &str| engine.check_policy(domain, PolicyVerb::Read, caller_ring, read_only);
     match cmd {
         S2Command::NamespaceGet { path, .. } => {
             engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
@@ -389,13 +381,6 @@ pub fn check_command_policy(
                 check_mutation_policy(engine, &path.canonical, PolicyVerb::Run, caller_ring)
             }
         }
-        S2Command::ServiceAction { dry_run, .. } => {
-            if *dry_run {
-                Ok(())
-            } else {
-                check_mutation_policy(engine, "system.services", PolicyVerb::Write, caller_ring)
-            }
-        }
         #[cfg(feature = "fleet")]
         S2Command::FleetExec { inner_cmd, .. } => {
             let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
@@ -406,14 +391,16 @@ pub fn check_command_policy(
             }
         }
         #[cfg(not(feature = "fleet"))]
-        S2Command::FleetExec { .. } => Err(S2Error::Adapter("Fleet execution requires the fleet feature".into())),
+        S2Command::FleetExec { .. } => Err(S2Error::Adapter(
+            "Fleet execution requires the fleet feature".into(),
+        )),
         S2Command::Watch(spec) => {
+            #[cfg(feature = "media")]
             if let Some(ref pipeline) = spec.pipeline {
-                check_pipeline_policy(engine, pipeline, caller_ring, read_only)
-            } else {
-                let target = watch_policy_target(spec);
-                engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
+                return check_pipeline_policy(engine, pipeline, caller_ring, read_only);
             }
+            let target = watch_policy_target(spec);
+            engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
         }
         S2Command::Batch { clauses, .. } => {
             for clause in clauses {
@@ -426,16 +413,15 @@ pub fn check_command_policy(
         | S2Command::DescribeDomain(_)
         | S2Command::DescribeNamespace(_)
         | S2Command::Ask(_) => Ok(()),
-        S2Command::HostRollup => telemetry("this"),
-        S2Command::Card => telemetry("card"),
-        S2Command::Doctor => telemetry("doctor"),
-        S2Command::Setup { .. } => telemetry("setup"),
-        S2Command::Explain(_) => telemetry("explain"),
-        S2Command::Snapshot { .. } => telemetry("snapshot"),
-        S2Command::Diff { .. } => telemetry("diff"),
-        S2Command::WorkloadRecommend { .. } => telemetry("suitable"),
-        S2Command::Query(q) if q.domain == CanonicalDomain::Capabilities => Ok(()),
-        S2Command::Query(q) => telemetry(q.domain.name()),
+        S2Command::HostRollup => read("system.host"),
+        S2Command::Card => read("system.host.card"),
+        S2Command::Doctor => read("system.host.audit"),
+        S2Command::Setup { .. } => read("system.host.setup"),
+        S2Command::Explain(_) => read("system.host.explain"),
+        S2Command::Snapshot { .. } => read("system.host.snapshot"),
+        S2Command::Diff { .. } => read("system.host.diff"),
+        S2Command::WorkloadRecommend { .. } => read("system.host.suitable"),
+        S2Command::Query(q) => read(q.domain.name()),
     }
 }
 
@@ -452,11 +438,16 @@ fn call_mcp_s2_exec(
         .filter(|s| !s.is_empty());
 
     if let Some(cmd_str) = cmd {
+        if args.len() != 1 {
+            return mcp_tool_error("Pass cmd alone or supply a resource query.");
+        }
         let parsed = match parse_command_str(cmd_str) {
             Ok(c) => c,
             Err(err) => return mcp_tool_s2_error(&err),
         };
-        if let Err(err) = check_command_policy(engine, &parsed, caller_ring, safety.effective_read_only) {
+        if let Err(err) =
+            check_command_policy(engine, &parsed, caller_ring, safety.effective_read_only)
+        {
             return mcp_tool_s2_error(&err);
         }
         if safety.effective_read_only && command_contains_mutation(&parsed) {
@@ -475,55 +466,32 @@ fn call_mcp_s2_exec(
         };
     }
 
-    let domain_arg = args
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let Some(raw_domain) = domain_arg else {
-        return mcp_tool_error(
-            "s2_exec requires either `cmd` (Shell-Native LINQ string) or `domain` (with optional `point_key` / `wire_query`).",
-        );
+    let Some(raw) = args.get("resource").and_then(Value::as_str) else {
+        return mcp_tool_error("s2_exec requires either `cmd` or `resource`.");
     };
-
-    let point_key = args
-        .get("point_key")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let wire_query = match args.get("wire_query") {
-        None | Some(Value::Null) => WireQuery::default(),
-        Some(val) => match WireQuery::try_from(val.clone()) {
-            Ok(wq) => wq,
-            Err(err) => {
-                return mcp_tool_error(&format!(
-                    "invalid `wire_query` JSON AST: {err}. Hint: inspect fields via s2_discover(mode=\"describe\", domain=\"{}\") or pass a Shell-Native LINQ string via `cmd`.",
-                    raw_domain
-                ));
-            }
-        },
-    };
-
-    if CanonicalDomain::parse(raw_domain).is_none()
-        && let Ok(path) = s2_spec::NamespacePath::parse(raw_domain)
-        && s2_spec::manifest::resolve(&path).is_some()
-    {
-        return match engine.execute_resource_query(raw_domain, wire_query, point_key, false, caller_ring, safety.effective_read_only) {
-            Ok(resp) => finish_mcp_exec_response(resp),
-            Err(err) => mcp_tool_s2_error(&err),
-        };
-    }
-    let Some(domain) = CanonicalDomain::parse(raw_domain) else {
+    let Some(resource) = ResourcePath::resolve(raw) else {
         return mcp_tool_s2_error(&S2Error::UnknownDomain {
-            requested: raw_domain.to_owned(),
+            requested: raw.to_owned(),
         });
     };
-
-    match engine.execute_wire_query(domain, wire_query, point_key) {
+    let mut request = Value::Object(args.clone());
+    request["resource"] = json!(resource.name());
+    let request: s2_spec::ResourceWireQuery = match serde_json::from_value(request) {
+        Ok(req) => req,
+        Err(err) => {
+            return mcp_tool_error(&format!(
+                "invalid `wire_query` request: {err}. Inspect fields via s2_discover."
+            ));
+        }
+    };
+    match engine.execute_wire_query_with_details(
+        request.resource,
+        request.wire_query,
+        request.point_key.as_deref(),
+        request.details || request.point_key.is_some(),
+    ) {
         Ok(resp) => finish_mcp_exec_response(resp),
-        Err(err) => mcp_tool_s2_error(&err),
+        Err(e) => mcp_tool_s2_error(&e),
     }
 }
 
@@ -543,19 +511,29 @@ fn find_mcp_watch_spec(resp: &S2Response) -> Option<&WatchSpec> {
 }
 
 fn mcp_watch_guidance_message(spec: &WatchSpec) -> String {
-    let domain = if spec.pipeline.is_some() {
+    #[cfg(feature = "media")]
+    let is_pipeline = spec.pipeline.is_some();
+    #[cfg(not(feature = "media"))]
+    let is_pipeline = false;
+    let domain = if is_pipeline {
         "pipeline"
     } else if let Some(ref ns) = spec.namespace {
         ns.canonical.as_str()
-    } else if spec.spectrum.is_some() {
-        "audio.spectrum"
+    } else if let Some(ref spectrum) = spec.spectrum {
+        match spectrum.direction {
+            s2_spec::AudioDirection::Playback => "playback.spectrum",
+            s2_spec::AudioDirection::Recording => "recording.spectrum",
+        }
     } else if spec.display.is_some() {
         "display.capture"
     } else {
         spec.domain.name()
     };
     let target = match &spec.point_key {
-        Some(k) => format!("{domain} {k}"),
+        Some(k) => format!(
+            "{}[{k}]",
+            domain.strip_suffix(".inventory").unwrap_or(domain)
+        ),
         None => domain.to_owned(),
     };
     format!(
@@ -593,14 +571,14 @@ fn mcp_tool_s2_error(err: &S2Error) -> Value {
             "error": format!("unknown domain `{requested}`"),
             "kind": "unknown_domain",
             "requested": requested,
-            "hint": "Call s2_discover(mode=\"describe\") to list all domains and aliases.",
+            "hint": "Call s2_discover(mode=\"describe\") to list resources and monikers.",
         }),
         S2Error::NotFound { domain, id } => json!({
             "error": format!("entity `{id}` not found in domain `{domain}`"),
             "kind": "not_found",
             "domain": domain,
             "id": id,
-            "hint": format!("List entities with s2_exec(cmd=\"{domain}\") or inspect schema via s2_discover(mode=\"describe\", domain=\"{domain}\")."),
+            "hint": format!("List entities with s2_exec(cmd=\"{domain}\") or inspect schema via s2_discover(mode=\"describe\", resource=\"{domain}\")."),
         }),
         S2Error::CapabilityUnavailable {
             namespace,
@@ -615,7 +593,7 @@ fn mcp_tool_s2_error(err: &S2Error) -> Value {
             "reason": reason,
             "siblings": siblings,
             "hint": if siblings.is_empty() {
-                "Inspect active capabilities via s2_exec(cmd=\"capabilities\").".to_owned()
+                "Inspect active capabilities via s2_exec(cmd=\"capability.inventory\").".to_owned()
             } else {
                 format!("Available sibling capabilities: {}", siblings.join(", "))
             },
@@ -674,13 +652,45 @@ mod tests {
         handle_jsonrpc_message_with_options(engine, raw, false)
     }
 
-    fn handle_jsonrpc_message_with_options(engine: &S2Engine, raw: &str, read_only: bool) -> Option<Value> {
-        let safety = McpSafetyState { read_only_clamp: read_only, effective_read_only: read_only };
+    fn handle_jsonrpc_message_with_options(
+        engine: &S2Engine,
+        raw: &str,
+        read_only: bool,
+    ) -> Option<Value> {
+        let safety = McpSafetyState {
+            read_only_clamp: read_only,
+            effective_read_only: read_only,
+        };
         handle_mcp_jsonrpc(engine, safety, TrustRing::Local, raw)
     }
 
     fn fixture_engine() -> S2Engine {
         S2Engine::new(Arc::new(FixtureAdapter))
+    }
+
+    #[test]
+    fn reject_legacy_and_ambiguous_arguments() {
+        let engine = fixture_engine();
+        for (name, args) in [
+            (
+                "s2_discover",
+                json!({"mode":"describe","domain":"system.process.inventory"}),
+            ),
+            (
+                "s2_exec",
+                json!({"domain":"system.process.inventory","wire_query":{}}),
+            ),
+            (
+                "s2_exec",
+                json!({"resource":"system.process.inventory","cmd":"card"}),
+            ),
+            (
+                "s2_exec",
+                json!({"resource":"system.process.inventory","version":1}),
+            ),
+        ] {
+            assert_eq!(call_tool(&engine, 1, name, args)["result"]["isError"], true);
+        }
     }
 
     fn call_tool(engine: &S2Engine, id: i64, name: &str, arguments: Value) -> Value {
@@ -698,7 +708,10 @@ mod tests {
 
     fn extract_tool_json(resp: &Value) -> Value {
         assert_eq!(resp["jsonrpc"], "2.0");
-        assert_eq!(resp["result"]["isError"], false, "unexpected tool error: {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
         let text = resp["result"]["content"][0]["text"]
             .as_str()
             .expect("expected text content");
@@ -716,7 +729,7 @@ mod tests {
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-03-26",
-                "capabilities": {},
+                "system.capability.inventory": {},
                 "clientInfo": { "name": "test-client", "version": "0.1.0" }
             }
         });
@@ -724,7 +737,10 @@ mod tests {
         assert_eq!(init_resp["jsonrpc"], "2.0");
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(init_resp["result"]["capabilities"], json!({ "tools": {} }));
+        assert_eq!(
+            init_resp["result"]["system.capability.inventory"],
+            json!({ "tools": {} })
+        );
         assert_eq!(
             init_resp["result"]["serverInfo"]["name"],
             "s2-semantic-substrate"
@@ -768,15 +784,28 @@ mod tests {
     fn mcp_tools_list_reflects_permit_and_read_only() {
         let engine = fixture_engine();
         let response = handle_jsonrpc_message_with_options(
-            &engine, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            &engine,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
             true,
-        ).unwrap();
+        )
+        .unwrap();
         let exec = &response["result"]["tools"][1];
         assert_eq!(exec["annotations"]["readOnlyHint"], true);
-        assert!(exec["_meta"]["s2/domains"].as_array().unwrap().contains(&json!("services")));
-        let schema = extract_tool_json(&call_tool(&engine, 2, "s2_discover",
-            json!({"mode":"describe", "domain":"services"})));
-        assert!(schema["wire_tool"]["inputSchema"]["x-linqr-entity"]["properties"]["id"].is_object());
+        assert!(
+            exec["_meta"]["s2/resources"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("system.service.inventory"))
+        );
+        let schema = extract_tool_json(&call_tool(
+            &engine,
+            2,
+            "s2_discover",
+            json!({"mode":"describe", "resource":"system.service.inventory"}),
+        ));
+        assert!(
+            schema["wire_tool"]["inputSchema"]["x-linqr-entity"]["properties"]["id"].is_object()
+        );
     }
 
     #[test]
@@ -797,7 +826,11 @@ mod tests {
 
         let serialized = serde_json::to_string(&resp["result"]).unwrap();
         assert!(
-            serialized.len() < 1400,
+            serialized.len()
+                < 1400
+                    + serde_json::to_string(&engine.wire_resources())
+                        .unwrap()
+                        .len(),
             "tools/list schema too large ({} bytes): {serialized}",
             serialized.len()
         );
@@ -814,12 +847,18 @@ mod tests {
             ro_opts,
         )
         .unwrap();
-        assert_eq!(ro_list["result"]["tools"][1]["annotations"]["readOnlyHint"], true);
-        assert_eq!(ro_list["result"]["tools"][1]["annotations"]["destructiveHint"], false);
+        assert_eq!(
+            ro_list["result"]["tools"][1]["annotations"]["readOnlyHint"],
+            true
+        );
+        assert_eq!(
+            ro_list["result"]["tools"][1]["annotations"]["destructiveHint"],
+            false
+        );
 
         let ro_mutate = handle_jsonrpc_message_with_options(
             &engine,
-            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"service Spooler restart"}}}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"run service/Spooler.restart"}}}"#,
             ro_opts,
         )
         .unwrap();
@@ -833,7 +872,7 @@ mod tests {
 
         let ro_dry = handle_jsonrpc_message_with_options(
             &engine,
-            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"service Spooler restart --dry-run"}}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"run service/Spooler.restart --dry-run"}}}"#,
             ro_opts,
         )
         .unwrap();
@@ -863,11 +902,11 @@ mod tests {
             &engine,
             3,
             "s2_discover",
-            json!({ "mode": "describe", "domain": "services" }),
+            json!({ "mode": "describe", "resource": "system.service.inventory" }),
         );
         let svc = extract_tool_json(&svc_resp);
         assert_eq!(svc["kind"], "describe_domain");
-        assert_eq!(svc["domain"], "services");
+        assert_eq!(svc["domain"], "system.service.inventory");
         assert_eq!(svc["verbs"].as_array().unwrap().len(), 5);
 
         // ask ("gpu vram")
@@ -882,17 +921,28 @@ mod tests {
         assert_eq!(ask["cold_inert"], true);
         let matches = ask["matches"].as_array().unwrap();
         assert!(!matches.is_empty());
-        assert_eq!(matches[0]["cli"], "s2 memory where medium=vram");
+        assert_eq!(
+            matches[0]["cli"],
+            "s2 system.compute.memory.inventory where medium=vram"
+        );
     }
 
     #[test]
     fn namespace_discovery_uses_the_registered_inventory_provider() {
         let engine = fixture_engine();
         for domain in ["system.package.inventory", "system.process.inventory"] {
-            let reply = call_tool(&engine, 1, "s2_discover", json!({"mode":"describe","domain":domain}));
+            let reply = call_tool(
+                &engine,
+                1,
+                "s2_discover",
+                json!({"mode":"describe","resource":domain}),
+            );
             let desc = extract_tool_json(&reply);
-            assert_eq!(desc["namespace"], domain);
-            assert!(desc["wire_tool"]["inputSchema"]["x-linqr-entity"]["properties"].is_object(), "{domain}");
+            assert_eq!(desc["domain"], domain);
+            assert!(
+                desc["wire_tool"]["inputSchema"]["x-linqr-entity"]["properties"].is_object(),
+                "{domain}"
+            );
         }
     }
 
@@ -908,21 +958,24 @@ mod tests {
         assert_eq!(doc["coverage"]["state"], "available");
         assert!(doc["anomaly_count"].as_u64().unwrap() >= 4);
 
-        // Shell-Native LINQ: services where status=up (and backwards-compatible `this services ...`)
-        for cmd in ["services where status=up", "this services where status=up"] {
+        // Shell-Native LINQ: system.service.inventory where status=up (and backwards-compatible `this system.service.inventory ...`)
+        for cmd in [
+            "system.service.inventory where status=up",
+            "this system.service.inventory where status=up",
+        ] {
             let svc_resp = call_tool(&engine, 2, "s2_exec", json!({ "cmd": cmd }));
             let svc = extract_tool_json(&svc_resp);
             assert_eq!(svc["kind"], "query_result");
-            assert_eq!(svc["domain"], "services");
+            assert_eq!(svc["domain"], "system.service.inventory");
             assert_eq!(svc["count"], 3);
         }
 
-        // Shell-Native LINQ: dry-run service stop with blast radius
+        // Shell-Native LINQ: dry-run run service/with.stop blast radius
         let mut_resp = call_tool(
             &engine,
             3,
             "s2_exec",
-            json!({ "cmd": "service RpcSs stop --dry-run" }),
+            json!({ "cmd": "run service/RpcSs.stop --dry-run" }),
         );
         let receipt = extract_tool_json(&mut_resp);
         assert_eq!(receipt["kind"], "mutation");
@@ -938,7 +991,7 @@ mod tests {
             4,
             "s2_exec",
             json!({
-                "domain": "services",
+                "resource": "system.service.inventory",
                 "wire_query": {
                     "filter": { "field": "status", "op": "eq", "value": "up" },
                     "order_by": [{ "field": "id", "dir": "desc" }],
@@ -948,7 +1001,7 @@ mod tests {
         );
         let wq = extract_tool_json(&wq_resp);
         assert_eq!(wq["kind"], "query_result");
-        assert_eq!(wq["domain"], "services");
+        assert_eq!(wq["domain"], "system.service.inventory");
         assert_eq!(wq["count"], 3);
         assert_eq!(wq["rows"][0]["id"], "RpcSs");
         assert_eq!(wq["rows"][1]["id"], "EventLog");
@@ -960,26 +1013,25 @@ mod tests {
             5,
             "s2_exec",
             json!({
-                "domain": "services",
+                "resource": "system.service.inventory",
                 "point_key": "EventLog"
             }),
         );
         let pk = extract_tool_json(&pk_resp);
-        assert_eq!(pk["kind"], "query_result");
-        assert_eq!(pk["count"], 1);
-        assert_eq!(pk["rows"][0]["id"], "EventLog");
+        assert_eq!(pk["kind"], "namespace_read");
+        assert_eq!(pk["value"]["entries"]["id"], "EventLog");
 
         // Watch command returns clean request/response guidance as tool error
         let watch_resp = call_tool(
             &engine,
             6,
             "s2_exec",
-            json!({ "cmd": "watch services where status=up" }),
+            json!({ "cmd": "watch system.service.inventory where status=up" }),
         );
         assert_eq!(watch_resp["result"]["isError"], true);
         let watch_msg = watch_resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(watch_msg.contains("s2 watch services"));
-        assert!(watch_msg.contains("/api/v1/s2?c=watch%20services"));
+        assert!(watch_msg.contains("s2 watch system.service.inventory"));
+        assert!(watch_msg.contains("/api/v1/s2?c=watch%20system.service.inventory"));
     }
 
     #[test]
@@ -1016,7 +1068,7 @@ mod tests {
             &engine,
             79,
             "s2_exec",
-            json!({ "cmd": "services where status=running" }),
+            json!({ "cmd": "system.service.inventory where status=running" }),
         );
         assert_eq!(bad_query["result"]["isError"], true);
         let err_text = bad_query["result"]["content"][0]["text"].as_str().unwrap();
@@ -1031,7 +1083,7 @@ mod tests {
             80,
             "s2_exec",
             json!({
-                "domain": "services",
+                "resource": "system.service.inventory",
                 "wire_query": { "filter": { "op": "not_a_real_op" } }
             }),
         );

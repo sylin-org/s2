@@ -1,94 +1,80 @@
-# S² query codec and wire formats
+# S² query and wire reference
 
-The [shell parser](../crates/s2-engine/src/linq_parser/mod.rs) handles S²
-commands, resource names and output options. The [shared codec](../crates/s2-engine/src/codec.rs)
-maps query clauses to a LinqR `WireQuery`. A structured HTTP or MCP request
-can supply that query directly. Both paths must pass the caller's permit.
+The [shell parser](../crates/s2-engine/src/linq_parser/mod.rs) resolves scopes, verbs, resource names and output options. The [codec](../crates/s2-engine/src/codec.rs) translates query clauses into a typed LinqR `WireQuery`. HTTP and MCP clients can supply the query directly.
 
-## Fleet query transport
+## Request contract
 
-The workspace requires Rust 1.92 or newer. For [Koi 2.1 companion settings](HOWTO.md#koi-companion-settings), use `KOI_URL`, `KOI_DISABLED=1` and `KOI_TOKEN_FILE`. The daemon is optional.
+The HTTP resource endpoint is `/api/v1/s2`. The route is fixed. The structured body is a v2 [ResourceWireQuery](../crates/s2-spec/src/fleet_query.rs). Send `Content-Type: application/json` and choose exactly one request form.
 
-For a verified peer, [S² fleet](../crates/s2-fleet/src/member.rs) sends a structured `VersionedWireQuery` to `POST /api/v1/s2` over a `KOI/2` member stream. The pure-Rust `koi-wire` client checks the target acknowledgement before sending HTTP. Local Koi handles mutual authentication. The receiver evaluates the query under its `mesh` permit. If the handshake fails, S² reports a transport failure without trying ambient HTTP.
+**Command**
 
-## Caller-scoped discovery
+```json
+{"cmd":"run service[Spooler].restart","dry_run":true}
+```
 
-The [registry](../crates/s2-engine/src/codec.rs) contains 41 entities.
-`S2Engine::describe_tool_for_entity` resolves aliases and checks access
-before producing a tool schema. Treat the count as registry coverage.
-Discovery can omit entire sources and columns for the current caller.
-
-The [shared MCP dispatcher](../crates/s2-engine/src/mcp.rs) serves `s2 mcp`
-and `POST /mcp`. Both use the same domain metadata, read-only annotations
-and permitted `wire_tool` schema. A LAN caller may receive a masked
-`exe_path` in process results while a filter on that column is denied.
-[Try the same three requests](HOWTO.md#discover-the-callers-schema-before-execution)
-over either transport.
-
-## Decoding and cache scope
-
-`s2_codec()` initializes a `HotCodecCache` once with a capacity of 256 entries.
-The builder registers entity schemas, command clauses and per-entity aliases.
-For example, `pid` resolves to `id` for processes. S² opts into four
-`CodecErgonomics` settings in LinqR at the [pinned release](../Cargo.toml)
-`v0.3.0`. The [shell helpers](../crates/s2-engine/src/linq_parser/shell_sugar.rs)
-handle forms such as PowerShell comparisons and bare Boolean fields.
-[Watch parsing](../crates/s2-engine/src/linq_parser/watch_parse.rs) separates
-timing and output controls from the row query.
-
-| Setting | Effect in the shell |
-| --- | --- |
-| `analytics` | Parse `groupby` or `group_by` and `aggregate`. `Codec::encode` can round-trip these clauses. |
-| `merge_multiple_where` | Combine repeated `where` predicates with AND. |
-| `case_insensitive_string_ops` | Use case-insensitive matching for supported string operations. |
-| `normalize_enum_hyphens` | Accept hyphenated spellings for enum values with underscores. |
-
-The shell decodes prepared tokens through
-`scoped("s2-shell", current_policy_epoch()).decode_for(entity, &prepared)`.
-Changing the policy epoch separates later decodes from earlier ones.
-The cache holds syntax. Every execution still requires an authorized source
-and a `Permit` compiled for that caller. The [ring guard](../SECURITY.md#query-access-and-discovery)
-can allow a masked projection while denying a predicate on the same column.
-
-## Queries and responses
-
-`s2 processes groupby status aggregate count` summarizes each status.
-To name the count `n`, send this v1 request to `POST /api/v1/s2`.
+**Resource query**
 
 ```json
 {
-  "version": 1,
-  "domain": "processes",
+  "version": 2,
+  "resource": "system.service.inventory",
   "wire_query": {
-    "group_by": ["status"],
-    "aggregate": {"n": {"op": "count"}}
+    "filter": {"field":"status","op":"eq","value":"up"},
+    "order_by": [{"field":"working_set_mb","dir":"desc"}],
+    "select": ["id","working_set_mb"],
+    "take": 5
   }
 }
 ```
 
-`per_group status orderby working_set_mb desc take 1` instead retains one
-process row per status. The [fleet executor](../crates/s2-engine/src/fleet_exec.rs)
-uses `federated::merge_responses` to combine peer answers and `strip_fields`
-to remove helper fields. A global merge can combine counts, sums, minima and
-maxima. It rejects `avg` and potentially truncated peer groups. See the
-[fleet limits](HOWTO.md#merge-fleet-groups-before-ranking).
+| Field | Contract |
+| --- | --- |
+| `version` | Optional. Defaults to 2. An unsupported version receives HTTP 426. |
+| `resource` | Required canonical `system.*` address from the [manifest](namespaces/MANIFEST.md). Use a command for short spellings. |
+| `wire_query` | Optional query object. An empty object requests the default read. |
+| `point_key` | Optional single inventory ID, separate from the resource path. |
+| `details` | Request extra evidence when available. Defaults to false. |
 
-For a local `page` request, S² maps `WireResponse::Page` to the
-`S2Response` variant tagged `"kind": "query_page"`. Read `rows`, `has_more`
-and `next_cursor` directly from the response. There is one top-level `kind`.
-The response also reports `domain`, `applied_wire_query` and `total_unfiltered`.
-Use [the cursor recipe](HOWTO.md#continue-a-page) to fetch another page.
+For example, `{"resource":"system.service.inventory","point_key":"Spooler"}` reads one service. Unknown envelope fields and mixed command/query requests fail. The HTTP handler also accepts an output preference (`as` or `format`). Keep command-only options such as `dry_run` out of the structured envelope.
 
-`MachineCard` exposes `caps` and `storage_buses` as `Vec<String>` columns.
-The v1 JSON representation remains an array of strings for each field.
-Clients can project those columns directly.
+Use `GET /api/v1/s2?c=...` for a URL-encoded read, preview or live watch. A live mutation over GET receives 405. For stream subscriptions use GET directly. [Route implementation](../crates/s2-web/src/routes/query.rs) · [Watch negotiation](../crates/s2-web/src/routes/watch.rs)
 
-## Wire outputs (`as <format>` and `Accept:`)
+## Caller-scoped discovery
 
-Choose a format supported by the source through `as <format>` (CLI/Exec), `?as=<format>` / `format` (HTTP), or the `Accept:` header:
+`GET /api/v1/codec` returns the caller's descriptor and cache statistics. Use `GET /api/v1/proto/system.service.inventory` for a generated proto3 schema. Discovery uses the Catalog. Where a caller can see only part of a row, the server withholds the full protobuf schema.
 
-| Format | Clause / alias | MIME type | Notes |
-|---|---|---|---|
+The [MCP dispatcher](../crates/s2-engine/src/mcp.rs) serves both stdio and HTTP. `tools/list` advertises permitted query resources in `s2_exec._meta["s2/resources"]`. Ask `s2_discover` for `mode="describe"` and a `resource`. The returned `wire_tool` describes which fields can be used in each clause. MCP accepts catalog monikers and resolves them before structured execution. See [assistant tools](HOWTO.md#assistant-tools).
+
+A caller may be permitted to see a masked `exe_path` but forbidden to use it in a filter. Query construction, execution and discovery all depend on the caller. Never share a discovered tool schema between unrelated sessions.
+
+## Decoding and cache scope
+
+The [hot codec](../crates/s2-engine/src/codec.rs) registers typed schemas from the Catalog. LinqR handles grouping, aggregates, repeated `where` clauses, case-insensitive string operators and hyphenated enum spellings. Resource-specific aliases apply to fields. They do not add extra resource names.
+
+The prepared-query cache is scoped by caller context and policy epoch. Reusing a decoded query does not confer a source grant. Each execution checks the source and applies the [current permit](../SECURITY.md#query-access-and-discovery).
+
+## Queries and responses
+
+`s2 process.inventory groupby status aggregate count` groups processes by status. A structured client can give the count a name.
+
+```json
+{"resource":"system.process.inventory","wire_query":{"group_by":["status"],"aggregate":{"n":{"op":"count"}}}}
+```
+
+The JSON response has one `kind` discriminator. A `query_result` carries `rows`, `domain`, `count` and query metadata. `domain` identifies the source in answers. Send `resource` in requests. A `query_page` also exposes `has_more` and `next_cursor`. Follow the [cursor recipe](HOWTO.md#continue-a-page) without changing the sort or filter. Machine card fields `caps` and `storage_buses` are arrays of strings.
+
+## Fleet query transport
+
+The [fleet executor](../crates/s2-engine/src/fleet_exec.rs) sends the same resource envelope over HTTP and Koi member IPC. The [member client](../crates/s2-fleet/src/member.rs) verifies the target acknowledgement before sending application data. A failed verified handshake stops the request. See [Koi settings](HOWTO.md#koi-companion-settings).
+
+Global merges support count, sum, min and max. The executor refuses averages, distinct sets, cursor pages, per-group limits and potentially incomplete groups. It removes temporary sort fields before returning the result. Check [per-peer outcomes](HOWTO.md#fleet-queries) before using an aggregate.
+
+## Wire outputs
+
+Choose `as <format>` in a command, `?as=<format>` on GET or an HTTP `Accept` header. Support depends on the resource.
+
+| Format | Command | MIME type | Contents |
+| --- | --- | --- | --- |
 | JSON | `as json` *(default)* | `application/json` | Default for humans and agents |
 | NDJSON | `as ndjson` | `application/x-ndjson` | One JSON object per line for `jq` and pipes |
 | CBOR | `as cbor` | `application/cbor` | RFC 8949 binary counterpart to JSON (no Base64) |
@@ -101,63 +87,19 @@ Choose a format supported by the source through `as <format>` (CLI/Exec), `?as=<
 | Console Text | `as text/plain` / `as text/x-ansi` | `text/plain`, `text/x-ansi` | Plain UTF-8 or 16-color ANSI SGR virtual console dumps |
 | Audio / Video | `as wav` / `as aac` / `as mp3` / `as mp4` | `audio/wav`, `audio/aac`, `audio/mpeg`, `video/mp4` | Pure-Rust WAV and fMP4 muxing with native OS or `ffmpeg` codecs |
 
-### Wire format consumer contract
+For row results, NDJSON emits one row per line, CBOR emits an array and CBOR sequences emit one item per row. Pages and scalars retain their answer shape. A watch can identify a changed row even if `select` omits its key. [Inventory watches](../crates/s2-engine/src/watch/inventory.rs) apply the subscriber's grant before emitting changes.
 
-The [HTTP query handler](../crates/s2-web/src/routes/query.rs) uses
-`WireFormat::write` for page and scalar answers and for query SSE.
-For row results, the engine preserves the v1 framing. NDJSON sends one row
-per line, CBOR sends one array, and CBOR sequences send one item per row.
-[Inventory watches](../crates/s2-engine/src/watch/inventory.rs) apply each
-subscriber's permit before emitting a projected change. The event key can
-still identify a row when `select` omits the key column.
+Protobuf batches wrap repeated rows at field 1. Streams use varint length-delimited frames. Tags follow schema order, starting at 1. Regenerate client bindings after a field order change. Use a schema from the same release as the server.
 
-- Encode vs decode support: `linqr-codec` implements both encode and decode for CBOR (`decode_cbor_item`, `decode_cbor_value`). Protobuf v3 support is encode-only (`encode_protobuf_row`, `encode_protobuf_rows`, `schema_to_proto3`); generate a client decoder from `GET /api/v1/proto/{entity}` or `s2 describe <entity> as proto`.
-- Positional field-tag stability: `encode_protobuf_row` and `schema_to_proto3` assign proto3 field numbers sequentially as `(idx + 1)` from `schema.columns`. Reordering or inserting fields in a `#[derive(Queryable)]` struct changes field numbers and breaks wire compatibility for pre-generated Protobuf clients.
-- Batch and stream framing: non-streaming `as protobuf` wraps rows in `<Entity>Batch { repeated <Entity> rows = 1; }`, while streaming watch outputs use varint length-delimited frames (`encode_protobuf_delimited`). `as cbor` returns one CBOR array, while `as cbor-seq` emits concatenated self-delimiting CBOR items.
-
-### CLI examples
-
-```powershell
-# Binary Protobuf v3 & CBOR straight from any LinqR query
-s2 processes orderby working_set_mb desc take 10 as protobuf --out procs.pb
-s2 services where status=up select id,status as cbor --out svcs.cbor
-
-# Synthesize a valid proto3 schema directly from LinqR's #[derive(Queryable)] Schema
-s2 describe processes as proto
-s2 describe events as proto
-
-# Display capture with hardware-first compression ladder
-s2 get screen.capture --out capture.png                                # compression=auto (lossless PNG)
-s2 get screen.capture/mon-2 width=256 compression=lossy --out mon2.jpg # OS native JPEG (e.g. windows/wic-jpeg)
-s2 get screen.preview --out preview.png                                # compact 320px thumbnail alias
-
-# Live zero-Base64 multipart screen stream with motion gate & Hz cadence
-s2 watch screen.capture width=256 compression=lossy where motion gt 0.01 every 60hz as multipart/x-mixed-replace
-```
-
-### HTTP examples
-
-```bash
-# Live codec manifest + hot cache stats + display encoder ladder (also in Settings > Daemon & safety)
-curl http://localhost:7722/api/v1/codec
-
-# Live generated .proto3 contract for any registered S² entity
-curl http://localhost:7722/api/v1/proto/processes
-curl http://localhost:7722/api/v1/proto/events
-
-# Binary Protobuf / CBOR over HTTP (via ?as= or Accept:)
-curl -H "Accept: application/x-protobuf" "http://localhost:7722/api/v1/s2?c=processes%20take%205" --output procs.pb
-curl "http://localhost:7722/api/v1/s2?c=processes%20take%205&as=cbor" --output procs.cbor
-
-# Zero-JS live screen stream (works directly in <img src="...">, OBS, VLC, Home Assistant)
-# http://localhost:7722/api/v1/s2?c=watch%20screen.capture%20width=256%20compression=lossy%20every%2060hz%20as%20multipart/x-mixed-replace
-# Per-monitor stream:
-# http://localhost:7722/api/v1/s2?c=watch%20screen.capture/mon-1%20width=320%20compression=lossy%20every%2030hz%20as%20multipart/x-mixed-replace
+```sh
+s2 process.inventory take 5 as protobuf --out processes.pb
+s2 service.inventory where status=up select id,status as cbor --out service.cbor
+curl -G http://127.0.0.1:7722/api/v1/s2 --data-urlencode "c=process.inventory take 5" -H "Accept: application/cbor" --output process.cbor
 ```
 
 ## Display compression ladder (`compression=`)
 
-S² probes host image codecs and falls back to zero-dependency `#![forbid(unsafe_code)]` Rust when native encoders are unavailable:
+The [media crate](../crates/s2-media/src/display.rs) can encode PNG in Rust when a native encoder is unavailable. Inspect the returned MIME type and encoder before choosing a decoder.
 
 | Setting | Strategy | Windows | Linux |
 |---|---|---|---|

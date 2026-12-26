@@ -1,74 +1,9 @@
-//! Column grants for a single caller. The source policy is checked before acquisition.
-use linqr::entity::Queryable;
-use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
-use linqr::ir::ColumnDef;
-use linqr::prelude::Rule;
-use s2_spec::{CanonicalDomain, CapabilityPolicy, TrustRing};
-
-struct RingGuard(TrustRing);
-
-impl RingGuard {
-    fn sensitive(&self, col: &ColumnDef) -> bool {
-        col.path.iter().any(|field| match *field {
-            "policy_path" | "exe_path" | "binary_path" | "account" | "native_instance_id"
-            | "command_line" | "cmdline" | "user_name" | "username" | "serial_number"
-            | "socket_path" | "local_path" | "remote_path" => self.0 != TrustRing::Local,
-            "local_addr" | "remote_addr" | "local_address" | "remote_address" | "local_ip"
-            | "remote_ip" | "path" | "mount" | "mount_point" | "export_target" => {
-                self.0 == TrustRing::Lan
-            }
-            _ => false,
-        })
-    }
-}
-
-impl GuardContributor<()> for RingGuard {
-    fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
-        if self.0 == TrustRing::Off || (self.sensitive(col) && usage != ColumnUsage::Project) {
-            AccessDecision::Deny("Field unavailable for this operation".into())
-        } else {
-            AccessDecision::Abstain
-        }
-    }
-    fn veil(&self, col: &ColumnDef, _: &()) -> Option<Veil<()>> {
-        if self.sensitive(col) {
-            Some(|_, _| "[redacted]".into())
-        } else {
-            None
-        }
-    }
-}
-
-pub fn permit_for_ring<T: Queryable>(
-    domain: CanonicalDomain,
-    caller_ring: TrustRing,
-    policy: &CapabilityPolicy,
-) -> Permit<'static, T> {
-    let source = format!("system.telemetry.{}", domain.name());
-    let caller_ring = if domain != CanonicalDomain::Capabilities
-        && !policy
-            .effective_ceiling(&source, s2_spec::PolicyVerb::Read, false)
-            .allows(caller_ring)
-    {
-        TrustRing::Off
-    } else {
-        caller_ring
-    };
-    let rule = if caller_ring == TrustRing::Off {
-        !Rule::<T>::empty()
-    } else {
-        Rule::<T>::empty()
-    };
-    Permit::new(
-        rule,
-        Guard::allow_unclassified().with(RingGuard(caller_ring)),
-        (),
-    )
-}
+pub use s2_spec::permits::permit_for_ring;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use s2_spec::{ResourcePath, CapabilityPolicy, TrustRing};
     use crate::{FixtureAdapter, S2Engine, S2Response, WatchSpec};
     use futures_util::StreamExt;
     use linqr_wire::WireQuery;
@@ -82,7 +17,7 @@ mod tests {
         engine
     }
 
-    fn rows(engine: &S2Engine, domain: CanonicalDomain) -> Vec<Value> {
+    fn rows(engine: &S2Engine, domain: ResourcePath) -> Vec<Value> {
         let S2Response::QueryResult { rows, .. } = engine
             .execute_wire_query(domain, WireQuery::default(), None)
             .unwrap()
@@ -97,9 +32,9 @@ mod tests {
         let local = engine();
         let lan = local.for_caller(TrustRing::Lan, true);
         for (domain, field) in [
-            (CanonicalDomain::Processes, "exe_path"),
-            (CanonicalDomain::Services, "account"),
-            (CanonicalDomain::Services, "binary_path"),
+            (ResourcePath::PROCESS_INVENTORY, "exe_path"),
+            (ResourcePath::SERVICE_INVENTORY, "account"),
+            (ResourcePath::SERVICE_INVENTORY, "binary_path"),
         ] {
             let full = rows(&local, domain);
             let limited = rows(&lan, domain);
@@ -126,7 +61,7 @@ mod tests {
         ] {
             let q = WireQuery::try_from(raw).unwrap();
             assert!(
-                lan.execute_wire_query(CanonicalDomain::Processes, q, None)
+                lan.execute_wire_query(ResourcePath::PROCESS_INVENTORY, q, None)
                     .is_err()
             );
         }
@@ -135,29 +70,29 @@ mod tests {
     #[test]
     fn mesh_keeps_operational_telemetry_but_hides_identity() {
         let mesh = engine().for_caller(TrustRing::Mesh, true);
-        let services = rows(&mesh, CanonicalDomain::Services);
+        let services = rows(&mesh, ResourcePath::SERVICE_INVENTORY);
         assert!(services.iter().any(|row| row["status"].is_string()));
         assert!(
             services
                 .iter()
                 .all(|r| r["account"].is_null() || r["account"] == "[redacted]")
         );
-        assert!(mesh.execute_str("services where account = probe").is_err());
-        assert!(mesh.execute_str("services select id,status").is_ok());
+        assert!(mesh.execute_str("system.service.inventory where account = probe").is_err());
+        assert!(mesh.execute_str("system.service.inventory select id,status").is_ok());
     }
 
     #[test]
     fn off_ring_denies_query() {
         let off = engine().for_caller(TrustRing::Off, false);
-        assert!(off.execute_str("services count").is_err());
+        assert!(off.execute_str("system.service.inventory count").is_err());
         use linqr::prelude::LinqSource;
         use linqr_wire::{Questions, WireResponse};
         let permit = permit_for_ring::<s2_spec::ServiceRecord>(
-            CanonicalDomain::Services,
+            ResourcePath::SERVICE_INVENTORY,
             TrustRing::Off,
             &off.policy(),
         );
-        let count = crate::parse_domain_query_str(CanonicalDomain::Services, "count")
+        let count = crate::parse_domain_query_str(ResourcePath::SERVICE_INVENTORY, "count")
             .unwrap()
             .wire_query;
         if let Ok(plan) = permit.answers(crate::DEFAULT_WIRE_LIMITS).compile(&count) {
@@ -169,7 +104,7 @@ mod tests {
     #[tokio::test]
     async fn lan_watch_cannot_probe_or_return_a_service_account() {
         let engine = Arc::new(engine());
-        let mut spec = WatchSpec::new(CanonicalDomain::Services);
+        let mut spec = WatchSpec::new(ResourcePath::SERVICE_INVENTORY);
         spec.take = Some(1);
         let ev = engine
             .watch_for_caller(spec.clone(), TrustRing::Lan, true)

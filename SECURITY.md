@@ -2,34 +2,25 @@
 
 This document describes S²'s trust boundaries, default network exposure, caller classification rules, capability policy schema, and current security limitations.
 
-## Execution model and privilege boundaries
+## Execution and exposure
 
-- No root daemon: `s2` runs under the caller's OS identity (standard user, `sudo`, or Administrator). It does not install a privileged background daemon or socket.
-- Caller-token mutations: service restarts, host renames, and power actions inherit the caller's OS privileges and report `elevation_required: true` in `--dry-run` plans when higher privileges are needed.
-- Memory safety: `#![forbid(unsafe_code)]` is enforced in every crate except isolated Win32 FFI modules in `s2-adapter-windows`.
-- Zero idle media load: display capture, audio FFT taps, media pipelines, and OS push event monitors activate on demand and tear down when the last subscriber disconnects.
-- Zero external web dependencies: the embedded Web Console uses no external CDNs and no `innerHTML`.
+The CLI runs with the invoking account's OS privileges. An HTTP request or scheduled job runs under the server account. A trust ring cannot manufacture a missing OS permission. Conversely, a privileged service may be able to act on resources its clients cannot access directly.
 
-## Default network bind and discovery behavior
-
-- CLI mode (`s2 this`, `s2 doctor`, `s2 mcp`): opens no listening sockets and sends no network broadcasts unless you explicitly invoke a fleet command (`lan ...`, `fleet/...`).
-- Web/HTTP mode (`s2 serve`, `s2 launch`): binds the IPv4 loopback interface on port `7722` by default.
-- mDNS advertising (`_s2._tcp.local.`, UDP `5353`): skipped automatically when bound to an IPv4 or IPv6 loopback address so local console launches do not broadcast host hardware, OS, or anomaly metadata on untrusted Wi-Fi or office networks. mDNS advertising starts only when you bind a non-loopback address, and can be disabled with `--no-mdns`.
-- Optional [Koi registration](docs/HOWTO.md#koi-companion-settings) uses `KOI_URL` (default `http://127.0.0.1:5641`). Set `KOI_DISABLED=1` or pass `--no-koi` to `s2 serve` or `s2 launch` to opt out.
-- Safe startup flags:
-  - `--read-only` (`--ro`): clamps all `write` and `run` operations to `off` (allowing `--dry-run` previews). Works on `s2 serve`, `s2 launch`, and stdio `s2 mcp`.
-  - `--locked`: starts `s2 serve` or `s2 launch` with a runtime safety lock blocking live mutations until unlocked from localhost (`PUT /api/v1/policy {"locked":false}`).
-  - `--posture <name>`: overrides the active policy posture (`local_only`, `trusted_mesh`, `trusted_mesh_ops`, `open_lan_read`).
+- Start a local inspection session with `s2 serve --read-only --no-mdns --no-koi`. The default TCP bind is `127.0.0.1:7722`. The standalone server has no password or bearer-token login.
+- Other local processes can reach a loopback listener. On a shared machine, prefer one-shot commands or a private stdio MCP process. Treat an assistant with write access as an operator.
+- A non-loopback listener can advertise a machine card over mDNS on UDP 5353. Use `--no-mdns` to suppress advertisements. Loopback binds skip advertising. Koi integration is separate. Use `--no-koi` or `KOI_DISABLED=1` to disable it.
+- `--read-only` prevents live writes and actions. `--locked` sets a runtime lock that a local operator can release. Unlocking cannot override the startup clamp. `--dry-run` previews the operation and can still reveal host data.
+- Review `s2 install --machine` carefully. Applying it can install startup under a privileged identity. Protect the executable, configuration, credential paths and parent directories against modification by other users.
 
 ## Trust rings and caller classification
 
-S² classifies every HTTP caller into one of three active trust rings (`off (0) < local (1) < mesh (2) < lan (3)`):
+A rule specifies the outermost allowed ring. `off` denies access. The active rings in increasing order are `local`, `mesh` and `lan`.
 
-1. `local` applies to direct loopback TCP with a loopback Host and no forwarding hints.
-2. `mesh` requires an [authenticated member connection](docs/findings/automatic-members.md). Koi proves the identities of both machines. S² authenticates the local Koi process and validates the target name and key ID in the `KOI/2` handoff. Each HTTP request must have the exact target Host and, if supplied, a matching HTTPS Origin. Forwarding headers and caller-supplied Koi headers are rejected.
-3. `lan` covers other TCP callers, including the separate loopback upstream registered for ordinary Koi HTTPS. A machine in the signed roster using this route still reaches the application as LAN. Existing clients may receive 403 under the default posture.
+1. **Local** includes direct loopback TCP with a loopback Host and no forwarding hints, plus local CLI and stdio callers.
+2. **Mesh** requires an [authenticated member connection](docs/findings/automatic-members.md). Koi authenticates both members. A DNS name, a card or a header alone cannot establish membership.
+3. **LAN** covers other TCP callers, including the separate upstream used for ordinary Koi HTTPS. A proxy does not make a caller a verified member. Unverified callers cannot perform live mutations.
 
-Keep the direct TCP listener out of proxy configuration. Remove old mappings to the operator port. An opaque proxy to a trusted local socket can act with the authority of that socket.
+Keep the operator listener out of reverse proxy configuration. A proxy that connects to the privileged loopback listener and strips forwarding evidence can make a remote request look local. Limit listening interfaces and firewall rules before widening a posture.
 
 ## Query access and discovery
 
@@ -45,9 +36,9 @@ process executable path. Filtering or sorting by `exe_path` could reveal the
 hidden value, so those clauses fail. A change confined to masked or unselected
 fields produces no watch update. Off denies access.
 
-MCP `tools/list` reflects read-only mode and permitted domain metadata.
+MCP `tools/list` reflects read-only mode and permitted resource metadata.
 `s2_discover` in describe mode uses the permitted schema for `wire_tool`
-via `describe_tool`. Field hints list only choices allowed in that clause.
+via the [shared dispatcher](crates/s2-engine/src/mcp.rs). Field hints list only choices allowed in that clause.
 Submitting a hand-written `wire_query` still runs the same checks.
 
 ## Browser DNS-rebinding and CSRF defenses
@@ -63,17 +54,11 @@ Submitting a hand-written `wire_query` still runs the same checks.
 
 For verified peers the [fleet client](crates/s2-fleet/src/member.rs) checks the roster, route, target key and member acknowledgement before sending application data. It refuses stale or ambiguous identities and never retries a failed member request through ambient HTTP. On Windows a standard user can ask the elevated local S² service for a limited set of reads when opening the Koi pipe is denied. The broker rechecks the target pin and accepts only supported read requests.
 
-## Standalone authentication boundaries (without Koi)
+## Capability policy
 
-S² does not currently ship built-in bearer-token or password authentication for standalone HTTP servers when Koi is absent:
+Use `GET /api/v1/policy` to inspect the current caller, posture and safety state. A local operator can submit an edit through the Web Console or `PUT /api/v1/policy`. Use the exact `system.*` key from the [manifest](docs/namespaces/MANIFEST.md). An instance rule can narrow access further. For example, the `system.service/k.restart` template applies to all service restarts.
 
-- On a single-user workstation: keep `s2 serve` / `s2 launch` bound to `localhost:7722` (the default). Local processes running on the same machine can reach `localhost:7722` as `local`; on multi-user shared machines, pass `--read-only` or avoid running `s2 serve`.
-- On a LAN without Koi: binding all IPv4 interfaces classifies all remote callers as `lan`. Under the default `trusted_mesh` posture, `lan` callers are denied both telemetry reads and mutations (`403 policy_denied`). Only switch to `--posture open_lan_read` on trusted private networks, or place `s2 serve` behind an authenticating TLS reverse proxy or Koi Certmesh.
-- Over stdio MCP (`s2 mcp`): always pass `--read-only` (for example `s2 mcp --read-only`) unless you intentionally want the AI agent to execute live host mutations without `--dry-run`.
-
-## 4-ring capability policy and `~/.s2/policy.json`
-
-Every capability namespace and core telemetry domain (`system.telemetry.<domain>`) is checked against a 4-ring by 4-verb matrix (`off < local < mesh < lan` across `read`, `stream`, `write`, `run`), using longest-prefix namespace matching.
+Policy is keyed by canonical addresses. A command moniker does not define a policy prefix. Review the complete policy before deploying a new build. The [policy implementation](crates/s2-spec/src/policy.rs) selects a matching rule for the requested verb, then restricts it for underlying sources, sensitive data and the read-only clamp.
 
 ### Postures
 
@@ -84,18 +69,19 @@ Every capability namespace and core telemetry domain (`system.telemetry.<domain>
 | `trusted_mesh_ops` (`mesh_ops`) | `mesh` | `mesh` | `mesh` | `mesh` | Allows verified Koi mesh operations while preserving strict local privacy overrides and hard-rejecting unverified `lan` mutations |
 | `open_lan_read` | `lan` | `lan` | `local` | `local` | Allows unverified LAN reads/streams; mutations remain local |
 
-### Built-in strict privacy overrides
+### Built-in privacy limits
 
-Regardless of posture, these sensitive namespaces keep strict defaults unless explicitly widened from localhost:
+| Source | Built-in ceiling |
+| --- | --- |
+| `system.display.capture`, `system.display.preview`, `system.display.virtual` | Local read and stream |
+| `system.console` | Local read and stream, writes and actions off |
+| `system.audio.recording.inventory` and sensitive recording resources | Local read and stream |
+| `system.audio.playback.samples` | Local read and stream |
+| `system.audio.playback.spectrum` | Mesh stream |
+| `system.clipboard` | Local read and write, stream off |
+| `system.file.read` | Local read and stream for pipeline file inputs |
 
-| Namespace | Default rings |
-| :--- | :--- |
-| `system.display.capture`, `system.display.preview`, `system.display.virtual` | `read=local`, `stream=local` |
-| `system.console` | `read=local`, `stream=local`, `write=off`, `run=off` |
-| `system.file.read` | `read=local`, `stream=local` |
-| `system.audio.devices.recording` | `read=local`, `stream=local` |
-| `system.clipboard` | `read=local`, `stream=off` |
-| `system.audio.spectrum` | `stream=mesh` |
+A broad posture does not automatically expose secret resources. A composed media pipeline must satisfy every input's grant. A grant for inventory metadata cannot start sample capture. Treat screen frames, microphones, clipboard contents, console text and files as private. Use the narrowest explicit rule that meets the task.
 
 ### Persistence and fail-closed behavior
 
@@ -108,24 +94,13 @@ file edits. The watcher limits input to 1 MiB. A malformed edit leaves the
 last known good policy active. A valid replacement advances the policy epoch.
 With the option unset, no policy file watcher runs.
 
-Example `~/.s2/policy.json`:
+For example, this local policy edit disables process streaming. Send the object to `PUT /api/v1/policy`. Keep the rest of the persisted policy intact.
 
 ```json
-{
-  "posture": "trusted_mesh",
-  "defaults": {
-    "read": "mesh",
-    "stream": "mesh",
-    "write": "local",
-    "run": "local"
-  },
-  "overrides": {
-    "system.display.capture": { "read": "local", "stream": "local" },
-    "system.clipboard": { "read": "local", "stream": "off" },
-    "system.console": { "read": "local", "stream": "local", "write": "off", "run": "off" }
-  }
-}
+{"namespace":"system.process.inventory","stream":"off"}
 ```
+
+Keep a private copy of the previous file. Check effective access from the intended caller after an edit. Test a denied read or stream as well as an allowed one.
 
 ## Query traces and stored observations
 

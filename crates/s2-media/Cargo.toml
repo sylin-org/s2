@@ -1,0 +1,18 @@
+[package]
+name = "s2-media"
+description = "Demand-driven audio, display, encoding and media pipelines for S²."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+s2-spec.workspace = true
+linqr.workspace = true
+linqr-wire.workspace = true
+linqr-fs.workspace = true
+tokio.workspace = true
+serde.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true

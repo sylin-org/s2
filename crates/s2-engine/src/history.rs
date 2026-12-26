@@ -7,8 +7,8 @@ use linqr::prelude::{LinqSource, Queryable};
 use linqr_sqlite::{Db, HistoryRetention::MaxRows, HistoryTable, Sqlite, SqliteDriver};
 use linqr_wire::{Questions, WireQuery, WireResponse};
 use s2_spec::{
-    CanonicalDomain, DeviceRecord, HostSnapshot, MemoryPool, MetricSample, MutationReceipt,
-    PolicyVerb, ProcessRecord, S2StreamEvent, ServiceRecord, SocketBinding, StorageVolume,
+    DeviceRecord, HostSnapshot, MemoryPool, MetricSample, MutationReceipt, PolicyVerb,
+    ProcessRecord, ResourcePath, S2StreamEvent, ServiceRecord, SocketBinding, StorageVolume,
     TrustRing,
 };
 use std::path::Path;
@@ -21,7 +21,7 @@ fn failure(e: impl std::fmt::Display) -> S2Error {
     S2Error::Adapter(format!("history: {e}"))
 }
 
-fn invalid(domain: CanonicalDomain, e: impl std::fmt::Display) -> S2Error {
+fn invalid(domain: ResourcePath, e: impl std::fmt::Display) -> S2Error {
     S2Error::Query {
         domain: domain.name().into(),
         message: format!("History query: {e}"),
@@ -141,9 +141,9 @@ impl History {
             .all()
             .map_err(failure)?;
         macro_rules! retain {
-            ($($name:ident),+) => {$({
+            ($($name:ident => $domain:ident),+) => {$({
                 let name = stringify!($name);
-                let keep = counts.iter().find(|(s,_)|s==name).map_or(0,|(_,n)|*n);
+                let keep = counts.iter().find(|(s,_)|s==ResourcePath::$domain.name()).map_or(0,|(_,n)|*n);
                 if self.$name.count().map_err(failure)? > keep as u64 {
                     if keep == 0 {
                         self.db.clear_table_named(name).map_err(failure)?;
@@ -154,7 +154,13 @@ impl History {
             })+};
         }
         retain!(
-            processes, services, memory, storage, devices, sockets, metrics
+            processes => PROCESS_INVENTORY,
+            services => SERVICE_INVENTORY,
+            memory => COMPUTE_MEMORY_INVENTORY,
+            storage => STORAGE_VOLUME_INVENTORY,
+            devices => DEVICE_INVENTORY,
+            sockets => NETWORK_SOCKET_INVENTORY,
+            metrics => METRIC_INVENTORY
         );
         Ok(())
     }
@@ -259,7 +265,7 @@ impl History {
     }
 
     /// Capture only on explicit request and never from a read-only or remote session.
-    pub fn capture(&self, engine: &S2Engine, domain: CanonicalDomain) -> Result<usize, S2Error> {
+    pub fn capture(&self, engine: &S2Engine, domain: ResourcePath) -> Result<usize, S2Error> {
         if engine.caller_read_only || engine.caller_ring != TrustRing::Local {
             return Err(invalid(
                 domain,
@@ -278,13 +284,13 @@ impl History {
             }};
         }
         match domain {
-            CanonicalDomain::Processes => store!(processes, adapter.processes()?),
-            CanonicalDomain::Services => store!(services, adapter.services(None)?),
-            CanonicalDomain::Memory => store!(memory, adapter.memory_pools()?),
-            CanonicalDomain::Storage => store!(storage, adapter.storage_volumes()?),
-            CanonicalDomain::Devices => store!(devices, adapter.devices()?.0),
-            CanonicalDomain::Sockets => store!(sockets, adapter.sockets()?),
-            CanonicalDomain::Metrics => store!(metrics, adapter.metrics()?),
+            ResourcePath::PROCESS_INVENTORY => store!(processes, adapter.processes()?),
+            ResourcePath::SERVICE_INVENTORY => store!(services, adapter.services(None)?),
+            ResourcePath::COMPUTE_MEMORY_INVENTORY => store!(memory, adapter.memory_pools()?),
+            ResourcePath::STORAGE_VOLUME_INVENTORY => store!(storage, adapter.storage_volumes()?),
+            ResourcePath::DEVICE_INVENTORY => store!(devices, adapter.devices()?.0),
+            ResourcePath::NETWORK_SOCKET_INVENTORY => store!(sockets, adapter.sockets()?),
+            ResourcePath::METRIC_INVENTORY => store!(metrics, adapter.metrics()?),
             _ => Err(invalid(domain, "unsupported collection")),
         }
     }
@@ -292,7 +298,7 @@ impl History {
     pub fn query(
         &self,
         engine: &S2Engine,
-        domain: CanonicalDomain,
+        domain: ResourcePath,
         query: &WireQuery,
     ) -> Result<WireResponse, S2Error> {
         let policy = authorize(engine, domain)?;
@@ -317,13 +323,13 @@ impl History {
             }};
         }
         match domain {
-            CanonicalDomain::Processes => ask!(processes),
-            CanonicalDomain::Services => ask!(services),
-            CanonicalDomain::Memory => ask!(memory),
-            CanonicalDomain::Storage => ask!(storage),
-            CanonicalDomain::Devices => ask!(devices),
-            CanonicalDomain::Sockets => ask!(sockets),
-            CanonicalDomain::Metrics => ask!(metrics),
+            ResourcePath::PROCESS_INVENTORY => ask!(processes),
+            ResourcePath::SERVICE_INVENTORY => ask!(services),
+            ResourcePath::COMPUTE_MEMORY_INVENTORY => ask!(memory),
+            ResourcePath::STORAGE_VOLUME_INVENTORY => ask!(storage),
+            ResourcePath::DEVICE_INVENTORY => ask!(devices),
+            ResourcePath::NETWORK_SOCKET_INVENTORY => ask!(sockets),
+            ResourcePath::METRIC_INVENTORY => ask!(metrics),
             _ => Err(invalid(domain, "unsupported collection")),
         }
     }
@@ -331,19 +337,24 @@ impl History {
 
 fn authorize(
     engine: &S2Engine,
-    domain: CanonicalDomain,
+    domain: ResourcePath,
 ) -> Result<s2_spec::CapabilityPolicy, S2Error> {
-    use CanonicalDomain::*;
     if !matches!(
         domain,
-        Processes | Services | Memory | Storage | Devices | Sockets | Metrics
+        ResourcePath::PROCESS_INVENTORY
+            | ResourcePath::SERVICE_INVENTORY
+            | ResourcePath::COMPUTE_MEMORY_INVENTORY
+            | ResourcePath::STORAGE_VOLUME_INVENTORY
+            | ResourcePath::DEVICE_INVENTORY
+            | ResourcePath::NETWORK_SOCKET_INVENTORY
+            | ResourcePath::METRIC_INVENTORY
     ) {
         return Err(invalid(domain, "unsupported collection"));
     }
     let policy = engine.policy();
     policy
         .check(
-            &format!("system.telemetry.{}", domain.name()),
+            domain.name(),
             PolicyVerb::Read,
             engine.caller_ring,
             engine.caller_read_only,
@@ -362,7 +373,7 @@ impl S2Engine {
     /// Explicit local CLI action. Recording is not a remotely dispatchable command.
     pub fn record_history_domain(&self, name: &str) -> Result<S2Response, S2Error> {
         let domain =
-            CanonicalDomain::parse(name).ok_or_else(|| failure("unknown telemetry domain"))?;
+            ResourcePath::resolve(name).ok_or_else(|| failure("unknown telemetry domain"))?;
         if self.caller_read_only || self.caller_ring != TrustRing::Local {
             return Err(invalid(
                 domain,
@@ -467,7 +478,7 @@ mod tests {
     use s2_spec::{CapabilityPolicy, PolicyPosture};
     use std::sync::Arc;
 
-    const PROCESSES: CanonicalDomain = CanonicalDomain::Processes;
+    const PROCESSES: ResourcePath = ResourcePath::PROCESS_INVENTORY;
 
     fn fixture(capacity: usize) -> (S2Engine, Arc<History>) {
         let history = Arc::new(History::open(":memory:", capacity).unwrap());
@@ -500,7 +511,9 @@ mod tests {
         let (engine, history) = fixture(2);
         for _ in 0..3 {
             assert!(matches!(
-                engine.record_history_domain("processes").unwrap(),
+                engine
+                    .record_history_domain("system.process.inventory")
+                    .unwrap(),
                 S2Response::ScalarCount { count: 1, .. }
             ));
         }
@@ -508,7 +521,9 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].sequence, 2);
         assert!(matches!(
-            engine.execute_str("history processes count").unwrap(),
+            engine
+                .execute_str("history system.process.inventory count")
+                .unwrap(),
             S2Response::ScalarCount { count: 2, .. }
         ));
     }
@@ -528,7 +543,7 @@ mod tests {
         let event = S2StreamEvent {
             seq: 1,
             timestamp_ms: 123,
-            domain: "processes".into(),
+            domain: "system.process.inventory".into(),
             event: s2_spec::StreamEventKind::changed,
             key: "synthetic".into(),
             changed_fields: vec!["name".into()],
@@ -548,7 +563,9 @@ mod tests {
             serde_json::to_string(&event).unwrap()
         );
         assert!(matches!(
-            engine.execute_str("history processes count").unwrap(),
+            engine
+                .execute_str("history system.process.inventory count")
+                .unwrap(),
             S2Response::ScalarCount { count: 0, .. }
         ));
     }
@@ -602,9 +619,15 @@ mod tests {
 
     #[test]
     fn sqlite_history_telemetry_collections_preserve_live_projections() {
-        use CanonicalDomain::*;
         let (engine, history) = fixture(256);
-        for domain in [Services, Devices, Sockets, Storage, Memory, Metrics] {
+        for domain in [
+            ResourcePath::SERVICE_INVENTORY,
+            ResourcePath::DEVICE_INVENTORY,
+            ResourcePath::NETWORK_SOCKET_INVENTORY,
+            ResourcePath::STORAGE_VOLUME_INVENTORY,
+            ResourcePath::COMPUTE_MEMORY_INVENTORY,
+            ResourcePath::METRIC_INVENTORY,
+        ] {
             history.capture(&engine, domain).unwrap();
             let cmd = format!("{} orderby id select id", domain.name());
             let S2Response::QueryResult { rows: live, .. } = engine.execute_str(&cmd).unwrap()
@@ -631,23 +654,32 @@ mod tests {
             };
             rows
         };
-        let rows = get(&lan, "history processes select id,exe_path");
-        assert_eq!(rows, get(&lan, "processes select id,exe_path"));
+        let rows = get(&lan, "history system.process.inventory select id,exe_path");
+        assert_eq!(
+            rows,
+            get(&lan, "system.process.inventory select id,exe_path")
+        );
         assert_eq!(rows[0]["exe_path"], "[redacted]");
-        assert_ne!(rows, get(&engine, "history processes select id,exe_path"));
+        assert_ne!(
+            rows,
+            get(
+                &engine,
+                "history system.process.inventory select id,exe_path"
+            )
+        );
         assert!(
-            lan.execute_str("history processes where exe_path = probe")
+            lan.execute_str("history system.process.inventory where exe_path = probe")
                 .is_err()
         );
         assert!(
-            lan.execute_str("history processes orderby exe_path")
+            lan.execute_str("history system.process.inventory orderby exe_path")
                 .is_err()
         );
         assert!(history.capture(&lan, PROCESSES).is_err());
         assert!(
             engine
                 .for_caller(TrustRing::Off, true)
-                .execute_str("history processes count")
+                .execute_str("history system.process.inventory count")
                 .is_err()
         );
     }

@@ -243,7 +243,7 @@ where
     };
 
     if matches!(setup_opts.category, None | Some(s2_spec::SetupCategory::media_desktop))
-        && engine.check_policy("system.packages.suggestions", s2_spec::PolicyVerb::Read, s2_spec::TrustRing::Local, false).is_ok()
+        && engine.check_policy("system.package.suggestion.inventory", s2_spec::PolicyVerb::Read, s2_spec::TrustRing::Local, false).is_ok()
     {
         report.suggested_package_count = engine.adapter().package_suggestions().ok().map(|rows| {
             if setup_opts.category.is_some() {
@@ -350,7 +350,7 @@ where
         _ => {
             let _ = writeln!(
                 stdout,
-                "No changes made. You can run any command above manually at any time."
+                "No changes made. You can run any command above manually at any clock."
             );
             emit_manual_declarative_reminder(&manual_items, stdout);
             return ExitCode::SUCCESS;
@@ -362,7 +362,7 @@ where
     } else {
         let _ = writeln!(
             stdout,
-            "No changes made. You can run any command above manually at any time."
+            "No changes made. You can run any command above manually at any clock."
         );
         emit_manual_declarative_reminder(&manual_items, stdout);
     }
@@ -571,7 +571,11 @@ fn execute_native_command(cmd_line: &str) -> io::Result<CommandOutcome> {
 mod tests {
     use super::*;
     use crate::{CliAction, parse_cli_args};
-    use s2_engine::{FixtureAdapter, HostFacts, PlatformAdapter, S2Error};
+    use s2_engine::{
+        FixtureAdapter, HostFacts, HostAdapter, ComputeAdapter, StorageAdapter, DeviceAdapter,
+        RuntimeAdapter, NetworkAdapter, PowerAdapter, PackagesAdapter, DesktopAdapter,
+        MetaAdapter, S2Error,
+    };
     use s2_spec::{
         AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
         ProcessRecord, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
@@ -614,42 +618,15 @@ mod tests {
         items: Arc<Mutex<Vec<SetupCheckItem>>>,
     }
 
-    impl PlatformAdapter for MockSetupAdapter {
+    impl HostAdapter for MockSetupAdapter {
         fn info(&self) -> AdapterInfo {
             FixtureAdapter.info()
         }
+
         fn host_facts(&self) -> Result<HostFacts, S2Error> {
             FixtureAdapter.host_facts()
         }
-        fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
-            FixtureAdapter.memory_pools()
-        }
-        fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
-            FixtureAdapter.storage_volumes()
-        }
-        fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
-            FixtureAdapter.devices()
-        }
-        fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
-            FixtureAdapter.services(point_key)
-        }
-        fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
-            FixtureAdapter.processes()
-        }
-        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
-            FixtureAdapter.sockets()
-        }
-        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
-            FixtureAdapter.metrics()
-        }
-        fn service_verb(
-            &self,
-            id: &str,
-            verb: ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
-        }
+
         fn setup_check(&self) -> Result<SetupReport, S2Error> {
             let items = self.items.lock().unwrap().clone();
             Ok(SetupReport::from_items(
@@ -663,6 +640,66 @@ mod tests {
                 items,
             ))
         }
+    }
+
+    impl ComputeAdapter for MockSetupAdapter {
+        fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+            FixtureAdapter.memory_pools()
+        }
+    }
+
+    impl StorageAdapter for MockSetupAdapter {
+        fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+            FixtureAdapter.storage_volumes()
+        }
+    }
+
+    impl DeviceAdapter for MockSetupAdapter {
+        fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+            FixtureAdapter.devices()
+        }
+    }
+
+    impl RuntimeAdapter for MockSetupAdapter {
+        fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+            FixtureAdapter.services(point_key)
+        }
+
+        fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+            FixtureAdapter.processes()
+        }
+
+        fn service_verb(
+            &self,
+            id: &str,
+            verb: ServiceVerb,
+            dry_run: bool,
+        ) -> Result<MutationReceipt, S2Error> {
+            FixtureAdapter.service_verb(id, verb, dry_run)
+        }
+    }
+
+    impl NetworkAdapter for MockSetupAdapter {
+        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
+    }
+
+    impl PowerAdapter for MockSetupAdapter {}
+
+    impl PackagesAdapter for MockSetupAdapter {}
+
+    impl DesktopAdapter for MockSetupAdapter {}
+
+    impl MetaAdapter for MockSetupAdapter {
+        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
+    }
+
+    impl s2_engine::MediaAdapter for MockSetupAdapter {
+        fn media_host(&self) -> String { self.info().adapter_id }
+
     }
 
     #[test]

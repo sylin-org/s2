@@ -1,0 +1,417 @@
+//! Architectural contracts checked through the public catalog and engine.
+#![forbid(unsafe_code)]
+
+use s2_engine::{
+    FixtureAdapter, FixtureFleetProvider, S2Engine, S2Error, S2Response, parse_command_str,
+};
+use s2_spec::{
+    CapabilityPolicy, Catalog, NamespacePath, NamespaceSensitivity, PolicyPosture, PolicyVerb,
+    TrustRing, catalog::Shape,
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn contexts_own_unique_typed_paths_and_policy_keys() {
+    let names = Catalog::MODULES
+        .iter()
+        .map(|m| m.name)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "host", "compute", "storage", "device", "runtime", "network", "power", "packages",
+            "desktop", "meta"
+        ])
+    );
+    assert_eq!(names.len(), Catalog::MODULES.len());
+    let mut paths = BTreeSet::new();
+    for module in Catalog::MODULES {
+        assert!(!module.nodes.is_empty());
+        for n in module.nodes {
+            let key = n.path;
+            assert!(paths.insert(key), "{key}");
+            let suffix = key.strip_prefix("system.").expect("canonical root");
+            assert!(
+                suffix.split(['.', '/']).all(|p| !p.is_empty()
+                    && p.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')),
+                "{key}"
+            );
+            assert_eq!(Catalog::owner(n).name, module.name);
+            assert_eq!(Catalog::policy_key(n), key);
+            let path = NamespacePath::parse(key).unwrap();
+            assert_eq!(Catalog::resolve(&path).unwrap().path, key);
+            assert_eq!(Catalog::resolve_path(suffix).unwrap().path, key);
+            assert!(!n.value_type.is_empty() && !n.summary.is_empty(), "{key}");
+            assert_eq!(n.schema.is_some(), n.describe.is_some(), "{key}");
+            if matches!(n.shape, Shape::Inventory | Shape::Table) {
+                assert!(n.schema.is_some(), "{key}");
+            }
+            use PolicyVerb::{Read, Run, Stream, Write};
+            let verbs: &[_] = match n.shape {
+                Shape::Action => &[Run],
+                Shape::Stream => &[Stream],
+                Shape::Control => &[Read, Stream, Write],
+                Shape::Root | Shape::Read | Shape::Table | Shape::Inventory => &[Read, Stream],
+            };
+            assert_eq!(n.verbs, verbs, "{key}");
+            for verb in [Read, Write, Run, Stream] {
+                let ring = n.default_policy.for_verb(verb).expect("explicit policy");
+                if !verbs.contains(&verb) {
+                    assert_eq!(ring, TrustRing::Off, "{key} {verb}");
+                }
+                if matches!(verb, Write | Run) || n.sensitivity == NamespaceSensitivity::Secret {
+                    assert!(ring <= TrustRing::Local, "{key} {verb}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fixture_describes_and_dispatches_every_resource() {
+    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    engine.set_policy(CapabilityPolicy::default());
+    let mut failures = Vec::new();
+    for node in Catalog::nodes() {
+        let key = node.path;
+        let path = NamespacePath::parse(key).unwrap();
+        let descriptor = engine.describe_namespace(&path).unwrap();
+        assert_eq!(descriptor.namespace, key);
+        assert!(!descriptor.backend.is_empty(), "{key}");
+        assert!(
+            descriptor.availability.implemented
+                || descriptor.availability.unavailable_reason.is_some(),
+            "{key}"
+        );
+        match engine.execute_str(&format!("describe {key}")).unwrap() {
+            S2Response::DescribeDomain(d) => assert_eq!(d.domain, key),
+            S2Response::DescribeNamespace(d) => assert_eq!(d.namespace, key),
+            _ => panic!("no description for {key}"),
+        }
+
+        let target = key
+            .replace("service/k.", "service[Spooler].")
+            .replace("device/k.", "device[usb-ssd-1].");
+        let command = match node.shape {
+            Shape::Action => {
+                let args = match key {
+                    "system.power.wake" => " node-zero",
+                    "system.package.install" | "system.package.remove" => " ripgrep",
+                    "system.package.suggestion.install" => " preview-jpeg",
+                    _ => "",
+                };
+                format!("run {target}{args} --dry-run")
+            }
+            Shape::Stream if key.ends_with(".samples") => {
+                let cmd = format!("watch {target} as wav");
+                if !cfg!(feature = "media") {
+                    assert!(parse_command_str(&cmd).is_err());
+                    continue;
+                }
+                cmd
+            }
+            Shape::Stream => format!("watch {target}"),
+            _ => target,
+        };
+        match engine.execute_str(&command) {
+            Ok(S2Response::WatchRequired(_)) => assert_eq!(node.shape, Shape::Stream),
+            Ok(S2Response::NamespaceReceipt(r)) => assert!(r.dry_run),
+            Ok(S2Response::Mutation(r)) => assert!(r.dry_run),
+            Ok(_) if !matches!(node.shape, Shape::Stream | Shape::Action) => {}
+            Err(S2Error::CapabilityUnavailable { .. })
+                if key == "system.display.virtual"
+                    || (!cfg!(feature = "media")
+                        && matches!(key, "system.display.capture" | "system.display.preview")) => {}
+            other => failures.push(format!("{command}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn policy_is_canonical_and_private_even_with_broad_defaults() {
+    use PolicyVerb::{Read, Run, Stream, Write};
+    let policy = CapabilityPolicy::default();
+    for key in policy.overrides.keys() {
+        // A file is a media input, outside the query catalog.
+        assert!(
+            key == "system.file.read" || Catalog::lookup(key).is_some(),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        policy.effective_ceiling("system.clipboard", Stream, false),
+        TrustRing::Off
+    );
+    let open = CapabilityPolicy::for_posture(PolicyPosture::OpenLanRead);
+    for n in Catalog::nodes() {
+        for &verb in n.verbs {
+            if n.sensitivity == NamespaceSensitivity::Secret {
+                assert!(
+                    open.effective_ceiling(n.path, verb, false) <= TrustRing::Local,
+                    "{}",
+                    n.path
+                );
+            }
+            if matches!(verb, Write | Run) {
+                assert_eq!(open.effective_ceiling(n.path, verb, true), TrustRing::Off);
+            }
+            let mut blocked = open.clone();
+            blocked
+                .overrides
+                .entry(n.path.into())
+                .or_default()
+                .set_verb(verb, Some(TrustRing::Off));
+            assert_eq!(
+                blocked.effective_ceiling(n.path, verb, false),
+                TrustRing::Off,
+                "{} {verb}",
+                n.path
+            );
+        }
+    }
+    for path in [
+        "recording.inventory",
+        "console.screen",
+        "display.capture",
+        "display.preview",
+        "clipboard.content",
+    ] {
+        assert!(
+            !policy
+                .effective_ceiling(path, Read, false)
+                .allows(TrustRing::Mesh),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn grammar_is_disjoint_and_retired_inputs_only_give_hints() {
+    let mut reserved = Catalog::nodes()
+        .map(|n| n.path[7..].split(['.', '/']).next().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(Catalog::SCOPES, ["this", "fleet"]);
+    for &word in Catalog::VERBS.iter().chain(Catalog::SCOPES) {
+        assert!(reserved.insert(word), "{word}");
+    }
+    let mut names = BTreeSet::new();
+    for m in Catalog::MODULES.iter().flat_map(|c| c.monikers) {
+        assert!(reserved.insert(m.alias), "{}", m.alias);
+        assert!(names.insert(m.alias));
+        assert_eq!(
+            Catalog::resolve_path(m.alias).unwrap().path,
+            m.canonical_prefix
+        );
+    }
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "hostname",
+            "card",
+            "doctor",
+            "cpu",
+            "gpu",
+            "memory",
+            "socket",
+            "playback",
+            "recording",
+            "battery"
+        ])
+    );
+    for (old, hint) in [
+        ("services", "service.inventory"),
+        ("processes", "process.inventory"),
+        ("devices", "device.inventory"),
+        ("sockets", "socket.inventory"),
+        ("batteries", "battery.inventory"),
+        ("thermals", "thermal.readings"),
+        ("conditions", "condition.inventory"),
+        ("packages", "package.inventory"),
+        ("updates", "package.updates"),
+        ("volume", "storage.volume"),
+        ("lan/all card", "fleet/all"),
+    ] {
+        assert!(Catalog::resolve_path(old).is_none());
+        let err = parse_command_str(old).unwrap_err();
+        assert!(
+            matches!(&err,S2Error::Parse{hint:h,..} if h.contains(hint)),
+            "{old}: {err}"
+        );
+        parse_command_str(if old == "lan/all card" {
+            "fleet/all card"
+        } else {
+            hint
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn no_retired_sources_or_unrestricted_row_grants() {
+    let crates = workspace().join("crates");
+    for path in [
+        "s2-engine/src/query_exec.rs",
+        "s2-engine/src/namespace_exec.rs",
+        "s2-engine/src/resources.rs",
+        "s2-engine/src/resource_models.rs",
+        "s2-spec/src/domains.rs",
+        "s2-spec/src/namespace.rs",
+        "s2-spec/src/manifest.rs",
+        "s2-spec/src/schema.rs",
+        "s2-cli/src/render/domains.rs",
+        "s2-cli/src/render/namespaces.rs",
+    ] {
+        assert!(!crates.join(path).exists(), "{path}");
+    }
+    let banned = [
+        concat!("Canonical", "Domain"),
+        concat!("TIER0_", "MONIKERS"),
+        concat!("system.", "telemetry."),
+        concat!("Permit::", "unrestricted"),
+    ];
+    let mut dirs = vec![crates.clone()];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(dir).unwrap() {
+            let item = item.unwrap();
+            let path = item.path();
+            if item.file_type().unwrap().is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(&crates).unwrap();
+            if relative.to_string_lossy().starts_with("s2-adapter-") {
+                assert_ne!(item.file_name(), "namespaces.rs", "{relative:?}");
+            }
+            let bytes = fs::read(&path).unwrap();
+            if let Ok(source) = std::str::from_utf8(&bytes) {
+                for term in banned {
+                    assert!(!source.contains(term), "{relative:?}: {term}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn safe_crates_forbid_unsafe_at_the_root() {
+    for name in [
+        "spec",
+        "engine",
+        "media",
+        "web",
+        "fleet",
+        "cli",
+        "adapter-linux",
+        "adapter-freebsd",
+    ] {
+        let root = if name == "cli" { "main" } else { "lib" };
+        let path = workspace().join(format!("crates/s2-{name}/src/{root}.rs"));
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(
+            source
+                .lines()
+                .any(|line| line.trim() == "#![forbid(unsafe_code)]"),
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn release_dependency_boundaries() {
+    for target in [
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-musl",
+        "x86_64-unknown-freebsd",
+    ] {
+        for (package, minimal) in [("s2-engine", false), ("s2-cli", false), ("s2-engine", true)] {
+            let mut cargo = Command::new(env!("CARGO"));
+            cargo.current_dir(workspace()).args([
+                "tree",
+                "--locked",
+                "-p",
+                package,
+                "--target",
+                target,
+                "-e",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ]);
+            if minimal {
+                cargo.arg("--no-default-features");
+            }
+            let result = cargo.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let names = stdout
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .collect::<BTreeSet<_>>();
+            assert!(names.contains(package) && names.contains("s2-spec"));
+            for dep in names {
+                let forbidden = ["sqlite", "openssl", "aws-lc", "cmake"]
+                    .iter()
+                    .any(|s| dep.contains(s));
+                assert!(
+                    !(forbidden || minimal && matches!(dep, "s2-media" | "linqr-fs")),
+                    "{target} {package} minimal={minimal}: {dep}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn published_manifest_matches_the_catalog() {
+    let doc = fs::read_to_string(workspace().join("docs/namespaces/MANIFEST.md")).unwrap();
+    let mut context = "";
+    let mut rows = Vec::new();
+    for line in doc.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            context = heading;
+        }
+        if line.starts_with("| `system.") {
+            rows.push((context.to_ascii_lowercase(), line.to_owned()));
+        }
+    }
+    let expected: Vec<_> = Catalog::nodes()
+        .map(|n| {
+            let rule = &n.default_policy;
+            let limits = [rule.read, rule.stream, rule.write, rule.run]
+                .map(|r| r.unwrap().as_str())
+                .join(" / ");
+            let line = format!(
+                "| `{}` | {:?} | `{}` | {} |",
+                n.path, n.shape, n.value_type, limits
+            );
+            (Catalog::owner(n).name.to_owned(), line)
+        })
+        .collect();
+    assert_eq!(rows.len(), expected.len());
+    for (actual, node) in rows.iter().zip(expected) {
+        assert_eq!(actual, &node);
+    }
+}

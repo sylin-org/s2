@@ -1,5 +1,4 @@
 use super::fleet::harvest_wol_nics_from_response;
-use super::meta::parse_domain_or_404;
 use super::watch::dispatch_watch_spec_response;
 use crate::auth::{
     MaybeConnectInfo, check_command_policy, command_contains_mutation, force_dry_run,
@@ -11,11 +10,11 @@ use axum::body::Body;
 use axum::extract::{Query, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use linqr_wire::{WireQuery, WireResponse, WireSeekPage};
+use linqr_wire::{WireResponse, WireSeekPage};
 use s2_engine::{
     S2Command, S2Engine, S2Error, S2OutputFormat, S2Response, WireFormat, parse_command_str,
 };
-use s2_spec::{CanonicalDomain, NamespaceValue, PolicyVerb, TrustRing};
+use s2_spec::{NamespaceValue, PolicyVerb, TrustRing};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -83,27 +82,53 @@ fn encode_s2_response_wire(
     let encode_error = |e: serde_json::Error| ApiError::from_s2(S2Error::Adapter(e.to_string()));
     let answer = match (format, resp) {
         // V1 JSON always returns the original S² envelope.
-        (WireFormat::Json | WireFormat::MultipartMixedReplace, response) => return Ok(Json(response).into_response()),
-        (ProtoSchema, QueryResult { domain, .. } | QueryPage { domain, .. }) => return proto_schema_response(engine, &domain),
-        (ProtoSchema, Card(_)) => return proto_schema_response(engine, "lan"),
-        (ProtoSchema, _) => return Err(ApiError::bad_request(
-            "parse", "proto3 schema output requires a typed entity domain",
-            "Fetch a schema directly via GET /api/v1/proto/{entity} (e.g. processes, services, metrics).",
-        )),
+        (WireFormat::Json | WireFormat::MultipartMixedReplace, response) => {
+            return Ok(Json(response).into_response());
+        }
+        (ProtoSchema, QueryResult { domain, .. } | QueryPage { domain, .. }) => {
+            return proto_schema_response(engine, &domain);
+        }
+        (ProtoSchema, Card(_)) => return proto_schema_response(engine, "system.host.card"),
+        (ProtoSchema, _) => {
+            return Err(ApiError::bad_request(
+                "parse",
+                "proto3 schema output requires a typed entity domain",
+                "Fetch a schema directly via GET /api/v1/proto/{resource} (e.g. system.service.inventory).",
+            ));
+        }
         (Protobuf, Card(card)) => {
             let row = serde_json::to_value(card).map_err(encode_error)?;
-            return Ok(binary_wire_response(format.as_mime(), engine.encode_rows_for("lan", &[row], format)?));
+            return Ok(binary_wire_response(
+                format.as_mime(),
+                engine.encode_rows_for("system.host.card", &[row], format)?,
+            ));
         }
         (Protobuf, QueryResult { domain, rows, .. }) => {
-            return Ok(binary_wire_response(format.as_mime(), engine.encode_rows_for(&domain, &rows, format)?));
+            return Ok(binary_wire_response(
+                format.as_mime(),
+                engine.encode_rows_for(&domain, &rows, format)?,
+            ));
         }
-        (Protobuf, _) => return Err(ApiError::bad_request(
-            "parse", "protobuf encoding requires a typed entity query result",
-            "Query a typed domain (e.g. GET /api/v1/s2?c=processes%20as%20protobuf) or use `as cbor`.",
-        )),
+        (Protobuf, _) => {
+            return Err(ApiError::bad_request(
+                "parse",
+                "protobuf encoding requires a typed entity query result",
+                "Query a typed domain (e.g. GET /api/v1/s2?c=system.process.inventory%20as%20protobuf) or use `as cbor`.",
+            ));
+        }
         (_, QueryResult { rows, .. }) => WireResponse::Rows(rows),
-        (_, QueryPage { rows, next_cursor, has_more, .. }) => WireResponse::Page(WireSeekPage {
-            items: rows, next_cursor, has_more,
+        (
+            _,
+            QueryPage {
+                rows,
+                next_cursor,
+                has_more,
+                ..
+            },
+        ) => WireResponse::Page(WireSeekPage {
+            items: rows,
+            next_cursor,
+            has_more,
         }),
         (_, ScalarCount { count, .. }) => WireResponse::Count(count),
         (_, ScalarExists { exists, .. }) => WireResponse::Exists(exists),
@@ -116,20 +141,30 @@ fn encode_s2_response_wire(
     };
     let mut bytes = Vec::new();
     // V1 SSE carries one tagged answer. Other row streams use bare records.
-    let framing = if format == Sse { TaggedAnswer } else { BareRows };
-    format.write_with(&answer, framing, &mut bytes)
+    let framing = if format == Sse {
+        TaggedAnswer
+    } else {
+        BareRows
+    };
+    format
+        .write_with(&answer, framing, &mut bytes)
         .map_err(|e| ApiError::from_s2(S2Error::Adapter(e.to_string())))?;
     Ok(binary_wire_response(format.as_mime(), bytes))
 }
 
-pub(super) fn encode_document(doc: &impl serde::Serialize, format: WireFormat) -> serde_json::Result<Vec<u8>> {
+pub(super) fn encode_document(
+    doc: &impl serde::Serialize,
+    format: WireFormat,
+) -> serde_json::Result<Vec<u8>> {
     if format == WireFormat::Ndjson {
         let mut bytes = serde_json::to_vec(doc)?;
         bytes.push(b'\n');
         return Ok(bytes);
     }
     debug_assert!(matches!(format, WireFormat::Cbor | WireFormat::CborSeq));
-    Ok(linqr_codec::wire::cbor::encode_cbor_seq_item(&serde_json::to_value(doc)?))
+    Ok(linqr_codec::wire::cbor::encode_cbor_seq_item(
+        &serde_json::to_value(doc)?,
+    ))
 }
 
 fn is_raw_blob_output_format(fmt: S2OutputFormat) -> bool {
@@ -163,9 +198,7 @@ fn negotiate_v1_blob_accept(accept_header: Option<&str>) -> (Option<String>, boo
         let mut q = 1.0f32;
         for param in segments {
             let p = param.trim();
-            if let Some(val) = p
-                .strip_prefix("q=")
-                .or_else(|| p.strip_prefix("Q="))
+            if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
                 && let Ok(parsed) = val.trim().parse::<f32>()
             {
                 q = parsed;
@@ -183,8 +216,7 @@ fn negotiate_v1_blob_accept(accept_header: Option<&str>) -> (Option<String>, boo
             || media == "application/octet-stream"
         {
             match &best_blob {
-                Some((cur_m, cur_q))
-                    if *cur_q > q || (*cur_q == q && !cur_m.ends_with("/*")) => {}
+                Some((cur_m, cur_q)) if *cur_q > q || (*cur_q == q && !cur_m.ends_with("/*")) => {}
                 _ => best_blob = Some((media, q)),
             }
         }
@@ -245,20 +277,12 @@ fn blob_raw_response(report: &s2_spec::NamespaceReadReport) -> Option<Response> 
     Some(http_resp)
 }
 
-#[derive(Debug, Deserialize)]
-struct WireExecPayload {
-    #[serde(
-        default = "s2_spec::default_wire_query_version",
-        alias = "protocol_version"
-    )]
-    version: u32,
-    domain: String,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandPayload {
+    cmd: String,
     #[serde(default)]
-    point_key: Option<String>,
-    #[serde(default, alias = "query")]
-    wire_query: WireQuery,
-    #[serde(default)]
-    details: bool,
+    dry_run: bool,
 }
 
 pub(super) fn execute_command_for_caller(
@@ -267,35 +291,12 @@ pub(super) fn execute_command_for_caller(
     caller_ring: TrustRing,
     read_only: bool,
 ) -> Result<S2Response, S2Error> {
-    let eng = &eng.for_caller(caller_ring, read_only);
-    match parsed {
-        S2Command::DescribeDomain(domain) => {
-            Ok(S2Response::DescribeDomain(eng.permitted_domain(domain)))
-        }
-        S2Command::DescribeNamespace(path) => {
-            Ok(S2Response::DescribeNamespace(
-                eng.describe_namespace_for_caller(&path, caller_ring, read_only)?,
-            ))
-        }
-        S2Command::NamespaceGet {path, query, details,..} if matches!(path.canonical.as_str(),"system.capability"|"system.capability.inventory") || path.collection.as_deref()==Some("system.capability") => {
-            eng.catalog_read(&path,query.unwrap_or_default(),details,caller_ring,read_only)
-        }
-        S2Command::Query(dq) if dq.domain == CanonicalDomain::Capabilities => {
-            let details = dq.details || dq.point_key.is_some();
-            eng.execute_capabilities_for_caller(
-                dq.wire_query,
-                dq.point_key.as_deref(),
-                details,
-                caller_ring,
-                read_only,
-            )
-        }
-        other => eng.execute_command(other),
-    }
+    eng.for_caller(caller_ring, read_only)
+        .execute_command(parsed)
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct S2V1QueryParams {
+pub(crate) struct CommandParams {
     c: Option<String>,
     cmd: Option<String>,
     #[serde(rename = "as")]
@@ -412,7 +413,10 @@ async fn execute_parsed_command_response(
     if wire_fmt == Some(WireFormat::ProtoSchema)
         && let S2Command::Query(ref dq) = parsed
     {
-        return proto_schema_response(state.engine.as_ref(), dq.domain.name());
+        return proto_schema_response(
+            &state.engine.for_caller(caller_ring, read_only),
+            dq.domain.name(),
+        );
     }
 
     let wants_raw_blob = allow_raw_blob
@@ -448,13 +452,17 @@ async fn execute_parsed_command_response(
         return Ok(http_resp);
     }
 
-    encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt)
+    encode_s2_response_wire(
+        &state.engine.for_caller(caller_ring, read_only),
+        resp,
+        wire_fmt,
+    )
 }
 
-pub(crate) async fn s2_v1_get_handler(
+pub(crate) async fn s2_get_handler(
     State(state): State<AppState>,
     connect_info: MaybeConnectInfo,
-    Query(params): Query<S2V1QueryParams>,
+    Query(params): Query<CommandParams>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let raw_cmd = params
@@ -483,7 +491,7 @@ pub(crate) async fn s2_v1_get_handler(
     if command_contains_mutation(&parsed) {
         return Err(ApiError::method_not_allowed(
             "live mutations are not allowed via GET /api/v1/s2",
-            "GET /api/v1/s2 only executes reads, queries, --dry-run plans, and watch streams. Use POST /api/v1/s2 with JSON body {\"c\": \"...\"} for live mutations.",
+            "GET /api/v1/s2 only executes reads, queries, --dry-run plans, and watch streams. Use POST /api/v1/s2 with JSON body {\"cmd\": \"...\"} for live mutations.",
         ));
     }
 
@@ -510,7 +518,7 @@ pub(crate) async fn s2_v1_get_handler(
     .await
 }
 
-pub(crate) async fn s2_v1_post_handler(
+pub(crate) async fn s2_post_handler(
     State(state): State<AppState>,
     connect_info: MaybeConnectInfo,
     headers: HeaderMap,
@@ -519,61 +527,37 @@ pub(crate) async fn s2_v1_post_handler(
     let caller_ring =
         resolve_caller_ring_and_validate(&state.engine, connect_info, &headers, true).await?;
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let Json(val) = payload.map_err(|rej| {
-        ApiError::from_json_rejection(
-            rej,
-            "Send JSON body {\"c\": \"run update.run --dry-run\"} OR {\"version\": 1, \"domain\": \"services\", \"wire_query\": {...}}.",
-        )
-    })?;
-
-    let Some(obj) = val.as_object() else {
-        return Err(ApiError::bad_request(
-            "parse",
-            "POST /api/v1/s2 expects a JSON object",
-            "Send JSON body {\"c\": \"...\"} (or {\"cmd\": \"...\", \"dry_run\": bool, \"format\": \"...\"}) OR {\"version\": 1, \"domain\": \"...\", \"wire_query\": {...}}.",
-        ));
-    };
-
-    let explicit_as = obj
-        .get("as")
-        .or_else(|| obj.get("format"))
-        .and_then(Value::as_str);
-
-    if let Some(cmd_val) = obj.get("c").or_else(|| obj.get("cmd")) {
-        let Some(cmd_str) = cmd_val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+    const HINT: &str =
+        r#"Send {"cmd":"doctor"} or {"resource":"system.service.inventory","wire_query":{}}."#;
+    let Json(mut payload) = payload.map_err(|rej| ApiError::from_json_rejection(rej, HINT))?;
+    let invalid = |e: serde_json::Error| ApiError::bad_request("parse", e.to_string(), HINT);
+    let obj = payload
+        .as_object_mut()
+        .ok_or_else(|| ApiError::bad_request("parse", "Expected an object", HINT))?;
+    let format = obj
+        .remove("as")
+        .or_else(|| obj.remove("format"))
+        .map(serde_json::from_value::<String>)
+        .transpose()
+        .map_err(invalid)?;
+    if obj.contains_key("cmd") {
+        let command: CommandPayload = serde_json::from_value(payload).map_err(invalid)?;
+        if command.cmd.trim().is_empty() {
             return Err(ApiError::bad_request(
                 "parse",
-                "missing or empty `c` command string in POST /api/v1/s2 body",
-                "Example: {\"c\": \"run update.run --dry-run\"} or {\"c\": \"fleet/all packages.updates\"}.",
+                "Expected a non-empty cmd",
+                HINT,
             ));
-        };
-
-        let dry_run = match obj.get("dry_run") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => {
-                return Err(ApiError::bad_request(
-                    "parse",
-                    "`dry_run` field must be a boolean",
-                    "Example: {\"c\": \"run update.run\", \"dry_run\": true}.",
-                ));
-            }
-        };
-
-        let mut parsed = parse_command_str(cmd_str)?;
-        if dry_run {
+        }
+        let mut parsed = parse_command_str(command.cmd.trim())?;
+        if command.dry_run {
             force_dry_run(&mut parsed);
         }
-
         return execute_parsed_command_response(
             &state,
             parsed,
             caller_ring,
-            explicit_as,
+            format.as_deref(),
             None,
             accept,
             false,
@@ -581,80 +565,41 @@ pub(crate) async fn s2_v1_post_handler(
         )
         .await;
     }
-
-    if obj.contains_key("domain") {
-        let read_only = state.is_effective_read_only();
-        let wire_fmt = resolve_domain_wire_format(explicit_as, None, accept)?;
-        let wire_req: WireExecPayload = serde_json::from_value(val).map_err(|e| {
-            ApiError::bad_request(
-                "parse",
-                format!("invalid wire query payload: {e}"),
-                "Expected {\"version\": 1, \"domain\": \"services\", \"point_key\": null, \"wire_query\": {...}}.",
-            )
-        })?;
-        if wire_req.version == s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION {
-            let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-                eng.for_caller(caller_ring, read_only).execute_resource_query(&wire_req.domain, wire_req.wire_query,
-                    wire_req.point_key.as_deref(), wire_req.details, caller_ring, read_only)
-            }).await?;
-            return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
-        }
-        if wire_req.version != s2_spec::WIRE_QUERY_PROTOCOL_VERSION {
-            return Err(ApiError::new(
-                StatusCode::UPGRADE_REQUIRED,
-                ErrorBody::simple(
-                    "unsupported_version",
-                    format!(
-                        "unsupported wire query protocol version {}; supported version is {}",
-                        wire_req.version,
-                        s2_spec::WIRE_QUERY_PROTOCOL_VERSION
-                    ),
-                    format!(
-                        "Send `version`: {} in structured POST /api/v1/s2 wire_query requests.",
-                        s2_spec::WIRE_QUERY_PROTOCOL_VERSION
-                    ),
-                ),
-            ));
-        }
-        let canonical = parse_domain_or_404(&wire_req.domain)?;
-        if canonical != CanonicalDomain::Capabilities {
-            let policy_target = format!("system.telemetry.{}", canonical.name());
-            state
-                .engine
-                .check_policy(&policy_target, PolicyVerb::Read, caller_ring, read_only)
-                .map_err(ApiError::from)?;
-        }
-        if wire_fmt == Some(WireFormat::ProtoSchema) {
-            return proto_schema_response(state.engine.as_ref(), canonical.name());
-        }
-        let details = wire_req.details || wire_req.point_key.is_some();
-        let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-            if canonical == CanonicalDomain::Capabilities {
-                eng.execute_capabilities_for_caller(
-                    wire_req.wire_query,
-                    wire_req.point_key.as_deref(),
-                    details,
-                    caller_ring,
-                    read_only,
-                )
-            } else {
-                eng.for_caller(caller_ring, read_only).execute_wire_query_with_details(
-                    canonical,
-                    wire_req.wire_query,
-                    wire_req.point_key.as_deref(),
-                    details,
-                )
-            }
-        })
-        .await?;
-        return encode_s2_response_wire(state.engine.as_ref(), resp, wire_fmt);
+    let version = s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION;
+    if obj.get("version").is_some_and(|v| v != version) {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            ErrorBody::simple(
+                "unsupported_version",
+                format!("Unsupported resource query version. Expected {version}."),
+                HINT,
+            ),
+        ));
     }
-
-    Err(ApiError::bad_request(
-        "parse",
-        "missing `c`/`cmd` or `domain` field in POST /api/v1/s2 body",
-        "Send {\"c\": \"services where status=up\"} OR {\"version\": 1, \"domain\": \"devices\", \"wire_query\": {...}}.",
-    ))
+    let request: s2_spec::ResourceWireQuery = serde_json::from_value(payload).map_err(invalid)?;
+    let wire_fmt = resolve_domain_wire_format(format.as_deref(), None, accept)?;
+    let read_only = state.is_effective_read_only();
+    let engine = state.engine.for_caller(caller_ring, read_only);
+    if wire_fmt == Some(WireFormat::ProtoSchema) {
+        engine.check_policy(
+            request.resource.name(),
+            PolicyVerb::Read,
+            caller_ring,
+            read_only,
+        )?;
+        return proto_schema_response(&engine, request.resource.name());
+    }
+    let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
+        eng.for_caller(caller_ring, read_only)
+            .execute_wire_query_with_details(
+                request.resource,
+                request.wire_query,
+                request.point_key.as_deref(),
+                request.details || request.point_key.is_some(),
+            )
+    })
+    .await?;
+    encode_s2_response_wire(&engine, resp, wire_fmt)
 }
 
 #[cfg(test)]
@@ -665,13 +610,33 @@ mod page_tests {
     async fn scalar_count_and_exists_use_unified_wire_format_write() {
         let engine = S2Engine::new(Arc::new(s2_engine::FixtureAdapter));
         for (result, answer) in [
-            (S2Response::ScalarCount { domain: "services".into(), count: 0 }, WireResponse::Count(0)),
-            (S2Response::ScalarExists { domain: "services".into(), exists: false }, WireResponse::Exists(false)),
+            (
+                S2Response::ScalarCount {
+                    domain: "system.service.inventory".into(),
+                    count: 0,
+                },
+                WireResponse::Count(0),
+            ),
+            (
+                S2Response::ScalarExists {
+                    domain: "system.service.inventory".into(),
+                    exists: false,
+                },
+                WireResponse::Exists(false),
+            ),
         ] {
-            for format in [WireFormat::Cbor, WireFormat::CborSeq, WireFormat::Ndjson, WireFormat::Sse] {
-                let response = encode_s2_response_wire(&engine, result.clone(), Some(format)).unwrap();
+            for format in [
+                WireFormat::Cbor,
+                WireFormat::CborSeq,
+                WireFormat::Ndjson,
+                WireFormat::Sse,
+            ] {
+                let response =
+                    encode_s2_response_wire(&engine, result.clone(), Some(format)).unwrap();
                 assert_eq!(response.headers()[header::CONTENT_TYPE], format.as_mime());
-                let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
                 let mut expected = Vec::new();
                 format.write(&answer, &mut expected).unwrap();
                 assert_eq!(bytes.as_ref(), expected);
@@ -682,21 +647,44 @@ mod page_tests {
     #[tokio::test]
     async fn page_formats_preserve_continuation_and_v1_json_envelope() {
         let engine = S2Engine::new(Arc::new(s2_engine::FixtureAdapter));
-        let page = engine.execute_str("services orderby id take 1 page").unwrap();
-        let S2Response::QueryPage { rows, next_cursor, has_more, .. } = &page else {
+        let page = engine
+            .execute_str("system.service.inventory orderby id take 1 page")
+            .unwrap();
+        let S2Response::QueryPage {
+            rows,
+            next_cursor,
+            has_more,
+            ..
+        } = &page
+        else {
             panic!("expected a page");
         };
         assert!(*has_more && next_cursor.is_some());
-        for format in [WireFormat::Json,WireFormat::Cbor,WireFormat::CborSeq,WireFormat::Ndjson,WireFormat::Sse] {
-            let response = encode_s2_response_wire(&engine,page.clone(),Some(format)).unwrap();
-            let bytes = axum::body::to_bytes(response.into_body(), 1024*1024).await.unwrap();
+        for format in [
+            WireFormat::Json,
+            WireFormat::Cbor,
+            WireFormat::CborSeq,
+            WireFormat::Ndjson,
+            WireFormat::Sse,
+        ] {
+            let response = encode_s2_response_wire(&engine, page.clone(), Some(format)).unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
             if format == WireFormat::Json {
-                assert_eq!(serde_json::from_slice::<S2Response>(&bytes).unwrap(),page);
+                assert_eq!(serde_json::from_slice::<S2Response>(&bytes).unwrap(), page);
             } else {
                 let mut expected = Vec::new();
-                format.write(&linqr_wire::WireResponse::Page(linqr_wire::WireSeekPage {
-                    items: rows.clone(), next_cursor: next_cursor.clone(), has_more: *has_more,
-                }), &mut expected).unwrap();
+                format
+                    .write(
+                        &linqr_wire::WireResponse::Page(linqr_wire::WireSeekPage {
+                            items: rows.clone(),
+                            next_cursor: next_cursor.clone(),
+                            has_more: *has_more,
+                        }),
+                        &mut expected,
+                    )
+                    .unwrap();
                 assert_eq!(bytes.as_ref(), expected);
             }
         }

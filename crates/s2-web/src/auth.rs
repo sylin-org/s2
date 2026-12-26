@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 pub(super) fn force_dry_run(cmd: &mut S2Command) {
     match cmd {
-        S2Command::ServiceAction { dry_run, .. }
-        | S2Command::NamespaceSet { dry_run, .. }
+        S2Command::NamespaceSet { dry_run, .. }
         | S2Command::NamespaceRun { dry_run, .. } => {
             *dry_run = true;
         }

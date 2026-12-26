@@ -1,15 +1,17 @@
 //! Native Linux software package & whole-machine update orchestration (`#![forbid(unsafe_code)]`):
-//! - `system.packages.*` (`apt`, `pacman`, `apk`, `xbps`, `rpm-ostree`, `nix`, plus secondary `flatpak`)
+//! - `system.package.*` (`apt`, `pacman`, `apk`, `xbps`, `rpm-ostree`, `nix`, plus secondary `flatpak`)
 //! - `system.update.*` (auto-update timer/stamp probes, `fwupdmgr` firmware JSON, read-only checks,
 //!   and single-flight async orchestrated upgrades via [`UpdateJobManager`])
 //!
 //! All parsers, planners, capability detectors, and dry-run/declarative guards are pure Rust
 //! and unit-tested cross-platform on both Windows and Linux.
 
+mod adapter;
+
 use crate::identity::InitSystem;
 #[cfg(unix)]
-use crate::namespaces::command_in_path;
-use crate::operator::{detect_reboot_required_from, native_power_command};
+use crate::command::command_in_path;
+use crate::power::{detect_reboot_required_from, native_power_command};
 use s2_engine::{PowerActionScheduler, S2Error, UpdateJobManager};
 use s2_spec::{
     FirmwareUpdateItem, NamespaceReceipt, PackageManagerInfo, PackageParadigm, PackageRecord,
@@ -183,7 +185,7 @@ pub fn probe_package_signals() -> PackageProbeSignals {
     {
         let has_rpm_ostree = command_in_path("rpm-ostree")
             && (Path::new("/ostree/deploy").exists() || Path::new("/run/ostree-booted").exists());
-        let is_nixos = crate::namespaces::detect_is_nixos();
+        let is_nixos = crate::hostname::detect_is_nixos();
         let has_apt = command_in_path("dpkg-query")
             && (command_in_path("apt-get") || command_in_path("apt"));
         let has_pacman = command_in_path("pacman");
@@ -212,7 +214,7 @@ pub fn probe_package_signals() -> PackageProbeSignals {
     }
 }
 
-/// Detects available Linux package managers on the live host (`system.packages.managers`).
+/// Detects available Linux package managers on the live host (`system.package.manager.inventory`).
 pub fn detect_package_managers() -> Vec<PackageManagerInfo> {
     detect_package_managers_from_signals(&probe_package_signals())
 }
@@ -229,7 +231,7 @@ pub fn has_fwupdmgr() -> bool {
     }
 }
 
-/// Canonical backend label for `system.packages.*` given detected managers.
+/// Canonical backend label for `system.package.*` given detected managers.
 pub fn packages_backend_for(managers: &[PackageManagerInfo]) -> String {
     if managers.is_empty() {
         return "linux/packages".into();
@@ -259,7 +261,7 @@ pub fn primary_mutation_support(managers: &[PackageManagerInfo]) -> (bool, bool)
     }
 }
 
-/// Returns whether `system.update.run` is supported on this host.
+/// Returns whether `system.update.apply` is supported on this host.
 ///
 /// Declarative NixOS reports `false` honestly because whole-machine updates are managed via
 /// `/etc/nixos/configuration.nix` and `nixos-rebuild`.
@@ -1146,16 +1148,16 @@ pub fn probe_firmware_updates() -> Vec<FirmwareUpdateItem> {
 // LIVE PACKAGE INVENTORY & READ-ONLY UPDATE QUERIES
 // ============================================================================
 
-/// Lists installed software packages across detected host package managers (`system.packages`).
+/// Lists installed software packages across detected host package managers (`system.package.inventory`).
 pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
     let sig = probe_package_signals();
     let managers = detect_package_managers_from_signals(&sig);
     if managers.is_empty() {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.packages".into(),
+            namespace: "system.package.inventory".into(),
             host: "linux".into(),
             reason: "no supported Linux package manager (`apt`, `pacman`, `apk`, `xbps`, `rpm-ostree`, `nix`, `flatpak`) found on PATH".into(),
-            siblings: vec!["system.packages.managers".into()],
+            siblings: vec!["system.package.manager.inventory".into()],
         });
     }
 
@@ -1409,7 +1411,7 @@ pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
         }
 
         // Cross-enrich installed list with pending update metadata best-effort?
-        // Keep `system.packages` fast (<200ms) and pure inventory; pending updates live in `system.packages.updates`.
+        // Keep `system.package.inventory` fast (<200ms) and pure inventory; pending updates live in `system.package.updates`.
         all.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(all)
     }
@@ -1419,17 +1421,17 @@ pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
     }
 }
 
-/// Enumerates pending software package upgrades (`system.packages.updates`), strictly read-only
+/// Enumerates pending software package upgrades (`system.package.updates`), strictly read-only
 /// with zero partial-upgrade side effects (never runs `pacman -Sy`).
 pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
     let sig = probe_package_signals();
     let managers = detect_package_managers_from_signals(&sig);
     if managers.is_empty() {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.packages.updates".into(),
+            namespace: "system.package.updates".into(),
             host: "linux".into(),
             reason: "no supported Linux package manager found on PATH".into(),
-            siblings: vec!["system.packages.managers".into()],
+            siblings: vec!["system.package.manager.inventory".into()],
         });
     }
 
@@ -1575,7 +1577,7 @@ pub struct PlannedCommand {
     pub allow_exit_code_2: bool,
 }
 
-/// Pure plan for `system.packages.{refresh,upgrade,install,remove}` across all 6 Linux ecosystems.
+/// Pure plan for `system.package.{refresh,upgrade,install,remove}` across all 6 Linux ecosystems.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageActionPlan {
     pub action: String,
@@ -1598,15 +1600,15 @@ pub fn plan_package_action(
     let norm = action.trim().to_ascii_lowercase();
     if !matches!(norm.as_str(), "refresh" | "upgrade" | "install" | "remove") {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: format!("system.packages.{norm}"),
+            namespace: format!("system.package.{norm}"),
             host: host.to_owned(),
             reason: format!(
                 "unsupported package action `{action}` (supported: refresh, upgrade, install, remove)"
             ),
             siblings: vec![
-                "system.packages".into(),
-                "system.packages.updates".into(),
-                "system.packages.managers".into(),
+                "system.package.inventory".into(),
+                "system.package.updates".into(),
+                "system.package.manager.inventory".into(),
             ],
         });
     }
@@ -1615,14 +1617,14 @@ pub fn plan_package_action(
     if matches!(norm.as_str(), "install" | "remove") {
         if args.is_empty() {
             return Err(S2Error::Parse {
-                message: format!("missing package name for `system.packages.{norm}`"),
-                hint: format!("Example: `s2 run packages.{norm} ripgrep --dry-run`"),
+                message: format!("missing package name for `system.package.{norm}`"),
+                hint: format!("Example: `s2 run package.{norm} ripgrep --dry-run`"),
             });
         }
         for raw in args {
             let clean = validate_package_name(raw).map_err(|message| S2Error::Parse {
                 message,
-                hint: format!("Example: `s2 run packages.{norm} ripgrep --dry-run`"),
+                hint: format!("Example: `s2 run package.{norm} ripgrep --dry-run`"),
             })?;
             validated_pkgs.push(clean);
         }
@@ -1630,10 +1632,10 @@ pub fn plan_package_action(
 
     let Some(primary) = managers.first() else {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: format!("system.packages.{norm}"),
+            namespace: format!("system.package.{norm}"),
             host: host.to_owned(),
             reason: "no supported Linux package manager detected on this host".into(),
-            siblings: vec!["system.packages.managers".into()],
+            siblings: vec!["system.package.manager.inventory".into()],
         });
     };
 
@@ -1646,7 +1648,7 @@ pub fn plan_package_action(
             format!(" (requested: {})", validated_pkgs.join(", "))
         };
         let reason = format!(
-            "NixOS manages packages declaratively and refuses imperative `system.packages.{norm}`{pkg_hint}; edit `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch`"
+            "NixOS manages packages declaratively and refuses imperative `system.package.{norm}`{pkg_hint}; edit `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch`"
         );
         return Ok(PackageActionPlan {
             action: norm,
@@ -1946,10 +1948,10 @@ pub fn plan_package_action(
         }
         (other, _) => {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: format!("system.packages.{norm}"),
+                namespace: format!("system.package.{norm}"),
                 host: host.to_owned(),
                 reason: format!("package manager `{other}` does not support `{norm}`"),
-                siblings: vec!["system.packages".into()],
+                siblings: vec!["system.package.inventory".into()],
             });
         }
     };
@@ -1965,7 +1967,7 @@ pub fn plan_package_action(
     })
 }
 
-/// Pure/injectable execution path for `system.packages.{refresh,upgrade,install,remove}`
+/// Pure/injectable execution path for `system.package.{refresh,upgrade,install,remove}`
 /// (enables full unit testing of dry-run receipts, NixOS declarative boundary, and elevation guard).
 pub fn execute_package_action_with_managers(
     managers: &[PackageManagerInfo],
@@ -1977,7 +1979,7 @@ pub fn execute_package_action_with_managers(
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
     let plan = plan_package_action(managers, has_checkupdates, host, action, args)?;
-    let ns = format!("system.packages.{}", plan.action);
+    let ns = format!("system.package.{}", plan.action);
 
     if plan.is_declarative {
         let reason = plan
@@ -2011,8 +2013,8 @@ pub fn execute_package_action_with_managers(
             host: host.to_owned(),
             reason,
             siblings: vec![
-                "system.packages".into(),
-                "system.packages.managers".into(),
+                "system.package.inventory".into(),
+                "system.package.manager.inventory".into(),
             ],
         });
     }
@@ -2044,7 +2046,7 @@ pub fn execute_package_action_with_managers(
                 }
             ),
             native_action: Some(cmd.display),
-            inspect_cmd: Some("s2 packages.updates".into()),
+            inspect_cmd: Some("s2 package.updates".into()),
         });
     }
 
@@ -2118,7 +2120,7 @@ pub fn execute_package_action_with_managers(
             })),
             message: format!("Executed `{}` on `{host}`.", cmd.display),
             native_action: Some(cmd.display),
-            inspect_cmd: Some("s2 packages.updates".into()),
+            inspect_cmd: Some("s2 package.updates".into()),
         })
     }
     #[cfg(not(unix))]
@@ -2130,12 +2132,12 @@ pub fn execute_package_action_with_managers(
                 "live Linux package execution (`{}`) is only available on Linux hosts",
                 cmd.display
             ),
-            siblings: vec!["system.packages".into()],
+            siblings: vec!["system.package.inventory".into()],
         })
     }
 }
 
-/// Live entrypoint for `system.packages.{refresh,upgrade,install,remove}`.
+/// Live entrypoint for `system.package.{refresh,upgrade,install,remove}`.
 pub fn execute_package_action(
     host: &str,
     elevated: bool,
@@ -2367,7 +2369,7 @@ fn probe_systemd_timer(unit: &str) -> (bool, Option<u64>) {
         .ok()
         .filter(|o| o.success)
         .and_then(|o| {
-            crate::operator::parse_systemd_timestamp_ms(&String::from_utf8_lossy(&o.stdout))
+            crate::session::parse_systemd_timestamp_ms(&String::from_utf8_lossy(&o.stdout))
         })
     } else {
         None
@@ -2556,7 +2558,7 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
     })
 }
 
-/// Pure planner for `system.update.run` step sequences across all Linux ecosystems and scopes.
+/// Pure planner for `system.update.apply` step sequences across all Linux ecosystems and scopes.
 pub fn plan_system_update_steps(
     managers: &[PackageManagerInfo],
     has_fwupd: bool,
@@ -2585,10 +2587,10 @@ pub fn plan_system_update_steps(
     if wants_software {
         let Some(p) = primary else {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: "system.update.run".into(),
+                namespace: "system.update.apply".into(),
                 host: host.to_owned(),
                 reason: "no supported Linux package manager detected for software updates".into(),
-                siblings: vec!["system.update".into(), "system.packages.managers".into()],
+                siblings: vec!["system.update".into(), "system.package.manager.inventory".into()],
             });
         };
         match p.name.as_str() {
@@ -2690,9 +2692,9 @@ pub fn plan_system_update_steps(
             }
             other => {
                 return Err(S2Error::CapabilityUnavailable {
-                    namespace: "system.update.run".into(),
+                    namespace: "system.update.apply".into(),
                     host: host.to_owned(),
-                    reason: format!("package manager `{other}` does not support `system.update.run`"),
+                    reason: format!("package manager `{other}` does not support `system.update.apply`"),
                     siblings: vec!["system.update".into()],
                 });
             }
@@ -2732,7 +2734,7 @@ pub fn plan_system_update_steps(
             });
         } else if scope == UpdateScope::Firmware {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: "system.update.run".into(),
+                namespace: "system.update.apply".into(),
                 host: host.to_owned(),
                 reason: "firmware update scope requires `fwupdmgr` (fwupd), which is not installed on this host".into(),
                 siblings: vec!["system.update".into()],
@@ -2742,7 +2744,7 @@ pub fn plan_system_update_steps(
 
     if steps.is_empty() {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             host: host.to_owned(),
             reason: format!("no executable update steps available for scope `{}`", scope.as_str()),
             siblings: vec!["system.update".into()],
@@ -2752,7 +2754,7 @@ pub fn plan_system_update_steps(
     Ok((steps, false))
 }
 
-/// Pure/injectable implementation of `system.update.run` supporting dry-run plans, NixOS
+/// Pure/injectable implementation of `system.update.apply` supporting dry-run plans, NixOS
 /// declarative boundaries, upfront elevation checks, and single-flight async execution.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_system_update_run_with_managers(
@@ -2773,10 +2775,10 @@ pub fn execute_system_update_run_with_managers(
         plan_system_update_steps(managers, has_fwupd, has_unattended_upgrade, host, scope)?;
 
     if is_declarative {
-        let reason = "NixOS manages OS updates declaratively and refuses imperative `system.update.run`; update `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch --upgrade`".to_owned();
+        let reason = "NixOS manages OS updates declaratively and refuses imperative `system.update.apply`; update `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch --upgrade`".to_owned();
         if dry_run {
             return Ok(NamespaceReceipt {
-                namespace: "system.update.run".into(),
+                namespace: "system.update.apply".into(),
                 verb: "run".into(),
                 dry_run: true,
                 outcome: "planned_dry_run".into(),
@@ -2796,10 +2798,10 @@ pub fn execute_system_update_run_with_managers(
             });
         }
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             host: host.to_owned(),
             reason,
-            siblings: vec!["system.update".into(), "system.packages".into()],
+            siblings: vec!["system.update".into(), "system.package.inventory".into()],
         });
     }
 
@@ -2814,7 +2816,7 @@ pub fn execute_system_update_run_with_managers(
 
     if dry_run {
         return Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: true,
             outcome: "planned_dry_run".into(),
@@ -2840,7 +2842,7 @@ pub fn execute_system_update_run_with_managers(
 
     if elevation_required && !elevated {
         return Err(S2Error::Adapter(format!(
-            "elevation required: `system.update.run` (scope={}) requires root/sudo privileges on Linux",
+            "elevation required: `system.update.apply` (scope={}) requires root/sudo privileges on Linux",
             scope.as_str()
         )));
     }
@@ -2921,7 +2923,7 @@ pub fn execute_system_update_run_with_managers(
 
         match start_res {
             Ok(snap) => Ok(NamespaceReceipt {
-                namespace: "system.update.run".into(),
+                namespace: "system.update.apply".into(),
                 verb: "run".into(),
                 dry_run: false,
                 outcome: "started".into(),
@@ -2940,7 +2942,7 @@ pub fn execute_system_update_run_with_managers(
                 inspect_cmd: Some("s2 watch update".into()),
             }),
             Err(active) => Ok(NamespaceReceipt {
-                namespace: "system.update.run".into(),
+                namespace: "system.update.apply".into(),
                 verb: "run".into(),
                 dry_run: false,
                 outcome: "already_running".into(),
@@ -2962,7 +2964,7 @@ pub fn execute_system_update_run_with_managers(
     {
         let _ = (job_mgr, power_scheduler);
         Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             host: host.to_owned(),
             reason: format!(
                 "live Linux system update execution (`{native_action}`) is only available on Linux hosts"
@@ -2972,7 +2974,7 @@ pub fn execute_system_update_run_with_managers(
     }
 }
 
-/// Live entrypoint for `system.update.run`.
+/// Live entrypoint for `system.update.apply`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_system_update_run(
     init: InitSystem,

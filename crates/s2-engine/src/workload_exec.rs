@@ -3,14 +3,14 @@ use crate::{S2Engine, S2Error};
 use crate::{
     FleetProvider, PeerWorkloadEvidence, S2Response,
     WorkloadRecommendationReport, WorkloadSpec, assemble_machine_card_with_policy,
-    classify_s2_error_for_fleet, collect_host_audit, readiness,
+    classify_s2_error_for_fleet, collect_host_audit,
 };
 #[cfg(feature = "fleet")]
 use linqr_wire::WireQuery;
 #[cfg(feature = "fleet")]
 use s2_spec::{
     AnomalyFinding, CardHealth, CardMode, CardTrust, DEFAULT_FLEET_MAX_CONCURRENCY,
-    FleetFailureKind, MachineCard, MemoryPool, StorageVolume, VersionedWireQuery,
+    FleetFailureKind, MachineCard, MemoryPool, StorageVolume, ResourceWireQuery,
     can_conclusively_prune_peer_for_vram, evaluate_workload_recommendations,
 };
 #[cfg(feature = "fleet")]
@@ -150,7 +150,7 @@ impl S2Engine {
             } else {
                 ev.observed_at_ms = Some(now_ms);
                 ev.refreshed = true;
-                ev.power = readiness::observe(self.adapter.as_ref())
+                ev.power = self.adapter.power_readiness()
                     .ok()
                     .and_then(s2_spec::WorkloadPower::from_readiness);
             }
@@ -236,7 +236,7 @@ impl S2Engine {
                 return local_evidence(card);
             }
             let mem_res =
-                fetch_peer_domain_rows::<MemoryPool>(self.fleet.as_ref(), &card, "memory");
+                fetch_peer_domain_rows::<MemoryPool>(self.fleet.as_ref(), &card, s2_spec::ResourcePath::COMPUTE_MEMORY_INVENTORY);
             let memory_pools = match mem_res {
                 Ok(pools) => pools,
                 Err((kind, err)) => {
@@ -255,7 +255,7 @@ impl S2Engine {
             };
 
             let storage_volumes = if want_storage {
-                match fetch_peer_domain_rows::<StorageVolume>(self.fleet.as_ref(), &card, "storage")
+                match fetch_peer_domain_rows::<StorageVolume>(self.fleet.as_ref(), &card, s2_spec::ResourcePath::STORAGE_VOLUME_INVENTORY)
                 {
                     Ok(vols) => Some(vols),
                     Err((kind, err)) => {
@@ -365,10 +365,11 @@ impl S2Engine {
 fn fetch_peer_domain_rows<T: serde::de::DeserializeOwned>(
     fleet: &dyn FleetProvider,
     peer: &MachineCard,
-    domain: &str,
+    resource:s2_spec::ResourcePath,
 ) -> Result<Vec<T>, (FleetFailureKind, String)> {
+    let domain=resource.name();
     let resp = if fleet.supports_wire_query() {
-        let req = VersionedWireQuery::new(domain, None, WireQuery::default(), true);
+        let req = ResourceWireQuery::new(resource, None, WireQuery::default(), true);
         fleet.remote_wire_query(peer, &req)?
     } else {
         fleet

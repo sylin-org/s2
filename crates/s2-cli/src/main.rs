@@ -21,13 +21,13 @@ mod setup;
 
 use futures_util::StreamExt;
 use s2_engine::{
-    PipelineSpec, PlatformAdapter, S2Command, S2Engine, S2OutputFormat, S2Response, WatchSpec,
+    PipelineSpec, SystemAdapter, S2Command, S2Engine, S2OutputFormat, S2Response, WatchSpec,
     WireFormat, assemble_machine_card, parse_tokens,
 };
 use s2_fleet::http_client;
 use s2_fleet::{MdnsAdvertiser, MdnsFleetProvider};
 use s2_spec::{
-    CanonicalDomain, CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue,
+    ResourcePath, CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue,
     PolicyPosture,
 };
 use s2_web::ServeOptions;
@@ -56,7 +56,7 @@ fn ensure_supported_os() -> Result<(), String> {
     }
 }
 
-fn native_adapter() -> Arc<dyn PlatformAdapter> {
+fn native_adapter() -> Arc<dyn SystemAdapter> {
     #[cfg(windows)]
     {
         Arc::new(s2_adapter_windows::WindowsAdapter::new())
@@ -146,7 +146,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration\n\n\
                  Unified API:\n  \
                    GET  /api/v1/s2?c=card | packages | get%20update | watch%20update\n  \
-                   POST /api/v1/s2  {{\"c\": \"fleet/all run update.run --dry-run\"}}"
+                   POST /api/v1/s2  {{\"c\": \"fleet/all run update.apply --dry-run\"}}"
             );
             ExitCode::SUCCESS
         }

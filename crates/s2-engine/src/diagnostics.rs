@@ -97,7 +97,7 @@ mod tests {
     fn telemetry_uses_typed_linq_and_preserves_unknowns() {
         use crate::{FixtureAdapter, S2Engine, S2Response};
         let engine = S2Engine::new(std::sync::Arc::new(FixtureAdapter));
-        assert!(engine.execute_str("power.telemetry select plan").is_ok());
+        assert!(engine.execute_str("power select plan").is_ok());
         for (query, key, value) in [
             (
                 "diagnostics where category=sensors select device,value",
@@ -111,7 +111,7 @@ mod tests {
             ),
             ("power.history take 1 select event", "event", "boot"),
             (
-                "power.telemetry select source,battery_percent",
+                "power select source,battery.charge",
                 "source",
                 "external",
             ),
@@ -121,7 +121,7 @@ mod tests {
             };
             assert_eq!(rows[0][key], value);
             if key == "source" {
-                assert!(rows[0]["battery_percent"].is_null())
+                assert!(rows[0]["battery.charge"].is_null())
             }
         }
     }

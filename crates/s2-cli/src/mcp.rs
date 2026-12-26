@@ -105,13 +105,17 @@ mod tests {
         for request in [
             json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                "name":"s2_discover","arguments":{"mode":"describe","domain":"processes"}
+                "name":"s2_discover","arguments":{"mode":"describe","resource":"system.process.inventory"}
+            }}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                "name":"s2_exec","arguments":{"resource":"playback.inventory","wire_query":{"select":["id"],"take":1}}
             }}),
         ] {
             let raw = request.to_string();
             let http = handle_mcp_jsonrpc(&engine, safety, TrustRing::Local, &raw).unwrap();
             let mut output = Vec::new();
             run_mcp_io(&engine, Cursor::new(raw), &mut output, McpOptions { read_only: true }).unwrap();
+            assert_ne!(http["result"]["isError"],true,"{http}");
             assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), http);
         }
     }
@@ -159,7 +163,7 @@ mod tests {
             CoverageState, DoctorReport, FleetFailureKind, MachineCard, MemoryEvidence,
             MemoryMeasurementKind, MemoryMedium, MemoryPool, ObservationCoverage,
             RawMemoryPoolAtom, RawStorageVolumeAtom, SourceObservation, StorageVolume,
-            VersionedWireQuery,
+            ResourceWireQuery,
         };
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -274,7 +278,7 @@ mod tests {
                     .map(|p| serde_json::to_value(p).unwrap())
                     .collect();
                 S2Response::QueryResult {
-                    domain: "memory".into(),
+                    domain: "system.compute.memory.inventory".into(),
                     archetype: "pool_and_claims".into(),
                     count: rows.len(),
                     total_unfiltered: rows.len(),
@@ -291,7 +295,7 @@ mod tests {
                     .map(|v| serde_json::to_value(v).unwrap())
                     .collect();
                 S2Response::QueryResult {
-                    domain: "storage".into(),
+                    domain: "system.storage.volume.inventory".into(),
                     archetype: "pool_and_claims".into(),
                     count: rows.len(),
                     total_unfiltered: rows.len(),
@@ -326,11 +330,11 @@ mod tests {
                             ));
                         }
                         match domain {
-                            "memory" => Ok(Self::memory_response(vec![
+                            "system.compute.memory.inventory" => Ok(Self::memory_response(vec![
                                 Self::dram(32, 24),
                                 Self::vram(0, "RTX 4090", 24, 18),
                             ])),
-                            "storage" => Ok(Self::storage_response(vec![Self::storage(120)])),
+                            "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(120)])),
                             "doctor" => Ok(S2Response::Doctor(DoctorReport {
                                 hostname: "peer-a".into(),
                                 health: CardHealth::Attention,
@@ -345,32 +349,32 @@ mod tests {
                                     code: "AUDIO_DEVICE_MUTED".into(),
                                     severity: AnomalySeverity::advisory,
                                     summary: "Unrelated USB microphone muted".into(),
-                                    inspect_cmd: "s2 audio.devices.recording".into(),
+                                    inspect_cmd: "s2 audio.recording.inventory".into(),
                                 }],
                             })),
                             other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
                         }
                     }
                     "peer-b" => match domain {
-                        "memory" => Ok(Self::memory_response(vec![
+                        "system.compute.memory.inventory" => Ok(Self::memory_response(vec![
                             Self::dram(32, 24),
                             Self::vram(0, "RTX 4090", 24, 6),
                         ])),
-                        "storage" => Ok(Self::storage_response(vec![Self::storage(80)])),
+                        "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(80)])),
                         other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
                     },
                     "peer-c" => match domain {
-                        "memory" => Ok(Self::memory_response(vec![
+                        "system.compute.memory.inventory" => Ok(Self::memory_response(vec![
                             Self::dram(32, 24),
                             Self::vram(0, "RTX 3070 #0", 8, 8),
                             Self::vram(1, "RTX 3070 #1", 8, 8),
                         ])),
-                        "storage" => Ok(Self::storage_response(vec![Self::storage(90)])),
+                        "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(90)])),
                         other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
                     },
                     "peer-d" => match domain {
-                        "memory" => Ok(Self::memory_response(vec![Self::dram(32, 24)])),
-                        "storage" => Ok(Self::storage_response(vec![Self::storage(200)])),
+                        "system.compute.memory.inventory" => Ok(Self::memory_response(vec![Self::dram(32, 24)])),
+                        "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(200)])),
                         other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
                     },
                     "peer-e" => Err((
@@ -410,9 +414,9 @@ mod tests {
             fn remote_wire_query(
                 &self,
                 peer: &MachineCard,
-                req: &VersionedWireQuery,
+                req: &ResourceWireQuery,
             ) -> Result<S2Response, (FleetFailureKind, String)> {
-                self.query_domain(peer, &req.domain)
+                self.query_domain(peer, req.resource.name())
             }
 
             fn peer_last_observed_ms(&self, peer: &MachineCard) -> Option<u64> {
@@ -440,7 +444,7 @@ mod tests {
         });
         let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), fleet);
 
-        let cmd = "lan/all suitable inference vram=12GiB ram=16GiB";
+        let cmd = "fleet/all suitable inference vram=12GiB ram=16GiB";
 
         // 1. CLI execution path
         let cli_resp = engine.execute_str(cmd).expect("cli workload recommend ok");
@@ -562,7 +566,7 @@ mod tests {
         // 4. Verify `encoding` and `build` profiles on the same contract!
         // Encoding with vram=4GiB: Peer A is offline, Peer B has 6 GiB free, Peer C has 8 GiB free -> Peer C wins!
         let enc_resp = engine
-            .execute_str("lan/all suitable encoding vram=4GiB ram=16GiB")
+            .execute_str("fleet/all suitable encoding vram=4GiB ram=16GiB")
             .expect("encoding recommend ok");
         let enc_report = match enc_resp {
             S2Response::WorkloadRecommendation(r) => r,
@@ -576,7 +580,7 @@ mod tests {
 
         // Build with cores=8 ram=16GiB disk=20GiB: Peer D (no GPU, 16 cores, 200 GiB disk) wins!
         let build_resp = engine
-            .execute_str("lan/all suitable build cores=8 ram=16GiB disk=20GiB")
+            .execute_str("fleet/all suitable build cores=8 ram=16GiB disk=20GiB")
             .expect("build recommend ok");
         let build_report = match build_resp {
             S2Response::WorkloadRecommendation(r) => r,

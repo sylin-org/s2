@@ -688,7 +688,7 @@ pub(crate) fn resolve_target_monitor<'a>(
                     ),
                     siblings: available
                         .into_iter()
-                        .map(|id| format!("system.display.capture/{id}"))
+                        .map(|id| format!("system.display/{id}.capture"))
                         .collect(),
                 }
             }),

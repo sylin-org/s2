@@ -238,7 +238,7 @@ pub fn synthesize_freebsd_setup(probe: &FreeBsdSetupProbe) -> SetupReport {
             elevation_tool: String::new(),
             impact_without: "No action needed.".to_owned(),
             unlocks:
-                "Real root process PIDs for listening TCP/UDP sockets in `s2 sockets` and `s2 doctor`."
+                "Real root process PIDs for listening TCP/UDP sockets in `s2 network.socket.inventory` and `s2 doctor`."
                     .to_owned(),
             detected_detail:
                 "FreeBSD `sockstat -46l` already exposes real root socket PIDs to unprivileged callers."
@@ -304,7 +304,7 @@ fn build_firewall_item(
                 requires_elevation: true,
                 elevation_tool: elev_tool.to_owned(),
                 impact_without: "Local CLI and localhost web console work normally; inbound LAN fleet queries (7722/tcp) and mDNS (5353/udp) may be blocked by pf.".to_owned(),
-                unlocks: "Inbound LAN `s2 lan` fleet queries (7722/tcp) and zero-config mDNS discovery (5353/udp).".to_owned(),
+                unlocks: "Inbound LAN `s2 peer.inventory` fleet queries (7722/tcp) and zero-config mDNS discovery (5353/udp).".to_owned(),
                 detected_detail: format!("FreeBSD pf active ({active_reason}); {conf_reason}."),
                 native_commands: vec![elev.wrap("service pf reload")],
                 config_snippet: Some(PF_CONF_SNIPPET.to_owned()),
@@ -330,7 +330,7 @@ fn build_firewall_item(
             elevation_tool: String::new(),
             impact_without: "No action needed.".to_owned(),
             unlocks:
-                "Inbound LAN `s2 lan` fleet queries (7722/tcp) and mDNS discovery (5353/udp)."
+                "Inbound LAN `s2 peer.inventory` fleet queries (7722/tcp) and mDNS discovery (5353/udp)."
                     .to_owned(),
             detected_detail: detail,
             native_commands: Vec::new(),
@@ -356,7 +356,7 @@ fn build_firewall_item(
             requires_elevation: true,
             elevation_tool: elev_tool.to_owned(),
             impact_without: "Local CLI and localhost web console work normally; inbound LAN fleet queries (7722/tcp) and mDNS (5353/udp) may be blocked by ipfw.".to_owned(),
-            unlocks: "Inbound LAN `s2 lan` fleet queries (7722/tcp) and zero-config mDNS discovery (5353/udp).".to_owned(),
+            unlocks: "Inbound LAN `s2 peer.inventory` fleet queries (7722/tcp) and zero-config mDNS discovery (5353/udp).".to_owned(),
             detected_detail: format!(
                 "FreeBSD ipfw active ({active_reason}); add allow rules for 7722/tcp and 5353/udp."
             ),
@@ -377,7 +377,7 @@ fn build_firewall_item(
         requires_elevation: false,
         elevation_tool: String::new(),
         impact_without: "No action needed.".to_owned(),
-        unlocks: "Inbound LAN `s2 lan` fleet queries (7722/tcp) and mDNS discovery (5353/udp)."
+        unlocks: "Inbound LAN `s2 peer.inventory` fleet queries (7722/tcp) and mDNS discovery (5353/udp)."
             .to_owned(),
         detected_detail: "No active pf/ipfw host firewall blocking 7722/tcp or 5353/udp".to_owned(),
         native_commands: Vec::new(),
@@ -391,7 +391,7 @@ fn build_service_control_item(
     elev: FreeBsdElevation,
     elev_tool: &str,
 ) -> SetupCheckItem {
-    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 sockets` with real root PIDs via `sockstat`, and `--dry-run` plans) works unprivileged.";
+    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 network.socket.inventory` with real root PIDs via `sockstat`, and `--dry-run` plans) works unprivileged.";
     let unlocks =
         "Live `rc.d` mutations (`service <name> start|stop|restart` and `sysrc <name>_enable=YES|NO`).";
 
@@ -428,7 +428,7 @@ fn build_service_control_item(
                 probe.caller,
                 elev.display_hint()
             ),
-            native_commands: vec![elev.wrap("s2 service <name> restart")],
+            native_commands: vec![elev.wrap("s2 run service[<name>].restart --dry-run")],
             config_snippet: None,
             auto_applicable: false,
         }

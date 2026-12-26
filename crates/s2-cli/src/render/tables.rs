@@ -6,8 +6,8 @@ use super::*;
 
 fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
     match domain {
-        "system.conditions" => Some(&["id", "state", "severity", "confidence", "evidence"]),
-        "lan" => Some(&[
+        "system.condition.inventory" => Some(&["id", "state", "severity", "confidence", "evidence"]),
+        "system.peer.inventory" => Some(&[
             "id",
             "trust",
             "os",
@@ -22,7 +22,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "port",
             "mode",
         ]),
-        "memory" => Some(&[
+        "system.compute.memory.inventory" => Some(&[
             "id",
             "medium",
             "adapter",
@@ -32,7 +32,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "usage_ratio",
             "pressure",
         ]),
-        "storage" => Some(&[
+        "system.storage.volume.inventory" => Some(&[
             "id",
             "mount",
             "label",
@@ -44,7 +44,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "pressure",
             "vss_capable",
         ]),
-        "devices" => Some(&[
+        "system.device.inventory" => Some(&[
             "id",
             "class",
             "name",
@@ -56,7 +56,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "export_target",
             "driver_service",
         ]),
-        "services" => Some(&[
+        "system.service.inventory" => Some(&[
             "id",
             "status",
             "category",
@@ -66,7 +66,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "dependents_running",
             "description",
         ]),
-        "processes" => Some(&[
+        "system.process.inventory" => Some(&[
             "id",
             "name",
             "working_set_mb",
@@ -75,7 +75,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "memory_share",
             "parent_pid",
         ]),
-        "sockets" => Some(&[
+        "system.network.socket.inventory" => Some(&[
             "protocol",
             "local_addr",
             "port",
@@ -84,7 +84,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "pid",
             "process_name",
         ]),
-        "metrics" => Some(&[
+        "system.metric.inventory" => Some(&[
             "id",
             "subsystem",
             "utilization_ratio",
@@ -94,7 +94,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "unit",
             "detail",
         ]),
-        "capabilities" => Some(&[
+        "system.capability.inventory" => Some(&[
             "namespace",
             "monikers",
             "kind",
@@ -105,9 +105,9 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "backend",
             "summary",
         ]),
-        "system.audio.devices"
-        | "system.audio.devices.playback"
-        | "system.audio.devices.recording" => Some(&[
+        "system.audio.inventory"
+        | "system.audio.playback.inventory"
+        | "system.audio.recording.inventory" => Some(&[
             "id",
             "name",
             "direction",
@@ -116,8 +116,8 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
             "volume",
             "muted",
         ]),
-        "system.clipboard.mime" => Some(&["mime", "kind", "bytes"]),
-        "system.console.vts" => Some(&[
+        "system.clipboard.formats" => Some(&["mime", "kind", "bytes"]),
+        "system.console.inventory" => Some(&[
             "id",
             "index",
             "active",
@@ -132,7 +132,7 @@ fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
 }
 
 fn schema_column_order(domain: &str) -> Vec<String> {
-    CanonicalDomain::parse(domain)
+    ResourcePath::resolve(domain)
         .and_then(schema_for_domain)
         .or_else(|| namespace_collection_schema(domain))
         .map(|s| s.columns.iter().map(|c| c.path.join(".")).collect())

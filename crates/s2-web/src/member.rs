@@ -51,10 +51,10 @@ pub(super) async fn metrics(
     } else if let Some(query) = s2_fleet::suggestion_read(&body) {
         query
     } else {
-        let Ok(query) = serde_json::from_slice::<s2_spec::VersionedWireQuery>(&body) else {
+        let Ok(query) = serde_json::from_slice::<s2_spec::ResourceWireQuery>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if query.domain != "metrics" && !s2_fleet::workload_read(&query) {
+        if !s2_fleet::workload_read(&query) {
             return StatusCode::FORBIDDEN.into_response();
         }
         let Ok(data) = serde_json::to_vec(&query) else {

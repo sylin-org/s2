@@ -4,7 +4,7 @@ use args::{ParseResult, option_value};
 use s2_engine::history::History;
 use std::path::PathBuf;
 
-pub const USAGE: &str = "s2 history [--since 24h] [--domain NAME] [--db PATH] [--json]";
+pub const USAGE: &str = "s2 history [--since 24h] [--domain RESOURCE] [--db PATH] [--json]";
 #[cfg(not(feature = "history"))]
 const ENABLE: &str = "History requires a build with --features history. Run cargo build --release -p s2-cli --features history.";
 
@@ -28,7 +28,15 @@ pub fn parse(args: &[String]) -> ParseResult<Options> {
                 query.since =
                     Some(s2_engine::parse_duration(val).map_err(|e| (e.to_string(), None))?)
             }
-            "--domain" => query.domain = Some(val.to_ascii_lowercase()),
+            "--domain" => {
+                let resource = s2_spec::ResourcePath::resolve(val).ok_or_else(|| {
+                    (
+                        format!("Unknown history resource `{val}`"),
+                        Some("Use a resource such as service.inventory.".into()),
+                    )
+                })?;
+                query.domain = Some(resource.name().to_owned());
+            }
             "--db" => query.db = Some(val.into()),
             _ => return Err((USAGE.into(), None)),
         }
@@ -102,16 +110,16 @@ pub fn show(query: Options, json: bool) -> io::Result<()> {
 #[cfg(feature = "history")]
 fn capture(db: &History, engine: &S2Engine) -> io::Result<()> {
     for domain in [
-        "processes",
-        "devices",
-        "memory",
-        "storage",
-        "services",
-        "sockets",
+        "system.process.inventory",
+        "system.device.inventory",
+        "system.compute.memory.inventory",
+        "system.storage.volume.inventory",
+        "system.service.inventory",
+        "system.network.socket.inventory",
     ] {
         engine
             .check_policy(
-                &format!("system.telemetry.{domain}"),
+                domain,
                 s2_spec::PolicyVerb::Read,
                 s2_spec::TrustRing::Local,
                 false,
@@ -176,10 +184,17 @@ fn record_and_filter_a_snapshot() {
     let db = History::open(&path, 4).unwrap();
     capture(&db, &engine).unwrap();
     drop(db);
+    assert_eq!(
+        parse(&["--domain".into(), "service.inventory".into()])
+            .unwrap()
+            .domain
+            .as_deref(),
+        Some("system.service.inventory")
+    );
     let mut query = Options {
         db: Some(path.clone()),
         since: Some(Duration::from_secs(86_400)),
-        domain: Some("services".into()),
+        domain: Some("system.service.inventory".into()),
     };
     let rows = entries(query.clone(), 1).unwrap();
     assert_eq!(rows.len(), 1);
@@ -188,7 +203,7 @@ fn record_and_filter_a_snapshot() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|a| a.as_str().unwrap().starts_with("services:"))
+            .all(|a| a.as_str().unwrap().starts_with("system.service.inventory:"))
     );
     assert!(entries(query.clone(), u64::MAX).unwrap().is_empty());
     query.domain = Some("absent".into());

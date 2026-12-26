@@ -1,5 +1,6 @@
+use s2_spec::CapabilityPolicy;
 use super::*;
-use crate::{FixtureAdapter, parse_domain_query_str};
+use crate::{FixtureAdapter, RuntimeAdapter, parse_domain_query_str};
 use s2_spec::ServiceRecord;
 
 mod window {
@@ -26,7 +27,7 @@ mod window {
         );
         assert!(tick(30, Some(96)).is_empty());
         let spec = crate::parse_watch_query_str(
-            CanonicalDomain::Metrics,
+            ResourcePath::METRIC_INVENTORY,
             "where current_value > 80 for 10s within 1m",
         )
         .unwrap();
@@ -43,12 +44,12 @@ async fn shared_router_fans_out_single_poll_to_multiple_subscribers() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let polls = Arc::new(AtomicUsize::new(0));
     let hub = Samplers::<ServiceRecord>::default();
-    let spec = WatchSpec::new(CanonicalDomain::Services);
+    let spec = WatchSpec::new(ResourcePath::SERVICE_INVENTORY);
     let attach = || {
         let count = polls.clone();
         subscribe(
             &hub,
-            "services",
+            "system.service.inventory",
             &spec,
             Selection::new(&spec.wire_query).unwrap(),
             |weak| {
@@ -78,7 +79,7 @@ async fn shared_router_fans_out_single_poll_to_multiple_subscribers() {
 #[tokio::test]
 async fn dropping_last_subscriber_stops_backing_sampler() {
     let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
-    let mut spec = WatchSpec::new(CanonicalDomain::Processes);
+    let mut spec = WatchSpec::new(ResourcePath::PROCESS_INVENTORY);
     spec.interval = Duration::from_secs(3600);
     let mut a = engine.watch(spec.clone());
     let b = engine.watch(spec);
@@ -106,7 +107,7 @@ async fn dropping_last_subscriber_stops_backing_sampler() {
 #[tokio::test]
 async fn editing_unselected_or_veiled_field_is_silent_for_subscriber() {
     let hub = Samplers::<ServiceRecord>::default();
-    let mut spec = WatchSpec::new(CanonicalDomain::Services);
+    let mut spec = WatchSpec::new(ResourcePath::SERVICE_INVENTORY);
     spec.no_initial = true;
     spec.wire_query.select = Some(vec!["account".into(), "display_name".into()]);
     let policy = CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead);
@@ -115,7 +116,7 @@ async fn editing_unselected_or_veiled_field_is_silent_for_subscriber() {
         permit_for_ring(spec.domain, TrustRing::Lan, &policy),
     )
     .unwrap();
-    let mut sub = subscribe(&hub, "services", &spec, selection, |_| {
+    let mut sub = subscribe(&hub, "system.service.inventory", &spec, selection, |_| {
         std::future::pending()
     })
     .unwrap();
@@ -150,14 +151,14 @@ async fn editing_unselected_or_veiled_field_is_silent_for_subscriber() {
 #[test]
 fn ordered_inventory_preserves_hidden_keys_and_rejects_partial_snapshots() {
     let mut query = parse_domain_query_str(
-        CanonicalDomain::Services,
+        ResourcePath::SERVICE_INVENTORY,
         "orderby working_set_mb desc select status",
     )
     .unwrap()
     .wire_query;
     let permit = || {
         permit_for_ring(
-            CanonicalDomain::Services,
+            ResourcePath::SERVICE_INVENTORY,
             TrustRing::Local,
             &CapabilityPolicy::default(),
         )
@@ -192,38 +193,47 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
     use s2_spec::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Counter(AtomicUsize);
-    impl PlatformAdapter for Counter {
+    use crate::adapter::{
+        HostAdapter, ComputeAdapter, StorageAdapter, DeviceAdapter, RuntimeAdapter,
+        NetworkAdapter, PowerAdapter, PackagesAdapter, DesktopAdapter, MetaAdapter,
+    };
+    impl HostAdapter for Counter {
         fn info(&self) -> AdapterInfo {
             FixtureAdapter.info()
         }
-        fn power_telemetry(&self) -> Result<Vec<PowerTelemetry>, S2Error> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            FixtureAdapter.power_telemetry()
-        }
+
         fn host_facts(&self) -> Result<crate::adapter::HostFacts, S2Error> {
             FixtureAdapter.host_facts()
         }
+    }
+
+    impl ComputeAdapter for Counter {
         fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
             FixtureAdapter.memory_pools()
         }
+    }
+
+    impl StorageAdapter for Counter {
         fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
             FixtureAdapter.storage_volumes()
         }
+    }
+
+    impl DeviceAdapter for Counter {
         fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
             FixtureAdapter.devices()
         }
+    }
+
+    impl RuntimeAdapter for Counter {
         fn services(&self, key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
             FixtureAdapter.services(key)
         }
+
         fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
             FixtureAdapter.processes()
         }
-        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
-            FixtureAdapter.sockets()
-        }
-        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
-            FixtureAdapter.metrics()
-        }
+
         fn service_verb(
             &self,
             id: &str,
@@ -233,10 +243,40 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
             FixtureAdapter.service_verb(id, verb, dry_run)
         }
     }
+
+    impl NetworkAdapter for Counter {
+        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
+    }
+
+    impl PowerAdapter for Counter {
+        fn power_status(&self)->Result<s2_spec::PowerStatus,S2Error>{FixtureAdapter.power_status()}
+        fn power_telemetry(&self) -> Result<Vec<PowerTelemetry>, S2Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            FixtureAdapter.power_telemetry()
+        }
+    }
+
+    impl PackagesAdapter for Counter {}
+
+    impl DesktopAdapter for Counter {}
+
+    impl MetaAdapter for Counter {
+        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
+    }
+
+    #[cfg(feature = "media")]
+    impl crate::adapter::MediaAdapter for Counter {
+        fn media_host(&self) -> String { self.info().adapter_id }
+
+    }
     let adapter = Arc::new(Counter(AtomicUsize::new(0)));
     let engine = Arc::new(S2Engine::new(adapter.clone()));
     let S2Command::Watch(mut spec) =
-        crate::parse_command_str("watch system.power.telemetry select source every 60s").unwrap()
+        crate::parse_command_str("watch system.power select source every 60s").unwrap()
     else {
         panic!()
     };
@@ -277,12 +317,12 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
 async fn typed_namespace_inventory_commands_compile_before_sampling() {
     let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
     for name in [
-        "system.packages",
-        "system.packages.updates",
-        "system.packages.suggestions",
-        "system.power.telemetry",
-        "system.power.thermal",
-        "system.power.batteries",
+        "system.package.inventory",
+        "system.package.updates",
+        "system.package.suggestion.inventory",
+        "system.power",
+        "system.thermal.readings",
+        "system.power.battery.inventory",
         "system.power.coverage",
         "system.power.inhibitors",
         "system.power.readiness",
@@ -310,7 +350,7 @@ async fn frame_select_merges_only_requested_payloads() {
     let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
     for (command, fields) in [
         (
-            "watch audio.spectrum select peak,bands take 1 within 5s",
+            "watch audio.playback.spectrum select peak,bands take 1 within 5s",
             ["bands", "peak"],
         ),
         (

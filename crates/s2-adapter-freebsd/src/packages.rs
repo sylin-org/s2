@@ -1,15 +1,17 @@
 //! Native `#![forbid(unsafe_code)]` FreeBSD package management & whole-machine update
 //! orchestration backing:
-//! - `system.packages` / `system.packages.updates` / `system.packages.managers`
-//! - `system.packages.refresh` / `upgrade` / `install` / `remove`
-//! - `system.update` / `system.update.check` / `system.update.run`
+//! - `system.package.inventory` / `system.package.updates` / `system.package.manager.inventory`
+//! - `system.package.refresh` / `upgrade` / `install` / `remove`
+//! - `system.update` / `system.update.check` / `system.update.apply`
 //!
 //! Backed by FreeBSD `pkg(8)`, `freebsd-update(8)`, `freebsd-version(1)`, `/etc/crontab`,
 //! and `/etc/periodic.conf`. Zero `unsafe`, zero third-party dependencies beyond workspace
 //! crates, and compiles + unit-tests cleanly on both Windows and FreeBSD.
 
+mod adapter;
+
 use crate::cmd::{CMD_TIMEOUT, PROBE_TIMEOUT, command_in_path, run_cmd_capture};
-use crate::operator::{parse_freebsd_version_reboot, read_power_status};
+use crate::power::{parse_freebsd_version_reboot, read_power_status};
 use s2_engine::{PowerActionScheduler, S2Error, UpdateJobHandle, UpdateJobManager};
 use s2_spec::{
     NamespaceReceipt, PackageManagerInfo, PackageParadigm, PackageRecord, SystemUpdateStatus,
@@ -24,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Canonical capability backend identifier for FreeBSD `system.packages.*`.
+/// Canonical capability backend identifier for FreeBSD `system.package.*`.
 pub const PACKAGES_BACKEND: &str = "freebsd/pkg";
 
 /// Canonical capability backend identifier for FreeBSD `system.update.*`.
@@ -169,10 +171,10 @@ pub fn parse_pkg_query(output: &str) -> Vec<PackageRecord> {
 pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
     let out = run_cmd_capture("pkg", &["query", "%n\t%v\t%q\t%c\t%a"], PKG_QUERY_TIMEOUT).map_err(
         |err| S2Error::CapabilityUnavailable {
-            namespace: "system.packages".into(),
+            namespace: "system.package.inventory".into(),
             host: "freebsd".into(),
             reason: format!("FreeBSD `pkg` query unavailable: {err}"),
-            siblings: vec!["system.packages.managers".into()],
+            siblings: vec!["system.package.manager.inventory".into()],
         },
     )?;
 
@@ -345,10 +347,10 @@ pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
         Ok(_) => {}
         Err(err) => {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: "system.packages.updates".into(),
+                namespace: "system.package.updates".into(),
                 host: "freebsd".into(),
                 reason: format!("FreeBSD `pkg` update check unavailable: {err}"),
-                siblings: vec!["system.packages".into(), "system.packages.managers".into()],
+                siblings: vec!["system.package.inventory".into(), "system.package.manager.inventory".into()],
             });
         }
     }
@@ -400,18 +402,18 @@ pub fn execute_package_action(
             None,
             vec!["update".into()],
             "pkg update".into(),
-            "s2 packages.updates",
+            "s2 package.updates",
         ),
         "upgrade" => (
             None,
             vec!["upgrade".into(), "-y".into()],
             "pkg upgrade -y".into(),
-            "s2 packages.updates",
+            "s2 package.updates",
         ),
         "install" => {
             let invalid = |message| S2Error::Parse {
                 message,
-                hint: "Example: `s2 run packages.install ripgrep --dry-run`.".into(),
+                hint: "Example: `s2 run package.install ripgrep --dry-run`.".into(),
             };
             if args.is_empty() {
                 return Err(invalid("missing package name".into()));
@@ -426,39 +428,39 @@ pub fn execute_package_action(
                 Some(pkg),
                 command,
                 native,
-                "s2 packages",
+                "s2 package.inventory",
             )
         }
         "remove" => {
             let raw = args.first().map(String::as_str).unwrap_or("");
             let pkg = validate_package_name(raw).map_err(|message| S2Error::Parse {
                 message,
-                hint: "Example: `s2 run packages.remove ripgrep --dry-run`.".into(),
+                hint: "Example: `s2 run package.remove ripgrep --dry-run`.".into(),
             })?;
             let native = format!("pkg delete -y {pkg}");
             (
                 Some(pkg.clone()),
                 vec!["delete".into(), "-y".into(), pkg],
                 native,
-                "s2 packages",
+                "s2 package.inventory",
             )
         }
         other => {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: format!("system.packages.{other}"),
+                namespace: format!("system.package.{other}"),
                 host: "freebsd".into(),
                 reason: format!("unsupported FreeBSD package action `{other}`"),
                 siblings: vec![
-                    "system.packages.refresh".into(),
-                    "system.packages.upgrade".into(),
-                    "system.packages.install".into(),
-                    "system.packages.remove".into(),
+                    "system.package.refresh".into(),
+                    "system.package.upgrade".into(),
+                    "system.package.install".into(),
+                    "system.package.remove".into(),
                 ],
             });
         }
     };
 
-    let namespace = format!("system.packages.{norm}");
+    let namespace = format!("system.package.{norm}");
 
     if dry_run {
         return Ok(NamespaceReceipt {
@@ -927,7 +929,7 @@ pub fn execute_system_update_run(
 ) -> Result<NamespaceReceipt, S2Error> {
     if scope == UpdateScope::Firmware {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             host: "freebsd".into(),
             reason: "firmware capsule updates (`scope=firmware`) are not supported on FreeBSD; use `scope=all`, `scope=software`, or `scope=security`".into(),
             siblings: vec!["system.update".into(), "system.update.check".into()],
@@ -946,7 +948,7 @@ pub fn execute_system_update_run(
 
     if dry_run {
         return Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: true,
             outcome: "planned_dry_run".into(),
@@ -975,7 +977,7 @@ pub fn execute_system_update_run(
 
     if !elevated {
         return Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
             outcome: "elevation_required".into(),
@@ -1087,7 +1089,7 @@ pub fn execute_system_update_run(
 
     match start_res {
         Ok(snap) => Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
             outcome: "started".into(),
@@ -1105,7 +1107,7 @@ pub fn execute_system_update_run(
             inspect_cmd: Some("s2 watch update".into()),
         }),
         Err(active) => Ok(NamespaceReceipt {
-            namespace: "system.update.run".into(),
+            namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
             outcome: "already_running".into(),
@@ -1128,8 +1130,8 @@ pub fn execute_system_update_run(
 mod tests {
     use super::*;
     use crate::FreeBsdAdapter;
-    use crate::namespaces::FreeBsdNamespaceProbe;
-    use s2_engine::PlatformAdapter;
+    use crate::probe::FreeBsdNamespaceProbe;
+    use s2_engine::SystemAdapter;
 
     const PKG_QUERY_FIXTURE: &str = "\
 pkg\t1.21.3\tFreeBSD:14:amd64\tPackage manager\t0
@@ -1383,20 +1385,20 @@ Number of packages to be upgraded: 3
     fn freebsd_adapter_exposes_packages_and_update_trait_methods_and_descriptors() {
         let adapter =
             FreeBsdAdapter::with_namespace_probe(FreeBsdNamespaceProbe::headless_no_audio());
-        let dyn_ref: &dyn PlatformAdapter = &adapter;
+        let dyn_ref: &dyn SystemAdapter = &adapter;
 
         let caps = dyn_ref.namespace_capabilities();
         for expected in [
-            "system.packages",
-            "system.packages.updates",
-            "system.packages.managers",
-            "system.packages.refresh",
-            "system.packages.upgrade",
-            "system.packages.install",
-            "system.packages.remove",
+            "system.package.inventory",
+            "system.package.updates",
+            "system.package.manager.inventory",
+            "system.package.refresh",
+            "system.package.upgrade",
+            "system.package.install",
+            "system.package.remove",
             "system.update",
             "system.update.check",
-            "system.update.run",
+            "system.update.apply",
         ] {
             assert!(
                 caps.iter().any(|c| c.namespace == expected),

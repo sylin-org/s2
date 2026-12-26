@@ -1,4 +1,4 @@
-use crate::namespace::NamespaceAccess;
+use crate::NamespaceAccess;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -228,7 +228,7 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
         },
     );
     overrides.insert(
-        "system.clipboard.mime".into(),
+        "system.clipboard.formats".into(),
         NamespaceRule {
             read: Some(TrustRing::Local),
             stream: None,
@@ -237,7 +237,7 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
         },
     );
     overrides.insert(
-        "system.audio.devices.recording".into(),
+        "system.audio.recording.inventory".into(),
         NamespaceRule {
             read: Some(TrustRing::Local),
             stream: Some(TrustRing::Local),
@@ -246,7 +246,7 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
         },
     );
     overrides.insert(
-        "system.audio.spectrum".into(),
+        "system.audio.playback.spectrum".into(),
         NamespaceRule {
             read: None,
             stream: Some(TrustRing::Mesh),
@@ -299,10 +299,14 @@ fn builtin_privacy_overrides() -> BTreeMap<String, NamespaceRule> {
             run: Some(TrustRing::Off),
         },
     );
-    overrides.insert("system.audio.playback.samples".into(), NamespaceRule {
-        read: Some(TrustRing::Local), stream: Some(TrustRing::Local),
-        ..Default::default()
-    });
+    overrides.insert(
+        "system.audio.playback.samples".into(),
+        NamespaceRule {
+            read: Some(TrustRing::Local),
+            stream: Some(TrustRing::Local),
+            ..Default::default()
+        },
+    );
     overrides
 }
 
@@ -341,7 +345,7 @@ impl CapabilityPolicy {
     ///
     /// - When `read_only_clamp` is `true`, `Write` and `Run` are unconditionally clamped to `Off`.
     /// - Strips any `/<item_key>...` suffix when matching namespace prefix overrides (so e.g.
-    ///   `system.audio.devices.recording/yeti.spectrum` matches `"system.audio.devices.recording"`).
+    ///   `system.audio.recording.inventory/yeti.spectrum` matches `"system.audio.recording.inventory"`).
     /// - Picks the longest matching prefix override that defines a ring for `verb`, then falls
     ///   back to `self.defaults`, and finally to `TrustRing::Local`.
     pub fn effective_ceiling(
@@ -350,117 +354,101 @@ impl CapabilityPolicy {
         verb: PolicyVerb,
         read_only_clamp: bool,
     ) -> TrustRing {
-        let raw = |name: &str, op| self.provider_ceiling(name, op, read_only_clamp);
-        let direct = raw(namespace, verb);
-        let Ok(path) = crate::NamespacePath::parse(namespace) else { return direct };
-        let mut limit = direct;
-        let mut restrict = |name: &str, op| limit = limit.min(raw(name, op));
-        let root = path.collection.as_deref().unwrap_or(&path.canonical);
-        if let Some(node) = crate::manifest::resolve(&path) {
-            restrict(node.path, verb);
-            let provider_verb = if node.provider == "system.services" && verb == PolicyVerb::Run {
-                PolicyVerb::Write
-            } else {
-                verb
-            };
-            restrict(node.provider, provider_verb);
-            if let Some(id) = &path.item_key {
-                let role = match root {
-                    "system.audio.playback" => Some("playback"),
-                    "system.audio.recording" => Some("recording"),
-                    _ => None,
-                };
-                if let Some(role) = role {
-                    let suffix = path.member.as_ref().map_or(String::new(), |m| format!(".{m}"));
-                    restrict(&format!("system.audio.devices.{role}/{id}{suffix}"), verb);
-                } else {
-                    restrict(&format!("{}/{id}", node.provider), provider_verb);
+        let raw = |key: &str, op| self.provider_ceiling(key, op, read_only_clamp);
+        let Ok(path) = crate::NamespacePath::parse(namespace) else {
+            return raw(namespace, verb);
+        };
+        let Some(node) = crate::Catalog::resolve(&path) else {
+            return TrustRing::Off;
+        };
+        let key = node.path;
+        let mut limit = raw(key, verb);
+        if path.item_key.is_some() {
+            limit = limit.min(raw(&path.canonical, verb));
+        }
+        let mut restrict = |source: &str, op| limit = limit.min(raw(source, op));
+        if key == "system.capability.transitions" {
+            restrict("system.capability.inventory", PolicyVerb::Read);
+            restrict("system.capability.inventory", PolicyVerb::Stream);
+        }
+        if key == "system.audio" || key == "system.audio.inventory" {
+            for role in [
+                "system.audio.recording.inventory",
+                "system.audio.playback.inventory",
+            ] {
+                restrict(role, verb)
+            }
+        }
+        if verb == PolicyVerb::Read {
+            if node.shape == crate::catalog::Shape::Root
+                && let Some(list) = crate::Catalog::lookup(&format!("{key}.inventory"))
+            {
+                restrict(list.path, verb)
+            }
+            if key.starts_with("system.power.battery") {
+                restrict("system.power.battery.inventory", verb)
+            }
+            if key == "system.power" {
+                for source in [
+                    "system.power.source",
+                    "system.power.wake_on_lan.inventory",
+                    "system.power.reboot_required",
+                    "system.power.battery.inventory",
+                ] {
+                    restrict(source, verb)
                 }
             }
-        }
-        if root == "system.capability.transitions" && verb == PolicyVerb::Stream {
-            for source in ["system.capability.inventory", "system.telemetry.capabilities"] {
-                restrict(source, PolicyVerb::Read);
-                restrict(source, PolicyVerb::Stream);
-            }
-        }
-        if matches!(root, "system.audio" | "system.audio.inventory" | "system.audio.devices") {
-            restrict("system.audio.devices.recording", verb);
-            restrict("system.audio.recording", verb);
-        }
-        if root.starts_with("system.audio.recording") || root=="system.audio.device.recording" {
-            restrict("system.audio.devices.recording",verb);
-        }
-        // Streams can enter through an existing adapter identity as well.
-        if verb == PolicyVerb::Stream {
-            let role = match root {
-                "system.audio.devices.recording" => Some("recording"),
-                "system.audio.devices.playback" => Some("playback"),
-                _ => None,
-            };
-            if let Some(role)=role {
-                let canonical=format!("system.audio.{role}");
-                restrict(&canonical,verb);
-                if let Some(id)=path.item_key.as_deref() {
-                    restrict(&format!("{canonical}/{id}.spectrum"),verb);
-                    restrict(&format!("{canonical}.spectrum"),verb);
-                } else {
-                    restrict(&format!("{canonical}.inventory"),verb);
-                    if role=="recording" { restrict(&format!("{canonical}.spectrum"),verb); }
+            if matches!(key, "system.audio.playback" | "system.audio.recording") {
+                for field in ["volume", "muted", "default", "inventory"] {
+                    restrict(&format!("{key}.{field}"), verb)
                 }
             }
+            if key.starts_with("system.compute.gpu") {
+                restrict("system.device.inventory", verb)
+            }
+            if matches!(
+                key,
+                "system.compute.gpu.acceleration" | "system.storage.drive.health"
+            ) {
+                restrict("system.diagnostics", verb)
+            }
+            if key.starts_with("system.thermal") {
+                restrict("system.thermal.readings", verb)
+            }
+            if key == "system.storage" {
+                restrict("system.storage.volume.inventory", verb)
+            }
         }
-        if root == "system.audio.devices.recording" { restrict("system.audio.recording", verb); }
-        if root == "system.audio.spectrum" && self.overrides.keys().any(|key| matches_prefix("system.audio.playback.spectrum", &key.to_ascii_lowercase())) {
-            restrict("system.audio.playback.spectrum", verb);
+        if matches!(
+            key,
+            "system.power.readiness" | "system.condition.inventory" | "system.power.coverage"
+        ) {
+            restrict("system.power.battery.inventory", PolicyVerb::Read);
+            restrict("system.thermal.readings", PolicyVerb::Read);
         }
-        if path.item_key.is_some() && crate::manifest::resolve(&path).is_none()
-            && let Some(inventory) = crate::manifest::lookup(&format!("{root}.inventory"))
+        if node.sensitivity == crate::NamespaceSensitivity::Secret
+            && !self
+                .overrides
+                .get(key)
+                .is_some_and(|r| r.for_verb(verb).is_some())
         {
-            restrict(inventory.path, verb);
-            restrict(inventory.provider, verb);
-        }
-        if matches!(root, "system.power.battery" | "system.audio.playback" | "system.audio.recording") && verb == PolicyVerb::Read {
-            restrict(&format!("{root}.inventory"),verb);
-        }
-        if matches!(root,"system.audio.playback"|"system.audio.recording") {
-            for field in ["volume","muted","default","inventory"] {
-                restrict(&format!("{root}.{field}"),verb);
-            }
-        }
-        if root=="system.power" && verb==PolicyVerb::Read {
-            for name in ["system.power.telemetry","system.power.wol","system.power.reboot_required","system.power.battery"] {
-                restrict(name,verb);
-            }
-        }
-        if matches!(root,"system.power.readiness"|"system.conditions"|"system.condition.inventory"|"system.power.coverage"|"system.telemetry.suitable") {
-            restrict("system.power.battery",PolicyVerb::Read);
-            restrict("system.thermal.readings",PolicyVerb::Read);
-        }
-        if verb == PolicyVerb::Stream && crate::manifest::resolve(&path).is_some_and(|n| n.path.ends_with(".samples")
-            && !self.overrides.get(n.path).is_some_and(|r| r.stream.is_some())) {
-            limit = limit.min(TrustRing::Local);
+            limit = limit.min(TrustRing::Local)
         }
         limit
     }
 
-    fn provider_ceiling(&self, namespace: &str, verb: PolicyVerb, read_only_clamp: bool) -> TrustRing {
+    fn provider_ceiling(
+        &self,
+        namespace: &str,
+        verb: PolicyVerb,
+        read_only_clamp: bool,
+    ) -> TrustRing {
         if read_only_clamp && matches!(verb, PolicyVerb::Write | PolicyVerb::Run) {
             return TrustRing::Off;
         }
 
         let raw_lower = namespace.trim().to_ascii_lowercase();
-        let base = match raw_lower.split_once('/') {
-            Some(("system.display.monitors", rhs)) if rhs.ends_with(".capture") => {
-                "system.display.capture"
-            }
-            Some(("system.display.monitors", rhs)) if rhs.ends_with(".preview") => {
-                "system.display.preview"
-            }
-            Some((lhs, _)) => lhs,
-            None => raw_lower.as_str(),
-        };
-
+        let base = raw_lower.split(['/', '[']).next().unwrap_or_default();
         let configured = |raw_lower: &str, base: &str, verb: PolicyVerb| {
             let mut best: Option<(usize, TrustRing)> = None;
             for (raw_prefix, rule) in &self.overrides {
@@ -485,38 +473,77 @@ impl CapabilityPolicy {
                 .or_else(|| self.defaults.for_verb(verb))
                 .unwrap_or(TrustRing::Local)
         };
-        let ceiling = configured(&raw_lower,base,verb);
-        if base == "system.conditions" && matches!(verb,PolicyVerb::Read | PolicyVerb::Stream) {
-            return ["system.power.readiness", "system.telemetry.memory"]
-                .iter().fold(ceiling.min(configured("system.conditions","system.conditions",PolicyVerb::Read)), |limit, name|
-                    limit.min(self.provider_ceiling(name,PolicyVerb::Read,read_only_clamp)));
-        }
-        if matches!(base,"system.telemetry.suitable" | "system.power.coverage") && matches!(verb,PolicyVerb::Read | PolicyVerb::Stream) {
-            return ceiling.min(self.provider_ceiling("system.power.readiness", PolicyVerb::Read, read_only_clamp));
-        }
-        if matches!(base, "system.power.thermal" | "system.power.batteries" | "system.power.telemetry")
+        let ceiling = configured(&raw_lower, base, verb);
+        if base == "system.condition.inventory"
             && matches!(verb, PolicyVerb::Read | PolicyVerb::Stream)
         {
-            if base != "system.power.thermal" {
-                return ["system.power.batteries","system.power.telemetry","system.power"].into_iter()
-                    .fold(ceiling,|limit,name|limit.min(configured(name,name,PolicyVerb::Read)));
+            return ["system.power.readiness", "system.compute.memory.inventory"]
+                .iter()
+                .fold(
+                    ceiling.min(configured(
+                        "system.condition.inventory",
+                        "system.condition.inventory",
+                        PolicyVerb::Read,
+                    )),
+                    |limit, name| {
+                        limit.min(self.provider_ceiling(name, PolicyVerb::Read, read_only_clamp))
+                    },
+                );
+        }
+        if matches!(base, "system.host.suitable" | "system.power.coverage")
+            && matches!(verb, PolicyVerb::Read | PolicyVerb::Stream)
+        {
+            return ceiling.min(self.provider_ceiling(
+                "system.power.readiness",
+                PolicyVerb::Read,
+                read_only_clamp,
+            ));
+        }
+        if matches!(
+            base,
+            "system.thermal.readings" | "system.power.battery.inventory" | "system.power.source"
+        ) && matches!(verb, PolicyVerb::Read | PolicyVerb::Stream)
+        {
+            if base != "system.thermal.readings" {
+                return [
+                    "system.power.battery.inventory",
+                    "system.power.source",
+                    "system.power",
+                ]
+                .into_iter()
+                .fold(ceiling, |limit, name| {
+                    limit.min(configured(name, name, PolicyVerb::Read))
+                });
             }
             let input = "system.diagnostics";
             return ceiling.min(self.provider_ceiling(input, PolicyVerb::Read, read_only_clamp));
         }
-        if base == "system.power.readiness" && matches!(verb, PolicyVerb::Read | PolicyVerb::Stream) {
+        if base == "system.power.readiness" && matches!(verb, PolicyVerb::Read | PolicyVerb::Stream)
+        {
             // Derived observations cannot expose any input beyond its own read ceiling.
-            return ["system.power", "system.power.thermal", "system.power.telemetry", "system.power.inhibitors",
-                    "system.power.history", "system.power.wol", "system.power.reboot_required"]
-                .iter().fold(ceiling, |limit, source| {
-                    limit.min(self.provider_ceiling(source, PolicyVerb::Read, read_only_clamp))
-                });
+            return [
+                "system.power",
+                "system.thermal.readings",
+                "system.power.source",
+                "system.power.inhibitors",
+                "system.power.history",
+                "system.power.wake_on_lan.inventory",
+                "system.power.reboot_required",
+            ]
+            .iter()
+            .fold(ceiling, |limit, source| {
+                limit.min(self.provider_ceiling(source, PolicyVerb::Read, read_only_clamp))
+            });
         }
-        if base == "system.packages.suggestions.install" {
+        if base == "system.package.suggestion.install" {
             // A constrained installer must never widen the underlying install grant.
             return ceiling
-                .min(self.provider_ceiling("system.packages.install", verb, read_only_clamp))
-                .min(self.provider_ceiling("system.packages.suggestions", PolicyVerb::Read, read_only_clamp));
+                .min(self.provider_ceiling("system.package.install", verb, read_only_clamp))
+                .min(self.provider_ceiling(
+                    "system.package.suggestion.inventory",
+                    PolicyVerb::Read,
+                    read_only_clamp,
+                ));
         }
         ceiling
     }
@@ -539,7 +566,8 @@ impl CapabilityPolicy {
         let req_str = ceiling.as_str();
         let caller_str = caller.as_str();
 
-        let (message, hint) = if read_only_clamp && matches!(verb, PolicyVerb::Write | PolicyVerb::Run)
+        let (message, hint) = if read_only_clamp
+            && matches!(verb, PolicyVerb::Write | PolicyVerb::Run)
         {
             (
                 format!(
@@ -578,7 +606,7 @@ impl CapabilityPolicy {
         })
     }
 
-    /// Compact exposure badge displayed in `s2 capabilities` (e.g. `"r:mesh w:local"`, `"stream:mesh"`).
+    /// Compact exposure badge displayed in `s2 capability.inventory` (e.g. `"r:mesh w:local"`, `"stream:mesh"`).
     pub fn effective_exposure_summary(
         &self,
         namespace: &str,
@@ -665,7 +693,10 @@ impl CapabilityPolicy {
             .ok_or_else(|| "cannot resolve home directory (USERPROFILE/HOME not set)".to_owned())?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create policy directory `{}`: {e}", parent.display())
+                format!(
+                    "failed to create policy directory `{}`: {e}",
+                    parent.display()
+                )
             })?;
         }
         let json = serde_json::to_string_pretty(self)
@@ -693,43 +724,127 @@ mod tests {
 
     #[test]
     fn conditions_respect_read_and_stream_boundaries() {
-        for source in ["system.telemetry.memory","system.conditions","system.power.readiness"] {
-            let mut p=CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
-            p.overrides.entry(source.into()).or_default().read=Some(TrustRing::Local);
-            for verb in [PolicyVerb::Read,PolicyVerb::Stream] {
-                assert!(p.check("system.conditions",verb,TrustRing::Mesh,true).is_err());
-                assert!(p.check("system.conditions/memory.pressure",verb,TrustRing::Mesh,true).is_err());
+        for source in [
+            "system.compute.memory.inventory",
+            "system.condition.inventory",
+            "system.power.readiness",
+        ] {
+            let mut p = CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
+            p.overrides.entry(source.into()).or_default().read = Some(TrustRing::Local);
+            for verb in [PolicyVerb::Read, PolicyVerb::Stream] {
+                assert!(
+                    p.check("system.condition.inventory", verb, TrustRing::Mesh, true)
+                        .is_err()
+                );
+                assert!(
+                    p.check(
+                        "system.condition.inventory/memory.pressure",
+                        verb,
+                        TrustRing::Mesh,
+                        true
+                    )
+                    .is_err()
+                );
             }
         }
     }
 
     #[test]
     fn readiness_respects_all_source_ceilings() {
-        for source in ["system.power", "system.power.thermal", "system.diagnostics", "system.power.batteries", "system.power.wol", "system.power.reboot_required",
-                       "system.power.telemetry", "system.power.inhibitors", "system.power.history"] {
+        for source in [
+            "system.power",
+            "system.thermal.readings",
+            "system.diagnostics",
+            "system.power.battery.inventory",
+            "system.power.wake_on_lan.inventory",
+            "system.power.reboot_required",
+            "system.power.source",
+            "system.power.inhibitors",
+            "system.power.history",
+        ] {
             let mut policy = CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
             let name = "system.power.readiness";
             policy.overrides.entry(name.into()).or_default().read = Some(TrustRing::Lan);
             policy.overrides.entry(source.into()).or_default().read = Some(TrustRing::Local);
-            assert_eq!(policy.effective_ceiling(name, PolicyVerb::Read, false), TrustRing::Local);
-            assert!(policy.check(name, PolicyVerb::Read, TrustRing::Mesh, true).is_err());
-            assert!(policy.check("system.conditions", PolicyVerb::Read, TrustRing::Mesh, true).is_err());
-            assert!(policy.check("system.conditions/thermal.pressure", PolicyVerb::Stream, TrustRing::Mesh, true).is_err());
-            assert!(policy.check("system.power.coverage", PolicyVerb::Read, TrustRing::Mesh, true).is_err());
-            assert!(policy.check("system.telemetry.suitable", PolicyVerb::Read, TrustRing::Mesh, true).is_err());
+            assert_eq!(
+                policy.effective_ceiling(name, PolicyVerb::Read, false),
+                TrustRing::Local
+            );
+            assert!(
+                policy
+                    .check(name, PolicyVerb::Read, TrustRing::Mesh, true)
+                    .is_err()
+            );
+            assert!(
+                policy
+                    .check(
+                        "system.condition.inventory",
+                        PolicyVerb::Read,
+                        TrustRing::Mesh,
+                        true
+                    )
+                    .is_err()
+            );
+            assert!(
+                policy
+                    .check(
+                        "system.condition.inventory/thermal.pressure",
+                        PolicyVerb::Stream,
+                        TrustRing::Mesh,
+                        true
+                    )
+                    .is_err()
+            );
+            assert!(
+                policy
+                    .check(
+                        "system.power.coverage",
+                        PolicyVerb::Read,
+                        TrustRing::Mesh,
+                        true
+                    )
+                    .is_err()
+            );
+            assert!(
+                policy
+                    .check(
+                        "system.host.suitable",
+                        PolicyVerb::Read,
+                        TrustRing::Mesh,
+                        true
+                    )
+                    .is_err()
+            );
         }
     }
 
     #[test]
     fn suggestion_install_cannot_bypass_package_install_or_read_only() {
         let mut policy = CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
-        let ns = "system.packages.suggestions.install";
+        let ns = "system.package.suggestion.install";
         policy.overrides.entry(ns.into()).or_default().run = Some(TrustRing::Lan);
-        policy.overrides.entry("system.packages.install".into()).or_default().run = Some(TrustRing::Local);
-        assert_eq!(policy.effective_ceiling(ns, PolicyVerb::Run, false), TrustRing::Local);
-        assert_eq!(policy.effective_ceiling(ns, PolicyVerb::Run, true), TrustRing::Off);
-        policy.overrides.entry("system.packages.suggestions".into()).or_default().read = Some(TrustRing::Off);
-        assert_eq!(policy.effective_ceiling(ns, PolicyVerb::Run, false), TrustRing::Off);
+        policy
+            .overrides
+            .entry("system.package.install".into())
+            .or_default()
+            .run = Some(TrustRing::Local);
+        assert_eq!(
+            policy.effective_ceiling(ns, PolicyVerb::Run, false),
+            TrustRing::Local
+        );
+        assert_eq!(
+            policy.effective_ceiling(ns, PolicyVerb::Run, true),
+            TrustRing::Off
+        );
+        policy
+            .overrides
+            .entry("system.package.suggestion.inventory".into())
+            .or_default()
+            .read = Some(TrustRing::Off);
+        assert_eq!(
+            policy.effective_ceiling(ns, PolicyVerb::Run, false),
+            TrustRing::Off
+        );
     }
 
     #[test]
@@ -737,6 +852,9 @@ mod tests {
         assert!(CapabilityPolicy::parse_json_strict("{not valid json").is_err());
         let ok = CapabilityPolicy::for_posture(PolicyPosture::LocalOnly);
         let serialized = serde_json::to_string(&ok).unwrap();
-        assert_eq!(CapabilityPolicy::parse_json_strict(&serialized).unwrap(), ok);
+        assert_eq!(
+            CapabilityPolicy::parse_json_strict(&serialized).unwrap(),
+            ok
+        );
     }
 }

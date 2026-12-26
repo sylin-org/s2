@@ -1,0 +1,354 @@
+use crate::relay::TransportSlot;
+use crate::{
+    DEFAULT_MDNS_TIMEOUT_MS, KoiBridge, PeerSignals, VerifiedHttpsTransport, http_client,
+    is_mutating_remote_cmd, member,
+};
+use s2_engine::{FleetProvider, S2Error, S2Response};
+use s2_spec::{CardTrust, FleetFailureKind, KoiSpaceSummary, MachineCard, ResourceWireQuery};
+use serde::Serialize;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+const REMOTE_EXEC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_EXEC_READ_TIMEOUT: Duration = Duration::from_secs(6);
+/// mDNS (`_s2._tcp.local.`) Gear-1 peer discovery + verified Koi HTTPS / ambient HTTP/1.1 Gear-2 execution provider.
+#[derive(Clone)]
+pub struct MdnsFleetProvider {
+    browse_timeout: Duration,
+    static_peers: Vec<String>,
+    pub(crate) koi: KoiBridge,
+    pub(crate) transport: TransportSlot,
+    pub(crate) exec_connect_timeout: Duration,
+    pub(crate) exec_read_timeout: Duration,
+}
+
+impl fmt::Debug for MdnsFleetProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MdnsFleetProvider")
+            .field("browse_timeout", &self.browse_timeout)
+            .field("static_peers", &self.static_peers)
+            .field("koi", &self.koi)
+            .field(
+                "has_verified_transport",
+                &self.transport.as_transport().is_some(),
+            )
+            .finish()
+    }
+}
+
+impl Default for MdnsFleetProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MdnsFleetProvider {
+    /// Constructs a provider reading optional `S2_MDNS_TIMEOUT_MS` (default `500`)
+    /// and `S2_PEERS` (comma-separated fallback URLs) environment variables.
+    pub fn new() -> Self {
+        let timeout_ms = std::env::var("S2_MDNS_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MDNS_TIMEOUT_MS);
+
+        let static_peers = std::env::var("S2_PEERS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        Self::with_config(Duration::from_millis(timeout_ms), static_peers)
+    }
+
+    /// Constructs a provider with an explicit mDNS browse duration and optional static fallback peer URLs.
+    pub fn with_config(browse_timeout: Duration, static_peers: Vec<String>) -> Self {
+        let koi = KoiBridge::from_env();
+        let transport = TransportSlot::from_koi(&koi);
+        Self {
+            browse_timeout,
+            static_peers,
+            koi,
+            transport,
+            exec_connect_timeout: REMOTE_EXEC_CONNECT_TIMEOUT,
+            exec_read_timeout: REMOTE_EXEC_READ_TIMEOUT,
+        }
+    }
+
+    /// Overrides the remote execution connect and read timeouts used by `remote_exec` and `remote_wire_query`.
+    pub fn with_exec_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
+        self.exec_connect_timeout = connect_timeout;
+        self.exec_read_timeout = read_timeout;
+        self
+    }
+
+    /// Overrides the opportunistic Koi runtime bridge URL (`None` disables Koi probing).
+    pub fn with_koi_url(mut self, url: Option<String>) -> Self {
+        self.koi = KoiBridge::new(url);
+        if !self.transport.is_custom() {
+            self.transport = TransportSlot::from_koi(&self.koi);
+        }
+        self
+    }
+
+    /// Injects an explicit [`VerifiedHttpsTransport`] implementation (or `None` to disable verified HTTPS transport).
+    pub fn with_verified_transport(
+        mut self,
+        transport: Option<Arc<dyn VerifiedHttpsTransport>>,
+    ) -> Self {
+        self.transport = TransportSlot::Custom(transport);
+        self
+    }
+
+    /// Derives decoupled identity, discovery, transport assurance, endpoint readiness, and host health signals for `peer`.
+    pub fn peer_signals(&self, peer: &MachineCard) -> PeerSignals {
+        let ctx = self.koi.fetch_space_context();
+        PeerSignals::from_card_and_koi(peer, ctx.as_ref())
+    }
+
+    /// Returns the configured mDNS browse window.
+    pub const fn browse_timeout(&self) -> Duration {
+        self.browse_timeout
+    }
+
+    /// Returns the configured static fallback peer URLs.
+    pub fn static_peers(&self) -> &[String] {
+        &self.static_peers
+    }
+}
+#[derive(Serialize)]
+pub(crate) struct ExecRequest<'a> {
+    pub(crate) cmd: &'a str,
+}
+
+fn bounded_map<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = items.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..items.len().min(s2_spec::DEFAULT_FLEET_MAX_CONCURRENCY) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    results[i].get_or_init(|| f(item));
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().expect("completed card job"))
+        .collect()
+}
+
+impl FleetProvider for MdnsFleetProvider {
+    fn local_fleet_id(&self) -> Option<String> {
+        let (host, _) = self.koi.local_member()?;
+        let label = host.split('.').nth(1)?;
+        Some(label.to_owned())
+    }
+
+    fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+        self.discover_for_query("all").map(|(cards, _)| cards)
+    }
+
+    fn discover_for_query(
+        &self,
+        target: &str,
+    ) -> Result<(Vec<MachineCard>, Vec<s2_engine::FleetHostFailure>), S2Error> {
+        let all = target.eq_ignore_ascii_case("all") || target == "*";
+        let mut cards = self.ordinary_cards();
+        let mut failures = Vec::new();
+        let context = self.koi.fetch_space_context();
+        if let Some(ctx) = &context {
+            cards.retain(|key, card| {
+                // An advertisement cannot replace a denied roster identity.
+                if ctx.expired_or_revoked_set.contains(key) {
+                    if all || key.eq_ignore_ascii_case(target) {
+                        failures.push(s2_engine::FleetHostFailure {
+                            host: key.clone(),
+                            kind: FleetFailureKind::PolicyDenied,
+                            error: "Koi membership is stale or unverified".into(),
+                        });
+                    }
+                    return false;
+                }
+                if ctx.verified_set.contains(key) {
+                    card.trust = CardTrust::Verified;
+                    card.https_url = ctx.mesh_s2_urls.get(key).cloned().unwrap_or_default();
+                } else {
+                    card.trust = CardTrust::Ambient;
+                    card.https_url.clear();
+                }
+                true
+            });
+        }
+        // Koi may have a current route even when this process received no
+        // multicast cards. Fetch missing cards only through member IPC.
+        if matches!(self.transport, TransportSlot::DefaultFromKoi(Some(_)))
+            && let Some(ctx) = context.filter(|ctx| !ctx.roster_stale)
+        {
+            let missing: Vec<_> = ctx
+                .mesh_s2_urls
+                .iter()
+                .filter(|(key, _)| {
+                    (all || key.eq_ignore_ascii_case(target))
+                        && !key.eq_ignore_ascii_case(&ctx.summary.machine_name)
+                        && ctx.verified_set.contains(*key)
+                        && !cards.contains_key(*key)
+                })
+                .collect();
+            let responses = bounded_map(&missing, |(key, url)| {
+                let response = member::post(
+                    &self.koi,
+                    url,
+                    br#"{"cmd":"card"}"#,
+                    self.exec_connect_timeout,
+                    self.exec_read_timeout,
+                )?;
+                if let S2Response::Card(mut card) = response
+                    && card.id.eq_ignore_ascii_case(key)
+                {
+                    card.trust = CardTrust::Verified;
+                    card.https_url = (*url).clone();
+                    Ok(card)
+                } else {
+                    Err((
+                        FleetFailureKind::InvalidResponse,
+                        "Koi member card identity mismatch".to_owned(),
+                    ))
+                }
+            });
+            for ((name, _), result) in missing.into_iter().zip(responses) {
+                match result {
+                    Ok(card) => {
+                        cards.insert(name.clone(), card);
+                    }
+                    Err((kind, error)) => failures.push(s2_engine::FleetHostFailure {
+                        host: name.clone(),
+                        kind,
+                        error,
+                    }),
+                }
+            }
+        }
+        Ok((cards.into_values().collect(), failures))
+    }
+
+    fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
+        let mutating = is_mutating_remote_cmd(cmd);
+
+        // Rule 1: Live remote mutations ALWAYS require verified Koi HTTPS identity + route.
+        if mutating {
+            if peer.trust != CardTrust::Verified {
+                return Err(S2Error::Adapter(format!(
+                    "refusing remote mutation on `{}`: requires verified Koi HTTPS identity and route (no downgrade to ambient HTTP)",
+                    peer.id
+                )));
+            }
+            return self.exec_verified(peer, cmd, true);
+        }
+
+        // Rule 2: Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
+        if peer.trust == CardTrust::Verified {
+            return self.exec_verified(peer, cmd, false);
+        }
+
+        // Rule 3: Ambient/standalone read-only telemetry executes over ambient HTTP cleanly without Koi.
+        let host = peer.address.trim();
+        if host.is_empty() {
+            return Err(S2Error::Adapter(format!(
+                "peer `{}` has an empty network address",
+                peer.id
+            )));
+        }
+
+        let port = u16::try_from(peer.port).map_err(|_| {
+            S2Error::Adapter(format!(
+                "peer `{}` has invalid TCP port {}",
+                peer.id, peer.port
+            ))
+        })?;
+        if port == 0 {
+            return Err(S2Error::Adapter(format!(
+                "peer `{}` has port 0 and cannot be contacted over HTTP",
+                peer.id
+            )));
+        }
+
+        http_client::http_post_json(
+            host,
+            port,
+            "/api/v1/s2",
+            &ExecRequest { cmd },
+            self.exec_connect_timeout,
+            self.exec_read_timeout,
+        )
+    }
+
+    fn supports_wire_query(&self) -> bool {
+        true
+    }
+
+    fn remote_wire_query(
+        &self,
+        peer: &MachineCard,
+        req: &ResourceWireQuery,
+    ) -> Result<S2Response, (FleetFailureKind, String)> {
+        // Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
+        if peer.trust == CardTrust::Verified {
+            return self.wire_query_verified(peer, req);
+        }
+
+        // Ambient/standalone read-only telemetry executes over ambient HTTP cleanly without Koi.
+        let host = peer.address.trim();
+        if host.is_empty() {
+            return Err((
+                FleetFailureKind::Unreachable,
+                format!("peer `{}` has an empty network address", peer.id),
+            ));
+        }
+
+        let port = u16::try_from(peer.port).map_err(|_| {
+            (
+                FleetFailureKind::Unreachable,
+                format!("peer `{}` has invalid TCP port {}", peer.id, peer.port),
+            )
+        })?;
+        if port == 0 {
+            return Err((
+                FleetFailureKind::Unreachable,
+                format!(
+                    "peer `{}` has port 0 and cannot be contacted over HTTP",
+                    peer.id
+                ),
+            ));
+        }
+
+        http_client::http_post_json_classified(
+            host,
+            port,
+            "/api/v1/s2",
+            req,
+            self.exec_connect_timeout,
+            self.exec_read_timeout,
+        )
+    }
+
+    fn koi_space_summary(&self) -> Option<KoiSpaceSummary> {
+        self.koi.fetch_space_context().map(|ctx| ctx.summary)
+    }
+
+    fn koi_explain(&self, target: &str) -> Option<serde_json::Value> {
+        self.koi.explain(target)
+    }
+}

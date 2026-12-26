@@ -4,6 +4,8 @@
 //! characters + 1-byte VGA color attributes), and `/dev/vcsu*` (4-byte little-endian
 //! UTF-32 Unicode code points) directly with zero subprocesses and zero C libraries.
 
+pub(crate) mod query;
+
 use s2_engine::S2Error;
 use s2_spec::{
     ConsoleScreen, ConsoleVtRecord, NamespaceAccess, NamespaceKind, NamespacePath,
@@ -377,7 +379,7 @@ pub fn list_console_vts_from(
         }
 
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.console.vts".to_owned(),
+            namespace: "system.console.inventory".to_owned(),
             host: "linux".to_owned(),
             reason: "no /dev/vcsa* virtual console devices present on this host".to_owned(),
             siblings: Vec::new(),
@@ -524,7 +526,7 @@ pub fn read_console_screen_from(
                 reason: format!(
                     "permission denied reading {device_label} — add your user to the `tty` group (see `s2 setup --check --category privileges`)"
                 ),
-                siblings: vec!["system.console.vts".to_owned()],
+                siblings: vec!["system.console.inventory".to_owned()],
             });
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {

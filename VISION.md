@@ -1,29 +1,20 @@
 # Vision
 
-## Thesis
+An operator should be able to ask which service owns a listening socket, see how the answer was obtained and preview a change without first learning three operating systems' process tools.
 
-S² turns live operating-system state into typed, queryable, policy-scoped records that humans, scripts, and AI agents inspect and control through one substrate across Windows, Linux, and FreeBSD.
+S² exposes typed observations through one [Catalog](docs/namespaces/MANIFEST.md). The same resource address works in a shell, a program and an assistant. A fleet request adds a target. A watch adds time. Neither should change the meaning of a field.
 
-Run one command for a point-in-time answer, watch the same query as a zero-idle stream, fan it out across a verified fleet, or replay recorded observations—without learning a different grammar for every tool, OS, or transport.
+## Principles
 
-- **Honest evidence first:** Distinguish `absent`, `unavailable`, `partial`, and `measured` state. Never fabricate `0` or `100% free` when a probe cannot read a sensor or counter.
-- **One compiler across every surface:** CLI, `/api/v1/s2`, Web Console, and stdio/HTTP MCP all share one `s2-engine` built on [LinqR](https://github.com/sylin-org/LinqR).
-- **Capability-scoped by construction:** Every caller enters through a 4-ring trust hierarchy (`off < local < mesh < lan`) enforced by LinqR `Permit`, `Guard`, and `Veil` rules—so denied columns vanish from discovery (`describe`, MCP `tools/list`, `wire_tool`) and cannot be probed through predicates.
-- **Zero idle load:** No background polling loops, file watchers, or media pipelines run until a subscriber activates them, and they tear down when the last subscriber leaves.
+- **Show the evidence.** An absent battery, a blocked sensor and a measured zero carry different information. Preserve the distinction through reports and aggregates.
+- **Respect the caller.** Discovery, predicates, results and streams follow the same [policy](SECURITY.md). A masked field must not become a way to test a secret.
+- **Keep observation proportional to demand.** A one-shot read ends when it answers. Shared watches and media sessions stop when the last subscriber leaves.
+- **Keep native differences visible.** Each adapter reports its backend and limits. The ten [contexts](docs/namespaces/STANDARD.md) define the shared vocabulary.
 
 ## Prelude
 
-**S²:Prelude** covers every release before `1.0.0` (starting with `v0.1.0`).
+Version 0.3.0 belongs to S²:Prelude, the period before 1.0. Pin the release when embedding the engine or automating operations. A change to grammar, schema or policy should have one documented meaning and a test at the public boundary.
 
-The CLI grammar, `/api/v1/s2`, the 2-tool MCP surface (`s2_discover`, `s2_exec`), and `s2-engine` are the working baseline. Keep everyday operator workflows steady while we exercise them across real workstations, servers, and fleets. When a concrete task exposes a problem with meaning, security, correctness, or cost, revisit the name, schema, or Rust API directly and remove the old path cleanly rather than carrying pre-1.0 compatibility baggage.
+## Graduating to 1.0
 
-Pin a release tag or revision when embedding `s2-engine` or scripting against pre-1.0 builds.
-
-### Graduating to `1.0.0`
-
-Moving from **S²:Prelude** to `1.0.0` requires:
-
-1. Freezing the canonical CLI grammar, `/api/v1/s2` wire envelopes, MCP tool contracts, and core `s2-spec` / `s2-engine` Rust APIs so downstream users can upgrade across `1.x` without breaking changes.
-2. Publishing `LinqR` `1.0.0` (so `S²` depends on versioned crates rather than a pinned Git revision).
-3. Keeping [Koi caller permissions](docs/epics/koi-caller-trust.md) consistent across platforms as fleet features expand.
-4. Maintaining green automated CI and reproducible release builds across Windows, Linux musl, and FreeBSD.
+The stability commitment starts when the CLI grammar, v2 resource envelope, MCP schemas and Rust interfaces can be supported across the 1.x series. That requires stable LinqR contracts, consistent member authorization and reproducible builds for all three operating systems. [Contributors](CONTRIBUTING.md) can help by turning a real operator question into a small, repeatable fixture.

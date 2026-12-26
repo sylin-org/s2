@@ -68,7 +68,7 @@ impl Signal {
         let mut state = r.basis.unwrap_or_else(|| r.status.as_str().to_owned());
         if let Some(t) = p {
             let discrete = match r.namespace.as_str() {
-                "system.power.source" if state == "observed" => crate::resource_models::source(t),
+                "system.power.source" if state == "observed" => s2_spec::context::power::source(t),
                 "system.power.external.online" if state == "observed" => t
                     .external_online
                     .map(|v| if v { "online" } else { "offline" }.into()),
@@ -228,7 +228,7 @@ fn observe(engine: &S2Engine, ring: TrustRing, read_only: bool, generation: u64)
             "system.power.battery.charge",
             "system.power.history",
             "system.power.inhibitors",
-            "system.telemetry.memory",
+            "system.compute.memory.inventory",
         ]
         .iter()
         .all(|p| permitted(p))
@@ -506,45 +506,56 @@ pub(super) fn subscribe(
 mod tests {
     use super::*;
     use crate::{
-        AdapterInfo, FixtureAdapter, HostFacts, PlatformAdapter, S2Command, parse_command_str,
+        AdapterInfo, FixtureAdapter, HostFacts, HostAdapter, ComputeAdapter, StorageAdapter,
+        DeviceAdapter, RuntimeAdapter, NetworkAdapter, PowerAdapter, PackagesAdapter,
+        DesktopAdapter, MetaAdapter, S2Command, parse_command_str,
     };
     use futures_util::StreamExt;
     use s2_spec::{MutationReceipt, NamespaceDescriptor, NamespaceRule};
 
     struct SwitchingPower(AtomicU64);
-    impl PlatformAdapter for SwitchingPower {
+    impl HostAdapter for SwitchingPower {
         fn info(&self) -> AdapterInfo {
             FixtureAdapter.info()
         }
+
         fn host_facts(&self) -> Result<HostFacts, S2Error> {
             FixtureAdapter.host_facts()
         }
+    }
+
+    impl ComputeAdapter for SwitchingPower {
         fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
             FixtureAdapter.memory_pools()
         }
+    }
+
+    impl StorageAdapter for SwitchingPower {
         fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
             FixtureAdapter.storage_volumes()
         }
+    }
+
+    impl DeviceAdapter for SwitchingPower {
         fn devices(
             &self,
         ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
             FixtureAdapter.devices()
         }
+    }
+
+    impl RuntimeAdapter for SwitchingPower {
         fn services(
             &self,
             point_key: Option<&str>,
         ) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
             FixtureAdapter.services(point_key)
         }
+
         fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
             FixtureAdapter.processes()
         }
-        fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
-            FixtureAdapter.sockets()
-        }
-        fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
-            FixtureAdapter.metrics()
-        }
+
         fn service_verb(
             &self,
             id: &str,
@@ -553,10 +564,15 @@ mod tests {
         ) -> Result<MutationReceipt, S2Error> {
             FixtureAdapter.service_verb(id, verb, dry_run)
         }
-        fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
-            FixtureAdapter.namespace_capabilities()
-        }
+    }
 
+    impl NetworkAdapter for SwitchingPower {
+        fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
+    }
+
+    impl PowerAdapter for SwitchingPower {
         fn power_telemetry(&self) -> Result<Vec<PowerTelemetry>, S2Error> {
             let mut t = FixtureAdapter.power_telemetry()?.remove(0);
             let inserted = self.0.fetch_add(1, Ordering::Relaxed) > 0;
@@ -567,6 +583,26 @@ mod tests {
             t.battery_percent = inserted.then_some(33.);
             Ok(vec![t])
         }
+    }
+
+    impl PackagesAdapter for SwitchingPower {}
+
+    impl DesktopAdapter for SwitchingPower {}
+
+    impl MetaAdapter for SwitchingPower {
+        fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
+
+        fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
+            FixtureAdapter.namespace_capabilities()
+        }
+    }
+
+    #[cfg(feature = "media")]
+    impl crate::adapter::MediaAdapter for SwitchingPower {
+        fn media_host(&self) -> String { self.info().adapter_id }
+
     }
 
     fn watch(text: &str) -> WatchSpec {

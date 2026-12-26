@@ -1,7 +1,7 @@
 //! Read-only, host-local observations. Never refresh a repository or open a capture stream.
 mod hardware;
 
-use crate::{desktop, namespaces, packages};
+use crate::{desktop, packages};
 use s2_spec::{PackageManagerInfo, PackageSuggestion};
 
 #[derive(Default)]
@@ -47,7 +47,7 @@ fn recommend(manager: &PackageManagerInfo, p: &Signals) -> Vec<PackageSuggestion
             "display-outputs",
             "wlr-randr",
             "wlr-randr",
-            "system.display.monitors",
+            "system.display.inventory",
             "enable",
             "A wlroots session is active. Enumerate its outputs with wlr-randr.",
         );
@@ -101,7 +101,7 @@ fn recommend(manager: &PackageManagerInfo, p: &Signals) -> Vec<PackageSuggestion
         let capability = if p.output {
             "system.display.capture"
         } else {
-            "system.audio.devices"
+            "system.audio.inventory"
         };
         add(
             "media-codecs",
@@ -126,10 +126,10 @@ pub(crate) fn collect() -> Vec<PackageSuggestion> {
 }
 
 fn media(manager: &PackageManagerInfo) -> Vec<PackageSuggestion> {
-    let probe = namespaces::probe_host_namespaces();
-    let has = namespaces::command_in_path;
+    let probe = crate::probe::probe_host_namespaces();
+    let has = crate::command::command_in_path;
     let mut p = Signals {
-        audio: probe.audio != namespaces::AudioBackend::None,
+        audio: probe.audio != crate::probe::AudioBackend::None,
         has_ffmpeg: has("ffmpeg"),
         has_jpeg: has("cjpeg"),
         ..Signals::default()
