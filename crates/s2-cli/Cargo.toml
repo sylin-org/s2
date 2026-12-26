@@ -10,6 +10,9 @@ license.workspace = true
 name = "s2"
 path = "src/main.rs"
 
+[features]
+history = ["s2-engine/history"]
+
 [dependencies]
 s2-spec.workspace = true
 s2-engine.workspace = true

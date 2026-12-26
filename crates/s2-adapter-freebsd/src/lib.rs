@@ -12,8 +12,10 @@ pub mod packages;
 pub mod processes;
 pub mod services;
 pub mod setup;
+mod telemetry;
 pub mod sockets;
 pub mod storage;
+mod suggestions;
 
 use host::CpuTimeSample;
 use namespaces::{CachedProbe, FreeBsdNamespaceProbe, TtyAppearanceState};
@@ -160,6 +162,34 @@ impl PlatformAdapter for FreeBsdAdapter {
         caps
     }
 
+    fn thermal_readings(&self) -> Vec<s2_spec::ThermalReading> {
+        telemetry::thermal()
+    }
+
+    fn power_snapshot(&self) -> Result<(s2_spec::PowerTelemetry, Option<Vec<s2_spec::BatteryReading>>), S2Error> {
+        Ok(telemetry::snapshot())
+    }
+
+    fn batteries(&self) -> Option<Vec<s2_spec::BatteryReading>> {
+        telemetry::batteries()
+    }
+
+    fn power_telemetry(&self) -> Result<Vec<s2_spec::PowerTelemetry>, S2Error> {
+        Ok(vec![telemetry::power()])
+    }
+
+    fn diagnostics(&self) -> Result<Vec<s2_spec::DiagnosticReading>, S2Error> {
+        Ok(telemetry::diagnostics())
+    }
+
+    fn power_history(&self) -> Result<Vec<s2_spec::PowerEvent>, S2Error> {
+        telemetry::power_history().ok_or_else(|| S2Error::CapabilityUnavailable {
+            namespace: "system.power.history".into(), host: self.info().adapter_id,
+            reason: "The OS source is unavailable, access is restricted, or its output was not recognized".into(),
+            siblings: vec!["system.power.telemetry".into()],
+        })
+    }
+
     fn power_status(&self) -> Result<PowerStatus, S2Error> {
         Ok(operator::read_power_status(&self.power_scheduler))
     }
@@ -199,6 +229,27 @@ impl PlatformAdapter for FreeBsdAdapter {
 
     fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
         Ok(packages::detect_package_managers())
+    }
+
+    fn package_suggestions(&self) -> Result<Vec<s2_spec::PackageSuggestion>, S2Error> {
+        let mut rows = suggestions::hardware();
+        if namespaces::probe_host_namespaces().audio != namespaces::AudioBackend::OssMixer
+            || cmd::command_in_path("ffmpeg")
+        {
+            return Ok(rows);
+        }
+        rows.push(s2_spec::PackageSuggestion {
+            id: "media-codecs".into(),
+            name: "ffmpeg".into(),
+            manager: "pkg".into(),
+            category: "media".into(),
+            capability: "system.audio.devices".into(),
+            benefit: "extend".into(),
+            helper: "ffmpeg".into(),
+            reason: "OSS audio is present. Add optional external transcoding tools. S² retains its existing mixer capabilities.".into(),
+            installable: cmd::command_in_path("pkg"),
+        });
+        Ok(rows)
     }
 
     fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {

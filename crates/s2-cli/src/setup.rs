@@ -233,7 +233,7 @@ where
     WErr: Write,
     F: FnMut(&str) -> io::Result<CommandOutcome>,
 {
-    let report = match engine.setup_check(setup_opts.category) {
+    let mut report = match engine.setup_check(setup_opts.category) {
         Ok(r) => r,
         Err(err) => {
             let formatted = render::render_error(&err, as_json, compact);
@@ -241,6 +241,18 @@ where
             return ExitCode::FAILURE;
         }
     };
+
+    if matches!(setup_opts.category, None | Some(s2_spec::SetupCategory::media_desktop))
+        && engine.check_policy("system.packages.suggestions", s2_spec::PolicyVerb::Read, s2_spec::TrustRing::Local, false).is_ok()
+    {
+        report.suggested_package_count = engine.adapter().package_suggestions().ok().map(|rows| {
+            if setup_opts.category.is_some() {
+                rows.iter().filter(|row| row.category == "media").count()
+            } else {
+                rows.len()
+            }
+        });
+    }
 
     if as_json {
         let rendered = render::render_json(&S2Response::Setup(report), compact);

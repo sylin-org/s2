@@ -19,6 +19,7 @@ futures-util.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Wdk_System_SystemInformation",
+    "Wdk_Graphics_Direct3D",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Devices_Properties",
@@ -51,6 +52,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

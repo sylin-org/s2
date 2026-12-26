@@ -1,161 +1,275 @@
-use crate::S2_MDNS_SERVICE_TYPE;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use crate::{KoiBridge, S2_MDNS_SERVICE_TYPE};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use s2_engine::S2Error;
 use s2_spec::MachineCard;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
 
-/// Advertises a local host's [`MachineCard`] on the LAN via mDNS (`_s2._tcp.local.`).
-///
-/// Uses `mdns-sd` with `.enable_addr_auto()` so active non-loopback LAN interfaces
-/// are announced automatically. Dropping or calling [`MdnsAdvertiser::shutdown`]
-/// cleanly unregisters the service so leaving peers disappear promptly.
-pub struct MdnsAdvertiser {
-    daemon: ServiceDaemon,
-    fullname: String,
-    service_port: u16,
-    active: bool,
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Link {
+    name: String,
+    ip: IpAddr,
+    index: Option<u32>,
+    p2p: bool,
 }
 
-impl MdnsAdvertiser {
-    /// Starts advertising `card` on `port` over `_s2._tcp.local.`.
-    pub fn start(card: &MachineCard, port: u16) -> Result<Self, S2Error> {
-        let daemon = ServiceDaemon::new()
-            .map_err(|e| S2Error::Adapter(format!("failed to start mDNS advertiser daemon: {e}")))?;
-        let info = build_service_info(card, port)?;
-        let fullname = info.get_fullname().to_owned();
+pub(crate) fn usable(ip: IpAddr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && match ip {
+            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast() && ip.octets()[0] != 0,
+            IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
+        }
+}
 
-        daemon.register(info).map_err(|e| {
-            shutdown_daemon_quietly(&daemon);
-            S2Error::Adapter(format!("failed to register mDNS service `{fullname}`: {e}"))
-        })?;
+fn internal(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "docker",
+        "virbr",
+        "cni",
+        "podman",
+        "vethernet (wsl",
+        "vethernet (default switch)",
+        "vethernet (docker",
+    ]
+    .iter()
+    .any(|prefix| n.starts_with(prefix))
+        || n == "wsl"
+        || (n.starts_with("veth") && !n.starts_with("vethernet"))
+        || n.strip_prefix("br-")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
 
-        Ok(Self {
-            daemon,
-            fullname,
-            service_port: port,
-            active: true,
+#[derive(Debug, PartialEq, Eq)]
+enum Preference {
+    Standalone,
+    Wait,
+    Koi(Ipv4Addr),
+}
+
+fn preference(info: &serde_json::Value) -> Preference {
+    if info.get("active").and_then(|v| v.as_bool()) != Some(true) {
+        return Preference::Standalone;
+    }
+    match info.get("lan_ip") {
+        None => Preference::Standalone,
+        Some(v) => v
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .map(Preference::Koi)
+            .unwrap_or(Preference::Wait),
+    }
+}
+
+fn select(
+    links: impl Iterator<Item = (Link, bool)>,
+    bind: IpAddr,
+    koi: Preference,
+    route: Option<IpAddr>,
+) -> Option<Link> {
+    let explicit = !bind.is_unspecified();
+    links
+        .filter(|(link, up)| {
+            if !up || !usable(link.ip) || link.ip.is_ipv4() != bind.is_ipv4() {
+                return false;
+            }
+            if explicit {
+                return link.ip == bind;
+            }
+            if link.p2p || internal(&link.name) {
+                return false;
+            }
+            match koi {
+                Preference::Standalone => true,
+                Preference::Wait => false,
+                Preference::Koi(ip) => link.ip == ip,
+            }
         })
+        .map(|(link, _)| link)
+        .min_by(|a, b| (Some(a.ip) != route, a).cmp(&(Some(b.ip) != route, b)))
+}
+
+fn choose(bind: IpAddr, koi: Option<&KoiBridge>) -> Option<Link> {
+    let standalone = bind.is_unspecified() && bind.is_ipv4();
+    let pref = if standalone {
+        koi.and_then(KoiBridge::lan_snapshot)
+            .as_ref()
+            .map(preference)
+            .unwrap_or(Preference::Standalone)
+    } else {
+        Preference::Standalone
+    };
+    let route = if standalone && pref == Preference::Standalone {
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .ok()
+            .and_then(|s| {
+                s.connect("192.0.2.1:80").ok()?;
+                Some(s.local_addr().ok()?.ip())
+            })
+    } else {
+        None
+    };
+    let links = if_addrs::get_if_addrs().ok()?.into_iter().map(|i| {
+        let up = i.is_oper_up();
+        (
+            Link {
+                p2p: i.is_p2p(),
+                ip: i.ip(),
+                name: i.name,
+                index: i.index,
+            },
+            up,
+        )
+    });
+    select(links, bind, pref, route)
+}
+
+/// Use the same IPv4 selection for browse and publish. A daemon with
+/// no eligible link must never enqueue even a PTR question.
+pub(crate) fn browse_daemon(koi: &KoiBridge) -> Option<ServiceDaemon> {
+    let link = choose(Ipv4Addr::UNSPECIFIED.into(), Some(koi))?;
+    let daemon = ServiceDaemon::new().ok()?;
+    if daemon.disable_interface(IfKind::All).is_err()
+        || daemon.enable_interface(IfKind::Addr(link.ip)).is_err()
+    {
+        let _ = daemon.shutdown();
+        return None;
     }
+    Some(daemon)
+}
 
-    /// Re-registers updated TXT properties for the advertised host (e.g., on `health` or `anomalies` change).
-    pub fn update(&mut self, card: &MachineCard) -> Result<(), S2Error> {
-        if !self.active {
-            return Err(S2Error::Adapter(
-                "cannot update mDNS advertiser after shutdown".to_owned(),
-            ));
-        }
+struct Publication {
+    daemon: ServiceDaemon,
+    link: Link,
+    fullname: String,
+}
 
-        let info = build_service_info(card, self.service_port)?;
-        let new_fullname = info.get_fullname().to_owned();
-
-        if new_fullname != self.fullname
-            && let Ok(rx) = self.daemon.unregister(&self.fullname)
-        {
-            let _ = rx.recv_timeout(SHUTDOWN_WAIT);
-        }
-
-        self.daemon.register(info).map_err(|e| {
-            S2Error::Adapter(format!(
-                "failed to update mDNS service `{new_fullname}`: {e}"
-            ))
-        })?;
-        self.fullname = new_fullname;
-        Ok(())
-    }
-
-    /// Returns the fully qualified DNS-SD instance name (e.g. `node-zero._s2._tcp.local.`).
-    pub fn fullname(&self) -> &str {
-        &self.fullname
-    }
-
-    /// Returns the advertised TCP port.
-    pub const fn port(&self) -> u16 {
-        self.service_port
-    }
-
-    /// Cleanly unregisters the service and shuts down the underlying mDNS daemon.
-    pub fn shutdown(mut self) {
-        self.shutdown_inner();
-    }
-
-    fn shutdown_inner(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-
+impl Drop for Publication {
+    fn drop(&mut self) {
         if let Ok(rx) = self.daemon.unregister(&self.fullname) {
             let _ = rx.recv_timeout(SHUTDOWN_WAIT);
         }
-        shutdown_daemon_quietly(&self.daemon);
-    }
-}
-
-impl Drop for MdnsAdvertiser {
-    fn drop(&mut self) {
-        self.shutdown_inner();
-    }
-}
-
-fn shutdown_daemon_quietly(daemon: &ServiceDaemon) {
-    if let Ok(rx) = daemon.shutdown() {
-        let _ = rx.recv_timeout(SHUTDOWN_WAIT);
-    }
-}
-
-/// Probes the OS routing table (zero packets sent) for the host's primary non-loopback LAN IPv4.
-///
-/// On dual-stack hosts (notably FreeBSD with `inet6 accept_rtadv` ULA addresses), `mdns-sd`'s
-/// `.enable_addr_auto()` can advertise only an IPv6 ULA even when `s2 serve` is bound to IPv4
-/// `0.0.0.0`. Passing the explicit primary LAN IPv4 ensures peers always receive a reachable A record.
-fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
-    for probe in ["192.0.2.1:80", "10.255.255.254:80", "192.168.0.1:80"] {
-        let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            continue;
-        };
-        if sock.connect(probe).is_ok()
-            && let Ok(local) = sock.local_addr()
-            && let IpAddr::V4(v4) = local.ip()
-            && !v4.is_loopback()
-            && !v4.is_unspecified()
-            && !v4.is_link_local()
-        {
-            return Some(v4);
+        if let Ok(rx) = self.daemon.shutdown() {
+            let _ = rx.recv_timeout(SHUTDOWN_WAIT);
         }
     }
-    None
 }
 
-fn build_service_info(card: &MachineCard, port: u16) -> Result<ServiceInfo, S2Error> {
-    let instance = sanitize_instance(&card.id);
-    let host_label = sanitize_host(&card.id);
-    let host_name = format!("{host_label}.local.");
-    let mut properties: HashMap<String, String> = card.to_mdns_txt().into_iter().collect();
+/// IPv4 listeners publish one eligible A record. A machine without an
+/// eligible link stays idle until the next reconciliation.
+pub struct MdnsAdvertiser {
+    publication: Option<Publication>,
+    addr: SocketAddr,
+    fullname: String,
+    card: MachineCard,
+    koi: Option<KoiBridge>,
+}
 
-    // On FreeBSD, when a privileged daemon (e.g. `root koi`) already holds `udp4 *:5353`,
-    // BSD's same-UID `SO_REUSEPORT` rule lets unprivileged `mdns-sd` bind only `udp6 *:5353`,
-    // causing `mdns-sd` to emit only AAAA records. Embedding the primary LAN IPv4 in TXT (`ip4`)
-    // lets peers connect over IPv4 even when discovery happened over IPv6 multicast.
-    if let Some(ipv4) = detect_primary_lan_ipv4() {
-        properties.insert("ip4".to_owned(), ipv4.to_string());
+impl MdnsAdvertiser {
+    pub fn start(card: &MachineCard, port: u16) -> Result<Self, S2Error> {
+        Self::start_on(card, SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), None)
     }
 
-    let info = ServiceInfo::new(
+    pub fn start_on(
+        card: &MachineCard,
+        addr: SocketAddr,
+        koi: Option<KoiBridge>,
+    ) -> Result<Self, S2Error> {
+        let mut adv = Self {
+            publication: None,
+            addr,
+            fullname: format!("{}.{S2_MDNS_SERVICE_TYPE}", sanitize_instance(&card.id)),
+            card: card.clone(),
+            koi,
+        };
+        adv.reconcile(None)?;
+        Ok(adv)
+    }
+
+    pub fn update(&mut self, card: &MachineCard) -> Result<(), S2Error> {
+        self.reconcile(Some(card))
+    }
+
+    pub fn reconcile(&mut self, card: Option<&MachineCard>) -> Result<(), S2Error> {
+        let link = choose(self.addr.ip(), self.koi.as_ref());
+        let changed = card
+            .is_some_and(|c| c.id != self.card.id || c.to_mdns_txt() != self.card.to_mdns_txt());
+        if let Some(card) = card {
+            self.card = card.clone();
+        }
+        if link.as_ref() == self.publication.as_ref().map(|p| &p.link) && !changed {
+            return Ok(());
+        }
+        let Some(link) = link else {
+            self.publication = None;
+            return Ok(());
+        };
+        let fullname = format!(
+            "{}.{S2_MDNS_SERVICE_TYPE}",
+            sanitize_instance(&self.card.id)
+        );
+        if self
+            .publication
+            .as_ref()
+            .is_some_and(|p| p.link != link || p.fullname != fullname)
+        {
+            self.publication = None;
+        }
+        let info = build_service_info(&self.card, self.addr.port(), link.ip)?;
+        self.fullname = info.get_fullname().to_owned();
+        let err = |e| S2Error::Adapter(format!("mDNS registration failed: {e}"));
+        let publication = if let Some(p) = self.publication.take() {
+            p
+        } else {
+            let p = Publication {
+                daemon: ServiceDaemon::new().map_err(err)?,
+                link,
+                fullname: self.fullname.clone(),
+            };
+            p.daemon.disable_interface(IfKind::All).map_err(err)?;
+            p.daemon
+                .enable_interface(IfKind::Addr(p.link.ip))
+                .map_err(err)?;
+            p
+        };
+        publication.daemon.register(info).map_err(err)?;
+        self.publication = Some(publication);
+        Ok(())
+    }
+
+    pub fn address(&self) -> Option<IpAddr> {
+        self.publication.as_ref().map(|p| p.link.ip)
+    }
+    pub fn fullname(&self) -> &str {
+        &self.fullname
+    }
+    pub const fn port(&self) -> u16 {
+        self.addr.port()
+    }
+    pub fn shutdown(self) {
+        drop(self)
+    }
+}
+
+fn build_service_info(card: &MachineCard, port: u16, ip: IpAddr) -> Result<ServiceInfo, S2Error> {
+    let mut properties: HashMap<String, String> = card.to_mdns_txt().into_iter().collect();
+    if ip.is_ipv4() {
+        properties.insert("ip4".into(), ip.to_string());
+    }
+    ServiceInfo::new(
         S2_MDNS_SERVICE_TYPE,
-        &instance,
-        &host_name,
-        "",
+        &sanitize_instance(&card.id),
+        &format!("{}.local.", sanitize_host(&card.id)),
+        ip,
         port,
         properties,
     )
-    .map_err(|e| S2Error::Adapter(format!("failed to build mDNS ServiceInfo: {e}")))?
-    .enable_addr_auto();
-
-    Ok(info)
+    .map_err(|e| S2Error::Adapter(format!("failed to build mDNS ServiceInfo: {e}")))
 }
 
 /// Sanitizes an arbitrary host ID into a valid RFC 1035 / mDNS single host label (`<= 63` bytes).
@@ -210,6 +324,166 @@ pub(crate) fn sanitize_instance(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn link(name: &str, ip: &str) -> (Link, bool) {
+        (
+            Link {
+                name: name.into(),
+                ip: ip.parse().unwrap(),
+                index: Some(1),
+                p2p: false,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn interfaces_do_not_depend_on_enumeration_or_private_range() {
+        let wildcard = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let lan = link("eth0", "192.168.50.5");
+        let docker = link("docker0", "172.17.0.1");
+        for links in [[lan.clone(), docker.clone()], [docker.clone(), lan.clone()]] {
+            assert_eq!(
+                select(
+                    links.into_iter(),
+                    wildcard,
+                    Preference::Standalone,
+                    Some(docker.0.ip)
+                ),
+                Some(lan.0.clone())
+            );
+        }
+        assert_eq!(
+            select(
+                [docker.clone()].into_iter(),
+                wildcard,
+                Preference::Standalone,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            select(
+                [docker.clone()].into_iter(),
+                docker.0.ip,
+                Preference::Standalone,
+                None
+            ),
+            Some(docker.0)
+        );
+        let isolated = link("en0", "172.22.5.7");
+        let isolated_links = [isolated.clone(), lan.clone()];
+        assert_eq!(
+            select(
+                isolated_links.clone().into_iter(),
+                wildcard,
+                Preference::Standalone,
+                None
+            ),
+            Some(isolated.0.clone())
+        );
+        assert_eq!(
+            select(
+                isolated_links.clone().into_iter(),
+                wildcard,
+                Preference::Standalone,
+                Some(lan.0.ip)
+            ),
+            Some(lan.0.clone())
+        );
+        assert_eq!(
+            select(
+                isolated_links.into_iter(),
+                wildcard,
+                Preference::Koi("172.22.5.7".parse().unwrap()),
+                Some(lan.0.ip)
+            ),
+            Some(isolated.0.clone())
+        );
+        assert_eq!(
+            select(
+                [lan.clone()].into_iter(),
+                isolated.0.ip,
+                Preference::Standalone,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            select([lan.clone()].into_iter(), wildcard, Preference::Wait, None),
+            None
+        );
+        assert_eq!(
+            select(
+                [lan].into_iter(),
+                wildcard,
+                Preference::Koi("172.22.5.7".parse().unwrap()),
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reject_unusable_links_and_distinguish_null_from_legacy() {
+        let mut down = link("en1", "192.168.0.2");
+        down.1 = false;
+        let mut vpn = link("tun0", "10.8.0.1");
+        vpn.0.p2p = true;
+        assert_eq!(
+            select(
+                [vpn.clone()].into_iter(),
+                vpn.0.ip,
+                Preference::Standalone,
+                None
+            ),
+            Some(vpn.0.clone())
+        );
+        let ips = [
+            down,
+            vpn,
+            link("WSL", "172.23.0.1"),
+            link("vEthernet (WSL)", "172.22.1.1"),
+            link("vethabc", "192.168.1.1"),
+            link("br-abc012", "192.168.0.1"),
+            link("eth3", "0.0.0.0"),
+            link("wlan0", "169.254.1.2"),
+            link("lo", "127.0.0.1"),
+            link("eth4", "224.0.0.251"),
+        ];
+        let wildcard = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            select(
+                ips.clone().into_iter(),
+                wildcard,
+                Preference::Standalone,
+                None
+            ),
+            None
+        );
+        let eth = link("vEthernet (External)", "10.1.0.2");
+        assert_eq!(
+            select(
+                ips.into_iter().chain([eth.clone()]),
+                wildcard,
+                Preference::Standalone,
+                None
+            ),
+            Some(eth.0)
+        );
+        assert_eq!(
+            preference(&serde_json::json!({"active":true,"lan_ip":null})),
+            Preference::Wait
+        );
+        assert_eq!(
+            preference(&serde_json::json!({"active":true})),
+            Preference::Standalone
+        );
+        assert_eq!(
+            preference(&serde_json::json!({"active":false,"lan_ip":null})),
+            Preference::Standalone
+        );
+    }
 
     #[test]
     fn sanitize_host_normalizes_to_rfc_label() {

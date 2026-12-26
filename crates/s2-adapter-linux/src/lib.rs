@@ -15,8 +15,11 @@ pub mod packages;
 pub mod processes;
 pub mod services;
 pub mod setup;
+mod telemetry;
+mod heat;
 pub mod sockets;
 pub mod storage;
+mod suggestions;
 
 pub use identity::InitSystem;
 
@@ -44,6 +47,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
+// Package installs invalidate the next probe without disrupting an active encoder.
+#[derive(Default)]
+struct HelperProbes {
+    display: OnceLock<DisplayEncoderProbe>,
+    media: OnceLock<LinuxMediaProbe>,
+}
+
 /// Native `#![forbid(unsafe_code)]` Linux adapter backed by `/proc`, `/sys` (PCI/USB/DRM/net/block),
 /// and `systemd` / `OpenRC` / `runit` service management.
 pub struct LinuxAdapter {
@@ -51,13 +61,16 @@ pub struct LinuxAdapter {
     cpu_sample: Mutex<Option<CpuStatSample>>,
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
-    display_encoder_probe: OnceLock<DisplayEncoderProbe>,
-    media_probe: OnceLock<LinuxMediaProbe>,
+    helpers: Mutex<Arc<HelperProbes>>,
     power_scheduler: Arc<PowerActionScheduler>,
     update_jobs: UpdateJobManager,
 }
 
 impl LinuxAdapter {
+    fn helpers(&self) -> Arc<HelperProbes> {
+        Arc::clone(&self.helpers.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// Creates a live Linux adapter, passively detecting `systemd`, `OpenRC`, or `runit`.
     pub fn new() -> Self {
         Self::with_init_system(InitSystem::detect())
@@ -70,8 +83,7 @@ impl LinuxAdapter {
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
-            display_encoder_probe: OnceLock::new(),
-            media_probe: OnceLock::new(),
+            helpers: Mutex::default(),
             power_scheduler: Arc::new(PowerActionScheduler::new()),
             update_jobs: UpdateJobManager::new(),
         }
@@ -89,8 +101,7 @@ impl LinuxAdapter {
                 captured_at: Instant::now(),
             })),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
-            display_encoder_probe: OnceLock::new(),
-            media_probe: OnceLock::new(),
+            helpers: Mutex::default(),
             power_scheduler: Arc::new(PowerActionScheduler::new()),
             update_jobs: UpdateJobManager::new(),
         }
@@ -269,6 +280,46 @@ impl PlatformAdapter for LinuxAdapter {
             .map_err(|e| console::attach_host(e, &host))
     }
 
+    fn thermal_readings(&self) -> Vec<s2_spec::ThermalReading> {
+        heat::thermal()
+    }
+
+    fn last_battery_presence(&self) -> Option<s2_spec::HistoricalSignal> {
+        telemetry::last_battery_presence()
+    }
+
+    fn power_snapshot(&self) -> Result<(s2_spec::PowerTelemetry, Option<Vec<s2_spec::BatteryReading>>), S2Error> {
+        Ok(telemetry::snapshot())
+    }
+
+    fn batteries(&self) -> Option<Vec<s2_spec::BatteryReading>> {
+        telemetry::batteries()
+    }
+
+    fn power_telemetry(&self) -> Result<Vec<s2_spec::PowerTelemetry>, S2Error> {
+        Ok(vec![telemetry::power()])
+    }
+
+    fn diagnostics(&self) -> Result<Vec<s2_spec::DiagnosticReading>, S2Error> {
+        Ok(telemetry::diagnostics())
+    }
+
+    fn power_inhibitors(&self) -> Result<Vec<s2_spec::PowerInhibitor>, S2Error> {
+        telemetry::power_inhibitors().ok_or_else(|| S2Error::CapabilityUnavailable {
+            namespace: "system.power.inhibitors".into(), host: self.info().adapter_id,
+            reason: "The OS source is unavailable, access is restricted, or its output was not recognized".into(),
+            siblings: vec!["system.power.telemetry".into()],
+        })
+    }
+
+    fn power_history(&self) -> Result<Vec<s2_spec::PowerEvent>, S2Error> {
+        telemetry::power_history().ok_or_else(|| S2Error::CapabilityUnavailable {
+            namespace: "system.power.history".into(), host: self.info().adapter_id,
+            reason: "The OS source is unavailable, access is restricted, or its output was not recognized".into(),
+            siblings: vec!["system.power.telemetry".into()],
+        })
+    }
+
     fn power_status(&self) -> Result<PowerStatus, S2Error> {
         Ok(operator::read_power_status(&self.power_scheduler))
     }
@@ -311,6 +362,10 @@ impl PlatformAdapter for LinuxAdapter {
         Ok(packages::detect_package_managers())
     }
 
+    fn package_suggestions(&self) -> Result<Vec<s2_spec::PackageSuggestion>, S2Error> {
+        Ok(suggestions::collect())
+    }
+
     fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {
         packages::list_installed_packages()
     }
@@ -327,7 +382,16 @@ impl PlatformAdapter for LinuxAdapter {
     ) -> Result<NamespaceReceipt, S2Error> {
         let elevated = self.info().elevation.is_privileged();
         let host = self.host_label();
-        packages::execute_package_action(&host, elevated, action, args, dry_run)
+        let result = packages::execute_package_action(&host, elevated, action, args, dry_run);
+        if !dry_run && matches!(action, "install" | "remove" | "upgrade") {
+            // A failed transaction may also have installed some packages.
+            *self.helpers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::default();
+            let mut cache = self.ns_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.as_ref().is_some_and(|entry| !entry.pinned) {
+                *cache = None;
+            }
+        }
+        result
     }
 
     fn system_update_status(&self) -> Result<SystemUpdateStatus, S2Error> {
@@ -361,6 +425,15 @@ impl PlatformAdapter for LinuxAdapter {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_display_session(
+        &self,
+        monitor_key: Option<&str>,
+        opts: DisplayCaptureOptions,
+    ) -> Option<Result<Box<dyn s2_engine::display::DisplayCaptureSession>, S2Error>> {
+        desktop::wlroots_seat::open(monitor_key, opts)
+    }
+
     fn capture_display_screenshot(
         &self,
         monitor_key: Option<&str>,
@@ -371,7 +444,7 @@ impl PlatformAdapter for LinuxAdapter {
     }
 
     fn display_encoders(&self) -> Vec<String> {
-        desktop::display_encoders(&self.display_encoder_probe)
+        desktop::display_encoders(&self.helpers().display)
     }
 
     fn encode_display_image(
@@ -380,16 +453,16 @@ impl PlatformAdapter for LinuxAdapter {
         opts: DisplayCaptureOptions,
         prefer_jpeg: bool,
     ) -> Option<EncodedDisplayImage> {
-        desktop::encode_display_image(&self.display_encoder_probe, img, opts, prefer_jpeg)
+        desktop::encode_display_image(&self.helpers().display, img, opts, prefer_jpeg)
     }
 
     fn media_codecs(&self) -> Vec<String> {
-        media::media_codecs(&self.media_probe)
+        media::media_codecs(&self.helpers().media)
     }
 
     fn decode_image_file(&self, path: &str) -> Result<RawDisplayImage, S2Error> {
         let host = self.host_label();
-        media::decode_image_file(&self.media_probe, &host, path)
+        media::decode_image_file(&self.helpers().media, &host, path)
     }
 
     fn open_h264_encoder(
@@ -399,7 +472,7 @@ impl PlatformAdapter for LinuxAdapter {
         fps: u32,
     ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
         let host = self.host_label();
-        media::open_h264_encoder(&self.media_probe, &host, width, height, fps)
+        media::open_h264_encoder(&self.helpers().media, &host, width, height, fps)
     }
 
     fn open_h264_encoder_with_options(
@@ -407,12 +480,12 @@ impl PlatformAdapter for LinuxAdapter {
         opts: VideoEncodeOptions,
     ) -> Result<Box<dyn VideoEncoderSession>, S2Error> {
         let host = self.host_label();
-        media::open_h264_encoder_with_options(&self.media_probe, &host, opts)
+        media::open_h264_encoder_with_options(&self.helpers().media, &host, opts)
     }
 
     fn probe_media_file(&self, path: &str) -> Result<MediaFileProbe, S2Error> {
         let host = self.host_label();
-        media::probe_media_file(&self.media_probe, &host, path)
+        media::probe_media_file(&self.helpers().media, &host, path)
     }
 
     fn open_media_file(
@@ -420,7 +493,7 @@ impl PlatformAdapter for LinuxAdapter {
         opts: MediaFileOpenOptions,
     ) -> Result<Box<dyn MediaFileReaderSession>, S2Error> {
         let host = self.host_label();
-        media::open_media_file(&self.media_probe, &host, opts)
+        media::open_media_file(&self.helpers().media, &host, opts)
     }
 
     fn open_aac_encoder(
@@ -429,7 +502,7 @@ impl PlatformAdapter for LinuxAdapter {
         channels: u16,
     ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
         let host = self.host_label();
-        media::open_aac_encoder(&self.media_probe, &host, sample_rate, channels)
+        media::open_aac_encoder(&self.helpers().media, &host, sample_rate, channels)
     }
 
     fn open_mp3_encoder(
@@ -438,7 +511,7 @@ impl PlatformAdapter for LinuxAdapter {
         channels: u16,
     ) -> Result<Box<dyn AudioEncoderSession>, S2Error> {
         let host = self.host_label();
-        media::open_mp3_encoder(&self.media_probe, &host, sample_rate, channels)
+        media::open_mp3_encoder(&self.helpers().media, &host, sample_rate, channels)
     }
 
     fn setup_check(&self) -> Result<SetupReport, S2Error> {

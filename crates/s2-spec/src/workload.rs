@@ -81,6 +81,9 @@ pub struct WorkloadSpec {
     pub min_cpu_cores: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_disk_mb: Option<u64>,
+    /// Expected wall-clock runtime starting at evaluation, independent of evidence age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
     /// Whether the workload can split VRAM across multiple GPUs on one host (default: `false`).
     #[serde(default)]
     pub allow_multi_gpu_split: bool,
@@ -117,6 +120,7 @@ impl WorkloadSpec {
             min_ram_mb,
             min_cpu_cores,
             min_disk_mb,
+            duration_secs: None,
             allow_multi_gpu_split: false,
             require_verified: true,
             max_evidence_age_secs: DEFAULT_WORKLOAD_MAX_EVIDENCE_AGE_SECS,
@@ -208,6 +212,15 @@ impl fmt::Display for WorkloadDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkloadReasonCode {
+    ThermalCritical,
+    ThermalThrottled,
+    ThermalWarm,
+    RuntimeInsufficient,
+    RuntimeUnknown,
+    ScheduledInterruption,
+    PowerHold,
+    PowerReview,
+    PowerUnknown,
     EligibleBestCandidate,
     EligibleRunnerUp,
     UnrelatedHealthWarningNoted,
@@ -232,6 +245,15 @@ pub enum WorkloadReasonCode {
 impl WorkloadReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ThermalCritical => "thermal_critical",
+            Self::ThermalThrottled => "thermal_throttled",
+            Self::ThermalWarm => "thermal_warm",
+            Self::RuntimeInsufficient => "runtime_insufficient",
+            Self::RuntimeUnknown => "runtime_unknown",
+            Self::ScheduledInterruption => "scheduled_interruption",
+            Self::PowerHold => "power_hold",
+            Self::PowerReview => "power_review",
+            Self::PowerUnknown => "power_unknown",
             Self::EligibleBestCandidate => "eligible_best_candidate",
             Self::EligibleRunnerUp => "eligible_runner_up",
             Self::UnrelatedHealthWarningNoted => "unrelated_health_warning_noted",
@@ -261,10 +283,264 @@ impl fmt::Display for WorkloadReasonCode {
     }
 }
 
+/// Only the placement projection of power.readiness is carried to callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadReadiness {
+    Clear,
+    Review,
+    Unknown,
+    Hold,
+}
+
+impl WorkloadReadiness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Review => "review",
+            Self::Unknown => "unknown",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadPower {
+    #[serde(default)]
+    pub continuity: Option<String>,
+    #[serde(default)]
+    pub supply: Option<String>,
+    #[serde(default)]
+    pub reserve: Option<String>,
+    #[serde(default)]
+    pub workload_conditions: Option<String>,
+    pub workload: WorkloadReadiness,
+    pub workload_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_thermal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temperature_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_headroom_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_thermal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temperature_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_headroom_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_thermal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_temperature_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_headroom_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_health_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_critical: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_full_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_wh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_wh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_wh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_remaining_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_action_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_only_hold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reboot_required: Option<bool>,
+    pub observed_at_ms: u64,
+}
+
+impl WorkloadPower {
+    pub fn from_readiness(row: crate::PowerReadiness) -> Option<Self> {
+        let workload = match row.workload.as_str() {
+            "clear" => WorkloadReadiness::Clear,
+            "review" => WorkloadReadiness::Review,
+            "unknown" => WorkloadReadiness::Unknown,
+            "hold" => WorkloadReadiness::Hold,
+            _ => return None,
+        };
+        Some(Self {
+            workload,
+            workload_reason: row.workload_reason,
+            continuity: row.continuity,
+            supply: row.supply,
+            reserve: row.reserve,
+            workload_conditions: row.workload_conditions,
+
+            cpu_thermal: row.cpu_thermal,
+            cpu_temperature_c: row.cpu_temperature_c,
+            cpu_headroom_c: row.cpu_headroom_c,
+            gpu_thermal: row.gpu_thermal,
+            gpu_temperature_c: row.gpu_temperature_c,
+            gpu_headroom_c: row.gpu_headroom_c,
+            zone_thermal: row.zone_thermal,
+            zone_temperature_c: row.zone_temperature_c,
+            zone_headroom_c: row.zone_headroom_c,
+            battery_count: row.battery_count,
+            battery_health_percent: row.battery_health_percent,
+            battery_watts: row.battery_watts,
+            battery_critical: row.battery_critical,
+            time_to_full_minutes: row.time_to_full_minutes,
+            energy_wh: row.energy_wh,
+            full_wh: row.full_wh,
+            design_wh: row.design_wh,
+            cycle_count: row.cycle_count,
+            battery_percent: row.battery_percent,
+            observed_at_ms: row.observed_at_ms,
+            source: row.source,
+            battery_state: row.battery_state,
+            battery_present: row.battery_present,
+            time_remaining_minutes: row.time_remaining_minutes,
+            pending_action: row.pending_action,
+            pending_action_at_ms: row.pending_action_at_ms,
+            schedule_only_hold: row.schedule_only_hold,
+            reboot_required: row.reboot_required,
+        })
+    }
+}
+
+impl crate::ThermalPressure {
+    fn assess(p: &WorkloadPower, gpu: bool) -> Option<Self> {
+        let signals = [
+            ("cpu", &p.cpu_thermal, p.cpu_temperature_c, p.cpu_headroom_c),
+            (
+                "zone",
+                &p.zone_thermal,
+                p.zone_temperature_c,
+                p.zone_headroom_c,
+            ),
+            ("gpu", &p.gpu_thermal, p.gpu_temperature_c, p.gpu_headroom_c),
+        ];
+        Self::dominant(
+            signals
+                .into_iter()
+                .filter(|(kind, ..)| gpu || *kind != "gpu")
+                .filter_map(|(kind, state, temp, margin)| {
+                    Some((kind, state.as_deref()?, temp?, margin))
+                }),
+        )
+    }
+}
+
+/// Power evidence for the requested duration, independent of resource eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeStatus {
+    NoKnownLimit,
+    EstimatedFit,
+    Insufficient,
+    Interrupted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadWindow {
+    pub status: RuntimeStatus,
+    pub reason: String,
+    pub battery_remaining_secs: Option<u64>,
+    pub action_in_secs: Option<u64>,
+}
+
+impl WorkloadWindow {
+    fn assess(power: Option<&WorkloadPower>, required: u64, now_ms: u64) -> Self {
+        let mut window = Self {
+            status: RuntimeStatus::Unknown,
+            reason: "Fresh power evidence unavailable.".into(),
+            battery_remaining_secs: None,
+            action_in_secs: None,
+        };
+        let Some(p) = power else { return window };
+        // Never credit a future-dated sample with additional runtime. Treat a
+        // coincident deadline as an interruption, including overdue actions.
+        let at = now_ms.max(p.observed_at_ms);
+        if let Some(deadline) = p.pending_action_at_ms {
+            let left = deadline.saturating_sub(at);
+            window.action_in_secs = Some(left / 1000);
+            if left <= required.saturating_mul(1000) {
+                window.status = RuntimeStatus::Interrupted;
+                window.reason = format!(
+                    "Scheduled power action in {}s, at or before job completion.",
+                    left / 1000
+                );
+                return window;
+            }
+        } else if p.pending_action.is_some() {
+            window.reason = "A power action is pending with no confirmed deadline.".into();
+            return window;
+        }
+        let draining = matches!(p.reserve.as_deref(), Some("draining" | "critical"))
+            || crate::conditions::draining(p.source.as_deref(), p.battery_state.as_deref());
+        if draining {
+            let Some(seconds) = p.time_remaining_minutes.and_then(|m| m.checked_mul(60)) else {
+                window.reason = "On battery without a runtime estimate.".into();
+                return window;
+            };
+            let left = seconds.saturating_sub((at - p.observed_at_ms).div_ceil(1000));
+            window.battery_remaining_secs = Some(left);
+            if left <= required {
+                window.status = RuntimeStatus::Insufficient;
+                window.reason = format!(
+                    "Estimated battery runtime of {left}s leaves no margin for {required}s."
+                );
+                return window;
+            }
+            window.status = RuntimeStatus::EstimatedFit;
+            window.reason = format!(
+                "Estimated battery margin of {}s at current draw.",
+                left - required
+            );
+        } else if p.source.as_deref() == Some("external") || p.battery_present == Some(false) {
+            window.status = RuntimeStatus::NoKnownLimit;
+            window.reason = if p.source.as_deref() == Some("external") {
+                "External power reported.".into()
+            } else {
+                "No system battery detected.".into()
+            };
+        } else {
+            window.reason = "No confirmed power supply or battery runtime.".into();
+            return window;
+        }
+        if p.reboot_required.is_none() {
+            window.status = RuntimeStatus::Unknown;
+            window.reason = "Scheduled power status unavailable.".into();
+        } else if let Some(left) = window.action_in_secs {
+            window.reason.push_str(&format!(
+                " Power action follows the job by {}s.",
+                left - required
+            ));
+        }
+        window
+    }
+}
+
 /// Fresh or cached per-peer evidence supplied to the pure workload evaluator.
 #[derive(Clone, Debug)]
 pub struct PeerWorkloadEvidence {
     pub card: MachineCard,
+    pub power: Option<WorkloadPower>,
     /// Timestamp (Unix ms) when the telemetry evidence was observed (if known).
     pub observed_at_ms: Option<u64>,
     /// True when a fresh live refresh succeeded during this evaluation.
@@ -280,10 +556,18 @@ pub struct PeerWorkloadEvidence {
 }
 
 /// Complete explainable suitability verdict for one host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadCandidateEvaluation {
     pub host: String,
     pub decision: WorkloadDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<crate::ThermalPressure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WorkloadWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<WorkloadPower>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<usize>,
     pub reason_codes: Vec<WorkloadReasonCode>,
@@ -315,7 +599,7 @@ pub struct WorkloadCandidateEvaluation {
 }
 
 /// Read-only fleet workload recommendation report returned by CLI, HTTP, MCP, and Console.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadRecommendationReport {
     pub target: String,
     pub spec: WorkloadSpec,
@@ -358,6 +642,8 @@ fn format_unrelated_warnings(card: &MachineCard, anomalies: &[AnomalyFinding]) -
 struct EligibleScore {
     idx: usize,
     host: String,
+    power_tier: u8,
+    warm: bool,
     vram_avail_mb: u64,
     dram_avail_mb: u64,
     cpu_cores: u64,
@@ -398,6 +684,10 @@ pub fn evaluate_workload_recommendations(
             host: host.clone(),
             decision: WorkloadDecision::Unknown,
             rank: None,
+            thermal: None,
+            memory_pressure: None,
+            window: None,
+            power: None,
             reason_codes: Vec::new(),
             explanation: String::new(),
             trust: peer.card.trust,
@@ -423,7 +713,7 @@ pub fn evaluate_workload_recommendations(
             .and_then(|pools| pools.iter().find(|p| p.medium == MemoryMedium::dram));
         if let Some(dram) = dram_pool {
             eval.dram_total_mb = Some(dram.total_mb);
-            if dram.available_measured {
+            if crate::conditions::measured_dram(dram) {
                 eval.dram_available_mb = Some(dram.available_mb);
             }
         }
@@ -439,7 +729,8 @@ pub fn evaluate_workload_recommendations(
         // 1. Trust policy gate (always evaluated first — untrusted peers are never recommended).
         if spec.require_verified && peer.card.trust != CardTrust::Verified {
             eval.decision = WorkloadDecision::Excluded;
-            eval.reason_codes.push(WorkloadReasonCode::TrustPolicyUnverified);
+            eval.reason_codes
+                .push(WorkloadReasonCode::TrustPolicyUnverified);
             eval.explanation = format!(
                 "excluded by trust policy: peer identity is `{}` (verified Koi mesh identity required)",
                 peer.card.trust.as_str()
@@ -454,6 +745,25 @@ pub fn evaluate_workload_recommendations(
             candidates.push(eval);
             continue;
         }
+
+        // Older peers and denied, malformed or stale observations cannot claim clearance.
+        // Allow small clock skew and collection time relative to the start of this query.
+        eval.power = peer.power.filter(|p| {
+            peer.card.trust == CardTrust::Verified
+                && p.observed_at_ms != 0
+                && p.observed_at_ms <= now_ms.saturating_add(60_000)
+                && now_ms.saturating_sub(p.observed_at_ms)
+                    <= spec.max_evidence_age_secs.saturating_mul(1000)
+                && !p.workload_reason.trim().is_empty()
+        });
+
+        eval.thermal = eval
+            .power
+            .as_ref()
+            .and_then(|p| crate::ThermalPressure::assess(p, spec.profile.requires_gpu()));
+        eval.window = spec
+            .duration_secs
+            .map(|seconds| WorkloadWindow::assess(eval.power.as_ref(), seconds, now_ms));
 
         // 2. Refresh error & evidence freshness checks.
         if let Some((kind, ref err_msg)) = peer.refresh_error {
@@ -493,7 +803,8 @@ pub fn evaluate_workload_recommendations(
                         ));
                     } else {
                         eval.reason_codes.push(WorkloadReasonCode::RefreshFailed);
-                        eval.explanation = format!("unknown: live evidence refresh timed out ({err_msg})");
+                        eval.explanation =
+                            format!("unknown: live evidence refresh timed out ({err_msg})");
                         observations.push(SourceObservation::unavailable(
                             host,
                             "workload.refresh",
@@ -535,16 +846,22 @@ pub fn evaluate_workload_recommendations(
                     0,
                     peer.observed_at_ms.unwrap_or(0),
                     None,
-                    format!("evidence age {age}s exceeds limit {}s", spec.max_evidence_age_secs),
+                    format!(
+                        "evidence age {age}s exceeds limit {}s",
+                        spec.max_evidence_age_secs
+                    ),
                 ));
                 candidates.push(eval);
                 continue;
             }
         } else if !peer.refreshed {
             // Check conclusive hardware absence even when card-pruned without live refresh.
-            if spec.profile.requires_gpu() && can_conclusively_prune_peer_for_vram(&peer.card).is_some() {
+            if spec.profile.requires_gpu()
+                && can_conclusively_prune_peer_for_vram(&peer.card).is_some()
+            {
                 eval.decision = WorkloadDecision::Unsupported;
-                eval.reason_codes.push(WorkloadReasonCode::NoCompatibleAccelerator);
+                eval.reason_codes
+                    .push(WorkloadReasonCode::NoCompatibleAccelerator);
                 eval.explanation =
                     "unsupported: confirmed absence of a compatible GPU accelerator (vram_mb=0, complete card coverage)"
                         .to_owned();
@@ -561,7 +878,9 @@ pub fn evaluate_workload_recommendations(
             eval.decision = WorkloadDecision::Unknown;
             eval.reason_codes
                 .push(WorkloadReasonCode::ObservationCoverageIncomplete);
-            eval.explanation = "unknown: observation timestamp unavailable and live refresh did not run".to_owned();
+            eval.explanation =
+                "unknown: observation timestamp unavailable and live refresh did not run"
+                    .to_owned();
             observations.push(SourceObservation::unavailable(
                 host,
                 "workload.evidence",
@@ -573,6 +892,9 @@ pub fn evaluate_workload_recommendations(
             continue;
         }
 
+        if peer.card.trust == CardTrust::Verified {
+            eval.memory_pressure = Some(crate::conditions::memory_pressure(dram_pool).state);
+        }
         // 3. GPU / VRAM checks (for GPU-requiring profiles or explicit min_vram_mb).
         let req_vram_mb = spec.min_vram_mb.unwrap_or(0);
         let mut chosen_vram_avail: u64 = 0;
@@ -612,7 +934,8 @@ pub fn evaluate_workload_recommendations(
                     eval.reason_codes
                         .push(WorkloadReasonCode::ObservationCoverageIncomplete);
                     eval.explanation =
-                        "unknown: GPU memory inventory could not be conclusively verified".to_owned();
+                        "unknown: GPU memory inventory could not be conclusively verified"
+                            .to_owned();
                     observations.push(SourceObservation::unavailable(
                         host,
                         "workload.memory",
@@ -731,7 +1054,8 @@ pub fn evaluate_workload_recommendations(
 
                 if best_gpu.available_mb < req_vram_mb {
                     eval.decision = WorkloadDecision::Busy;
-                    eval.reason_codes.push(WorkloadReasonCode::VramCurrentlyBusy);
+                    eval.reason_codes
+                        .push(WorkloadReasonCode::VramCurrentlyBusy);
                     eval.explanation = format!(
                         "busy: {} has {} installed but only {} free VRAM (requires {})",
                         best_gpu.adapter,
@@ -784,7 +1108,8 @@ pub fn evaluate_workload_recommendations(
                     .sum();
                 if measured_sum < req_vram_mb {
                     eval.decision = WorkloadDecision::Busy;
-                    eval.reason_codes.push(WorkloadReasonCode::VramCurrentlyBusy);
+                    eval.reason_codes
+                        .push(WorkloadReasonCode::VramCurrentlyBusy);
                     eval.explanation = format!(
                         "busy: aggregate free VRAM {} is below required {}",
                         fmt_gib(measured_sum),
@@ -840,7 +1165,7 @@ pub fn evaluate_workload_recommendations(
                 candidates.push(eval);
                 continue;
             }
-            if !dram.available_measured {
+            if !crate::conditions::measured_dram(dram) {
                 eval.decision = WorkloadDecision::Unknown;
                 eval.reason_codes
                     .push(WorkloadReasonCode::ObservationCoverageIncomplete);
@@ -936,7 +1261,8 @@ pub fn evaluate_workload_recommendations(
             }
             if vol.available_mb < req_disk_mb {
                 eval.decision = WorkloadDecision::Busy;
-                eval.reason_codes.push(WorkloadReasonCode::DiskCurrentlyBusy);
+                eval.reason_codes
+                    .push(WorkloadReasonCode::DiskCurrentlyBusy);
                 eval.explanation = format!(
                     "busy: largest writable volume `{}` has only {} free (requires {})",
                     vol.mount,
@@ -955,7 +1281,120 @@ pub fn evaluate_workload_recommendations(
             }
         }
 
-        // 7. Peer passed EVERY hard requirement — mark eligible & record score.
+        // Keep hardware explanations primary. A later scheduled action can
+        // become a review only if the source rules out every other hold.
+        if let Some(window) = &eval.window {
+            let issue = match window.status {
+                RuntimeStatus::Interrupted => Some(WorkloadReasonCode::ScheduledInterruption),
+                RuntimeStatus::Insufficient => Some(WorkloadReasonCode::RuntimeInsufficient),
+                RuntimeStatus::Unknown => Some(WorkloadReasonCode::RuntimeUnknown),
+                _ => None,
+            };
+            if let Some(code) = issue {
+                eval.reason_codes.push(code);
+                eval.explanation = window.reason.clone();
+                if code == WorkloadReasonCode::RuntimeUnknown {
+                    observations.push(SourceObservation::unavailable(
+                        host,
+                        "workload.runtime",
+                        now_ms,
+                        None,
+                        window.reason.clone(),
+                    ));
+                } else {
+                    eval.decision = WorkloadDecision::Excluded;
+                    observations.push(SourceObservation::available(
+                        host,
+                        "workload.runtime",
+                        1,
+                        peer.observed_at_ms.unwrap_or(now_ms),
+                        None,
+                    ));
+                }
+                candidates.push(eval);
+                continue;
+            }
+            if let Some(p) = &mut eval.power
+                && p.workload == WorkloadReadiness::Hold
+                && p.schedule_only_hold == Some(true)
+                && p.pending_action.is_some()
+                && window.action_in_secs.is_some()
+            {
+                p.workload = WorkloadReadiness::Review;
+            }
+        }
+
+        // Keep hardware failures primary. Sleep and WoL never gate running work.
+        let power_tier = match &eval.power {
+            Some(WorkloadPower {
+                workload: WorkloadReadiness::Hold,
+                workload_reason,
+                ..
+            }) => {
+                eval.decision = WorkloadDecision::Excluded;
+                eval.reason_codes.push(WorkloadReasonCode::PowerHold);
+                eval.explanation = format!("Power hold. {workload_reason}");
+                observations.push(SourceObservation::available(
+                    host,
+                    "workload.power_hold",
+                    1,
+                    peer.observed_at_ms.unwrap_or(now_ms),
+                    None,
+                ));
+                candidates.push(eval);
+                continue;
+            }
+            Some(WorkloadPower {
+                workload: WorkloadReadiness::Clear,
+                ..
+            }) => 0,
+            Some(WorkloadPower {
+                workload: WorkloadReadiness::Review,
+                ..
+            }) => {
+                eval.reason_codes.push(WorkloadReasonCode::PowerReview);
+                1
+            }
+            Some(WorkloadPower {
+                workload: WorkloadReadiness::Unknown,
+                ..
+            })
+            | None => {
+                eval.reason_codes.push(WorkloadReasonCode::PowerUnknown);
+                2
+            }
+        };
+        let mut warm = false;
+        if let Some(r) = &eval.thermal {
+            match r.state.as_str() {
+                "critical" | "throttled" => {
+                    eval.decision = WorkloadDecision::Busy;
+                    eval.reason_codes.push(if r.state == "critical" {
+                        WorkloadReasonCode::ThermalCritical
+                    } else {
+                        WorkloadReasonCode::ThermalThrottled
+                    });
+                    eval.explanation = format!(
+                        "{} thermal state {} at {:.1} °C. Recheck before placement.",
+                        r.component, r.state, r.temperature_c
+                    );
+                    observations.push(SourceObservation::available(
+                        host,
+                        "workload.thermal",
+                        1,
+                        peer.observed_at_ms.unwrap_or(now_ms),
+                        None,
+                    ));
+                    candidates.push(eval);
+                    continue;
+                }
+                "warm" => {
+                    warm = true;
+                    eval.reason_codes.push(WorkloadReasonCode::ThermalWarm);
+                }
+                _ => {}
+            }
+        }
         eval.decision = WorkloadDecision::Eligible;
         if !eval.unrelated_warnings.is_empty() {
             eval.reason_codes
@@ -967,6 +1406,8 @@ pub fn evaluate_workload_recommendations(
         eligible_scores.push(EligibleScore {
             idx,
             host: host.clone(),
+            power_tier,
+            warm,
             vram_avail_mb: chosen_vram_avail,
             dram_avail_mb: dram_avail,
             cpu_cores: peer.card.cpu_cores,
@@ -984,25 +1425,30 @@ pub fn evaluate_workload_recommendations(
     }
 
     // Deterministic profile-specific ranking with stable lexicographical host tie-breaker.
-    eligible_scores.sort_by(|a, b| match spec.profile {
-        WorkloadProfile::Inference => b
-            .vram_avail_mb
-            .cmp(&a.vram_avail_mb)
-            .then_with(|| b.dram_avail_mb.cmp(&a.dram_avail_mb))
-            .then_with(|| a.anomalies.cmp(&b.anomalies))
-            .then_with(|| a.host.cmp(&b.host)),
-        WorkloadProfile::Encoding => b
-            .vram_avail_mb
-            .cmp(&a.vram_avail_mb)
-            .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
-            .then_with(|| b.dram_avail_mb.cmp(&a.dram_avail_mb))
-            .then_with(|| a.host.cmp(&b.host)),
-        WorkloadProfile::Build => b
-            .cpu_cores
-            .cmp(&a.cpu_cores)
-            .then_with(|| b.dram_avail_mb.cmp(&a.dram_avail_mb))
-            .then_with(|| b.disk_avail_mb.cmp(&a.disk_avail_mb))
-            .then_with(|| a.host.cmp(&b.host)),
+    eligible_scores.sort_by(|a, b| {
+        a.power_tier
+            .cmp(&b.power_tier)
+            .then_with(|| a.warm.cmp(&b.warm))
+            .then_with(|| match spec.profile {
+                WorkloadProfile::Inference => b
+                    .vram_avail_mb
+                    .cmp(&a.vram_avail_mb)
+                    .then_with(|| b.dram_avail_mb.cmp(&a.dram_avail_mb))
+                    .then_with(|| a.anomalies.cmp(&b.anomalies))
+                    .then_with(|| a.host.cmp(&b.host)),
+                WorkloadProfile::Encoding => b
+                    .vram_avail_mb
+                    .cmp(&a.vram_avail_mb)
+                    .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
+                    .then_with(|| b.dram_avail_mb.cmp(&a.dram_avail_mb))
+                    .then_with(|| a.host.cmp(&b.host)),
+                WorkloadProfile::Build => b
+                    .cpu_cores
+                    .cmp(&a.cpu_cores)
+                    .then_with(|| b.dram_avail_mb.cmp(&a.dram_avail_mb))
+                    .then_with(|| b.disk_avail_mb.cmp(&a.disk_avail_mb))
+                    .then_with(|| a.host.cmp(&b.host)),
+            })
     });
 
     let mut recommended_host = None;
@@ -1022,9 +1468,7 @@ pub fn evaluate_workload_recommendations(
         let resource_detail = match spec.profile {
             WorkloadProfile::Inference | WorkloadProfile::Encoding => format!(
                 "{} ({} free VRAM via {}), {} free RAM",
-                cand.best_gpu_adapter
-                    .as_deref()
-                    .unwrap_or("compatible GPU"),
+                cand.best_gpu_adapter.as_deref().unwrap_or("compatible GPU"),
                 fmt_gib(scored.vram_avail_mb),
                 cand.best_gpu_measurement_kind
                     .map(MemoryMeasurementKind::as_str)
@@ -1054,6 +1498,34 @@ pub fn evaluate_workload_recommendations(
                 "eligible (#{rank}): verified fresh host with {resource_detail}{warning_note}"
             );
         }
+        match &cand.power {
+            Some(p) if p.workload != WorkloadReadiness::Clear => {
+                cand.explanation.push_str(&format!(
+                    ". Power {}. {}",
+                    p.workload.as_str(),
+                    p.workload_reason
+                ));
+            }
+            None => cand
+                .explanation
+                .push_str(". Fresh power guidance unavailable."),
+            _ => {}
+        }
+    }
+
+    for candidate in candidates.iter_mut().filter(|c| c.rank.is_some()) {
+        if candidate
+            .reason_codes
+            .contains(&WorkloadReasonCode::ThermalWarm)
+        {
+            candidate
+                .explanation
+                .push_str(" Within 10 °C of a reported thermal limit or above its warning level.");
+        }
+        if let Some(window) = &candidate.window {
+            candidate.explanation.push(' ');
+            candidate.explanation.push_str(&window.reason);
+        }
     }
 
     // Stable presentation order: Recommend -> Eligible (by rank) -> Busy -> InsufficientPerDevice
@@ -1070,7 +1542,7 @@ pub fn evaluate_workload_recommendations(
     });
 
     let fleet_coverage = ObservationCoverage::from_sources(observations);
-    let summary = match &recommended_host {
+    let mut summary = match &recommended_host {
         Some(winner) => format!(
             "Recommend `{winner}` for `{}` ({} eligible / {} evaluated; fleet coverage: {})",
             spec.profile,
@@ -1086,6 +1558,9 @@ pub fn evaluate_workload_recommendations(
         ),
     };
 
+    if let Some(secs) = spec.duration_secs {
+        summary.push_str(&format!(" · requested runtime {secs}s"));
+    }
     WorkloadRecommendationReport {
         target,
         spec,
@@ -1106,7 +1581,13 @@ mod tests {
         RawStorageVolumeAtom,
     };
 
-    fn synthetic_card(id: &str, trust: CardTrust, gpu: &str, vram_mb: u64, health: CardHealth) -> MachineCard {
+    fn synthetic_card(
+        id: &str,
+        trust: CardTrust,
+        gpu: &str,
+        vram_mb: u64,
+        health: CardHealth,
+    ) -> MachineCard {
         MachineCard {
             id: id.into(),
             address: "192.168.1.50".into(),
@@ -1123,8 +1604,8 @@ mod tests {
             gpu: gpu.into(),
             vram_mb,
             storage_gb: 512,
-            storage_buses: "nvme".into(),
-            caps: "systemd".into(),
+            storage_buses: vec!["nvme".into()],
+            caps: vec!["systemd".into()],
             health,
             anomalies: u64::from(health == CardHealth::Attention),
             coverage: CoverageState::Available,
@@ -1192,9 +1673,16 @@ mod tests {
         spec.min_ram_mb = Some(16 * 1024);
 
         let peer_a = PeerWorkloadEvidence {
-            card: synthetic_card("peer-a", CardTrust::Verified, "RTX 4090", 24 * 1024, CardHealth::Attention),
+            card: synthetic_card(
+                "peer-a",
+                CardTrust::Verified,
+                "RTX 4090",
+                24 * 1024,
+                CardHealth::Attention,
+            ),
             observed_at_ms: Some(now_ms - 5_000),
             refreshed: true,
+            power: None,
             refresh_error: None,
             memory_pools: Some(vec![dram_pool(32, 24), vram_pool(0, "RTX 4090", 24, 18)]),
             storage_volumes: None,
@@ -1208,18 +1696,32 @@ mod tests {
             }],
         };
         let peer_b = PeerWorkloadEvidence {
-            card: synthetic_card("peer-b", CardTrust::Verified, "RTX 4090", 24 * 1024, CardHealth::Ok),
+            card: synthetic_card(
+                "peer-b",
+                CardTrust::Verified,
+                "RTX 4090",
+                24 * 1024,
+                CardHealth::Ok,
+            ),
             observed_at_ms: Some(now_ms - 3_000),
             refreshed: true,
+            power: None,
             refresh_error: None,
             memory_pools: Some(vec![dram_pool(32, 24), vram_pool(0, "RTX 4090", 24, 6)]),
             storage_volumes: None,
             anomalies: Vec::new(),
         };
         let peer_c = PeerWorkloadEvidence {
-            card: synthetic_card("peer-c", CardTrust::Verified, "Dual RTX 3070", 16 * 1024, CardHealth::Ok),
+            card: synthetic_card(
+                "peer-c",
+                CardTrust::Verified,
+                "Dual RTX 3070",
+                16 * 1024,
+                CardHealth::Ok,
+            ),
             observed_at_ms: Some(now_ms - 2_000),
             refreshed: true,
+            power: None,
             refresh_error: None,
             memory_pools: Some(vec![
                 dram_pool(32, 24),
@@ -1233,24 +1735,42 @@ mod tests {
             card: synthetic_card("peer-d", CardTrust::Verified, "none", 0, CardHealth::Ok),
             observed_at_ms: Some(now_ms - 1_000),
             refreshed: true,
+            power: None,
             refresh_error: None,
             memory_pools: Some(vec![dram_pool(32, 24)]),
             storage_volumes: None,
             anomalies: Vec::new(),
         };
         let peer_e = PeerWorkloadEvidence {
-            card: synthetic_card("peer-e", CardTrust::Verified, "RTX 4090", 24 * 1024, CardHealth::Ok),
+            card: synthetic_card(
+                "peer-e",
+                CardTrust::Verified,
+                "RTX 4090",
+                24 * 1024,
+                CardHealth::Ok,
+            ),
             observed_at_ms: Some(now_ms - 300_000),
             refreshed: false,
-            refresh_error: Some((FleetFailureKind::Timeout, "refresh timed out after 5s".into())),
+            power: None,
+            refresh_error: Some((
+                FleetFailureKind::Timeout,
+                "refresh timed out after 5s".into(),
+            )),
             memory_pools: None,
             storage_volumes: None,
             anomalies: Vec::new(),
         };
         let peer_f = PeerWorkloadEvidence {
-            card: synthetic_card("peer-f", CardTrust::Ambient, "RTX 4090", 24 * 1024, CardHealth::Ok),
+            card: synthetic_card(
+                "peer-f",
+                CardTrust::Ambient,
+                "RTX 4090",
+                24 * 1024,
+                CardHealth::Ok,
+            ),
             observed_at_ms: Some(now_ms - 1_000),
             refreshed: false,
+            power: None,
             refresh_error: None,
             memory_pools: Some(vec![dram_pool(32, 24), vram_pool(0, "RTX 4090", 24, 22)]),
             storage_volumes: None,
@@ -1261,7 +1781,14 @@ mod tests {
             "all",
             spec.clone(),
             now_ms,
-            vec![peer_a, peer_b.clone(), peer_c.clone(), peer_d.clone(), peer_e.clone(), peer_f.clone()],
+            vec![
+                peer_a,
+                peer_b.clone(),
+                peer_c.clone(),
+                peer_d.clone(),
+                peer_e.clone(),
+                peer_f.clone(),
+            ],
         );
         assert!(report.read_only);
         assert_eq!(report.recommended_host.as_deref(), Some("peer-a"));
@@ -1275,23 +1802,52 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing candidate {h}"))
         };
         assert_eq!(by_host("peer-a").decision, WorkloadDecision::Recommend);
-        assert!(by_host("peer-a").reason_codes.contains(&WorkloadReasonCode::UnrelatedHealthWarningNoted));
+        assert!(
+            by_host("peer-a")
+                .reason_codes
+                .contains(&WorkloadReasonCode::UnrelatedHealthWarningNoted)
+        );
         assert_eq!(by_host("peer-b").decision, WorkloadDecision::Busy);
-        assert_eq!(by_host("peer-b").reason_codes, vec![WorkloadReasonCode::VramCurrentlyBusy]);
-        assert_eq!(by_host("peer-c").decision, WorkloadDecision::InsufficientPerDevice);
-        assert_eq!(by_host("peer-c").reason_codes, vec![WorkloadReasonCode::InsufficientPerDeviceVram]);
+        assert_eq!(
+            by_host("peer-b").reason_codes,
+            vec![WorkloadReasonCode::VramCurrentlyBusy]
+        );
+        assert_eq!(
+            by_host("peer-c").decision,
+            WorkloadDecision::InsufficientPerDevice
+        );
+        assert_eq!(
+            by_host("peer-c").reason_codes,
+            vec![WorkloadReasonCode::InsufficientPerDeviceVram]
+        );
         assert_eq!(by_host("peer-d").decision, WorkloadDecision::Unsupported);
-        assert_eq!(by_host("peer-d").reason_codes, vec![WorkloadReasonCode::NoCompatibleAccelerator]);
+        assert_eq!(
+            by_host("peer-d").reason_codes,
+            vec![WorkloadReasonCode::NoCompatibleAccelerator]
+        );
         assert_eq!(by_host("peer-e").decision, WorkloadDecision::Unknown);
-        assert_eq!(by_host("peer-e").reason_codes, vec![WorkloadReasonCode::EvidenceStaleRefreshTimedOut]);
+        assert_eq!(
+            by_host("peer-e").reason_codes,
+            vec![WorkloadReasonCode::EvidenceStaleRefreshTimedOut]
+        );
         assert_eq!(by_host("peer-f").decision, WorkloadDecision::Excluded);
-        assert_eq!(by_host("peer-f").reason_codes, vec![WorkloadReasonCode::TrustPolicyUnverified]);
+        assert_eq!(
+            by_host("peer-f").reason_codes,
+            vec![WorkloadReasonCode::TrustPolicyUnverified]
+        );
 
         // Repeat with Peer A offline -> NO recommendation!
         let peer_a_offline = PeerWorkloadEvidence {
-            card: synthetic_card("peer-a", CardTrust::Verified, "RTX 4090", 24 * 1024, CardHealth::Attention),
+            card: synthetic_card(
+                "peer-a",
+                CardTrust::Verified,
+                "RTX 4090",
+                24 * 1024,
+                CardHealth::Attention,
+            ),
             observed_at_ms: Some(now_ms - 180_000),
             refreshed: false,
+            power: None,
             refresh_error: Some((FleetFailureKind::Timeout, "peer-a offline".into())),
             memory_pools: None,
             storage_volumes: None,
@@ -1317,6 +1873,7 @@ mod tests {
                 card,
                 observed_at_ms: Some(now_ms - 1_000),
                 refreshed: true,
+                power: None,
                 refresh_error: None,
                 memory_pools: Some(vec![dram_pool(32, 24)]),
                 storage_volumes: Some(vec![StorageVolume::from_atom(RawStorageVolumeAtom {
@@ -1334,6 +1891,168 @@ mod tests {
             }
         };
 
+        let powered = |id: &str, cores, workload, age| {
+            let mut peer = mk_build_peer(id, cores, 100);
+            peer.power = Some(WorkloadPower {
+                workload,
+                workload_reason: "fixture".into(),
+                supply: None,
+                reserve: None,
+                continuity: None,
+                workload_conditions: None,
+                observed_at_ms: now_ms - age,
+                cpu_thermal: None,
+                cpu_temperature_c: None,
+                cpu_headroom_c: None,
+                gpu_thermal: None,
+                gpu_temperature_c: None,
+                gpu_headroom_c: None,
+                zone_thermal: None,
+                zone_temperature_c: None,
+                zone_headroom_c: None,
+                battery_count: None,
+                battery_health_percent: None,
+                battery_watts: None,
+                battery_critical: None,
+                time_to_full_minutes: None,
+                energy_wh: None,
+                full_wh: None,
+                design_wh: None,
+                cycle_count: None,
+                battery_percent: None,
+                source: Some("external".into()),
+                reboot_required: Some(false),
+                battery_state: None,
+                battery_present: None,
+                time_remaining_minutes: None,
+                pending_action: None,
+                pending_action_at_ms: None,
+                schedule_only_hold: None,
+            });
+            peer
+        };
+        use WorkloadReadiness::*;
+        let held = powered("held", 64, Hold, 0);
+        let ranked = evaluate_workload_recommendations(
+            "all",
+            build_spec.clone(),
+            now_ms,
+            vec![
+                held.clone(),
+                powered("check", 16, Review, 0),
+                powered("ready", 4, Clear, 0),
+                powered("stale", 32, Clear, 90_000),
+                powered("uncertain", 8, Unknown, 0),
+                mk_build_peer("older", 6, 100),
+            ],
+        );
+        assert_eq!(ranked.recommended_host.as_deref(), Some("ready"));
+        assert_eq!(ranked.candidates[1].host, "check");
+        assert_eq!(ranked.candidates[2].host, "stale");
+        assert!(ranked.candidates[2].power.is_none());
+        assert!(
+            ranked.candidates[2..5]
+                .iter()
+                .all(|c| c.reason_codes.contains(&WorkloadReasonCode::PowerUnknown))
+        );
+        let alone =
+            evaluate_workload_recommendations("all", build_spec.clone(), now_ms, vec![held]);
+        assert_eq!(alone.recommended_host, None);
+        assert_eq!(
+            alone.candidates[0].reason_codes,
+            [WorkloadReasonCode::PowerHold]
+        );
+        assert!(alone.candidates[0].dram_available_mb.is_some());
+
+        let mut warm = powered("warm", 24, Clear, 0);
+        let p = warm.power.as_mut().unwrap();
+        p.cpu_thermal = Some("warm".into());
+        p.cpu_temperature_c = Some(94.0);
+        p.cpu_headroom_c = Some(6.0);
+        let mut cool = powered("cool", 8, Clear, 0);
+        let p = cool.power.as_mut().unwrap();
+        p.gpu_thermal = Some("throttled".into());
+        p.gpu_temperature_c = Some(88.0);
+        assert_eq!(
+            crate::ThermalPressure::assess(p, true).unwrap().state,
+            "throttled"
+        );
+        let ranked = evaluate_workload_recommendations(
+            "all",
+            build_spec.clone(),
+            now_ms,
+            vec![warm.clone(), cool],
+        );
+        assert_eq!(ranked.recommended_host.as_deref(), Some("cool"));
+        for state in ["critical", "throttled"] {
+            warm.power.as_mut().unwrap().cpu_thermal = Some(state.into());
+            let report = evaluate_workload_recommendations(
+                "all",
+                build_spec.clone(),
+                now_ms,
+                vec![warm.clone()],
+            );
+            assert!(report.recommended_host.is_none());
+            assert_eq!(report.candidates[0].decision, WorkloadDecision::Busy);
+        }
+        let timed = |peer, seconds| {
+            let mut spec = build_spec.clone();
+            spec.duration_secs = Some(seconds);
+            evaluate_workload_recommendations("all", spec, now_ms, vec![peer])
+                .candidates
+                .remove(0)
+        };
+        let mut portable = powered("portable", 12, Review, 1_000);
+        let p = portable.power.as_mut().unwrap();
+        p.source = Some("battery".into());
+        p.time_remaining_minutes = Some(120);
+        let quick = timed(portable.clone(), 300);
+        assert_eq!(quick.decision, WorkloadDecision::Recommend);
+        assert_eq!(quick.window.unwrap().battery_remaining_secs, Some(7199));
+        for seconds in [7199, 7200, 28800] {
+            let long = timed(portable.clone(), seconds);
+            assert_eq!(long.reason_codes, [WorkloadReasonCode::RuntimeInsufficient]);
+            assert!(long.rank.is_none());
+        }
+        portable.power.as_mut().unwrap().time_remaining_minutes = None;
+        assert_eq!(timed(portable, 5).decision, WorkloadDecision::Unknown);
+        assert_eq!(
+            timed(powered("stale", 8, Clear, 90_000), 300).decision,
+            WorkloadDecision::Unknown
+        );
+        assert_eq!(
+            timed(mk_build_peer("legacy", 4, 100), 300).reason_codes,
+            [WorkloadReasonCode::RuntimeUnknown]
+        );
+        assert_eq!(
+            timed(powered("desk", 8, Clear, 0), 28800)
+                .window
+                .unwrap()
+                .status,
+            RuntimeStatus::NoKnownLimit
+        );
+
+        let mut scheduled = powered("planned", 8, Hold, 0);
+        let p = scheduled.power.as_mut().unwrap();
+        p.pending_action = Some("restart".into());
+        p.pending_action_at_ms = Some(now_ms + 3_600_000);
+        p.schedule_only_hold = Some(true);
+        assert_eq!(
+            timed(scheduled.clone(), 300).power.unwrap().workload,
+            Review
+        );
+        assert_eq!(
+            timed(scheduled.clone(), 3600).reason_codes,
+            [WorkloadReasonCode::ScheduledInterruption]
+        );
+        scheduled.power.as_mut().unwrap().schedule_only_hold = Some(false);
+        assert_eq!(
+            timed(scheduled.clone(), 300).reason_codes,
+            [WorkloadReasonCode::PowerHold]
+        );
+        scheduled.power.as_mut().unwrap().pending_action_at_ms = None;
+        assert!(timed(scheduled, 300).rank.is_none());
+
         // Tie on cores + RAM + disk -> lexicographically earlier host (`build-alpha`) wins!
         let report = evaluate_workload_recommendations(
             "all",
@@ -1350,6 +2069,9 @@ mod tests {
         assert_eq!(report.candidates[1].host, "build-zeta");
         assert_eq!(report.candidates[1].decision, WorkloadDecision::Eligible);
         assert_eq!(report.candidates[2].host, "build-small");
-        assert_eq!(report.candidates[2].decision, WorkloadDecision::InsufficientPerDevice);
+        assert_eq!(
+            report.candidates[2].decision,
+            WorkloadDecision::InsufficientPerDevice
+        );
     }
 }

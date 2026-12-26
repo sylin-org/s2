@@ -59,15 +59,41 @@ pub fn render_response(resp: &S2Response) -> String {
             rows,
             details,
             applied_wire_query,
-        } => render_query_result(
+            evidence,
+        } => {
+            let mut result=render_query_result(
             domain,
             archetype,
             *count,
             *total_unfiltered,
             rows,
-            *details,
+            *details || applied_wire_query.aggregate.is_some() || applied_wire_query.group_by.is_some(),
             applied_wire_query.select.as_deref(),
-        ),
+        );
+            if let Some(e)=evidence {
+                result.push_str(&format!("\nevidence  {} · {} confidence · {} · {} ms UTC",e.basis,e.confidence,e.source,e.observed_at_ms));
+                if let Some(g)=&e.gap {
+                    result.push_str(&format!("\ngap  {} · {}",g.code,g.explanation));
+                    if let Some(next)=&g.remediation {result.push_str(&format!("\noptional  {next}"));}
+                }
+                if let Some(last)=&e.last_known {result.push_str(&format!("\nprevious  {} · {} · {} ms UTC",last.state,last.source,last.observed_at_ms));}
+            }
+            result
+        },
+        S2Response::QueryPage {
+            domain, archetype, total_unfiltered, rows, details,
+            next_cursor, has_more, applied_wire_query,
+        } => {
+            let mut out = render_query_result(
+                domain, archetype, rows.len(), *total_unfiltered, rows, *details,
+                applied_wire_query.select.as_deref(),
+            );
+            let _ = write!(out, "\nhas_more: {has_more}");
+            if let Some(cursor) = next_cursor {
+                let _ = write!(out, "\nnext_cursor: {cursor}");
+            }
+            out
+        }
         S2Response::ScalarCount { domain, count } => format!("COUNT ({domain}): {count}"),
         S2Response::ScalarExists { domain, exists } => format!("EXISTS ({domain}): {exists}"),
         S2Response::Mutation(receipt) => render_mutation(receipt),
@@ -810,6 +836,10 @@ pub fn render_setup(report: &SetupReport) -> String {
         report.satisfied_count
     );
 
+    if let Some(n) = report.suggested_package_count.filter(|n| *n > 0) {
+        let _ = writeln!(out, "  suggested      {n} optional packages · s2 package.suggestion.inventory");
+    }
+
     if report.items.is_empty() {
         out.push_str("\n  No setup items reported by this host adapter.\n");
     } else {
@@ -932,7 +962,7 @@ fn render_card(card: &MachineCard) -> String {
         );
     }
 
-    let buses_trimmed = card.storage_buses.trim();
+    let buses_trimmed = card.storage_buses.join(",");
     if buses_trimmed.is_empty() {
         let _ = writeln!(out, "  storage      : {} GB", card.storage_gb);
     } else {
@@ -956,12 +986,7 @@ fn render_card(card: &MachineCard) -> String {
         card.coverage.as_str()
     );
 
-    let caps: Vec<&str> = card
-        .caps
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let caps = &card.caps;
     let _ = writeln!(
         out,
         "  capabilities : {}",
@@ -1230,6 +1255,9 @@ fn render_workload_recommendation(report: &WorkloadRecommendationReport) -> Stri
     if let Some(disk) = report.spec.min_disk_mb {
         reqs.push(format!("disk={}", format_mib(disk)));
     }
+    if let Some(seconds) = report.spec.duration_secs {
+        reqs.push(format!("duration={seconds}s"));
+    }
     reqs.push(format!("max_age={}s", report.spec.max_evidence_age_secs));
     reqs.push(format!("verified={}", report.spec.require_verified));
     reqs.push(format!("split={}", report.spec.allow_multi_gpu_split));
@@ -1254,12 +1282,15 @@ fn render_workload_recommendation(report: &WorkloadRecommendationReport) -> Stri
         "HOST",
         "DECISION",
         "RANK",
+        "POWER",
+        "THERMAL",
+        "BATTERY",
         "BEST GPU",
         "DRAM",
         "REASONS",
         "EXPLANATION",
     ];
-    let right_align = [false, false, true, false, false, false, false];
+    let right_align = [false, false, true, false, false, false, false, false, false, false];
     let rows: Vec<Vec<String>> = report
         .candidates
         .iter()
@@ -1295,6 +1326,15 @@ fn render_workload_recommendation(report: &WorkloadRecommendationReport) -> Stri
                 c.host.clone(),
                 c.decision.as_str().to_owned(),
                 rank,
+                c.power.as_ref().map_or("-", |p| p.workload.as_str()).to_owned(),
+                c.thermal.as_ref().map_or_else(|| "-".into(), |t| {
+                    format!("{} {:.1}°C {}", t.component, t.temperature_c, t.state)
+                }),
+                c.power.as_ref().map_or_else(|| "-".into(), |p| match p.battery_present {
+                    Some(false) => "none".into(),
+                    Some(true) => format!("{} {}", p.battery_percent.map_or_else(|| "?".into(), |v| format!("{v:.1}%")), p.battery_state.as_deref().unwrap_or("")),
+                    None => "-".into(),
+                }),
                 best_gpu,
                 dram,
                 reasons,
@@ -1831,6 +1871,7 @@ fn render_watch_summary(spec: &WatchSpec) -> String {
 
 fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
     match domain {
+        "system.conditions" => Some(&["id", "state", "severity", "confidence", "evidence"]),
         "lan" => Some(&[
             "id",
             "trust",
@@ -1978,6 +2019,14 @@ fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
         let _ = writeln!(out, "  monikers  : {}", desc.monikers);
     }
     let _ = writeln!(out, "  status    : {}", desc.availability.status.as_str());
+    if let Some(e)=&desc.availability.evidence {
+        let _=writeln!(out,"  evidence  : {} · {} confidence · {}", e.basis,e.confidence,e.source);
+        if let Some(g)=&e.gap{
+            let _=writeln!(out,"  gap       : {} · {}",g.code,g.explanation);
+            if let Some(next)=&g.remediation {let _=writeln!(out,"  optional  : {next}");}
+        }
+        if let Some(last)=&e.last_known {let _=writeln!(out,"  previous  : {} · {} · {} ms UTC",last.state,last.source,last.observed_at_ms);}
+    }
     if !desc.exposure.is_empty() {
         let _ = writeln!(out, "  exposure  : {}", desc.exposure);
     }
@@ -2163,6 +2212,10 @@ fn render_namespace_read(report: &NamespaceReadReport) -> String {
 
     let desc_cmd = format!("s2 describe {}", report.namespace);
     let next_line = match &report.value {
+        NamespaceValue::Integer { value } => {
+            let _ = writeln!(out, "  value : {value}");
+            format_next(&[&desc_cmd, "s2 capabilities"])
+        }
         NamespaceValue::Float { value } => {
             let _ = writeln!(out, "  value : {value}");
             format_next(&[&desc_cmd, "s2 capabilities"])
@@ -2203,7 +2256,7 @@ fn render_namespace_read(report: &NamespaceReadReport) -> String {
                 out.push_str(&render_table(&headers, &rows, &right_align));
                 out.push('\n');
             }
-            format_next(&["s2 get clipboard <mime>", "s2 get clipboard --out <file>"])
+            format_next(&["s2 get clipboard <mime>", "s2 get clipboard.content --out <file>"])
         }
         NamespaceValue::Blob {
             mime,
@@ -2225,8 +2278,8 @@ fn render_namespace_read(report: &NamespaceReadReport) -> String {
                 } else {
                     let _ = writeln!(out, "  value   : {content}");
                 }
-                if report.namespace == "system.clipboard" {
-                    format_next(&["s2 get clipboard.mime", "s2 get clipboard --raw"])
+                if report.namespace.starts_with("system.clipboard") {
+                    format_next(&["s2 get clipboard.formats", "s2 get clipboard.content --raw"])
                 } else {
                     format_next(&[&desc_cmd, "s2 capabilities"])
                 }
@@ -2241,8 +2294,8 @@ fn render_namespace_read(report: &NamespaceReadReport) -> String {
                     let _ = writeln!(out, "  encoder : {encoder}");
                 }
                 let _ = writeln!(out, "  preview : {preview}");
-                if report.namespace == "system.clipboard" {
-                    format_next(&["s2 get clipboard --out <file>", "s2 get clipboard.mime"])
+                if report.namespace.starts_with("system.clipboard") {
+                    format_next(&["s2 get clipboard.content --out <file>", "s2 get clipboard.formats"])
                 } else {
                     let file_name = suggested_blob_filename(&report.namespace, mime);
                     let out_cmd = format!("s2 get {} --out {file_name}", report.namespace);
@@ -2819,6 +2872,17 @@ mod tests {
     }
 
     #[test]
+    fn renders_aggregate_columns_and_page_cursor() {
+        let engine = S2Engine::new(std::sync::Arc::new(s2_engine::FixtureAdapter));
+        let groups = engine.execute_str(r#"services group_by status aggregate '{"service_total":{"op":"count"}}'"#).unwrap();
+        assert!(render_response(&groups).to_lowercase().contains("service_total"));
+        let page = engine.execute_str("services orderby id take 1 page").unwrap();
+        let rendered = render_response(&page);
+        let S2Response::QueryPage {next_cursor: Some(cursor), ..} = page else {panic!("expected another page")};
+        assert!(rendered.contains(&cursor));
+    }
+
+    #[test]
     fn renders_query_table_and_single_row_vertical_card() {
         let engine = fixture_engine();
 
@@ -3097,8 +3161,8 @@ mod tests {
             gpu: "RTX 4070".into(),
             vram_mb: 12288,
             storage_gb: 1000,
-            storage_buses: "nvme".into(),
-            caps: "gpu,nvme".into(),
+            storage_buses: vec!["nvme".into()],
+            caps: vec!["gpu".into(), "nvme".into()],
             health: CardHealth::Ok,
             anomalies: 0,
             coverage: s2_spec::CoverageState::Available,
@@ -3328,12 +3392,12 @@ mod tests {
         );
         assert_footer(
             "describe card",
-            &render_response(&engine.execute_str("describe card").unwrap()),
+            &render_response(&engine.execute_str("describe spec").unwrap()),
             "next: s2 card  |  s2 doctor  |  s2 snapshot",
         );
         assert_footer(
             "describe doctor",
-            &render_response(&engine.execute_str("describe doctor").unwrap()),
+            &render_response(&engine.execute_str("describe audit").unwrap()),
             "next: s2 doctor  |  s2 this  |  s2 snapshot",
         );
         assert_footer(
@@ -3531,7 +3595,7 @@ mod tests {
         let engine = fixture_engine();
 
         // 1. Text blob (`s2 get clipboard`)
-        let text_clip = render_response(&engine.execute_str("get clipboard").unwrap());
+        let text_clip = render_response(&engine.execute_str("get clipboard.content").unwrap());
         assert!(text_clip.contains("system.clipboard"));
         assert!(text_clip.contains("text/plain;charset=utf-8"));
         assert!(text_clip.contains("S2 Semantic Substrate clipboard fixture"));
@@ -3539,18 +3603,18 @@ mod tests {
         assert!(!text_clip.ends_with('\n'));
         assert_eq!(
             text_clip.lines().last(),
-            Some("next: s2 get clipboard.mime  |  s2 get clipboard --raw")
+            Some("next: s2 get clipboard.formats  |  s2 get clipboard.content --raw")
         );
 
         // 2. Binary blob (`s2 get clipboard image/png`)
-        let bin_clip = render_response(&engine.execute_str("get clipboard image/png").unwrap());
+        let bin_clip = render_response(&engine.execute_str("get clipboard.content image/png").unwrap());
         assert!(bin_clip.contains("image/png (4.0 KiB) — use --out <file> or --raw"));
         assert!(bin_clip.contains("bytes   : 4096"));
         assert!(bin_clip.contains("preview : <image/png, 4096 bytes>"));
         assert!(!bin_clip.contains('\x1b'));
         assert_eq!(
             bin_clip.lines().last(),
-            Some("next: s2 get clipboard --out <file>  |  s2 get clipboard.mime")
+            Some("next: s2 get clipboard.content --out <file>  |  s2 get clipboard.formats")
         );
 
         // 3. Subtree (`s2 get audio`)

@@ -524,6 +524,9 @@ const HEADER_FIELD_SIGNATURE: u8 = 8;
 /// Upper bound (1 MiB) on a single D-Bus message header+body to prevent unbounded allocation.
 #[cfg(any(unix, test))]
 pub const MAX_DBUS_MESSAGE_BYTES: usize = 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) mod logind;
 #[cfg(any(unix, test))]
 const MAX_VARIANT_DEPTH: usize = 32;
 #[cfg(unix)]

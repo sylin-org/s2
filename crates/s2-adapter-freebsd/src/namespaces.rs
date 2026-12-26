@@ -1831,7 +1831,7 @@ pub fn namespace_get(
     host: &str,
     path: &NamespacePath,
 ) -> Result<NamespaceReadReport, S2Error> {
-    if path.canonical == "system.name" {
+    if matches!(path.canonical.as_str(), "system.name"|"system.host.name") {
         return get_system_name();
     }
 
@@ -1877,7 +1877,7 @@ pub fn namespace_set(
     args: &[String],
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if path.canonical == "system.name" {
+    if matches!(path.canonical.as_str(), "system.name"|"system.host.name") {
         return set_system_name(host, args, dry_run);
     }
 

@@ -1,6 +1,6 @@
 use crate::adapter::{HardwareAccel, S2Error};
 use crate::codec::{DecodedQuery, S2OutputFormat, WireFormat, codec_err_to_s2, s2_codec};
-use crate::pipeline::{
+use crate::pipeline_model::{
     PipelineSource, PipelineSpec, SignalSet, default_pipeline_audio_gain,
     default_pipeline_video_interval, validate_pipeline_slots,
 };
@@ -10,7 +10,7 @@ use crate::watch::{
     default_system_events_interval, default_watch_interval, serde_domain,
 };
 use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
-use linqr_wire::{WireFilter, WireOp, WireQuery};
+use linqr_wire::{WireFilter, WireQuery};
 use s2_spec::{
     AudioChannelLayout, AudioDeviceRecord, AudioDirection, AudioSpectrumFrame, CanonicalDomain,
     ClipboardMimeEntry, ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions,
@@ -33,6 +33,8 @@ pub enum BatchMode {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HavingClause {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negated: bool,
     pub subcollection: String,
     pub wire_query: WireQuery,
 }
@@ -144,6 +146,17 @@ pub fn namespace_collection_schema(canonical: &str) -> Option<&'static Schema> {
         "system.clipboard.mime" => Some(ClipboardMimeEntry::schema()),
         "system.display.monitors" => Some(DisplayMonitorRecord::schema()),
         "system.console.vts" => Some(ConsoleVtRecord::schema()),
+        "system.power.telemetry" => Some(s2_spec::PowerTelemetry::schema()),
+        "system.power.thermal" => Some(s2_spec::ThermalReading::schema()),
+        "system.power.batteries" => Some(s2_spec::BatteryReading::schema()),
+        "system.power.coverage" => Some(s2_spec::PowerCoverage::schema()),
+        "system.capability.transitions" => Some(s2_spec::CapabilityTransition::schema()),
+        "system.conditions" => Some(s2_spec::Condition::schema()),
+        "system.diagnostics" => Some(s2_spec::DiagnosticReading::schema()),
+        "system.power.inhibitors" => Some(s2_spec::PowerInhibitor::schema()),
+        "system.power.readiness" => Some(s2_spec::PowerReadiness::schema()),
+        "system.power.history" => Some(s2_spec::PowerEvent::schema()),
+        "system.packages.suggestions" => Some(s2_spec::PackageSuggestion::schema()),
         "system.packages" | "system.packages.updates" => Some(s2_spec::PackageRecord::schema()),
         _ => None,
     }
@@ -593,6 +606,23 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return parse_watch_command(tail);
     }
 
+    // Preserve v1 domain queries with positional keys/clauses. The v2
+    // summaries have explicit inventory paths and unambiguous bare reads.
+    if !tail.is_empty() && !head.contains(['.', '/', '['])
+        && let Some(domain)=CanonicalDomain::parse(&head)
+        && matches!(domain,CanonicalDomain::Services|CanonicalDomain::Memory|CanonicalDomain::Storage|CanonicalDomain::Processes|CanonicalDomain::Devices|CanonicalDomain::Metrics|CanonicalDomain::Sockets|CanonicalDomain::Capabilities)
+        && !matches!(head.as_str(),"gpu"|"cpu")
+    {
+        if domain==CanonicalDomain::Services && let Some(action)=try_parse_service_action(tail)? {return Ok(action)}
+        if tail[0]=="watch" {return parse_watch_clauses(domain,&tail[1..]).map(S2Command::Watch)}
+        if tail.get(1).is_some_and(|s|s=="watch"){
+          let mut args=vec![tail[0].clone()];args.extend_from_slice(&tail[2..]);
+          return parse_watch_clauses(domain,&args).map(S2Command::Watch);
+        }
+        if matches!(tail[0].as_str(),"describe"|"schema"){return Ok(S2Command::DescribeDomain(domain))}
+        return parse_domain_query(domain,tail).map(S2Command::Query)
+    }
+
     // Bare Tier-0 Capability Namespace: `<ns> [linq_clauses... | mime_hint | describe | watch ...]`
     if looks_like_namespace_token(&slice[0]) {
         let path = parse_namespace_path(&slice[0])?;
@@ -714,6 +744,24 @@ pub fn parse_workload_bool(key: &str, raw: &str) -> Result<bool, S2Error> {
     }
 }
 
+/// Job length is distinct from evidence age. Parse whole time units exactly,
+/// without the watch parser's frequency conversion or floating-point rounding.
+fn workload_duration(value: &str) -> Option<u64> {
+    let value = value.to_ascii_lowercase();
+    let (digits, scale) = match value.as_bytes().last()? {
+        b's' => (&value[..value.len()-1], 1),
+        b'm' => (&value[..value.len()-1], 60),
+        b'h' => (&value[..value.len()-1], 3600),
+        b'd' => (&value[..value.len()-1], 86400),
+        _ => (value.as_str(), 1),
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = digits.parse::<u64>().ok()?.checked_mul(scale)?;
+    (seconds > 0 && seconds.checked_mul(1000).is_some()).then_some(seconds)
+}
+
 fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Command, S2Error> {
     const EXAMPLES_HINT: &str = "Examples: `s2 lan/all suitable inference vram=12GiB ram=16GiB`, `s2 suitable encoding vram=4GiB`, `s2 lan/all suitable build cores=8 ram=16GiB disk=20GiB`.";
 
@@ -742,7 +790,7 @@ fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Co
                     "expected `key=value` workload parameter, got `{tok}`"
                 ),
                 hint: format!(
-                    "Supported parameters: vram, ram, cores, disk, max_age, split, allow_unverified. {EXAMPLES_HINT}"
+                    "Supported parameters: vram, ram, cores, disk, duration, max_age, split, allow_unverified. {EXAMPLES_HINT}"
                 ),
             });
         };
@@ -778,6 +826,14 @@ fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Co
                 })?;
                 spec.min_disk_mb = Some(mb);
             }
+            "duration" => {
+                let seconds = workload_duration(val).filter(|_| spec.duration_secs.is_none())
+                    .ok_or_else(|| S2Error::Parse {
+                        message: format!("Invalid or repeated workload duration '{val}'"),
+                        hint: "Supply one positive whole duration such as duration=5m, duration=2h or duration=8h.".into(),
+                    })?;
+                spec.duration_secs = Some(seconds);
+            }
             "max_age" => {
                 spec.max_evidence_age_secs = parse_workload_max_age_secs(val)?;
             }
@@ -792,7 +848,7 @@ fn parse_workload_recommend(target_host: String, args: &[String]) -> Result<S2Co
                 return Err(S2Error::Parse {
                     message: format!("unknown workload parameter `{other}`"),
                     hint: format!(
-                        "Supported parameters: vram, ram, cores, disk, max_age, split, allow_unverified. {EXAMPLES_HINT}"
+                        "Supported parameters: vram, ram, cores, disk, duration, max_age, split, allow_unverified. {EXAMPLES_HINT}"
                     ),
                 });
             }
@@ -814,6 +870,13 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
     }
     if looks_like_namespace_token(dom_tok) {
         let ns_path = parse_namespace_path(dom_tok)?;
+        if let Some(domain)=crate::resources::core(&ns_path.canonical){
+            return parse_watch_clauses(domain,&tail[1..]).map(S2Command::Watch);
+        }
+        if !dom_tok.contains(['.','/','[']) && let Some(d)=CanonicalDomain::parse(dom_tok)
+            && schema_for_domain(d).is_some() {
+            return parse_watch_clauses(d,&tail[1..]).map(S2Command::Watch);
+        }
         if let Some((device_key, direction)) = resolve_spectrum_watch_target(&ns_path)? {
             return parse_spectrum_watch_clauses(device_key, direction, &tail[1..])
                 .map(S2Command::Watch);
@@ -833,7 +896,7 @@ fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
         return Err(S2Error::Query {
             domain: ns_path.canonical.clone(),
             message: format!("namespace `{}` does not support `watch` streams", ns_path.canonical),
-            hint: "Streamable namespaces: `events` (`system.events`), `console` (`system.console`, `console/tty1`), `audio.devices`, `audio.spectrum`, `display.monitors`, `screen.capture` (`display.capture`), `screen.preview` (`display.preview`), `appearance`, `clipboard`.".into(),
+            hint: "Streamable namespaces: `capability.transitions`, `events` (`system.events`), `console` (`system.console`, `console/tty1`), `audio.devices`, `audio.spectrum`, `display.monitors`, `screen.capture` (`display.capture`), `screen.preview` (`display.preview`), `appearance`, `clipboard`.".into(),
         });
     }
     let domain = CanonicalDomain::parse(dom_tok).ok_or_else(|| S2Error::UnknownDomain {
@@ -938,15 +1001,27 @@ fn parse_namespace_get_tail(path: NamespacePath, tail: &[String]) -> Result<S2Co
         });
     }
 
-    if tail.is_empty() {
+    if tail.is_empty() || (tail==["--details"] && s2_spec::manifest::resolve(&path).is_some_and(|n| n.shape==s2_spec::manifest::Shape::Root)) {
         return Ok(S2Command::NamespaceGet {
             path,
             mime_hint: None,
             query: None,
-            details: false,
+            details: !tail.is_empty(),
             capture_opts: None,
             output_format: None,
         });
+    }
+
+    if let Some(n)=s2_spec::manifest::resolve(&path)
+        && (path.item_key.is_none() || n.shape==s2_spec::manifest::Shape::Table)
+        && let Some((entity,schema))=crate::resources::schema(n.path)
+    {
+        if let Some(d)=crate::resources::core(n.path)
+            && tail.iter().any(|s|s.eq_ignore_ascii_case("having") || s.eq_ignore_ascii_case("without")){
+            return parse_domain_query(d,tail).map(S2Command::Query);
+        }
+        let (query,details,output_format)=parse_schema_query_clauses(entity,schema,tail)?;
+        return Ok(S2Command::NamespaceGet{path,mime_hint:None,query:Some(query),details,capture_opts:None,output_format});
     }
 
     // Typed namespace collections delegate full Shell-Native LINQ + `as <format>` to `s2_codec()`.
@@ -1142,7 +1217,7 @@ fn join_shell_tokens(tokens: &[String]) -> String {
     tokens
         .iter()
         .map(|tok| {
-            if tok.contains(char::is_whitespace) || tok.is_empty() {
+            if tok.contains(char::is_whitespace) || tok.contains(['"', '\'']) || tok.is_empty() {
                 let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
                 format!("\"{escaped}\"")
             } else {
@@ -1231,6 +1306,13 @@ pub fn parse_spectrum_watch_query_str(
 fn resolve_spectrum_watch_target(
     path: &NamespacePath,
 ) -> Result<Option<(Option<String>, AudioDirection)>, S2Error> {
+    if let Some(node)=s2_spec::manifest::resolve(path){
+        match node.path {
+            "system.audio.playback.spectrum"=>return Ok(Some((path.item_key.clone(), AudioDirection::Playback))),
+            "system.audio.recording.spectrum"=>return Ok(Some((path.item_key.clone(), AudioDirection::Recording))),
+            _=>{}
+        }
+    }
     if path.item_key.is_none() && path.canonical == "system.audio.spectrum" {
         return Ok(Some((None, AudioDirection::Playback)));
     }
@@ -1312,6 +1394,7 @@ fn parse_spectrum_watch_clauses(
     merge_extra_select(&mut wire_query.select, extra_select);
 
     Ok(WatchSpec {
+        temporal: None,
         domain: CanonicalDomain::Capabilities,
         point_key: None,
         wire_query,
@@ -1434,6 +1517,7 @@ fn parse_display_watch_clauses(
     merge_extra_select(&mut wire_query.select, extra_select);
 
     Ok(WatchSpec {
+        temporal: None,
         domain: CanonicalDomain::Capabilities,
         point_key: None,
         wire_query,
@@ -1473,6 +1557,9 @@ pub fn parse_console_watch_query_str(
 }
 
 fn resolve_console_watch_target(path: &NamespacePath) -> Option<ConsoleWatchTarget> {
+    if s2_spec::manifest::resolve(path).is_some_and(|n|n.path=="system.console.screen"){
+        return Some(ConsoleWatchTarget{vt_key:path.item_key.clone()})
+    }
     if path.item_key.is_none() && path.canonical == "system.console" {
         return Some(ConsoleWatchTarget { vt_key: None });
     }
@@ -1591,6 +1678,7 @@ fn parse_console_watch_clauses(
     }
 
     Ok(WatchSpec {
+        temporal: None,
         domain: CanonicalDomain::Capabilities,
         point_key: None,
         wire_query: WireQuery::default(),
@@ -1619,7 +1707,7 @@ pub fn parse_namespace_watch_query_str(
         return Err(S2Error::Query {
             domain: ns_path.canonical,
             message: "target namespace is not a watchable state/topology namespace".into(),
-            hint: "Watchable namespaces: `events` (`system.events`), `audio.devices` (`audio`, `audio.devices.playback`, `audio.devices.recording`), `display.monitors` (`displays`), `appearance`, `clipboard` (`clipboard.mime`).".into(),
+            hint: "Watchable namespaces: `capability.transitions`, `events` (`system.events`), `audio.devices` (`audio`, `audio.devices.playback`, `audio.devices.recording`), `display.monitors` (`displays`), `appearance`, `clipboard` (`clipboard.mime`).".into(),
         });
     };
     let tokens = tokenize_command_str(query_str)?;
@@ -1630,7 +1718,12 @@ fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<NamespaceWatch
     if path.item_key.is_some() {
         return None;
     }
-    let canonical = match path.canonical.as_str() {
+    let target=s2_spec::manifest::lookup(&path.canonical)
+        .filter(|n|matches!(n.path,"system.audio.inventory"|"system.audio.playback.inventory"|"system.audio.recording.inventory"|"system.display.inventory"|"system.console.inventory"|"system.clipboard.content"|"system.clipboard.formats"|"system.condition.inventory"))
+        .map_or(path.canonical.as_str(),|n|n.provider);
+    let canonical = match target {
+        "system.capability.transitions" => "system.capability.transitions",
+        "system.conditions" => "system.conditions",
         "system.events" => "system.events",
         "system.audio" | "system.audio.devices" => "system.audio.devices",
         "system.audio.devices.playback" => "system.audio.devices.playback",
@@ -1650,6 +1743,65 @@ fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<NamespaceWatch
     })
 }
 
+// Extract only temporal watch controls. Row expressions still go through
+// the same hot codec and the same caller-scoped selection.
+fn temporal_clauses(
+    tokens: &[String],
+    metrics: bool,
+) -> Result<(Vec<String>, Option<crate::watch::Temporal>), S2Error> {
+    use crate::watch::Temporal;
+    let mut rest = tokens.to_vec();
+    let mut temporal = None;
+    let mut i = 0;
+    let invalid = || S2Error::Parse {
+        message: "Invalid temporal watch clause".into(),
+        hint: "Use window 10m at_least 3 or watch metrics where <condition> for 30s.".into(),
+    };
+    while i < rest.len() {
+        let rate = rest[i].eq_ignore_ascii_case("window");
+        let sustained = metrics
+            && rest[i].eq_ignore_ascii_case("for")
+            && rest.iter().any(|s| s.eq_ignore_ascii_case("where"));
+        if (!rate && !sustained)
+            || i > 0 && matches!(rest[i - 1].as_str(), "=" | "!=" | "==" | "contains")
+        {
+            i += 1;
+            continue;
+        }
+        if temporal.is_some() {
+            return Err(invalid());
+        }
+        let duration = parse_duration(rest.get(i + 1).ok_or_else(invalid)?)?;
+        if duration.as_micros() == 0
+            || duration.as_micros() > i64::MAX as u128
+            || !duration.subsec_nanos().is_multiple_of(1000)
+        {
+            return Err(invalid());
+        }
+        rest.drain(i..i + 2);
+        temporal = Some(if rate {
+            let at_least = if rest
+                .get(i)
+                .is_some_and(|s| s.eq_ignore_ascii_case("at_least"))
+            {
+                let n = rest
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| (1..=crate::transitions::WINDOW_CAP).contains(n))
+                    .ok_or_else(invalid)?;
+                rest.drain(i..i + 2);
+                n
+            } else {
+                1
+            };
+            Temporal::Rate { duration, at_least }
+        } else {
+            Temporal::Sustained(duration)
+        });
+    }
+    Ok((rest, temporal))
+}
+
 fn parse_namespace_watch_clauses(
     target: NamespaceWatchTarget,
     tokens: &[String],
@@ -1660,11 +1812,16 @@ fn parse_namespace_watch_clauses(
         namespace_collection_schema(target.fetch_canonical())
     };
     if let (Some(codec_entity), Some(schema)) = (target.codec_entity(), watch_schema) {
-        let decoded = decode_with_s2_codec(codec_entity, schema, tokens)?;
+        let (rest,temporal)=if matches!(target.canonical.as_str(),"system.events" | crate::transitions::DOMAIN){
+            temporal_clauses(tokens,false)?
+        }else{(tokens.to_vec(),None)};
+        let decoded = decode_with_s2_codec(codec_entity, schema, &rest)?;
         reject_disallowed_clauses(&decoded, &["every", "within", "changes_only", "as"])?;
 
         let interval = match decoded.clauses.value("every") {
             Some(raw) => parse_duration(raw)?,
+            None if target.canonical == "system.capability.transitions" => crate::transitions::DEFAULT_INTERVAL,
+            None if target.canonical == "system.conditions" => std::time::Duration::from_secs(5),
             None if target.canonical == "system.events" => default_system_events_interval(),
             None => default_watch_interval(),
         };
@@ -1678,6 +1835,7 @@ fn parse_namespace_watch_clauses(
         let take = wire_query.take.take();
 
         return Ok(WatchSpec {
+            temporal,
             domain: CanonicalDomain::Capabilities,
             point_key: None,
             wire_query,
@@ -1828,6 +1986,7 @@ fn parse_namespace_watch_clauses(
     };
 
     Ok(WatchSpec {
+        temporal: None,
         domain: CanonicalDomain::Capabilities,
         point_key: None,
         wire_query,
@@ -1855,6 +2014,7 @@ fn ensure_watchable_domain(domain: CanonicalDomain) -> Result<&'static Schema, S
 
 fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<WatchSpec, S2Error> {
     let schema = ensure_watchable_domain(domain)?;
+    let (tokens,temporal)=temporal_clauses(tokens,domain==CanonicalDomain::Metrics)?;
     let domain_name = domain.name();
 
     let mut point_key: Option<String> = None;
@@ -1883,6 +2043,7 @@ fn parse_watch_clauses(domain: CanonicalDomain, tokens: &[String]) -> Result<Wat
     let take = wire_query.take.take();
 
     Ok(WatchSpec {
+        temporal,
         domain,
         point_key,
         wire_query,
@@ -1925,7 +2086,14 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
         }
     }
 
-    let decoded = decode_with_s2_codec(domain_name, schema, &tokens[idx..])?;
+    let mut clauses = tokens[idx..].to_vec();
+    let mut negated = false;
+    if let Some(i) = clauses.windows(2).position(|pair| pair[0].eq_ignore_ascii_case("without")
+        && subcollection_schema(&pair[1]).0.is_some()) {
+        clauses[i] = "having".into();
+        negated = true;
+    }
+    let decoded = decode_with_s2_codec(domain_name, schema, &clauses)?;
     reject_disallowed_clauses(&decoded, &["details", "having", "as"])?;
 
     details |= decoded.clauses.has_flag("details");
@@ -1935,7 +2103,7 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
 
     for nested in decoded.clauses.nested_all("having") {
         match (domain, nested.target.as_str()) {
-            (CanonicalDomain::Memory, "memory") => {
+            (CanonicalDomain::Memory, "memory") if !negated => {
                 // `memory having pools where ...` scopes directly onto MemoryPool.
                 if let Some(sub_filter) = nested.query.query.filter.clone() {
                     wire_query.filter = match wire_query.filter.take() {
@@ -1946,15 +2114,12 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
                     };
                 }
             }
-            (CanonicalDomain::Devices, "exports") => {
+            (CanonicalDomain::Devices, "exports")
+            | (CanonicalDomain::Services, "dependencies" | "processes")
+            | (CanonicalDomain::Processes, "sockets") => {
                 having = Some(HavingClause {
-                    subcollection: "exports".into(),
-                    wire_query: nested.query.query.clone(),
-                });
-            }
-            (CanonicalDomain::Services, "dependencies") => {
-                having = Some(HavingClause {
-                    subcollection: "dependencies".into(),
+                    negated,
+                    subcollection: nested.target.clone(),
                     wire_query: nested.query.query.clone(),
                 });
             }
@@ -1976,7 +2141,7 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
                 return Err(S2Error::Query {
                     domain: domain_name.to_owned(),
                     message: format!("unknown sub-collection `{other}` on `services`"),
-                    hint: "Valid sub-collections for `services`: dependencies.".into(),
+                    hint: "Valid sub-collections for `services`: dependencies, processes.".into(),
                 });
             }
             (_, other) => {
@@ -1985,7 +2150,7 @@ fn parse_domain_query(domain: CanonicalDomain, tokens: &[String]) -> Result<Doma
                     message: format!(
                         "domain `{domain_name}` does not have sub-collection `{other}`"
                     ),
-                    hint: "Only `memory` (`having pools`), `devices` (`having exports`), and `services` (`having dependencies`) support `having`."
+                    hint: "Only `memory` (`having pools`), `devices` (`having exports`), services (dependencies or processes) and processes (sockets) support `having`."
                         .into(),
                 });
             }
@@ -2011,31 +2176,10 @@ fn parse_as_clause(decoded: &DecodedQuery) -> Result<Option<S2OutputFormat>, S2E
 }
 
 fn reject_disallowed_clauses(decoded: &DecodedQuery, allowed: &[&str]) -> Result<(), S2Error> {
-    for flag in &decoded.clauses.flags {
-        if !allowed.contains(&flag.as_str()) {
-            return Err(S2Error::Parse {
-                message: format!("clause `{flag}` is not supported on `{}`", decoded.entity),
-                hint: format!("Supported host clauses here: {}", allowed.join(", ")),
-            });
-        }
-    }
-    for key in decoded.clauses.values.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(S2Error::Parse {
-                message: format!("clause `{key}` is not supported on `{}`", decoded.entity),
-                hint: format!("Supported host clauses here: {}", allowed.join(", ")),
-            });
-        }
-    }
-    for key in decoded.clauses.nested.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(S2Error::Parse {
-                message: format!("clause `{key}` is not supported on `{}`", decoded.entity),
-                hint: format!("Supported host clauses here: {}", allowed.join(", ")),
-            });
-        }
-    }
-    Ok(())
+    decoded.clauses.reject_unhandled(allowed).map_err(|message| S2Error::Parse {
+        message,
+        hint: format!("Supported host clauses here: {}", allowed.join(", ")),
+    })
 }
 
 // ============================================================================
@@ -2132,105 +2276,37 @@ fn merge_extra_select(select: &mut Option<Vec<String>>, extra: Option<ExtraSelec
     *select = Some(merged);
 }
 
-/// Normalizes S² shell ergonomics (leaf column suffixes, `pid`/`target`/`service` aliases,
-/// bare boolean predicates, hyphenated enum variants, `isnull`/`isnotnull`, unparenthesized
-/// `having <subcol> where ...`) and decodes via the process-wide hot [`s2_codec()`] cache.
+/// Expand shell-only syntax before decoding. The cached plan contains no caller grants.
 fn decode_with_s2_codec(
     entity: &str,
     schema: &'static Schema,
     tokens: &[String],
 ) -> Result<Arc<DecodedQuery>, S2Error> {
     let prepared = prepare_s2_query_string(entity, schema, tokens);
-    let mut decoded = s2_codec()
-        .decode_hot(entity, &prepared, 0)
-        .map_err(codec_err_to_s2)?;
-
-    if needs_case_insensitive_remap(&decoded) {
-        let mut owned = (*decoded).clone();
-        remap_decoded_case_insensitive(&mut owned);
-        decoded = Arc::new(owned);
-    }
-
-    Ok(decoded)
-}
-
-fn needs_case_insensitive_remap(decoded: &DecodedQuery) -> bool {
-    filter_has_case_sensitive_str_op(decoded.query.filter.as_ref())
-        || decoded
-            .clauses
-            .nested
-            .values()
-            .flatten()
-            .any(|n| needs_case_insensitive_remap(&n.query))
-}
-
-fn filter_has_case_sensitive_str_op(filter: Option<&WireFilter>) -> bool {
-    let Some(f) = filter else {
-        return false;
-    };
-    match f {
-        WireFilter::Predicate { op, .. } => {
-            matches!(op, WireOp::Contains | WireOp::StartsWith | WireOp::EndsWith)
-        }
-        WireFilter::And { and } => and.iter().any(|c| filter_has_case_sensitive_str_op(Some(c))),
-        WireFilter::Or { or } => or.iter().any(|c| filter_has_case_sensitive_str_op(Some(c))),
-        WireFilter::Not { not } => filter_has_case_sensitive_str_op(Some(not)),
-    }
-}
-
-fn remap_decoded_case_insensitive(decoded: &mut DecodedQuery) {
-    if let Some(ref mut f) = decoded.query.filter {
-        remap_filter_ops(f);
-    }
-    for nested_list in decoded.clauses.nested.values_mut() {
-        for nested in nested_list {
-            remap_decoded_case_insensitive(&mut nested.query);
-        }
-    }
-}
-
-fn remap_filter_ops(filter: &mut WireFilter) {
-    match filter {
-        WireFilter::Predicate { op, .. } => match op {
-            WireOp::Contains => *op = WireOp::Icontains,
-            WireOp::StartsWith => *op = WireOp::IstartsWith,
-            WireOp::EndsWith => *op = WireOp::IendsWith,
-            _ => {}
-        },
-        WireFilter::And { and } => {
-            for child in and {
-                remap_filter_ops(child);
-            }
-        }
-        WireFilter::Or { or } => {
-            for child in or {
-                remap_filter_ops(child);
-            }
-        }
-        WireFilter::Not { not } => remap_filter_ops(not),
-    }
+    s2_codec()
+        .scoped("s2-shell", crate::codec::current_policy_epoch())
+        .decode_for(entity, &prepared)
+        .map_err(codec_err_to_s2)
 }
 
 fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[String]) -> String {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 8);
-    let mut where_groups: Vec<Vec<String>> = Vec::new();
     let mut idx = 0usize;
 
     while idx < tokens.len() {
         let tok = &tokens[idx];
         let low = tok.to_ascii_lowercase();
 
-        // 1. `where <expr>` (support multiple `where` clauses by merging with `and`)
         if low == "where" {
             idx += 1;
             let end = scan_clause_end(tokens, idx);
-            let norm = normalize_where_slice(entity, schema, &tokens[idx..end]);
-            where_groups.push(norm);
+            out.push("where".into());
+            out.extend(normalize_where_slice(entity, schema, &tokens[idx..end]));
             idx = end;
             continue;
         }
 
-        // 2. `having <subcol> [where <expr> | (...)]` -> parenthesize unparenthesized `where`
+        // `having <subcol> [where <expr> | (...)]` -> parenthesize unparenthesized `where`
         //    so trailing outer clauses (`orderby`, `where`, `as`, ...) stay on the outer entity.
         if low == "having" {
             out.push("having".into());
@@ -2253,10 +2329,7 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
                 }
                 out.push(")".into());
                 idx = (close + 1).min(tokens.len());
-            } else if tokens
-                .get(idx)
-                .is_some_and(|t| t.eq_ignore_ascii_case("where"))
-            {
+            } else if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("where")) {
                 idx += 1;
                 let end = scan_clause_end(tokens, idx);
                 out.push("(".into());
@@ -2272,59 +2345,32 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
             continue;
         }
 
-        // 3. `select` / `fields`: resolve S² aliases (`pid`, leaf suffixes)
-        if matches!(low.as_str(), "select" | "fields") {
-            out.push("select".into());
+        // Keep field separators visible to the codec even inside one shell argument.
+        let order = matches!(low.as_str(), "orderby" | "order_by" | "sortby" | "sort_by");
+        if order || matches!(low.as_str(), "select" | "fields" | "group_by" | "groupby") {
+            out.push(if order { "orderby".into() } else { low });
             idx += 1;
-            let mut first_field = true;
+            // In first sort position `count` names a measure, never a terminal.
+            if order && tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("count")) {
+                out.push(r#""count""#.into());
+                idx += 1;
+            }
             while idx < tokens.len() && !is_query_clause_keyword(&tokens[idx]) {
-                for piece in tokens[idx].split(',') {
-                    let trimmed = piece.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if !first_field {
-                        out.push(",".into());
-                    }
-                    first_field = false;
-                    let resolved = resolve_schema_column(schema, entity, trimmed)
-                        .map(|(c, _)| c)
-                        .unwrap_or_else(|_| trimmed.to_owned());
-                    out.push(format_codec_token(&resolved));
+                for field in tokens[idx].split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                    out.push(if order && field.eq_ignore_ascii_case("ascending") {
+                        "asc".into()
+                    } else if order && field.eq_ignore_ascii_case("descending") {
+                        "desc".into()
+                    } else {
+                        format_codec_token(field)
+                    });
                 }
                 idx += 1;
             }
             continue;
         }
 
-        // 4. `orderby`: resolve S² aliases & `ascending`/`descending`
-        if matches!(low.as_str(), "orderby" | "order_by" | "sortby" | "sort_by") {
-            out.push("orderby".into());
-            idx += 1;
-            while idx < tokens.len() && !is_query_clause_keyword(&tokens[idx]) {
-                let raw = &tokens[idx];
-                let trailing_comma = raw.ends_with(',');
-                let clean = raw.trim_end_matches(',');
-                if !clean.is_empty() {
-                    let clean_low = clean.to_ascii_lowercase();
-                    let mapped = match clean_low.as_str() {
-                        "asc" | "ascending" => "asc".to_owned(),
-                        "desc" | "descending" => "desc".to_owned(),
-                        _ => resolve_schema_column(schema, entity, clean)
-                            .map(|(c, _)| c)
-                            .unwrap_or_else(|_| clean.to_owned()),
-                    };
-                    out.push(format_codec_token(&mapped));
-                }
-                if trailing_comma {
-                    out.push(",".into());
-                }
-                idx += 1;
-            }
-            continue;
-        }
-
-        // 5. Space-separated KV host clauses (`width 256`, `--mode gray`, `compression lossy`, `bins 16`, `layout stereo`, `channels stereo`)
+        // Space-separated KV host clauses (`width 256`, `--mode gray`, `compression lossy`, `bins 16`, `layout stereo`, `channels stereo`)
         if let Some(canon_kv) = normalize_kv_clause_name(&low)
             && let Some(val_tok) = tokens.get(idx + 1)
         {
@@ -2334,7 +2380,7 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
             continue;
         }
 
-        // 6. Inline `key=value` KV aliases (e.g. `mode=grey`, `compression=jpg`, `layout=2.0`)
+        // Inline `key=value` KV aliases (e.g. `mode=grey`, `compression=jpg`, `layout=2.0`)
         if let Some((lhs, rhs)) = tok.split_once('=')
             && let Some(canon_kv) = normalize_kv_clause_name(&lhs.to_ascii_lowercase())
         {
@@ -2344,10 +2390,18 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
             continue;
         }
 
-        // 7. KeywordValue (`as <fmt>`, `every <dur>`, `within <dur>`): keep next token untouched
+        // KeywordValue (`as <fmt>`, `every <dur>`, `within <dur>`): keep next token untouched
         if matches!(
             low.as_str(),
-            "as" | "--as" | "format" | "every" | "--every" | "interval" | "within" | "--within" | "timeout" | "for"
+            "as" | "--as"
+                | "format"
+                | "every"
+                | "--every"
+                | "interval"
+                | "within"
+                | "--within"
+                | "timeout"
+                | "for"
         ) {
             out.push(tok.clone());
             if let Some(val) = tokens.get(idx + 1) {
@@ -2363,32 +2417,15 @@ fn prepare_s2_query_string(entity: &str, schema: &'static Schema, tokens: &[Stri
         idx += 1;
     }
 
-    if !where_groups.is_empty() {
-        let mut combined = Vec::new();
-        combined.push("where".into());
-        if where_groups.len() == 1 {
-            combined.extend(where_groups.pop().unwrap());
-        } else {
-            for (g_idx, group) in where_groups.into_iter().enumerate() {
-                if g_idx > 0 {
-                    combined.push("and".into());
-                }
-                combined.push("(".into());
-                combined.extend(group);
-                combined.push(")".into());
-            }
-        }
-        combined.extend(out);
-        combined.join(" ")
-    } else {
-        out.join(" ")
-    }
+    out.join(" ")
 }
 
 fn subcollection_schema(sub: &str) -> (Option<&'static str>, Option<&'static Schema>) {
     match sub.to_ascii_lowercase().as_str() {
         "pools" | "memory" => (Some("memory"), Some(MemoryPool::schema())),
         "exports" => (Some("exports"), Some(DeviceExport::schema())),
+        "sockets" => (Some("sockets"), Some(SocketBinding::schema())),
+        "processes" => (Some("processes"), Some(ProcessRecord::schema())),
         "dependencies" | "deps" => (Some("services.dependencies"), Some(ServiceDependency::schema())),
         _ => (None, None),
     }
@@ -2528,21 +2565,13 @@ fn normalize_where_slice(entity: &str, schema: &'static Schema, slice: &[String]
 
         // Case 1: Inline operator (`field=val`, `port.connector=usb-c`, `available_mb>=6144`)
         if let Some((lhs, op_str, rhs)) = split_inline_op_str(tok) {
-            let (canon_field, col_opt) = match resolve_schema_column(schema, entity, lhs) {
-                Ok((c, col)) => (c, Some(col)),
-                Err(_) => (lhs.to_owned(), None),
-            };
-            if rhs.is_empty() {
-                if let Some(next_val) = flat.get(i + 1) {
-                    let norm_val = normalize_enum_literal(col_opt, next_val);
-                    out.push(format!("{canon_field}{op_str}{}", format_codec_token(&norm_val)));
-                    i += 2;
-                    continue;
-                }
-            } else {
-                let norm_val = normalize_enum_literal(col_opt, rhs);
-                out.push(format!("{canon_field}{op_str}{}", format_codec_token(&norm_val)));
+            if !rhs.is_empty() {
+                out.push(format!("{lhs}{op_str}{}", format_codec_token(rhs)));
                 i += 1;
+                continue;
+            } else if let Some(value) = flat.get(i + 1) {
+                out.push(format!("{lhs}{op_str}{}", format_codec_token(value)));
+                i += 2;
                 continue;
             }
         }
@@ -2550,11 +2579,7 @@ fn normalize_where_slice(entity: &str, schema: &'static Schema, slice: &[String]
         // Case 2: Spaced predicate `<field> <op> [<value>]`
         let next_op = flat.get(i + 1).and_then(|t| map_word_op(t, flat.get(i + 2)));
         if let Some((mapped_op, kind)) = next_op {
-            let (canon_field, col_opt) = match resolve_schema_column(schema, entity, tok) {
-                Ok((c, col)) => (c, Some(col)),
-                Err(_) => (tok.clone(), None),
-            };
-            out.push(format_codec_token(&canon_field));
+            out.push(format_codec_token(tok));
             out.push(mapped_op.to_owned());
             i += 2;
 
@@ -2565,8 +2590,7 @@ fn normalize_where_slice(entity: &str, schema: &'static Schema, slice: &[String]
                 }
                 OpArity::Binary => {
                     if let Some(val_tok) = flat.get(i) {
-                        let norm_val = normalize_enum_literal(col_opt, val_tok);
-                        out.push(format_codec_token(&norm_val));
+                        out.push(format_codec_token(val_tok));
                         i += 1;
                     }
                 }
@@ -2580,17 +2604,17 @@ fn normalize_where_slice(entity: &str, schema: &'static Schema, slice: &[String]
                                 i += 1;
                                 break;
                             }
-                            emit_in_piece(col_opt, &flat[i], &mut out);
+                            emit_in_piece(&flat[i], &mut out);
                             i += 1;
                         }
                     } else if let Some(list_tok) = flat.get(i) {
-                        emit_in_piece(col_opt, list_tok, &mut out);
+                        emit_in_piece(list_tok, &mut out);
                         i += 1;
                         while flat.get(i).is_some_and(|t| t == ",") {
                             out.push(",".into());
                             i += 1;
                             if let Some(item) = flat.get(i) {
-                                emit_in_piece(col_opt, item, &mut out);
+                                emit_in_piece(item, &mut out);
                                 i += 1;
                             }
                         }
@@ -2632,12 +2656,12 @@ fn map_word_op(op_tok: &str, after_tok: Option<&String>) -> Option<(&'static str
         ">=" | "ge" | "gte" | "-ge" => Some(("ge", OpArity::Binary)),
         "<" | "lt" | "-lt" => Some(("lt", OpArity::Binary)),
         "<=" | "le" | "lte" | "-le" => Some(("le", OpArity::Binary)),
-        "contains" | "has" | "like" | "icontains" | "ilike" => Some(("icontains", OpArity::Binary)),
+        "contains" | "has" | "like" | "icontains" | "ilike" => Some(("contains", OpArity::Binary)),
         "startswith" | "starts_with" | "istartswith" | "istarts_with" => {
-            Some(("istarts_with", OpArity::Binary))
+            Some(("starts_with", OpArity::Binary))
         }
         "endswith" | "ends_with" | "iendswith" | "iends_with" => {
-            Some(("iends_with", OpArity::Binary))
+            Some(("ends_with", OpArity::Binary))
         }
         "ieq" => Some(("ieq", OpArity::Binary)),
         "in" => Some(("in", OpArity::InList)),
@@ -2679,40 +2703,14 @@ fn split_inline_op_str(tok: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
-fn normalize_enum_literal(col_opt: Option<&ColumnDef>, raw: &str) -> String {
-    let Some(col) = col_opt else {
-        return raw.to_owned();
-    };
-    if col.ty != ColType::Sym {
-        return raw.to_owned();
-    }
-    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-    if let Some(variants) = col.variants
-        && let Some(&matched) = variants.iter().find(|&&v| v.eq_ignore_ascii_case(&norm))
-    {
-        return matched.to_owned();
-    }
-    raw.to_owned()
-}
-
-fn emit_in_piece(col_opt: Option<&ColumnDef>, tok: &str, out: &mut Vec<String>) {
-    if tok == "," {
-        out.push(",".into());
-        return;
-    }
-    if tok.contains(',') {
-        for (idx, piece) in tok.split(',').enumerate() {
-            if idx > 0 {
-                out.push(",".into());
-            }
-            if !piece.is_empty() {
-                let norm = normalize_enum_literal(col_opt, piece);
-                out.push(format_codec_token(&norm));
-            }
+fn emit_in_piece(tok: &str, out: &mut Vec<String>) {
+    for (idx, piece) in tok.split(',').enumerate() {
+        if idx > 0 {
+            out.push(",".into());
         }
-    } else {
-        let norm = normalize_enum_literal(col_opt, tok);
-        out.push(format_codec_token(&norm));
+        if !piece.is_empty() || tok.is_empty() {
+            out.push(format_codec_token(piece));
+        }
     }
 }
 
@@ -2739,7 +2737,14 @@ fn is_query_clause_keyword(tok: &str) -> bool {
     matches!(
         low.as_str(),
         "where"
+            | "groupby"
+            | "group_by"
+            | "aggregate"
+            | "per_group"
+            | "page"
+            | "cursor"
             | "having"
+            | "without"
             | "orderby"
             | "order_by"
             | "sortby"
@@ -2837,19 +2842,15 @@ pub fn resolve_schema_column(
         });
     }
 
-    let candidate = if domain == "processes" && trimmed.eq_ignore_ascii_case("pid") {
-        "id"
-    } else if (domain == "services.dependencies" || domain == "dependencies")
-        && trimmed.eq_ignore_ascii_case("target")
-    {
-        "target_id"
-    } else if (domain == "services.dependencies" || domain == "dependencies")
-        && trimmed.eq_ignore_ascii_case("service")
-    {
-        "service_id"
+    let entity = if domain == "services.dependencies" {
+        "dependencies"
     } else {
-        trimmed
+        domain
     };
+    let candidate = crate::codec::COLUMN_ALIASES
+        .iter()
+        .find(|(name, alias, _)| entity == *name && alias.eq_ignore_ascii_case(trimmed))
+        .map_or(trimmed, |&(_, _, field)| field);
 
     // 1. Exact path match
     for col in &schema.columns {
@@ -2958,6 +2959,13 @@ pub fn is_file_image_token(tok: &str) -> bool {
 }
 
 fn parse_audio_pipeline_source_token(tok: &str) -> Option<(Option<String>, AudioDirection)> {
+    if let Ok(path)=NamespacePath::parse(tok) && let Some(n)=s2_spec::manifest::resolve(&path) {
+        match n.path{
+            "system.audio.playback.samples"=>return Some((path.item_key,AudioDirection::Playback)),
+            "system.audio.recording.samples"=>return Some((path.item_key,AudioDirection::Recording)),
+            _=>{}
+        }
+    }
     let trimmed = tok.trim();
     if trimmed.is_empty() || is_file_image_token(trimmed) {
         return None;
@@ -3142,7 +3150,7 @@ fn should_parse_as_media_pipeline(tail: &[String]) -> bool {
                 first_low.as_str(),
                 "audio.mic" | "audio.recording" | "audio.playback"
             );
-        if is_shorthand_audio_track
+        if first_low.ends_with(".samples") || is_shorthand_audio_track
             || has_gain_clause(tail)
             || matches!(
                 explicit_fmt,

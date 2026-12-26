@@ -9,6 +9,27 @@ use std::fmt;
 /// Wave 2 (`power`, `display`/`displays`/`screen`/`screens`, `network`/`net`, `notify`) so moniker
 /// expansion is uniform from Day 1.
 pub const TIER0_MONIKERS: &[(&str, &str)] = &[
+    ("host", "system.host"),
+    ("peer", "system.peer"),
+    ("capability", "system.capability"),
+    ("condition", "system.condition"),
+    ("metric", "system.metric"),
+    ("compute", "system.compute"),
+    ("device", "system.device"),
+    ("storage", "system.storage"),
+    ("process", "system.process"),
+    ("service", "system.service"),
+    ("thermal", "system.thermal"),
+    ("card", "system.host.card"),
+    ("doctor", "system.host.audit"),
+    ("cpu", "system.compute.cpu"),
+    ("gpu", "system.compute.gpu"),
+    ("memory", "system.compute.memory"),
+    ("volume", "system.storage.volume"),
+    ("socket", "system.network.socket"),
+    ("playback", "system.audio.playback"),
+    ("recording", "system.audio.recording"),
+    ("battery", "system.power.battery"),
     ("audio", "system.audio"),
     ("appearance", "system.appearance"),
     ("clock", "system.clock"),
@@ -16,6 +37,8 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("clipboard", "system.clipboard"),
     ("clip", "system.clipboard"),
     ("power", "system.power"),
+    ("conditions", "system.conditions"),
+    ("diagnostics", "system.diagnostics"),
     ("display", "system.display"),
     ("displays", "system.display"),
     ("screen", "system.display"),
@@ -27,12 +50,12 @@ pub const TIER0_MONIKERS: &[(&str, &str)] = &[
     ("event", "system.events"),
     ("console", "system.console"),
     ("tty", "system.console"),
-    ("hostname", "system.name"),
+    ("hostname", "system.host.name"),
     ("session", "system.session"),
     ("sessions", "system.session"),
     ("substrate", "system.substrate"),
     ("packages", "system.packages"),
-    ("package", "system.packages"),
+    ("package", "system.package"),
     ("pkg", "system.packages"),
     ("update", "system.update"),
     ("updates", "system.update"),
@@ -215,6 +238,8 @@ impl NamespacePath {
             };
 
             let canonical = match &member {
+                Some(m) if item_key.contains('.') => format!("{collection}[{item_key}].{m}"),
+                None if item_key.contains('.') => format!("{collection}[{item_key}]"),
                 Some(m) => format!("{collection}/{item_key}.{m}"),
                 None => format!("{collection}/{item_key}"),
             };
@@ -257,6 +282,8 @@ impl NamespacePath {
 
             let item_key = raw_key.to_owned();
             let canonical = match &member {
+                Some(m) if item_key.contains('.') => format!("{collection}[{item_key}].{m}"),
+                None if item_key.contains('.') => format!("{collection}[{item_key}]"),
                 Some(m) => format!("{collection}/{item_key}.{m}"),
                 None => format!("{collection}/{item_key}"),
             };
@@ -324,8 +351,8 @@ impl NamespacePath {
         match (col, self.member.as_deref()) {
             ("system.display.capture", None) => Some((Some(item_key), false)),
             ("system.display.preview", None) => Some((Some(item_key), true)),
-            ("system.display.monitors", Some("capture")) => Some((Some(item_key), false)),
-            ("system.display.monitors", Some("preview")) => Some((Some(item_key), true)),
+            ("system.display.monitors" | "system.display", Some("capture")) => Some((Some(item_key), false)),
+            ("system.display.monitors" | "system.display", Some("preview")) => Some((Some(item_key), true)),
             _ => None,
         }
     }
@@ -547,14 +574,16 @@ fn default_cap_true() -> bool {
 /// capability policy, and `s2 setup --check` prerequisites (never auto-applying setup).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityAvailability {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub evidence: Option<crate::ObservationEvidence>,
     #[serde(default)]
     pub status: CapabilityStatus,
     #[serde(default = "default_cap_true")]
     pub implemented: bool,
-    #[serde(default = "default_cap_true")]
-    pub hardware_present: bool,
-    #[serde(default = "default_cap_true")]
-    pub session_available: bool,
+    #[serde(default)]
+    pub hardware_present: Option<bool>,
+    #[serde(default)]
+    pub session_available: Option<bool>,
     #[serde(default = "default_cap_true")]
     pub caller_permitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,9 +602,10 @@ impl CapabilityAvailability {
     pub fn available() -> Self {
         Self {
             status: CapabilityStatus::Available,
+            evidence: None,
             implemented: true,
-            hardware_present: true,
-            session_available: true,
+            hardware_present: None,
+            session_available: None,
             caller_permitted: true,
             setup_item_id: None,
             unavailable_reason: None,
@@ -589,9 +619,9 @@ impl CapabilityAvailability {
     pub fn recompute_status(&mut self) {
         self.status = if !self.implemented {
             CapabilityStatus::Unsupported
-        } else if !self.hardware_present {
+        } else if self.hardware_present == Some(false) {
             CapabilityStatus::HardwareAbsent
-        } else if !self.session_available {
+        } else if self.session_available == Some(false) {
             CapabilityStatus::SessionUnavailable
         } else if !self.caller_permitted {
             CapabilityStatus::PermissionDenied
@@ -604,6 +634,30 @@ impl CapabilityAvailability {
 /// Flat `LinqR`-queryable row representation of a [`NamespaceDescriptor`] backing `s2 capabilities`.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceCapabilityRow {
+    #[serde(default)]
+    pub has_gap: bool,
+    #[serde(default)]
+    pub gap: Option<String>,
+    #[serde(default)]
+    pub explanation: Option<String>,
+    #[serde(default)]
+    pub remediation: Option<String>,
+    #[serde(default)]
+    pub suggestion_ids: Option<String>,
+    #[serde(default)]
+    pub basis: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<String>,
+    #[serde(default)]
+    pub evidence_source: Option<String>,
+    #[serde(default)]
+    pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_known: Option<String>,
+    #[serde(default)]
+    pub last_known_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_known_source: Option<String>,
     #[linqr(key)]
     pub namespace: String,
     pub monikers: String,
@@ -616,10 +670,10 @@ pub struct NamespaceCapabilityRow {
     pub status: CapabilityStatus,
     #[serde(default = "default_cap_true")]
     pub implemented: bool,
-    #[serde(default = "default_cap_true")]
-    pub hardware_present: bool,
-    #[serde(default = "default_cap_true")]
-    pub session_available: bool,
+    #[serde(default)]
+    pub hardware_present: Option<bool>,
+    #[serde(default)]
+    pub session_available: Option<bool>,
     #[serde(default = "default_cap_true")]
     pub caller_permitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -660,7 +714,22 @@ pub struct NamespaceDescriptor {
 impl NamespaceDescriptor {
     /// Projects this descriptor into its flat `LinqR` [`NamespaceCapabilityRow`].
     pub fn to_capability_row(&self) -> NamespaceCapabilityRow {
+        let evidence=self.availability.evidence.as_ref();
+        let previous=evidence.and_then(|e|e.last_known.as_ref());
+        let gap = evidence.and_then(|e| e.gap.as_deref());
         NamespaceCapabilityRow {
+            has_gap: gap.is_some(),
+            gap: gap.map(|g| g.code.clone()),
+            explanation: gap.map(|g| g.explanation.clone()),
+            remediation: gap.and_then(|g| g.remediation.clone()),
+            suggestion_ids: None,
+            basis:evidence.map(|e|e.basis.clone()),
+            confidence:evidence.map(|e|e.confidence.clone()),
+            evidence_source:evidence.map(|e|e.source.clone()),
+            observed_at_ms:evidence.map(|e|e.observed_at_ms),
+            last_known:previous.map(|e|e.state.clone()),
+            last_known_at_ms:previous.map(|e|e.observed_at_ms),
+            last_known_source:previous.map(|e|e.source.clone()),
             namespace: self.namespace.clone(),
             monikers: self.monikers.clone(),
             kind: self.kind,
@@ -1148,6 +1217,40 @@ impl DisplayPreviewFrame {
     }
 }
 
+/// A subscription-local baseline or a change between two completed observations.
+/// The key identifies the resource or keyed condition, never a device identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Queryable)]
+pub struct CapabilityTransition {
+    #[linqr(key)]
+    pub id: String,
+    pub ts_ms: u64,
+    pub namespace: String,
+    pub event: String,
+    pub previous: Option<String>,
+    pub current: String,
+    pub previous_gap: Option<String>,
+    pub previous_severity: Option<String>,
+    pub previous_confidence: Option<String>,
+    pub previous_source: Option<String>,
+    pub previous_suggestion_ids: Option<String>,
+    pub previous_hardware_present: Option<bool>,
+    pub hardware_present: Option<bool>,
+    pub previous_session_available: Option<bool>,
+    pub session_available: Option<bool>,
+    pub previous_setup_item_id: Option<String>,
+    pub setup_item_id: Option<String>,
+    pub gap: Option<String>,
+    pub severity: Option<String>,
+    pub confidence: String,
+    pub source: String,
+    pub explanation: String,
+    pub remediation: Option<String>,
+    pub suggestion_ids: Option<String>,
+    pub resources: u64,
+    pub conditions: u64,
+    pub gaps: u64,
+}
+
 /// Unified OS system event record emitted on the multiplexed `system.events` stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Queryable)]
 pub struct SystemEventRecord {
@@ -1165,11 +1268,20 @@ pub struct SystemEventRecord {
 // Namespace Read Report & Mutation/Action Receipt
 // ============================================================================
 
+// Internally tagged enums may buffer arbitrary-precision JSON numbers as maps.
+fn read_float<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    serde_json::Value::deserialize(d)?.as_f64().ok_or_else(|| serde::de::Error::custom("expected a number"))
+}
+
 /// Tagged value payload returned by `s2 get <ns>`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NamespaceValue {
+    Integer {
+        value: u64,
+    },
     Float {
+        #[serde(deserialize_with = "read_float")]
         value: f64,
     },
     Bool {
@@ -2021,7 +2133,7 @@ pub fn virtual_display_descriptor(
     let mut availability = CapabilityAvailability::available();
     availability.implemented = implemented;
     if !available {
-        availability.session_available = false;
+        availability.session_available = Some(false);
         availability.setup_item_id = setup_item_id.map(ToOwned::to_owned);
         availability.unavailable_reason = unavailable_reason.map(ToOwned::to_owned);
     }
@@ -2161,6 +2273,150 @@ pub fn power_namespace_descriptors(
             summary: "Host power readiness, reboot-required diagnostics, Wake-on-LAN NIC inventory, and pending power actions.".into(),
             elevation_required: false,
             example: "s2 get power".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.telemetry".into(),
+            monikers: "power.telemetry".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "PowerTelemetry".into() }.label(),
+            backend: backend.into(),
+            summary: "Current power source, plan, battery estimates and sleep availability.".into(),
+            elevation_required: false,
+            example: "s2 power.telemetry".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.conditions".into(),
+            monikers: "conditions".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "Condition".into() }.label(),
+            backend: backend.into(),
+            summary: "Current system conditions, severity, confidence, evidence and limits.".into(),
+            elevation_required: false,
+            example: "s2 conditions where severity=warning".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.coverage".into(),
+            monikers: "power.coverage".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "PowerCoverage".into() }.label(),
+            backend: backend.into(),
+            summary: "Per-OS power and thermal capabilities with evidence, gaps and applicability.".into(),
+            elevation_required: false,
+            example: "s2 power.coverage".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.thermal".into(),
+            monikers: "power.thermal".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "ThermalReading".into() }.label(),
+            backend: backend.into(),
+            summary: "On-demand CPU, GPU and firmware temperatures, device limits and current thermal pressure.".into(),
+            elevation_required: false,
+            example: "s2 power.thermal".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.batteries".into(),
+            monikers: "power.batteries".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "BatteryReading".into() }.label(),
+            backend: backend.into(),
+            summary: "Anonymous battery capacity, health, charge, draw and runtime where reported.".into(),
+            elevation_required: false,
+            example: "s2 power.batteries".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.diagnostics".into(),
+            monikers: "diagnostics".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "DiagnosticReading".into() }.label(),
+            backend: backend.into(),
+            summary: "On-demand sensor readings, drive health, energy counters and video profiles.".into(),
+            elevation_required: false,
+            example: "s2 diagnostics".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.inhibitors".into(),
+            monikers: "power.inhibitors".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "PowerInhibitor".into() }.label(),
+            backend: backend.into(),
+            summary: "Active sleep, idle and shutdown requests, grouped by effect and holder class.".into(),
+            elevation_required: false,
+            example: "s2 power.inhibitors".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.readiness".into(),
+            monikers: "power.readiness".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "PowerReadiness".into() }.label(),
+            backend: backend.into(),
+            summary: "Sleep, Wake-on-LAN and workload guidance from available power evidence.".into(),
+            elevation_required: false,
+            example: "s2 power.readiness".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
+            namespace: "system.power.history".into(),
+            monikers: "power.history".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "PowerEvent".into() }.label(),
+            backend: backend.into(),
+            summary: "Recent boot and shutdown evidence, newest records first.".into(),
+            elevation_required: false,
+            example: "s2 power.history".into(),
             params: Vec::new(),
             item_properties: Vec::new(),
         },
@@ -2466,6 +2722,22 @@ pub fn packages_namespace_descriptors(
             item_properties: Vec::new(),
         },
         NamespaceDescriptor {
+            namespace: "system.packages.suggestions".into(),
+            monikers: "packages.suggestions,pkg.suggestions".into(),
+            kind: NamespaceKind::Collection,
+            access: NamespaceAccess::Ro,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: ValueType::Collection { record_type: "PackageSuggestion".into() }.label(),
+            backend: backend.into(),
+            summary: "Optional packages matched to observed capabilities and missing helpers.".into(),
+            elevation_required: false,
+            example: "s2 packages.suggestions where category=media".into(),
+            params: Vec::new(),
+            item_properties: Vec::new(),
+        },
+        NamespaceDescriptor {
             namespace: "system.packages.managers".into(),
             monikers: "packages.managers,pkg.managers".into(),
             kind: NamespaceKind::Property,
@@ -2519,6 +2791,29 @@ pub fn packages_namespace_descriptors(
     }
 
     if supports_install_remove {
+        out.push(NamespaceDescriptor {
+            namespace: "system.packages.suggestions.install".into(),
+            monikers: "packages.suggestions.install,pkg.suggestions.install".into(),
+            kind: NamespaceKind::Action,
+            access: NamespaceAccess::Exec,
+            sensitivity: NamespaceSensitivity::Public,
+            exposure: String::new(),
+            availability: CapabilityAvailability::available(),
+            value_type: "receipt".into(),
+            backend: backend.into(),
+            summary: "Install selected current suggestion IDs, or all installable suggestions when omitted.".into(),
+            elevation_required: true,
+            example: "s2 run packages.suggestions.install --dry-run".into(),
+            params: vec![ParamSpec {
+                position: 0,
+                name: "ids".into(),
+                value_type: ValueType::String,
+                required: false,
+                default: None,
+                description: "Space-separated suggestion IDs. Omit to select all eligible suggestions.".into(),
+            }],
+            item_properties: Vec::new(),
+        });
         out.push(NamespaceDescriptor {
             namespace: "system.packages.install".into(),
             monikers: "packages.install,pkg.install".into(),

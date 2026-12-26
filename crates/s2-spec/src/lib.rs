@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod conditions;
 pub mod console;
 pub mod domains;
 pub mod fleet_query;
 pub mod impact;
 pub mod namespace;
+pub mod manifest;
 pub mod observation;
 pub mod operator;
+pub mod telemetry;
+pub use telemetry::{CapabilityGap, HistoricalSignal, ObservationEvidence, PowerCoverage, BatteryReading, ThermalReading, DiagnosticReading, PowerEvent, PowerInhibitor, PowerReadiness, PowerTelemetry};
 pub mod packages;
 pub mod policy;
 pub mod receipt;
@@ -14,6 +18,7 @@ pub mod schema;
 pub mod setup;
 pub mod workload;
 
+pub use conditions::{Condition,ThermalPressure};
 pub use console::*;
 pub use domains::*;
 pub use fleet_query::*;
@@ -184,12 +189,12 @@ mod tests {
         let devices = vec![healthy_gpu, bottlenecked_ssd, monitor, sata_drive];
         let hits = (&devices)
             .query(|d| d.port.connector == ConnectorType::usb_c && d.bus.bottlenecked)
-            .run()
+            .all()
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "usb-ssd-1");
 
-        let violations = (&devices).audit(&DeviceRecord::policy()).run().unwrap();
+        let violations = (&devices).audit(&DeviceRecord::policy()).unwrap();
         assert_eq!(violations.len(), 2);
 
         // Verify genuine RuleSeverity::Must vs RuleSeverity::Warn from #[must] vs #[should]
@@ -221,7 +226,7 @@ mod tests {
             used_mb: 930,
             available_mb: 70,
         })];
-        let mem_v = (&hot_mem).audit(&MemoryPool::policy()).run().unwrap();
+        let mem_v = (&hot_mem).audit(&MemoryPool::policy()).unwrap();
         assert_eq!(mem_v.len(), 1);
         assert_eq!(mem_v[0].1[0].code, "MEM_POOL_HEADROOM");
         assert_eq!(mem_v[0].1[0].severity, RuleSeverity::Warn);
@@ -237,7 +242,7 @@ mod tests {
             total_mb: 1000,
             available_mb: 50,
         })];
-        let vol_v = (&full_vol).audit(&StorageVolume::policy()).run().unwrap();
+        let vol_v = (&full_vol).audit(&StorageVolume::policy()).unwrap();
         assert_eq!(vol_v.len(), 1);
         assert_eq!(vol_v[0].1[0].code, "STORAGE_VOLUME_HEADROOM");
         assert_eq!(vol_v[0].1[0].severity, RuleSeverity::Warn);
@@ -252,15 +257,14 @@ mod tests {
         });
         assert_eq!(sock_unpriv.id, "tcp-0.0.0.0:5432-unpriv");
         assert_eq!(sock_unpriv.pid, None);
-        let sock_v = (&[sock_unpriv]).audit(&SocketBinding::policy()).run().unwrap();
+        let sock_v = (&[sock_unpriv]).audit(&SocketBinding::policy()).unwrap();
         assert_eq!(sock_v.len(), 1);
         assert_eq!(sock_v[0].1[0].code, "SENSITIVE_PORT_EXPOSURE");
         assert_eq!(sock_v[0].1[0].severity, RuleSeverity::Warn);
     }
 
-    #[test]
-    fn machine_card_mdns_txt_roundtrip_and_snake_case_enums() {
-        let card = MachineCard {
+    fn sample_machine_card() -> MachineCard {
+        MachineCard {
             id: "leo-desktop-01".into(),
             address: "192.168.1.10".into(),
             port: 7722,
@@ -276,15 +280,58 @@ mod tests {
             gpu: "NVIDIA GeForce RTX 4090".into(),
             vram_mb: 24_576,
             storage_gb: 2048,
-            storage_buses: "nvme,sata".into(),
-            caps: "dxgi_vram,win32_scm,nt_process_info".into(),
+            storage_buses: vec!["nvme".into(), "sata".into()],
+            caps: vec![
+                "dxgi_vram".into(),
+                "win32_scm".into(),
+                "nt_process_info".into(),
+            ],
             health: CardHealth::Ok,
             anomalies: 0,
             coverage: CoverageState::Available,
             trust: CardTrust::Ambient,
             https_url: String::new(),
-        };
+        }
+    }
 
+    #[test]
+    fn machine_card_caps_array_exact_contains_rejects_partial_substring() {
+        let cards = [sample_machine_card()];
+        assert_eq!(
+            cards
+                .query(|c| c.caps.contains("dxgi_vram") && c.caps.len() == 3)
+                .count()
+                .unwrap(),
+            1
+        );
+        assert_eq!(cards.query(|c| c.caps.contains("vram")).count().unwrap(), 0);
+        assert_eq!(
+            cards
+                .query(|c| c.storage_buses.contains("nvme"))
+                .count()
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn machine_card_json_round_trip() {
+        let card = sample_machine_card();
+        let mut json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["storage_buses"], "nvme,sata");
+        assert_eq!(json["caps"], "dxgi_vram,win32_scm,nt_process_info");
+        assert_eq!(
+            serde_json::from_value::<MachineCard>(json.clone()).unwrap(),
+            card
+        );
+        json["caps"] = serde_json::json!(card.caps);
+        json["storage_buses"] = serde_json::json!(card.storage_buses);
+        assert_eq!(serde_json::from_value::<MachineCard>(json).unwrap(), card);
+    }
+
+    #[test]
+    fn machine_card_mdns_txt_roundtrip_and_snake_case_enums() {
+        let card = sample_machine_card();
         let txt = card.to_mdns_txt();
         assert!(
             !txt.iter().any(|(k, _)| k == "trust" || k == "https_url"),
@@ -383,7 +430,7 @@ mod tests {
         let cards = vec![legacy_card, verified_card];
         let hits = (&cards)
             .query(|c| c.trust == CardTrust::Verified)
-            .run()
+            .all()
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "verified-node");

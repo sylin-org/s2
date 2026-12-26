@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod koi_lifecycle;
 mod mcp;
 mod render;
 mod setup;
@@ -10,7 +11,7 @@ use s2_engine::{
     WireFormat, assemble_machine_card, parse_tokens,
 };
 use s2_fleet::http_client;
-use s2_fleet::{KoiRegistrar, MdnsAdvertiser, MdnsFleetProvider};
+use s2_fleet::{MdnsAdvertiser, MdnsFleetProvider};
 use s2_spec::{
     CanonicalDomain, CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue,
     PolicyPosture,
@@ -23,6 +24,23 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+fn ensure_supported_os() -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux", target_os = "freebsd"))]
+    {
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+    {
+        if std::env::var_os("S2_ALLOW_FIXTURE").is_some() {
+            return Ok(());
+        }
+        Err(format!(
+            "unsupported operating system `{}`: S² currently ships native adapters for Windows, Linux, and FreeBSD (macOS is planned). Set `S2_ALLOW_FIXTURE=1` only if you intentionally want simulated fixture data.",
+            std::env::consts::OS
+        ))
+    }
+}
 
 fn native_adapter() -> Arc<dyn PlatformAdapter> {
     #[cfg(windows)]
@@ -90,6 +108,12 @@ enum CliAction {
         no_koi: bool,
     },
     ServeHelp,
+    ServeProtected {
+        socket: String,
+        fqdn: String,
+        koi_uid: u32,
+        read_only: bool,
+    },
     Launch {
         addr: SocketAddr,
         read_only: bool,
@@ -101,7 +125,10 @@ enum CliAction {
         no_open: bool,
     },
     LaunchHelp,
-    Mcp,
+    Mcp {
+        read_only: bool,
+        posture: Option<PolicyPosture>,
+    },
     McpHelp,
     Setup(setup::SetupOptions),
     SetupHelp,
@@ -115,6 +142,12 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli(raw_args: &[String]) -> ExitCode {
+    if let Err(msg) = ensure_supported_os() {
+        let formatted = render::render_cli_error(&msg, None, false, false);
+        let _ = writeln!(io::stderr(), "{formatted}");
+        return ExitCode::FAILURE;
+    }
+
     let (opts, action) = match parse_cli_args(raw_args) {
         Ok(parsed) => parsed,
         Err((msg, hint)) => {
@@ -125,17 +158,21 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
     };
 
     match action {
+        CliAction::ServeProtected { socket, fqdn, koi_uid, read_only } => {
+            run_protected(&socket, &fqdn, koi_uid, read_only).await
+        }
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
                 "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi]\n\n\
+                 Linux private listener: s2 serve-protected <socket> <fqdn> <koi-uid> [--read-only]\n\n\
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
                    --read-only, --ro  Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
                    --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
-                   --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
+                   --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration\n\n\
                  Unified API:\n  \
                    GET  /api/v1/s2?c=card | packages | get%20update | watch%20update\n  \
@@ -169,7 +206,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --read-only, --ro   Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
                    --locked            Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>    Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
-                   --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising\n  \
+                   --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
                    --no-koi            Disable opportunistic Koi route/offer/readiness integration\n  \
                    --foreground, -f    Keep server attached in the foreground instead of detaching\n  \
                    --no-open           Start/check the server without opening a browser tab"
@@ -205,15 +242,18 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::McpHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 mcp\n\n\
+                "Usage: s2 mcp [--read-only] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>]\n\n\
                  Runs the 2-tool Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout\n\
-                 exposing `s2_discover` and `s2_exec`."
+                 exposing `s2_discover` and `s2_exec`.\n\n\
+                 Options:\n  \
+                   --read-only, --ro  Block live mutations via s2_exec (allow --dry-run plans) and set readOnlyHint=true\n  \
+                   --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)"
             );
             ExitCode::SUCCESS
         }
-        CliAction::Mcp => {
-            let engine = native_engine();
-            match mcp::run_mcp_stdio(&engine) {
+        CliAction::Mcp { read_only, posture } => {
+            let engine = native_engine_with_koi(true, posture);
+            match mcp::run_mcp_stdio_with_options(&engine, mcp::McpOptions { read_only }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     let formatted = render::render_cli_error(
@@ -236,7 +276,13 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             setup::run_setup(&engine, &setup_opts, opts.json, opts.compact)
         }
         CliAction::Execute { tokens } => {
-            let engine = Arc::new(native_engine());
+            // Only direct CLI invocations may use the operator's local viewer.
+            let fleet = MdnsFleetProvider::new().with_viewer_from_env();
+            let engine = Arc::new(S2Engine::with_fleet_and_policy(
+                native_adapter(),
+                Arc::new(fleet),
+                build_policy_with_posture_override(None),
+            ));
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
             let stdout_is_tty = stdout.is_terminal();
@@ -319,6 +365,23 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (Strin
     }
 
     if let Some(first) = tokens.first() {
+        if first.eq_ignore_ascii_case("serve-protected") {
+            let usage = "Usage: s2 serve-protected <socket> <fqdn> <koi-uid> [--read-only]";
+            if matches!(tokens.get(1).map(String::as_str), Some("-h" | "--help")) {
+                return Ok((opts, CliAction::ServeHelp));
+            }
+            if !(tokens.len() == 4 || (tokens.len() == 5 && tokens[4] == "--read-only")) {
+                return Err((usage.into(), None));
+            }
+            let koi_uid = tokens[3].parse::<u32>().ok().filter(|id| *id != u32::MAX)
+                .ok_or_else(|| ("Expected numeric Koi UID".into(), Some(usage.into())))?;
+            return Ok((opts, CliAction::ServeProtected {
+                socket: tokens[1].clone(),
+                fqdn: tokens[2].clone(),
+                koi_uid,
+                read_only: tokens.len() == 5,
+            }));
+        }
         if first.eq_ignore_ascii_case("serve") {
             let action = parse_serve_args(&tokens[1..])?;
             return Ok((opts, action));
@@ -344,16 +407,44 @@ fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliAction), (Strin
 }
 
 fn parse_mcp_args(args: &[String]) -> Result<CliAction, (String, Option<String>)> {
-    if args.is_empty() {
-        return Ok(CliAction::Mcp);
+    let mut read_only = false;
+    let mut posture: Option<PolicyPosture> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliAction::McpHelp);
+        } else if arg == "--read-only" || arg == "--ro" {
+            read_only = true;
+            i += 1;
+        } else if arg == "--posture" {
+            let Some(val) = args.get(i + 1) else {
+                return Err((
+                    "missing value for `--posture`".into(),
+                    Some(
+                        "Supported postures: `local_only`, `trusted_mesh`, `mesh_ops` (`trusted_mesh_ops`), `open_lan_read`."
+                            .into(),
+                    ),
+                ));
+            };
+            posture = Some(parse_posture_arg(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--posture=") {
+            posture = Some(parse_posture_arg(val)?);
+            i += 1;
+        } else {
+            return Err((
+                format!("unexpected argument `{arg}` for `s2 mcp`"),
+                Some(
+                    "Usage: `s2 mcp [--read-only] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>]`"
+                        .into(),
+                ),
+            ));
+        }
     }
-    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
-        return Ok(CliAction::McpHelp);
-    }
-    Err((
-        format!("unexpected argument `{}` for `s2 mcp`", args[0]),
-        Some("Usage: `s2 mcp` (communicates via newline-delimited JSON-RPC 2.0 over stdin/stdout)".into()),
-    ))
+
+    Ok(CliAction::Mcp { read_only, posture })
 }
 
 fn parse_posture_arg(raw: &str) -> Result<PolicyPosture, (String, Option<String>)> {
@@ -568,6 +659,27 @@ fn parse_launch_args(args: &[String]) -> Result<CliAction, (String, Option<Strin
     })
 }
 
+#[cfg(target_os = "linux")]
+async fn run_protected(socket: &str, fqdn: &str, koi_uid: u32, read_only: bool) -> ExitCode {
+    // No TCP, discovery, Koi route registration or outbound fleet execution.
+    let engine = Arc::new(S2Engine::new(native_adapter()));
+    engine.set_policy(CapabilityPolicy::load_or_default());
+    let opts = ServeOptions { read_only, initial_locked: false };
+    match s2_web::protected::serve(engine, opts, Path::new(socket), fqdn, koi_uid).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("protected listener failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_protected(_: &str, _: &str, _: u32, _: bool) -> ExitCode {
+    eprintln!("serve-protected requires a Linux Unix socket and peer credentials");
+    ExitCode::FAILURE
+}
+
 async fn run_serve(
     addr: SocketAddr,
     serve_opts: ServeOptions,
@@ -576,6 +688,14 @@ async fn run_serve(
     no_koi: bool,
     opts: CliOptions,
 ) -> ExitCode {
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("failed to bind {addr}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let addr = listener.local_addr().unwrap_or(addr);
     let engine = Arc::new(native_engine_with_koi(!no_koi, posture));
     let card_mode = if serve_opts.read_only {
         CardMode::Ro
@@ -586,18 +706,38 @@ async fn run_serve(
     let mdns_handle = if no_mdns {
         eprintln!("s2 mDNS advertising disabled (--no-mdns)");
         None
+    } else if addr.ip().is_loopback() {
+        eprintln!(
+            "s2 mDNS advertising skipped on loopback bind {addr} (use --bind 0.0.0.0:{} to advertise on LAN)",
+            addr.port()
+        );
+        None
     } else {
-        start_mdns_background(Arc::clone(&engine), card_mode, addr.port()).await
+        start_mdns_background(Arc::clone(&engine), card_mode, addr, !no_koi).await
     };
 
+    let mut proxy = None;
     let koi_handle = if no_koi {
         eprintln!("s2 Koi integration disabled (--no-koi)");
         None
     } else {
-        start_koi_background(Arc::clone(&engine), card_mode, addr.port()).await
+        // Bind the untrusted upstream before publishing it. Share the router
+        // and runtime lock with the main listener, never its Local privileges.
+        let Ok(raw) = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await else {
+            eprintln!("failed to bind isolated Koi upstream");
+            return ExitCode::FAILURE;
+        };
+        let proxy_port = raw.local_addr().map_or(0, |a| a.port());
+        let handle = koi_lifecycle::start(Arc::clone(&engine), card_mode, addr.port(), proxy_port);
+        if handle.is_some() {
+            proxy = Some(raw);
+        }
+        handle
     };
 
-    let serve_result = s2_web::serve_with_options(engine, addr, serve_opts).await;
+    let bridge = s2_fleet::KoiBridge::from_env();
+    let lookup: s2_web::MemberLookup = Arc::new(move || bridge.local_member());
+    let serve_result = s2_web::serve_with_member(engine, listener, proxy, serve_opts, Some(lookup)).await;
 
     if let Some((stop_tx, handle)) = koi_handle {
         let _ = stop_tx.send(());
@@ -641,26 +781,18 @@ fn local_console_url(addr: SocketAddr) -> String {
     }
 }
 
-fn probe_running_console(addr: SocketAddr, allow_koi_https: bool) -> Option<String> {
+fn probe_running_console(addr: SocketAddr) -> Option<String> {
     let host = local_console_host(addr);
-    let summary: KoiSpaceSummary = http_client::http_get_json(
+    let _: KoiSpaceSummary = http_client::http_get_json(
         &host,
         addr.port(),
-        "/api/koi",
+        "/api/v1/koi",
         Duration::from_millis(150),
         Duration::from_millis(500),
     )
     .ok()?;
-    if allow_koi_https
-        && summary.connected
-        && let Some(url) = summary
-            .s2_https_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Some(url.to_owned());
-    }
+    // The ordinary HTTPS mapping is unverified. Open the local operator
+    // console on this machine, independent of discovery or route publication.
     Some(local_console_url(addr))
 }
 
@@ -742,10 +874,10 @@ fn spawn_detached_serve(
     Ok(child.id())
 }
 
-async fn wait_for_console_ready(addr: SocketAddr, allow_koi_https: bool, timeout: Duration) -> Option<String> {
+async fn wait_for_console_ready(addr: SocketAddr, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;
     loop {
-        let probed = tokio::task::spawn_blocking(move || probe_running_console(addr, allow_koi_https))
+        let probed = tokio::task::spawn_blocking(move || probe_running_console(addr))
             .await
             .ok()
             .flatten();
@@ -770,8 +902,7 @@ async fn run_launch(
     no_open: bool,
     opts: CliOptions,
 ) -> ExitCode {
-    let allow_koi_https = !no_koi;
-    let existing = tokio::task::spawn_blocking(move || probe_running_console(addr, allow_koi_https))
+    let existing = tokio::task::spawn_blocking(move || probe_running_console(addr))
         .await
         .ok()
         .flatten();
@@ -788,7 +919,7 @@ async fn run_launch(
         if !no_open {
             tokio::spawn(async move {
                 if let Some(url) =
-                    wait_for_console_ready(addr, allow_koi_https, Duration::from_secs(10)).await
+                    wait_for_console_ready(addr, Duration::from_secs(10)).await
                 {
                     let _ = open_browser_url(&url);
                 }
@@ -812,7 +943,7 @@ async fn run_launch(
     };
 
     let local_url = local_console_url(addr);
-    let ready_url = wait_for_console_ready(addr, allow_koi_https, Duration::from_secs(10))
+    let ready_url = wait_for_console_ready(addr, Duration::from_secs(10))
         .await
         .unwrap_or_else(|| local_url.clone());
 
@@ -828,161 +959,58 @@ async fn run_launch(
     ExitCode::SUCCESS
 }
 
-/// Starts LAN mDNS (`_s2._tcp.local.`) advertising for `engine` and spawns a 60s refresh
-/// task that strictly only re-announces when `(card.health, card.anomalies)` changes.
+/// Refresh link selection separately from the more expensive card snapshot.
 async fn start_mdns_background(
     engine: Arc<S2Engine>,
     mode: CardMode,
-    port: u16,
+    addr: SocketAddr,
+    use_koi: bool,
 ) -> Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
-    let init_engine = Arc::clone(&engine);
-    let init_result = tokio::task::spawn_blocking(move || {
-        let card = assemble_machine_card(init_engine.adapter().as_ref(), mode, u64::from(port))?;
-        let advertiser = MdnsAdvertiser::start(&card, port)?;
-        Ok::<_, s2_engine::S2Error>((card, advertiser))
-    })
-    .await;
-
-    let (initial_card, advertiser) = match init_result {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => {
-            eprintln!(
-                "warning: mDNS advertising unavailable ({err}); continuing HTTP server without mDNS"
-            );
-            return None;
-        }
-        Err(err) => {
-            eprintln!(
-                "warning: mDNS startup task failed ({err}); continuing HTTP server without mDNS"
-            );
-            return None;
-        }
-    };
-
-    eprintln!(
-        "s2 mDNS advertising {} (mode={}, health={}, anomalies={})",
-        advertiser.fullname(),
-        mode.as_str(),
-        initial_card.health.as_str(),
-        initial_card.anomalies
-    );
-
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let initial_state = (initial_card.health, initial_card.anomalies);
-
     let handle = tokio::spawn(async move {
-        let mut advertiser = advertiser;
-        let mut last_state = initial_state;
-        let mut ticker = tokio::time::interval(MDNS_REFRESH_INTERVAL);
+        let mut advertiser: Option<MdnsAdvertiser> = None;
+        let mut last_card = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // consume immediate initial tick
-
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
-                _ = ticker.tick() => {
-                    let refresh_engine = Arc::clone(&engine);
-                    let refreshed = tokio::task::spawn_blocking(move || {
-                        assemble_machine_card(
-                            refresh_engine.adapter().as_ref(),
-                            mode,
-                            u64::from(port),
-                        )
-                    })
-                    .await;
-
-                    if let Ok(Ok(new_card)) = refreshed {
-                        let new_state = (new_card.health, new_card.anomalies);
-                        if new_state != last_state {
-                            match advertiser.update(&new_card) {
-                                Ok(()) => {
-                                    last_state = new_state;
-                                }
-                                Err(err) => {
-                                    eprintln!("warning: failed to refresh mDNS MachineCard: {err}");
-                                }
-                            }
-                        }
+                _ = ticker.tick() => {}
+            }
+            let refresh = advertiser.is_none() || last_card.elapsed() >= MDNS_REFRESH_INTERVAL;
+            if refresh { last_card = Instant::now(); }
+            let source = Arc::clone(&engine);
+            let old = advertiser.as_ref().and_then(MdnsAdvertiser::address);
+            let result = tokio::task::spawn_blocking(move || {
+                let card = if refresh {
+                    match assemble_machine_card(source.adapter().as_ref(),mode,u64::from(addr.port())) {
+                        Ok(card) => Some(card),
+                        Err(err) => {eprintln!("warning: mDNS card unavailable: {err}"); None}
                     }
+                } else {None};
+                if let Some(mut adv) = advertiser {
+                    if let Err(err) = adv.reconcile(card.as_ref()) {
+                        eprintln!("warning: mDNS refresh failed: {err}");
+                    }
+                    Some(adv)
+                } else {
+                    let bridge = use_koi.then(s2_fleet::KoiBridge::from_env);
+                    MdnsAdvertiser::start_on(&card?,addr,bridge).map_err(|err| {
+                        eprintln!("warning: mDNS startup failed: {err}");
+                    }).ok()
+                }
+            }).await;
+            advertiser = result.unwrap_or_default();
+            let current = advertiser.as_ref().and_then(MdnsAdvertiser::address);
+            if old != current {
+                match current {
+                    Some(ip) => eprintln!("s2 mDNS advertising on {ip}"),
+                    None => eprintln!("s2 mDNS withdrawn, waiting for a usable link"),
                 }
             }
         }
-
-        let _ = tokio::task::spawn_blocking(move || advertiser.shutdown()).await;
+        let _ = tokio::task::spawn_blocking(move || drop(advertiser)).await;
     });
-
-    Some((stop_tx, handle))
-}
-
-/// Opportunistically registers S² with a local Koi daemon (MeshHttps `s2` route,
-/// `s2-web` + `s2-mcp` offers, and periodic `s2.doctor` readiness evidence).
-///
-/// Silently returns `None` when Koi is absent or disabled (`S2_NO_KOI=1`).
-async fn start_koi_background(
-    engine: Arc<S2Engine>,
-    mode: CardMode,
-    port: u16,
-) -> Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
-    let init_engine = Arc::clone(&engine);
-    let init_result = tokio::task::spawn_blocking(move || {
-        let card = assemble_machine_card(init_engine.adapter().as_ref(), mode, u64::from(port))
-            .ok()?;
-        let registrar = KoiRegistrar::register(None, &card, port)?;
-        Some((card, registrar))
-    })
-    .await;
-
-    let (initial_card, registrar) = match init_result {
-        Ok(Some(pair)) => pair,
-        _ => return None,
-    };
-
-    let url_display = registrar.s2_https_url().unwrap_or("(no https route)");
-    let space_display = if registrar.space_name().is_empty() {
-        "local"
-    } else {
-        registrar.space_name()
-    };
-    eprintln!(
-        "s2 koi registered {} (space={}, health={}, anomalies={})",
-        url_display,
-        space_display,
-        initial_card.health.as_str(),
-        initial_card.anomalies
-    );
-
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let handle = tokio::spawn(async move {
-        let registrar = Arc::new(registrar);
-        let mut ticker = tokio::time::interval(MDNS_REFRESH_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // consume immediate initial tick
-
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                _ = ticker.tick() => {
-                    let refresh_engine = Arc::clone(&engine);
-                    let refresh_registrar = Arc::clone(&registrar);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(new_card) = assemble_machine_card(
-                            refresh_engine.adapter().as_ref(),
-                            mode,
-                            u64::from(port),
-                        ) {
-                            refresh_registrar.update_health(&new_card);
-                        }
-                    })
-                    .await;
-                }
-            }
-        }
-
-        let shutdown_registrar = Arc::clone(&registrar);
-        let _ = tokio::task::spawn_blocking(move || shutdown_registrar.shutdown()).await;
-    });
-
     Some((stop_tx, handle))
 }
 
@@ -1104,7 +1132,7 @@ fn parse_clipboard_set_tokens(tokens: &[String]) -> Option<(NamespacePath, Vec<S
         return None;
     }
     let path = NamespacePath::parse(&slice[1]).ok()?;
-    if path.canonical != "system.clipboard" {
+    if !matches!(path.canonical.as_str(),"system.clipboard"|"system.clipboard.content") {
         return None;
     }
     let mut dry_run = false;
@@ -1360,6 +1388,27 @@ async fn execute_and_emit_with_tty<W: Write, E: Write>(
 
     if let Some(entity) = try_parse_describe_proto(tokens) {
         return emit_proto_schema(engine.as_ref(), &entity, &opts, stdout, stderr);
+    }
+
+    #[cfg(feature = "history")]
+    if let [head, tail @ ..] = tokens
+        && head.eq_ignore_ascii_case("history")
+    {
+        let result = match tail {
+            [record, domain] if record.eq_ignore_ascii_case("record") =>
+                engine.record_history_domain(domain).map(|response| (response, None)),
+            _ => engine.execute_history_tokens(tail),
+        };
+        return match result {
+            Ok((response, format)) => {
+                emit_response(engine, response, format, &opts, stdout, stderr, stdout_is_tty).await
+            }
+            Err(err) => {
+                let formatted = render::render_error(&err, opts.json, opts.compact);
+                let _ = writeln!(stderr, "{formatted}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let parsed = match parse_tokens(tokens) {
@@ -2428,6 +2477,19 @@ mod tests {
     }
 
     #[test]
+    fn protected_serve_has_no_tcp_fallback() {
+        let base = ["serve-protected", "/run/s2/verified.sock", "s2.protected.node.test", "0"];
+        let (_, action) = parse_cli_args(&args(&base)).unwrap();
+        assert!(matches!(action, CliAction::ServeProtected { koi_uid: 0, .. }));
+        for bad in ["--bind", "--port", "--no-koi", "--no-mdns", "extra"] {
+            let mut params = args(&base);
+            params.push(bad.into());
+            assert!(parse_cli_args(&params).is_err());
+        }
+        assert!(parse_cli_args(&args(&base[..3])).is_err());
+    }
+
+    #[test]
     fn parses_global_flags_anywhere_in_argv() {
         let (opts, action) =
             parse_cli_args(&args(&["this", "--json", "services", "--compact", "take", "5"]))
@@ -2624,7 +2686,22 @@ mod tests {
     #[test]
     fn parses_mcp_subcommand() {
         let (_, act) = parse_cli_args(&args(&["mcp"])).unwrap();
-        assert_eq!(act, CliAction::Mcp);
+        assert_eq!(
+            act,
+            CliAction::Mcp {
+                read_only: false,
+                posture: None,
+            }
+        );
+
+        let (_, act_ro) = parse_cli_args(&args(&["mcp", "--read-only", "--posture=local_only"])).unwrap();
+        assert_eq!(
+            act_ro,
+            CliAction::Mcp {
+                read_only: true,
+                posture: Some(PolicyPosture::LocalOnly),
+            }
+        );
 
         let (_, act_help) = parse_cli_args(&args(&["mcp", "--help"])).unwrap();
         assert_eq!(act_help, CliAction::McpHelp);
@@ -2814,7 +2891,7 @@ mod tests {
         let mut err = Vec::new();
         let code = execute_and_emit(
             &engine,
-            &args(&["get", "clipboard"]),
+            &args(&["get", "clipboard.content"]),
             CliOptions {
                 out_path: Some(out_txt.to_string_lossy().into_owned()),
                 ..CliOptions::default()
@@ -3668,7 +3745,7 @@ mod tests {
         let engine = fixture_engine();
 
         // 1. Human-readable `s2 console` bordered header + screen lines
-        let (opts, action) = parse_cli_args(&args(&["console"])).unwrap();
+        let (opts, action) = parse_cli_args(&args(&["console.screen"])).unwrap();
         let CliAction::Execute { tokens } = action else {
             panic!("expected Execute action");
         };
@@ -3684,7 +3761,7 @@ mod tests {
         assert!(rendered.contains("node-zero login:"));
 
         // 2. `s2 console as image/png --raw` emits valid PNG bytes
-        let (opts, action) = parse_cli_args(&args(&["console", "as", "image/png", "--raw"])).unwrap();
+        let (opts, action) = parse_cli_args(&args(&["console.screen", "as", "image/png", "--raw"])).unwrap();
         let CliAction::Execute { tokens } = action else {
             panic!("expected Execute action");
         };

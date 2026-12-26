@@ -38,7 +38,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Instant single-turn host triage summary (OS, CPU, RAM, GPU VRAM, storage, services, sockets, anomalies)",
         cli: "s2 this",
-        web: "GET /api/this",
+        web: "GET /api/v1/s2?c=this",
         keywords: &[
             "host", "summary", "overview", "sysinfo", "system", "info", "orientation", "triage",
             "machine", "specs", "hardware", "os", "windows", "uptime", "cpu",
@@ -49,7 +49,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect this host's compact MachineCard (OS, distro, CPU, DRAM, GPU/VRAM, storage buses, capabilities, health)",
         cli: "s2 card",
-        web: "GET /api/this/card",
+        web: "GET /api/v1/s2?c=card",
         keywords: &[
             "card", "machinecard", "spec", "identity", "mdns", "compact", "capabilities",
             "profile", "fingerprint",
@@ -60,7 +60,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Query discovered LAN peer MachineCards zero-TCP via mDNS (e.g. count machines with less than 8 GiB RAM)",
         cli: "s2 lan cards where dram_mb lt 8192 count",
-        web: "GET /api/lan?q=where%20dram_mb%20lt%208192%20count",
+        web: "GET /api/v1/s2?c=lan%20cards%20where%20dram_mb%20lt%208192%20count",
         keywords: &[
             "lan", "cards", "fleet", "peers", "nodes", "machines", "hosts", "mdns", "discover",
             "discovery", "count", "less", "8gb", "dram_mb", "ram", "inventory",
@@ -71,7 +71,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List cryptographically verified LAN machines on Koi Certmesh",
         cli: "s2 lan cards where trust=verified",
-        web: "GET /api/lan?q=where%20trust=verified",
+        web: "GET /api/v1/s2?c=lan%20cards%20where%20trust=verified",
         keywords: &[
             "lan", "cards", "verified", "trust", "certmesh", "koi", "cryptographic",
             "cryptographically", "authenticated", "peers", "https", "mesh",
@@ -82,7 +82,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Evaluate which verified fleet host is suitable for an inference, encoding, or build workload (read-only)",
         cli: "s2 lan/all suitable inference vram=12GiB ram=16GiB",
-        web: "GET /api/lan/suitable?profile=inference&vram=12GiB&ram=16GiB",
+        web: "GET /api/v1/s2?c=lan/all%20suitable%20inference%20vram=12GiB%20ram=16GiB",
         keywords: &[
             "suitable", "recommend", "recommendation", "workload", "inference", "encoding",
             "transcode", "build", "compile", "which", "machine", "placement", "lan", "fleet",
@@ -93,7 +93,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Fan out a doctor anomaly audit or domain query across all discovered LAN peer hosts",
         cli: "s2 lan/all doctor",
-        web: "POST /api/exec {\"cmd\":\"lan/all doctor\"}",
+        web: "POST /api/v1/s2 {\"c\":\"lan/all doctor\"}",
         keywords: &[
             "lan", "fleet", "all", "fanout", "remote", "peers", "nodes", "machines", "doctor",
             "health", "audit", "across", "cluster",
@@ -104,7 +104,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Capture a point-in-time host baseline snapshot (memory, sockets, services, processes, anomalies) to JSON",
         cli: "s2 snapshot baseline.json",
-        web: "POST /api/exec {\"cmd\":\"snapshot\"}",
+        web: "POST /api/v1/s2 {\"c\":\"snapshot\"}",
         keywords: &[
             "snapshot", "baseline", "capture", "save", "checkpoint", "freeze", "before", "state",
         ],
@@ -114,7 +114,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Compare live host state against a saved baseline snapshot JSON to detect drift",
         cli: "s2 diff baseline.json",
-        web: "POST /api/exec {\"cmd\":\"diff baseline.json\"}",
+        web: "POST /api/v1/s2 {\"c\":\"diff baseline.json\"}",
         keywords: &[
             "diff", "drift", "compare", "changed", "changes", "delta", "baseline", "after",
             "regression",
@@ -125,7 +125,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Why is a service unreachable or slow — full-stack horizontal (Koi) + vertical (S²) trace",
         cli: "s2 explain <target>",
-        web: "POST /api/exec {\"cmd\":\"explain <target>\"}",
+        web: "GET /api/v1/s2?c=explain%20<target>",
         keywords: &[
             "explain", "trace", "unreachable", "why", "koi", "route", "routes", "horizontal",
             "vertical", "full-stack", "proxy", "https", "debug", "troubleshoot", "slow",
@@ -136,7 +136,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Audit host for synthetic anomalies, driver errors, USB/link bottlenecks, crashed services, and exposed ports",
         cli: "s2 doctor",
-        web: "GET /api/this/doctor",
+        web: "GET /api/v1/s2?c=doctor",
         keywords: &[
             "doctor", "health", "anomaly", "anomalies", "issues", "problems", "audit", "broken",
             "diagnose", "check", "warnings", "errors", "bottleneck", "wtf",
@@ -147,7 +147,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect all physical DRAM, OS commit, and dedicated GPU VRAM / shared GPU memory pools",
         cli: "s2 memory",
-        web: "GET /api/this/memory",
+        web: "GET /api/v1/s2?c=memory",
         keywords: &[
             "memory", "ram", "dram", "pools", "commit", "pagefile", "swap", "free", "available",
             "pressure", "usage",
@@ -158,7 +158,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Query dedicated GPU VRAM capacity and available video memory",
         cli: "s2 memory where medium=vram",
-        web: "GET /api/this/memory?q=where%20medium=vram",
+        web: "GET /api/v1/s2?c=memory%20where%20medium=vram",
         keywords: &[
             "vram", "gpu", "video", "graphics", "cuda", "dedicated", "memory", "nvidia", "amd",
             "intel", "dxgi", "llm", "fit",
@@ -169,7 +169,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List mounted disks and storage volumes with NVMe/SATA/USB bus, filesystem, free space, and VSS capability",
         cli: "s2 storage orderby available_mb desc",
-        web: "GET /api/this/storage?q=orderby%20available_mb%20desc",
+        web: "GET /api/v1/s2?c=storage%20orderby%20available_mb%20desc",
         keywords: &[
             "storage", "disk", "disks", "drive", "drives", "volume", "volumes", "space", "free",
             "ntfs", "nvme", "ssd", "vss", "snapshot", "filesystem", "mount",
@@ -180,7 +180,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect GPU hardware adapters, vendors, VRAM, and kernel driver service bindings",
         cli: "s2 devices where class=gpu select id,name,vendor,vram_mb,binding,driver_service",
-        web: "GET /api/this/devices?q=where%20class=gpu",
+        web: "GET /api/v1/s2?c=devices%20where%20class=gpu",
         keywords: &[
             "gpu", "graphics", "display", "card", "adapter", "video", "nvidia", "radeon", "arc",
             "vram", "pci", "pcie", "driver",
@@ -191,7 +191,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find PCIe, NIC (e.g. 2.5GbE at 1GbE), or USB-C physical link speed bottlenecks",
         cli: "s2 devices where bus.bottlenecked",
-        web: "GET /api/this/devices?q=where%20bus.bottlenecked",
+        web: "GET /api/v1/s2?c=devices%20where%20bus.bottlenecked",
         keywords: &[
             "device", "devices", "pcie", "nic", "ethernet", "2.5gbe", "usb", "usb-c", "usbc",
             "bottleneck", "bottlenecked", "slow", "cable", "speed", "link", "bandwidth", "gen4",
@@ -202,7 +202,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find degraded/faulting Device Manager drivers with decoded CM_PROB_* problem reasons",
         cli: "s2 devices where binding=degraded or bus.bottlenecked",
-        web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked",
+        web: "GET /api/v1/s2?c=devices%20where%20binding=degraded%20or%20bus.bottlenecked",
         keywords: &[
             "device", "devices", "driver", "degraded", "fault", "problem", "error", "hardware",
             "cm_prob", "code43", "uninstalled",
@@ -213,7 +213,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Trace hardware parent topology and storage devices exporting mounted volumes",
         cli: "s2 devices having exports where domain=storage",
-        web: "GET /api/this/devices?q=having%20exports%20where%20domain=storage",
+        web: "GET /api/v1/s2?c=devices%20having%20exports%20where%20domain=storage",
         keywords: &[
             "exports", "cross-domain", "topology", "parent", "tree", "storage", "controller",
             "bindings", "device", "having",
@@ -224,7 +224,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find hardware devices exporting cross-domain memory pools (e.g. GPU VRAM)",
         cli: "s2 devices having exports where domain=memory",
-        web: "GET /api/this/devices?q=having%20exports%20where%20domain=memory",
+        web: "GET /api/v1/s2?c=devices%20having%20exports%20where%20domain=memory",
         keywords: &["exports", "cross-domain", "topology", "bindings", "device", "having"],
     },
     CatalogEntry {
@@ -232,7 +232,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List running Windows services with their semantic descriptions, categories, and PIDs",
         cli: "s2 services where status=up select id,display_name,category,pid,description take 25",
-        web: "GET /api/this/services?q=where%20status=up%20take%2025",
+        web: "GET /api/v1/s2?c=services%20where%20status=up%20take%2025",
         keywords: &[
             "service", "services", "running", "active", "up", "scm", "daemon", "daemons",
             "background", "description", "what", "purpose",
@@ -243,7 +243,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Filter services by semantic subsystem category (network, security, storage, virtualization_containers, etc.)",
         cli: "s2 services where category=network and status=up select id,display_name,pid,description",
-        web: "GET /api/this/services?q=where%20category=network%20and%20status=up",
+        web: "GET /api/v1/s2?c=services%20where%20category=network%20and%20status=up",
         keywords: &[
             "network", "security", "firewall", "defender", "docker", "hyper-v", "wsl", "category",
             "service", "services", "dns", "dhcp", "ssh",
@@ -254,7 +254,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find autostart services that are currently stopped or crashed with non-zero exit codes",
         cli: "s2 services where autostart and status=down select id,display_name,exit_code,crashed,description",
-        web: "GET /api/this/services?q=where%20autostart%20and%20status=down",
+        web: "GET /api/v1/s2?c=services%20where%20autostart%20and%20status=down",
         keywords: &[
             "crashed", "crash", "failed", "down", "stopped", "dead", "autostart", "exit", "service",
             "services",
@@ -265,7 +265,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find service dependencies and downstream blast radius for a critical service (e.g. RpcSs)",
         cli: "s2 services having dependencies where target=RpcSs",
-        web: "GET /api/this/services?q=having%20dependencies%20where%20target=RpcSs",
+        web: "GET /api/v1/s2?c=services%20having%20dependencies%20where%20target=RpcSs",
         keywords: &[
             "dependencies", "dependency", "dependents", "depends", "blast", "blast-radius",
             "radius", "impact", "rpcss", "having", "service", "services",
@@ -276,7 +276,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find running services exposed on wildcard/LAN ports sorted by memory usage",
         cli: "s2 services where status=up and exposure=wildcard orderby working_set_mb desc",
-        web: "GET /api/this/services?q=where%20status=up%20and%20exposure=wildcard%20orderby%20working_set_mb%20desc",
+        web: "GET /api/v1/s2?c=services%20where%20status=up%20and%20exposure=wildcard%20orderby%20working_set_mb%20desc",
         keywords: &[
             "exposure", "wildcard", "lan", "listening", "ports", "working_set", "memory",
             "exposed", "service", "services", "network",
@@ -287,7 +287,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Plan or execute enabling/disabling a service boot policy with blast-radius check",
         cli: "s2 service <id> disable --dry-run",
-        web: "POST /api/exec {\"cmd\":\"service <id> disable --dry-run\"}",
+        web: "POST /api/v1/s2 {\"c\":\"service <id> disable --dry-run\"}",
         keywords: &[
             "enable", "disable", "disabled", "boot", "startup", "start_mode", "autostart",
             "plan", "dry-run", "service", "mutate",
@@ -298,7 +298,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect a backing kernel driver service by its driver_service name (e.g. nvlddmkm, stornvme)",
         cli: "s2 service <driver_service>",
-        web: "GET /api/this/services/<driver_service>",
+        web: "GET /api/v1/s2?c=service%20<driver_service>",
         keywords: &[
             "kernel", "driver", "driver_service", "kernel_driver", "sys", "nvlddmkm", "stornvme",
             "lookup", "service",
@@ -309,7 +309,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Plan or execute a service restart with race-free status=up stream convergence receipt",
         cli: "s2 service <id> restart --dry-run",
-        web: "POST /api/exec {\"cmd\":\"service <id> restart --dry-run\"}",
+        web: "POST /api/v1/s2 {\"c\":\"service <id> restart --dry-run\"}",
         keywords: &[
             "restart", "start", "stop", "reload", "bounce", "mutate", "plan", "dry-run", "service",
             "converge",
@@ -320,7 +320,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Find top memory-consuming running processes sorted by working set RAM",
         cli: "s2 processes orderby working_set_mb desc take 10 select id,name,working_set_mb,private_mb,threads",
-        web: "GET /api/this/processes?q=orderby%20working_set_mb%20desc%20take%2010",
+        web: "GET /api/v1/s2?c=processes%20orderby%20working_set_mb%20desc%20take%2010",
         keywords: &[
             "process", "processes", "ps", "top", "hog", "memory", "ram", "pid", "running", "apps",
             "executable", "threads", "leak",
@@ -331,7 +331,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List listening TCP/UDP ports exposed to LAN or wildcard (0.0.0.0 / ::) with owning process",
         cli: "s2 sockets where state=listen and exposure ne loopback orderby port asc",
-        web: "GET /api/this/sockets?q=where%20state=listen%20and%20exposure%20ne%20loopback",
+        web: "GET /api/v1/s2?c=sockets%20where%20state=listen%20and%20exposure%20ne%20loopback",
         keywords: &[
             "port", "ports", "socket", "sockets", "listen", "listening", "open", "exposed",
             "exposure", "wildcard", "lan", "public", "netstat", "tcp", "udp", "firewall", "network",
@@ -342,7 +342,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Read normalized saturation ratios (0.0..1.0) for CPU, DRAM, commit, GPU VRAM, and storage",
         cli: "s2 metrics",
-        web: "GET /api/this/metrics",
+        web: "GET /api/v1/s2?c=metrics",
         keywords: &[
             "metrics", "cpu", "load", "utilization", "saturation", "telemetry", "pressure",
             "performance", "signals", "percentage",
@@ -353,7 +353,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List and filter active Tier-0 `system.*` capability namespaces, monikers, access modes, and OS backends",
         cli: "s2 capabilities",
-        web: "GET /api/this/capabilities",
+        web: "GET /api/v1/s2?c=capabilities",
         keywords: &[
             "capabilities", "capability", "caps", "ns", "namespace", "namespaces", "monikers",
             "control", "controls", "available", "supported", "system",
@@ -364,7 +364,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect audio volume, mute state, playback/recording devices, or set per-device volume",
         cli: "s2 audio.devices select id,name,direction,volume,muted",
-        web: "POST /api/exec {\"cmd\":\"audio.devices select id,name,direction,volume,muted\"}",
+        web: "GET /api/v1/s2?c=audio.devices%20select%20id,name,direction,volume,muted",
         keywords: &[
             "audio", "volume", "sound", "mute", "muted", "unmute", "speaker", "speakers",
             "headphones", "headset", "mic", "microphone", "playback", "recording", "wasapi",
@@ -376,7 +376,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Read or update desktop theme (dark/light), wallpaper image + fit, background color, or foreground color",
         cli: "s2 set appearance.theme dark",
-        web: "POST /api/exec {\"cmd\":\"appearance\"}",
+        web: "GET /api/v1/s2?c=appearance",
         keywords: &[
             "appearance", "theme", "dark", "light", "wallpaper", "background", "foreground",
             "color", "accent", "desktop", "cover", "contain",
@@ -387,7 +387,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Inspect UTC/local clock, timezone, NTP sync status, or trigger NTP clock synchronization",
         cli: "s2 clock",
-        web: "POST /api/exec {\"cmd\":\"clock\"}",
+        web: "GET /api/v1/s2?c=clock",
         keywords: &[
             "clock", "time", "utc", "local", "timezone", "tz", "ntp", "sync", "chrony",
             "w32time", "timesyncd", "date",
@@ -398,7 +398,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect clipboard MIME formats, read/write MIME-agnostic text or binary blobs, or clear clipboard",
         cli: "s2 clipboard.mime",
-        web: "POST /api/exec {\"cmd\":\"clipboard.mime\"}",
+        web: "GET /api/v1/s2?c=clipboard.mime",
         keywords: &[
             "clipboard", "clip", "mime", "copy", "paste", "clear", "blob", "png", "image",
             "text", "secret",
@@ -409,7 +409,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Stream real-time FFT audio spectrum frequency bands, RMS/peak levels, centroid, and beat detection",
         cli: "s2 watch audio.spectrum bins=24 layout=mono every 33ms",
-        web: "GET /api/watch/audio.spectrum?bins=24&layout=mono&every=33ms",
+        web: "GET /api/v1/s2?c=watch%20audio.spectrum%20bins=24%20layout=mono%20every%2033ms",
         keywords: &[
             "spectrum", "audio", "fft", "visualizer", "visualiser", "frequency", "frequencies",
             "bands", "bins", "bass", "mid", "treble", "beat", "rms", "peak", "centroid",
@@ -421,7 +421,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect 4-ring capability authorization policy and live trust exposure (`off` | `local` | `mesh` | `lan`)",
         cli: "s2 capabilities select namespace,access,exposure",
-        web: "GET /api/this/capabilities?q=select%20namespace,access,exposure",
+        web: "GET /api/v1/s2?c=capabilities%20select%20namespace,access,exposure",
         keywords: &[
             "policy", "policies", "ring", "rings", "trust", "exposure", "permission",
             "permissions", "acl", "posture", "security", "local", "mesh", "lan", "off",
@@ -433,7 +433,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "List connected display monitors with resolution, position, refresh rate, DPI scale, and primary flag",
         cli: "s2 display.monitors select id,name,width,height,refresh_hz,primary",
-        web: "GET /api/this/ns/display.monitors",
+        web: "GET /api/v1/s2?c=display.monitors",
         keywords: &[
             "display", "displays", "monitor", "monitors", "screen", "screens", "resolution",
             "refresh", "hz", "dpi", "scale", "primary", "multimonitor",
@@ -444,7 +444,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Capture an image of the primary display or a keyed monitor (`screen.capture/<id>`), or watch live motion/luma frames",
         cli: "s2 get screen.capture width=640 mode=rgb --out shot.png",
-        web: "GET /api/this/ns/screen.capture?format=raw",
+        web: "GET /api/v1/s2?c=get%20screen.capture&format=raw",
         keywords: &[
             "screenshot", "screen", "capture", "display", "png", "jpeg", "snap", "grab", "monitor",
             "motion", "ambilight", "luma", "watch", "grayscale", "gray",
@@ -455,7 +455,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Capture a compact 320px RGB thumbnail preview of the display",
         cli: "s2 get screen.preview --out preview.png",
-        web: "GET /api/this/ns/screen.preview?format=raw",
+        web: "GET /api/v1/s2?c=get%20screen.preview&format=raw",
         keywords: &[
             "preview", "thumbnail", "thumb", "display", "screen", "capture", "screenshot", "png",
             "quick", "small",
@@ -466,7 +466,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect or watch a live text-mode virtual console (`tty1..ttyN`) as Unicode/ANSI text or PNG",
         cli: "s2 console",
-        web: "GET /api/this/ns/console",
+        web: "GET /api/v1/s2?c=console",
         keywords: &[
             "console", "tty", "tty1", "vt", "vts", "vcsa", "vcsu", "text", "terminal",
             "framebuffer", "headless", "login", "screen", "watch",
@@ -477,7 +477,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Read or rename the host machine name (`s2 get system.name` / `s2 set system.name <name> --dry-run`)",
         cli: "s2 set system.name <name> --dry-run",
-        web: "GET /api/this/ns/system.name",
+        web: "GET /api/v1/s2?c=get%20system.name",
         keywords: &[
             "hostname", "rename", "host", "name", "system", "machine", "change", "computer",
             "node", "hostnamectl", "fqdn",
@@ -488,7 +488,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Stream live reactive events as services, processes, or sockets change state",
         cli: "s2 watch services take 5 within 10s",
-        web: "GET /api/watch/services?take=5&within=10s",
+        web: "GET /api/v1/s2?c=watch%20services%20take%205%20within%2010s",
         keywords: &[
             "watch", "stream", "events", "live", "reactive", "follow", "subscribe", "monitor",
             "sse", "changes", "tail",
@@ -499,7 +499,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Check host power status, pending reboot-required reasons, and Wake-on-LAN NIC readiness (`system.power`)",
         cli: "s2 get power",
-        web: "GET /api/this/ns/system.power",
+        web: "GET /api/v1/s2?c=get%20power",
         keywords: &[
             "power", "reboot", "reboot_required", "shutdown", "wol", "wake", "suspend", "sleep",
         ],
@@ -509,7 +509,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Reboot or shut down the host cleanly with a receipt-safe delay (`system.power.reboot`, `system.power.shutdown`, `system.power.cancel`)",
         cli: "s2 run power.reboot delay=5s --dry-run",
-        web: "POST /api/this/ns/system.power.reboot",
+        web: "POST /api/v1/s2 {\"c\":\"run power.reboot delay=5s --dry-run\"}",
         keywords: &[
             "reboot", "restart", "shutdown", "poweroff", "halt", "suspend", "sleep", "cancel",
             "power", "admin", "operations",
@@ -520,7 +520,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Wake an offline machine on the LAN using a Wake-on-LAN magic packet (`system.power.wake`)",
         cli: "s2 run power.wake <host-or-mac> --dry-run",
-        web: "POST /api/lan/<host>/wake",
+        web: "POST /api/v1/s2 {\"c\":\"run power.wake <host-or-mac> --dry-run\"}",
         keywords: &["wake", "wol", "magic", "packet", "power", "turn", "boot", "offline"],
     },
     CatalogEntry {
@@ -528,7 +528,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Inspect active user login sessions and session uptime distinct from kernel uptime (`system.session.uptime`, `system.session.lock`)",
         cli: "s2 get session.uptime",
-        web: "GET /api/this/ns/system.session",
+        web: "GET /api/v1/s2?c=get%20session.uptime",
         keywords: &["session", "sessions", "uptime", "login", "lock", "workstation", "user"],
     },
     CatalogEntry {
@@ -536,7 +536,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Inspect or restart the S² substrate daemon via its native OS supervisor (`system.substrate`, `system.substrate.restart`)",
         cli: "s2 run substrate.restart --dry-run",
-        web: "POST /api/this/ns/system.substrate.restart",
+        web: "POST /api/v1/s2 {\"c\":\"run substrate.restart --dry-run\"}",
         keywords: &["substrate", "s2", "daemon", "restart", "supervisor", "uptime", "version"],
     },
     CatalogEntry {
@@ -544,7 +544,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: false,
         intent: "Query installed software packages and pending upgrades across any OS using LINQ (`system.packages`, `system.packages.updates`)",
         cli: "s2 fleet/all packages.updates where security=true",
-        web: "GET /api/this/ns/system.packages",
+        web: "GET /api/v1/s2?c=packages",
         keywords: &[
             "packages", "package", "pkg", "apt", "pacman", "apk", "xbps", "rpm-ostree", "flatpak",
             "nix", "winget", "software", "installed", "upgrade", "updates", "security",
@@ -555,7 +555,7 @@ const CATALOG: &[CatalogEntry] = &[
         requires_elevation: true,
         intent: "Inspect auto-update status or trigger asynchronous software + firmware updates across a host or fleet (`system.update`, `system.update.run`, `watch update`)",
         cli: "s2 fleet/all run update.run --dry-run",
-        web: "POST /api/this/ns/system.update.run",
+        web: "POST /api/v1/s2 {\"c\":\"fleet/all run update.run --dry-run\"}",
         keywords: &[
             "update", "updates", "auto-update", "firmware", "fwupdmgr", "uefi", "bios", "upgrade",
             "patch", "fleet", "watch",

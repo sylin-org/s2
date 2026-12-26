@@ -1092,25 +1092,38 @@ pub(crate) fn run_cmd_capture_bounded_with_env(
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args);
     for (key, val) in extra_env {
         cmd.env(key, val);
     }
+    run_prepared_capture_bounded(cmd, program, timeout, max_stdout_bytes)
+}
+
+pub(crate) fn run_prepared_capture_bounded(
+    mut cmd: Command,
+    program: &str,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CmdOutput, String> {
     let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
+    // A short-lived capture helper may finish within a single polling tick.
+    // Wake on stdout EOF, but still enforce the deadline if it closes early.
+    let (done, wake) = std::sync::mpsc::channel();
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
             let _ = pipe.take(max_stdout_bytes as u64).read_to_end(&mut buf);
         }
+        let _ = done.send(());
         buf
     });
     let err_handle = thread::spawn(move || {
@@ -1133,7 +1146,13 @@ pub(crate) fn run_cmd_capture_bounded_with_env(
                     let _ = err_handle.join();
                     return Err(format!("`{program}` timed out after {}ms", timeout.as_millis()));
                 }
-                thread::sleep(Duration::from_millis(8));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match wake.recv_timeout(remaining.min(Duration::from_millis(8))) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        thread::sleep(remaining.min(Duration::from_micros(250)));
+                    }
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
             Err(e) => {
                 let _ = child.kill();

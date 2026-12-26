@@ -31,6 +31,12 @@ pub struct EncodedDisplayImage {
 /// Persistent OS-native display capture session (e.g. DXGI Desktop Duplication) held open
 /// across frames by [`DisplayCaptureHub`] for zero-teardown high-FPS streaming.
 pub trait DisplayCaptureSession: Send {
+    /// A pipelined source can pace its requests at the requested interval.
+    /// Returning true delegates pacing to that source until it fails.
+    fn start_paced(&mut self, _interval: Duration) -> bool {
+        false
+    }
+
     /// Captures the next display frame.
     /// Returning `Ok(None)` indicates the hardware compositor reported zero visual
     /// changes since the previous frame (e.g. DXGI timeout), allowing the hub to
@@ -68,6 +74,46 @@ pub fn resize_rgb_aspect(
     let src_h_u64 = u64::from(src_h);
     let dst_w_u64 = u64::from(dst_w);
     let dst_h_u64 = u64::from(dst_h);
+
+    // For modest reductions each output pixel covers 1, 2 or 4 inputs.
+    // Compute horizontal spans once and use exact rounded averages without
+    // dividing inside the pixel loop. Keep the general path for short buffers.
+    if src_w <= dst_w.saturating_mul(2)
+        && src_h <= dst_h.saturating_mul(2)
+        && src_w_u64 * src_h_u64 <= (src.len() / 3) as u64
+    {
+        let columns: Vec<_> = (0..dst_w_u64)
+            .map(|x| {
+                let left = x * src_w_u64 / dst_w_u64;
+                let right = (x + 1) * src_w_u64 / dst_w_u64 - 1;
+                (left as usize, right as usize)
+            })
+            .collect();
+        let pixels = src.as_chunks::<3>().0;
+        for (y, row) in out.chunks_exact_mut(dst_w_usize * 3).enumerate() {
+            let top = (y as u64 * src_h_u64 / dst_h_u64) as usize * src_w_usize;
+            let bottom = (((y as u64 + 1) * src_h_u64 / dst_h_u64) as usize - 1) * src_w_usize;
+            for (dst, &(x0, x1)) in row.as_chunks_mut::<3>().0.iter_mut().zip(&columns) {
+                let a = pixels[top + x0];
+                if top == bottom && x0 == x1 {
+                    *dst = a;
+                } else {
+                    let b = pixels[top + x1];
+                    let c = pixels[bottom + x0];
+                    let d = pixels[bottom + x1];
+                    for k in 0..3 {
+                        dst[k] = ((u16::from(a[k])
+                            + u16::from(b[k])
+                            + u16::from(c[k])
+                            + u16::from(d[k])
+                            + 2)
+                            >> 2) as u8;
+                    }
+                }
+            }
+        }
+        return (dst_w, dst_h, out);
+    }
 
     for dy in 0..dst_h_usize {
         let y0 = ((dy as u64 * src_h_u64) / dst_h_u64) as usize;
@@ -440,6 +486,9 @@ fn encode_zlib_deflate_fixed(data: &[u8]) -> Vec<u8> {
                     && data[c + 2] == data[pos + 2]
                 {
                     let mut m = MIN_MATCH;
+                    while m + 8 <= max_len && data[c + m..c + m + 8] == data[pos + m..pos + m + 8] {
+                        m += 8;
+                    }
                     while m < max_len && data[c + m] == data[pos + m] {
                         m += 1;
                     }
@@ -504,19 +553,30 @@ fn encode_png_deflate_inner(
 ) -> Vec<u8> {
     let row_bytes = (width as usize) * bpp;
     let raw_len = (height as usize) * (1 + row_bytes);
-    let mut filtered = Vec::with_capacity(raw_len);
+    let mut filtered = vec![0; raw_len];
 
     for y in 0..(height as usize) {
-        filtered.push(0x01); // PNG Filter Type 1: Sub (cur[x] - cur[x - bpp])
+        let start = y * (row_bytes + 1);
+        filtered[start] = 0x01; // PNG Filter Type 1: Sub (cur[x] - cur[x - bpp])
         let row_start = y * row_bytes;
-        for x in 0..row_bytes {
+        let dst = &mut filtered[start + 1..start + 1 + row_bytes];
+        if row_bytes >= bpp
+            && let Some(row) = pixels.get(row_start..row_start + row_bytes)
+        {
+            dst[..bpp].copy_from_slice(&row[..bpp]);
+            for ((out, &cur), &left) in dst[bpp..].iter_mut().zip(&row[bpp..]).zip(row) {
+                *out = cur.wrapping_sub(left);
+            }
+            continue;
+        }
+        for (x, out) in dst.iter_mut().enumerate() {
             let cur = pixels.get(row_start + x).copied().unwrap_or(0);
             let left = if x >= bpp {
                 pixels.get(row_start + x - bpp).copied().unwrap_or(0)
             } else {
                 0
             };
-            filtered.push(cur.wrapping_sub(left));
+            *out = cur.wrapping_sub(left);
         }
     }
 
@@ -1535,8 +1595,10 @@ impl ScreenPhysicsTracker {
         ts_ms: u64,
         populate_b64: bool,
     ) -> DisplayStreamPacket {
+        let t = Instant::now();
         let (sized, gray, luma, dominant_color, motion, changed_pct) =
             self.compute_physics(img, opts);
+        let physics = t.elapsed();
 
         // `sized` is already downscaled; clear `width` so ladder does not double-resize.
         let encode_opts = DisplayCaptureOptions {
@@ -1545,6 +1607,14 @@ impl ScreenPhysicsTracker {
             compression: opts.compression,
         };
         let encoded = encode_display_with_ladder(adapter, &sized, encode_opts, prefer_jpeg);
+        if std::env::var_os("S2_DISPLAY_TIMING").is_some() {
+            eprintln!(
+                "frame us: physics={} encode={} bytes={}",
+                physics.as_micros(),
+                (t.elapsed() - physics).as_micros(),
+                encoded.bytes.len()
+            );
+        }
         self.prev_gray = Some((sized.width, sized.height, gray));
 
         let data_b64 = if populate_b64 {
@@ -1785,6 +1855,9 @@ impl DisplayCaptureHub {
                 let mut last_packet: Option<DisplayStreamPacket> = None;
 
                 let target_interval = Duration::from_micros(interval_us);
+                let paced = session
+                    .as_mut()
+                    .is_some_and(|s| s.start_paced(target_interval));
                 let low_fps_mode = target_interval >= Duration::from_millis(100);
                 let sleep_slice = Duration::from_millis(2);
                 let mut next_deadline = Instant::now() + target_interval;
@@ -1808,6 +1881,9 @@ impl DisplayCaptureHub {
                                 .map(Some)
                         };
 
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     match frame_res {
                         Ok(Some(raw)) => {
                             let packet = tracker.process_encoded(
@@ -1864,6 +1940,9 @@ impl DisplayCaptureHub {
                         }
                     }
 
+                    if paced && session.is_some() {
+                        continue;
+                    }
                     // High-precision drift-free pacing loop in short slices so last-subscriber
                     // drop exits promptly while low-FPS streams stay near 0% CPU.
                     while !worker_stop.load(Ordering::Relaxed) {
@@ -2278,6 +2357,35 @@ mod tests {
         );
         assert_eq!(lossy_fallback.encoder, "rust/deflate-png");
         assert_eq!(lossy_fallback.mime, "image/png");
+    }
+
+    #[test]
+    fn modest_downscales_match_rounded_box_average_including_odd_edges() {
+        for w in 2..=17u32 {
+            for h in 1..=13u32 {
+                let src: Vec<_> = (0..w * h * 3).map(|i| (i * 151) as u8).collect();
+                for width in w.div_ceil(2)..w {
+                    let (dw, dh, out) = resize_rgb_aspect(&src, w, h, width);
+                    let mut reference = Vec::new();
+                    for y in 0..dh {
+                        for x in 0..dw {
+                            let mut sums = [0; 3];
+                            let mut count = 0;
+                            for sy in y * h / dh..(y + 1) * h / dh {
+                                for sx in x * w / dw..(x + 1) * w / dw {
+                                    for (k, sum) in sums.iter_mut().enumerate() {
+                                        *sum += u32::from(src[((sy * w + sx) * 3) as usize + k]);
+                                    }
+                                    count += 1;
+                                }
+                            }
+                            reference.extend(sums.map(|v| ((v + count / 2) / count) as u8));
+                        }
+                    }
+                    assert_eq!(out, reference, "{w} x {h} at {width}");
+                }
+            }
+        }
     }
 
     #[test]

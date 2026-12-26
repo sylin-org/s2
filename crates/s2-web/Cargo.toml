@@ -9,7 +9,9 @@ license.workspace = true
 [dependencies]
 s2-spec.workspace = true
 s2-engine.workspace = true
+s2-fleet.workspace = true
 linqr-wire.workspace = true
+linqr-fs.workspace = true
 linqr-codec.workspace = true
 axum.workspace = true
 tokio.workspace = true
@@ -17,3 +19,11 @@ futures-core.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# Already in Axum's HTTP/1 stack. Drive each Unix connection directly so
+# withdrawing the Koi probe can cancel stalled readers and response bodies.
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+
+[target.'cfg(windows)'.dependencies]
+s2-adapter-windows.workspace = true

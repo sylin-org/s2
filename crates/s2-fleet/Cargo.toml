@@ -9,6 +9,13 @@ license.workspace = true
 [dependencies]
 s2-spec.workspace = true
 s2-engine.workspace = true
+# mdns-sd's 0.13 interface snapshots omit operational status. The safe
+# cross-platform API in 0.15 supplies link status and interface index.
+if-addrs = "0.15"
 mdns-sd = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+s2-adapter-windows.workspace = true

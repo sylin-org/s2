@@ -127,7 +127,7 @@ pub(crate) fn interpret_wu_au_policy(
 }
 
 /// Parses a Windows Update `LastSuccessTime` timestamp string (such as `"2026-04-12 08:15:30"`
-/// or ISO-8601 `"2026-04-12T08:15:30Z"`, `"2026-04-12T08:15:30.250Z"`, or `±HH:MM` offset)
+/// or ISO-8601 `"2026-04-12T08:15:30Z"`, `"2026-04-12T08:15:30.250Z"`, or `Ã‚Â±HH:MM` offset)
 /// into Unix epoch milliseconds.
 pub(crate) fn parse_wu_timestamp_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
@@ -248,7 +248,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 /// Parses `winget upgrade --accept-source-agreements --disable-interactivity` table output
 /// into structured [`PackageRecord`] entries with `update_available: true`.
 ///
-/// Handles carriage-return progress spinners, UTF-8 BOM, truncated `…` display names,
+/// Handles carriage-return progress spinners, UTF-8 BOM, truncated `Ã¢â‚¬Â¦` display names,
 /// `< version` entries, multi-section explicit-targeting tables, and footer/summary lines.
 pub(crate) fn parse_winget_upgrade_table(output: &str) -> Vec<PackageRecord> {
     let mut records = Vec::new();
@@ -826,6 +826,36 @@ pub fn list_package_updates() -> Vec<PackageRecord> {
     updates
 }
 
+// WinGet accepts one exact ID per invocation. Validate the entire selection
+// before the first mutation and use precisely the same commands for preview.
+fn install_batch(
+    args: &[String],
+    dry_run: bool,
+    mut run: impl FnMut(PackageActionPlan) -> Result<NamespaceReceipt, S2Error>,
+) -> Result<NamespaceReceipt, S2Error> {
+    let plans = args.iter().map(|arg| build_package_action_plan("install", std::slice::from_ref(arg)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut receipt = dry_run_package_receipt(&plans[0]);
+    receipt.native_action = Some(plans.iter().map(|p| p.native_action.as_str()).collect::<Vec<_>>().join("\n"));
+    receipt.current = Some(serde_json::json!({"action":"install", "manager":"winget", "packages":args}));
+    receipt.message = format!("Planned {} sequential WinGet installs.", plans.len());
+    if !dry_run {
+        let started = Instant::now();
+        let mut changed = false;
+        for (index, plan) in plans.into_iter().enumerate() {
+            let result = run(plan).map_err(|e| S2Error::Adapter(format!(
+                "WinGet stopped at {} after {index} completed commands. Earlier changes may remain. {e}", args[index]
+            )))?;
+            changed |= result.outcome == "applied";
+        }
+        receipt.elapsed_ms = elapsed_ms(started);
+        receipt.dry_run = false;
+        receipt.outcome = if changed { "applied" } else { "no_op" }.into();
+        receipt.message = format!("Completed {} WinGet commands.", args.len());
+    }
+    Ok(receipt)
+}
+
 /// Executes or dry-run plans a `winget` package action (`refresh`, `upgrade`, `install`, `remove`).
 pub fn execute_package_action(
     _elevated: bool,
@@ -833,9 +863,14 @@ pub fn execute_package_action(
     args: &[String],
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    let t0 = Instant::now();
-    let plan = build_package_action_plan(action, args)?;
+    if action.trim().eq_ignore_ascii_case("install") && args.len() > 1 {
+        return install_batch(args, dry_run, |plan| execute_plan(plan, false));
+    }
+    execute_plan(build_package_action_plan(action, args)?, dry_run)
+}
 
+fn execute_plan(plan: PackageActionPlan, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
+    let t0 = Instant::now();
     let Some(winget) = find_winget_exe() else {
         return Err(S2Error::CapabilityUnavailable {
             namespace: format!("system.packages.{}", plan.action),
@@ -1379,6 +1414,19 @@ struct BoundedOutput {
     stderr: String,
 }
 
+pub(crate) fn power_output(name: &str, args: &[&str]) -> Option<String> {
+    let root = std::env::var_os("SystemRoot")?;
+    let program = Path::new(&root).join("System32").join(name);
+    let out = run_bounded_output(&program, args, Duration::from_millis(1800))?;
+    (out.success && !out.timed_out && out.stdout.len() <= 262144).then_some(out.stdout)
+}
+
+pub(crate) fn smart_json(program: &Path, args: &[&str], timeout: Duration) -> Option<serde_json::Value> {
+    let out = run_bounded_output(program, args, timeout)?;
+    if out.timed_out || out.stdout.len() > 262144 { return None; }
+    serde_json::from_str(&out.stdout).ok()
+}
+
 fn run_bounded_output(program: &Path, args: &[&str], timeout: Duration) -> Option<BoundedOutput> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -1668,7 +1716,7 @@ mod tests {
 Git                                   Git.Git                         2.43.0          2.44.0          winget\r\n\
 Microsoft Visual Studio Code          Microsoft.VisualStudioCode      1.86.2          1.87.0          winget\r\n\
 7-Zip 23.01 (x64)                     7zip.7zip                       < 23.01         24.01           winget\r\n\
-Very Long Truncated Application Nam…  Vendor.LongAppId                1.0.0           1.2.3           msstore\r\n\
+Very Long Truncated Application NamÃ¢â‚¬Â¦  Vendor.LongAppId                1.0.0           1.2.3           msstore\r\n\
 4 upgrades available.\r\n\
 \r\n\
 The following packages have an upgrade available, but require explicit targeting for upgrade:\r\n\
@@ -1777,6 +1825,25 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
                 Some("Windows Update (Scheduled automatic install, AUOptions=4)".into())
             )
         );
+    }
+
+    #[test]
+    fn batch_validates_all_ids_before_running_and_previews_every_command() {
+        let args = ["Gyan.FFmpeg".into(), "smartmontools.smartmontools".into()];
+        let preview = install_batch(&args, true, |_| panic!("live action on dry run")).unwrap();
+        let commands = preview.native_action.unwrap();
+        assert_eq!(commands.lines().count(), 2);
+        assert!(commands.contains("--id smartmontools.smartmontools "));
+        assert!(install_batch(&["First".into(), "-flag".into()], false, |_| panic!()).is_err());
+        let mut seen = Vec::new();
+        let result = install_batch(&args, false, |plan| {
+            seen.push(plan.package.clone().unwrap());
+            let mut item = dry_run_package_receipt(&plan);
+            item.outcome = "applied".into();
+            Ok(item)
+        }).unwrap();
+        assert_eq!(seen, args);
+        assert_eq!(result.outcome, "applied");
     }
 
     #[test]

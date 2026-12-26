@@ -11,6 +11,8 @@ pub mod headless;
 pub mod hyprland;
 pub mod kde;
 pub mod wlroots;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod wlroots_seat;
 pub mod x11;
 
 use crate::namespaces::{
@@ -827,6 +829,10 @@ pub fn probe_live_virtual_display_runtimes() -> VirtualDisplayProbe {
 
 /// Returns the advertised `system.display.*` backend label for `probe`, or `None` on headless hosts.
 pub fn display_backend_for_probe(probe: &LinuxNamespaceProbe) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if let Some(seat) = wlroots_seat::configured() {
+        return seat.ok().map(|_| "linux/wlroots-seat");
+    }
     if !probe.graphical {
         None
     } else if probe.appearance == AppearanceBackend::CosmicConfig && probe.wayland {
@@ -1213,6 +1219,10 @@ fn enumerate_monitors_with_probe(probe: &LinuxNamespaceProbe) -> Vec<DisplayMoni
 pub fn namespace_display_monitors(
     cache: &Mutex<Option<CachedProbe>>,
 ) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
+    #[cfg(target_os = "linux")]
+    if let Some(seat) = wlroots_seat::configured() {
+        return seat.and_then(|s| s.monitors()).map_err(S2Error::Adapter);
+    }
     let probe = resolve_probe(cache);
     Ok(enumerate_monitors_with_probe(&probe))
 }
@@ -1239,6 +1249,17 @@ pub fn capture_display_screenshot(
         Some(id) => format!("system.display.capture/{id}"),
         None => "system.display.capture".into(),
     };
+
+    #[cfg(target_os = "linux")]
+    if let Some(seat) = wlroots_seat::configured() {
+        let unavailable = |reason| capability_unavailable(&probe, host, &namespace, reason);
+        let seat = seat.map_err(unavailable)?;
+        let monitors = seat.monitors().map_err(unavailable)?;
+        let target = resolve_target_monitor(&monitors, monitor_key)?
+            .ok_or_else(|| unavailable("No active wlroots output".to_owned()))?;
+        let (w, h, rgb) = seat.capture(target).map_err(unavailable)?;
+        return Ok(finalize_captured_image(target.id.clone(), w, h, rgb, opts));
+    }
 
     if !probe.graphical {
         return Err(capability_unavailable(
@@ -1481,11 +1502,13 @@ fn run_cmd_with_stdin_capture_bounded(
             let _ = pipe.flush();
         }
     });
+    let (done, wake) = std::sync::mpsc::channel();
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
             let _ = pipe.take(max_stdout_bytes as u64).read_to_end(&mut buf);
         }
+        let _ = done.send(());
         buf
     });
     let err_handle = thread::spawn(move || {
@@ -1512,7 +1535,12 @@ fn run_cmd_with_stdin_capture_bounded(
                         timeout.as_millis()
                     ));
                 }
-                thread::sleep(Duration::from_millis(8));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                    wake.recv_timeout(remaining.min(Duration::from_millis(8)))
+                {
+                    thread::sleep(remaining.min(Duration::from_micros(250)));
+                }
             }
             Err(e) => {
                 let _ = child.kill();

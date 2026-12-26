@@ -5481,6 +5481,27 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   margin-top: 0;
 }
 
+.pkg-suggestion {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 14px 4px;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.pkg-suggestion-detail {
+  flex: 1;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.pkg-suggestion-detail code {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
 .pkg-table {
   width: 100%;
   border-collapse: collapse;
@@ -5666,3 +5687,42 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   .rail-entry.active, .rail-entry[aria-current="true"] { border-color: Highlight; background: Highlight; color: HighlightText; forced-color-adjust: none; }
   .ask-bar, .ask-match { border: 1px solid ButtonBorder; }
 }
+
+/* On-demand power, capability and fleet assessments */
+.gap-strip,.gap-catalog { display:grid; gap:14px; min-width:0; margin:0 0 18px; padding:16px; border:1px solid var(--line-2); border-radius:10px; background:var(--panel-2); }
+.gap-head,.gap-tools,.gap-fleet-row,.gap-entry summary { display:flex; flex-wrap:wrap; align-items:center; gap:9px 14px; justify-content:space-between; min-width:0; }
+.gap-head h3 { font:600 15px var(--sans); margin:0; }
+.gap-head small,.gap-body small,.gap-fleet-row span,.gap-native summary,.gap-tools-note { color:var(--ink-3); font-size:12px; }
+.gap-tools { justify-content:flex-start; gap:6px; }
+.gap-tools [aria-pressed=true] { color:var(--al); border-color:rgba(var(--argb),.5); background:rgba(var(--argb),.07); }
+.gap-native { min-width:0; flex:1; }
+.gap-native summary { cursor:pointer; width:fit-content; }
+.gap-native .cap-row { margin-top:8px; }
+.gap-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(159px,100%),1fr)); gap:1px; background:var(--line-2); border-radius:7px; overflow:hidden; }
+.gap-stat { padding:13px; display:grid; gap:6px; background:var(--raised); min-width:0; overflow-wrap:anywhere; }
+.gap-stat span { text-transform:uppercase; font:600 11px var(--mono); letter-spacing:.08em; color:var(--ink-3); }
+.gap-stat strong { font-size:17px; font-weight:600; text-transform:capitalize; }
+.gap-stat small { color:var(--ink-3); font-size:12px; }
+.gap-search { flex:1 1 200px; max-width:320px; min-width:0; border:1px solid var(--line-2); border-radius:6px; background:var(--bg-2); color:var(--ink); padding:7px 10px; font-size:13px; }
+.gap-ok { color:var(--ok); } .gap-warn { color:var(--al); } .gap-stop { color:var(--danger-soft); }
+.gap-list { display:grid; min-width:0; }
+.gap-entry,.gap-fleet-row { border-top:1px solid var(--line-2); font-size:13px; padding:10px 0; overflow-wrap:anywhere; min-width:0; }
+.gap-entry summary { cursor:pointer; color:var(--ink-2); }
+.gap-entry summary::before { content:"+"; font:14px var(--mono); color:var(--ink-3); }
+.gap-entry[open] summary::before { content:"−"; }
+.gap-entry summary code,.gap-fleet-row code { flex:1 1 180px; overflow-wrap:anywhere; min-width:0; color:var(--ink); }
+.gap-body { margin:9px 0 3px 22px; border-left:2px solid var(--line-2); padding-left:14px; color:var(--ink-2); line-height:1.55; }
+.gap-body p,.gap-tools-note { margin:0 0 5px; }
+.gap-next { color:var(--ink-3); }
+.gap-body small { display:block; font:11px/1.6 var(--mono); margin-top:8px; }
+@media (max-width:620px) { .gap-strip,.gap-catalog { padding:10px; } .gap-entry summary { gap:6px; } .gap-body { margin-left:4px; padding-left:9px; } }
+
+.gap-catalog > .muted-note { margin:0; line-height:1.55; }
+.gap-diagnostics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr)); gap:12px; font-size:13px; }
+
+.transition-list { display:grid; gap:8px; max-height:360px; overflow:auto; min-width:0; }
+.transition-row { display:grid; gap:5px; padding:12px; overflow-wrap:anywhere; background:var(--raised); border:1px solid var(--line-2); border-radius:7px; }
+.transition-row code { font:12px var(--mono); }
+.transition-row strong { font-weight:600; }
+.transition-row p { margin:0; line-height:1.5; color:var(--ink-2); }
+.transition-row small { font:11px var(--mono); color:var(--ink-3); }

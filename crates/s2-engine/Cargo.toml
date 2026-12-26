@@ -6,15 +6,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["media", "fleet"]
+media = ["dep:linqr-fs"]
+fleet = []
+history = ["dep:linqr-sqlite"]
+
 [dependencies]
 s2-spec.workspace = true
 linqr.workspace = true
 linqr-wire.workspace = true
+linqr-sqlite = { workspace = true, optional = true }
+linqr-fs = { workspace = true, optional = true }
 linqr-stream.workspace = true
 linqr-codec.workspace = true
+linqr-tracing.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["verify"] }

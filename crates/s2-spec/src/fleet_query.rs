@@ -7,6 +7,8 @@ use std::fmt;
 
 /// Current wire protocol version for structured fleet `WireQuery` requests.
 pub const WIRE_QUERY_PROTOCOL_VERSION: u32 = 1;
+/// Explicit resource addressing in HTTP WireQuery envelopes.
+pub const RESOURCE_QUERY_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum concurrent peer requests issued during a single fleet fan-out.
 pub const DEFAULT_FLEET_MAX_CONCURRENCY: usize = 8;
@@ -382,8 +384,8 @@ mod tests {
             gpu: "none".into(),
             vram_mb: 0,
             storage_gb: 256,
-            storage_buses: "nvme".into(),
-            caps: "systemd".into(),
+            storage_buses: vec!["nvme".into()],
+            caps: vec!["systemd".into()],
             health: CardHealth::Ok,
             anomalies: 0,
             coverage: CoverageState::Available,

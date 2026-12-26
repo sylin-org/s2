@@ -1,7 +1,10 @@
 use crate::render;
 use linqr_wire::WireQuery;
-use s2_engine::{S2Engine, S2Error, S2Response, WatchSpec};
-use s2_spec::CanonicalDomain;
+use s2_engine::{
+    S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str,
+    parse_fleet_scope_prefix,
+};
+use s2_spec::{CanonicalDomain, PolicyVerb, TrustRing};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, ErrorKind, Write};
 
@@ -14,12 +17,30 @@ const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
-/// Pure, synchronous JSON-RPC 2.0 MCP message handler.
+/// Runtime safety options for the stdio MCP server (`s2 mcp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct McpOptions {
+    /// When `true`, blocks live mutations via `s2_exec` (allowing `--dry-run` plans)
+    /// and clamps capability policy writes/runs to `Off`.
+    pub read_only: bool,
+}
+
+/// Pure, synchronous JSON-RPC 2.0 MCP message handler using default options.
+#[cfg(test)]
+pub fn handle_jsonrpc_message(engine: &S2Engine, raw_line: &str) -> Option<Value> {
+    handle_jsonrpc_message_with_options(engine, raw_line, McpOptions::default())
+}
+
+/// Pure, synchronous JSON-RPC 2.0 MCP message handler with explicit [`McpOptions`].
 ///
 /// Returns `None` for notifications (such as `notifications/initialized` or any
 /// JSON-RPC 2.0 message omitting `id`), and `Some(Value)` containing a compact
 /// JSON-RPC 2.0 response or error object for requests.
-pub fn handle_jsonrpc_message(engine: &S2Engine, raw_line: &str) -> Option<Value> {
+pub fn handle_jsonrpc_message_with_options(
+    engine: &S2Engine,
+    raw_line: &str,
+    opts: McpOptions,
+) -> Option<Value> {
     let val: Value = match serde_json::from_str(raw_line) {
         Ok(v) => v,
         Err(err) => {
@@ -82,8 +103,8 @@ pub fn handle_jsonrpc_message(engine: &S2Engine, raw_line: &str) -> Option<Value
             ))
         }
         "ping" => Some(jsonrpc_result(id, json!({}))),
-        "tools/list" => Some(jsonrpc_result(id, tools_list_payload())),
-        "tools/call" => Some(handle_tools_call(engine, id, params)),
+        "tools/list" => Some(jsonrpc_result(id, tools_list_payload(engine, opts.read_only))),
+        "tools/call" => Some(handle_tools_call(engine, id, params, opts)),
         _ => Some(jsonrpc_error(
             id,
             ERR_METHOD_NOT_FOUND,
@@ -93,22 +114,21 @@ pub fn handle_jsonrpc_message(engine: &S2Engine, raw_line: &str) -> Option<Value
     }
 }
 
-/// Runs the MCP JSON-RPC 2.0 server over `stdin`/`stdout` using newline-delimited frames.
-///
-/// Blank lines are ignored, each response is written as a single compact JSON line
-/// followed by `\n` and immediately flushed, and EOF or `BrokenPipe` exits cleanly.
-pub fn run_mcp_stdio(engine: &S2Engine) -> io::Result<()> {
+/// Runs the MCP JSON-RPC 2.0 server over `stdin`/`stdout` using newline-delimited frames
+/// with explicit [`McpOptions`].
+pub fn run_mcp_stdio_with_options(engine: &S2Engine, opts: McpOptions) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = stdin.lock();
     let mut writer = stdout.lock();
-    run_mcp_io(engine, reader, &mut writer)
+    run_mcp_io(engine, reader, &mut writer, opts)
 }
 
 fn run_mcp_io<R: BufRead, W: Write>(
     engine: &S2Engine,
     mut reader: R,
     writer: &mut W,
+    opts: McpOptions,
 ) -> io::Result<()> {
     let mut line = String::new();
     loop {
@@ -121,7 +141,7 @@ fn run_mcp_io<R: BufRead, W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(response) = handle_jsonrpc_message(engine, trimmed) {
+        if let Some(response) = handle_jsonrpc_message_with_options(engine, trimmed, opts) {
             let encoded = serde_json::to_string(&response)
                 .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
             if let Err(err) = writeln!(writer, "{encoded}") {
@@ -140,12 +160,17 @@ fn run_mcp_io<R: BufRead, W: Write>(
     }
 }
 
-fn tools_list_payload() -> Value {
+fn tools_list_payload(engine: &S2Engine, read_only: bool) -> Value {
     json!({
         "tools": [
             {
                 "name": "s2_discover",
-                "description": "Cold zero-I/O discovery for S² host substrate: help guide, domain schemas/enums, or natural-language intent lookup.",
+                "description": "Cold zero-I/O S² discovery: help, domain schemas/enums, or intent lookup.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -159,7 +184,7 @@ fn tools_list_payload() -> Value {
                         },
                         "intent": {
                             "type": "string",
-                            "description": "Natural-language goal for mode=ask"
+                            "description": "Goal for mode=ask"
                         }
                     },
                     "required": ["mode"]
@@ -167,17 +192,22 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "s2_exec",
-                "description": "Execute a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'lan/all suitable inference vram=12GiB ram=16GiB', 'service Spooler restart --dry-run') or structured wire_query against S².",
+                "_meta": {"s2/domains":engine.wire_domains()},
+                "description": "Run a Shell-Native LINQ command (e.g. 'this', 'doctor', 'lan cards', 'service Spooler restart --dry-run') or structured wire_query.",
+                "annotations": {
+                    "readOnlyHint": read_only,
+                    "destructiveHint": !read_only
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "cmd": {
                             "type": "string",
-                            "description": "Shell-Native LINQ command string"
+                            "description": "Shell-Native LINQ command"
                         },
                         "domain": {
                             "type": "string",
-                            "description": "Target domain when using wire_query instead of cmd"
+                            "description": "Target domain for wire_query"
                         },
                         "point_key": {
                             "type": "string",
@@ -185,7 +215,7 @@ fn tools_list_payload() -> Value {
                         },
                         "wire_query": {
                             "type": "object",
-                            "description": "Optional linqr-wire WireQuery JSON AST"
+                            "description": "See s2_discover describe for permitted wire_tool fields"
                         }
                     }
                 }
@@ -194,7 +224,12 @@ fn tools_list_payload() -> Value {
     })
 }
 
-fn handle_tools_call(engine: &S2Engine, id: Value, params: Option<&Value>) -> Value {
+fn handle_tools_call(
+    engine: &S2Engine,
+    id: Value,
+    params: Option<&Value>,
+    opts: McpOptions,
+) -> Value {
     let Some(params_obj) = params.and_then(Value::as_object) else {
         return jsonrpc_error(
             id,
@@ -226,8 +261,8 @@ fn handle_tools_call(engine: &S2Engine, id: Value, params: Option<&Value>) -> Va
     };
 
     let result = match name {
-        "s2_discover" => call_s2_discover(engine, args),
-        "s2_exec" => call_s2_exec(engine, args),
+        "s2_discover" => call_s2_discover(engine, args, opts.read_only),
+        "s2_exec" => call_s2_exec(engine, args, opts),
         _ => tool_error(&format!(
             "unknown tool `{name}`; available tools: s2_discover, s2_exec"
         )),
@@ -236,7 +271,7 @@ fn handle_tools_call(engine: &S2Engine, id: Value, params: Option<&Value>) -> Va
     jsonrpc_result(id, result)
 }
 
-fn call_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>) -> Value {
+fn call_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>, read_only: bool) -> Value {
     let Some(mode) = args.get("mode").and_then(Value::as_str) else {
         return tool_error(
             "missing required `mode` argument; expected one of: \"help\", \"describe\", \"ask\"",
@@ -252,11 +287,22 @@ fn call_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
+            if let Some(raw) = domain_arg
+                && CanonicalDomain::parse(raw).is_none()
+                && let Ok(path) = s2_spec::NamespacePath::parse(raw)
+                && s2_spec::manifest::resolve(&path).is_some()
+            {
+                return match engine.describe_namespace_for_caller(&path, s2_spec::TrustRing::Local, read_only) {
+                    Ok(d) => tool_response(&S2Response::DescribeNamespace(d)),
+                    Err(e) => tool_s2_error(&e),
+                };
+            }
             match domain_arg {
                 Some(raw_domain) => match CanonicalDomain::parse(raw_domain) {
-                    Some(cd) => tool_response(&S2Response::DescribeDomain(
-                        engine.describe_domain(cd),
-                    )),
+                    Some(cd) => match engine.discover_domain(cd) {
+                        Ok(value) => tool_ok(value.to_string()),
+                        Err(e) => tool_error(&e.to_string()),
+                    },
                     None => tool_s2_error(&S2Error::UnknownDomain {
                         requested: raw_domain.to_owned(),
                     }),
@@ -283,7 +329,77 @@ fn call_s2_discover(engine: &S2Engine, args: &serde_json::Map<String, Value>) ->
     }
 }
 
-fn call_s2_exec(engine: &S2Engine, args: &serde_json::Map<String, Value>) -> Value {
+fn command_contains_mutation(cmd: &S2Command) -> bool {
+    match cmd {
+        S2Command::ServiceAction { dry_run, .. }
+        | S2Command::NamespaceSet { dry_run, .. }
+        | S2Command::NamespaceRun { dry_run, .. } => !*dry_run,
+        S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
+        S2Command::FleetExec { inner_cmd, .. } => {
+            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
+            parse_command_str(stripped)
+                .map(|inner| command_contains_mutation(&inner))
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+fn check_local_mcp_policy(
+    engine: &S2Engine,
+    cmd: &S2Command,
+    read_only: bool,
+) -> Result<(), S2Error> {
+    match cmd {
+        S2Command::NamespaceGet { path, .. } => {
+            engine.check_policy(&path.canonical, PolicyVerb::Read, TrustRing::Local, read_only)
+        }
+        S2Command::NamespaceSet { path, dry_run, .. } => {
+            let verb = if *dry_run {
+                PolicyVerb::Read
+            } else {
+                PolicyVerb::Write
+            };
+            engine.check_policy(&path.canonical, verb, TrustRing::Local, read_only)
+        }
+        S2Command::NamespaceRun { path, dry_run, .. } => {
+            let verb = if *dry_run {
+                PolicyVerb::Read
+            } else {
+                PolicyVerb::Run
+            };
+            engine.check_policy(&path.canonical, verb, TrustRing::Local, read_only)
+        }
+        S2Command::ServiceAction { dry_run, .. } => {
+            if *dry_run {
+                Ok(())
+            } else {
+                engine.check_policy("system.services", PolicyVerb::Write, TrustRing::Local, read_only)
+            }
+        }
+        S2Command::FleetExec { inner_cmd, .. } => {
+            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
+            if let Ok(inner) = parse_command_str(stripped) {
+                check_local_mcp_policy(engine, &inner, read_only)
+            } else {
+                Ok(())
+            }
+        }
+        S2Command::Batch { clauses, .. } => {
+            for clause in clauses {
+                check_local_mcp_policy(engine, clause, read_only)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn call_s2_exec(
+    engine: &S2Engine,
+    args: &serde_json::Map<String, Value>,
+    opts: McpOptions,
+) -> Value {
     let cmd = args
         .get("cmd")
         .and_then(Value::as_str)
@@ -291,7 +407,19 @@ fn call_s2_exec(engine: &S2Engine, args: &serde_json::Map<String, Value>) -> Val
         .filter(|s| !s.is_empty());
 
     if let Some(cmd_str) = cmd {
-        return match engine.execute_str(cmd_str) {
+        let parsed = match parse_command_str(cmd_str) {
+            Ok(c) => c,
+            Err(err) => return tool_s2_error(&err),
+        };
+        if opts.read_only && command_contains_mutation(&parsed) {
+            return tool_error(
+                "mutations are disabled in read-only MCP mode (`s2 mcp --read-only`). Append `--dry-run` to preview the mutation plan without modifying host state.",
+            );
+        }
+        if let Err(err) = check_local_mcp_policy(engine, &parsed, opts.read_only) {
+            return tool_s2_error(&err);
+        }
+        return match engine.for_caller(TrustRing::Local, opts.read_only).execute_command(parsed) {
             Ok(resp) => finish_exec_response(resp),
             Err(err) => tool_s2_error(&err),
         };
@@ -309,12 +437,6 @@ fn call_s2_exec(engine: &S2Engine, args: &serde_json::Map<String, Value>) -> Val
         );
     };
 
-    let Some(domain) = CanonicalDomain::parse(raw_domain) else {
-        return tool_s2_error(&S2Error::UnknownDomain {
-            requested: raw_domain.to_owned(),
-        });
-    };
-
     let point_key = args
         .get("point_key")
         .and_then(Value::as_str)
@@ -323,18 +445,33 @@ fn call_s2_exec(engine: &S2Engine, args: &serde_json::Map<String, Value>) -> Val
 
     let wire_query = match args.get("wire_query") {
         None | Some(Value::Null) => WireQuery::default(),
-        Some(val) => match WireQuery::from_json_value(val.clone()) {
+        Some(val) => match WireQuery::try_from(val.clone()) {
             Ok(wq) => wq,
             Err(err) => {
                 return tool_error(&format!(
                     "invalid `wire_query` JSON AST: {err}. Hint: inspect fields via s2_discover(mode=\"describe\", domain=\"{}\") or pass a Shell-Native LINQ string via `cmd`.",
-                    domain.name()
+                    raw_domain
                 ));
             }
         },
     };
 
-    match engine.execute_wire_query(domain, wire_query, point_key) {
+    if CanonicalDomain::parse(raw_domain).is_none()
+        && let Ok(path) = s2_spec::NamespacePath::parse(raw_domain)
+        && s2_spec::manifest::resolve(&path).is_some()
+    {
+        return match engine.execute_resource_query(raw_domain, wire_query, point_key, false, s2_spec::TrustRing::Local, opts.read_only) {
+            Ok(resp) => finish_exec_response(resp),
+            Err(err) => tool_s2_error(&err),
+        };
+    }
+    let Some(domain) = CanonicalDomain::parse(raw_domain) else {
+        return tool_s2_error(&S2Error::UnknownDomain {
+            requested: raw_domain.to_owned(),
+        });
+    };
+
+    match engine.for_caller(TrustRing::Local, opts.read_only).execute_wire_query(domain, wire_query, point_key) {
         Ok(resp) => finish_exec_response(resp),
         Err(err) => tool_s2_error(&err),
     }
@@ -363,7 +500,7 @@ fn watch_guidance_message(spec: &WatchSpec) -> String {
     };
     format!(
         "streaming `watch` is not supported over synchronous MCP tools/call (request/response). \
-         Use CLI `s2 watch {target} ...` for NDJSON streaming, `GET /api/watch/{domain}` (SSE via `s2 serve`), \
+         Use CLI `s2 watch {target} ...` for NDJSON streaming, `GET /api/v1/s2?c=watch%20{domain}` (SSE via `s2 serve`), \
          or omit `watch` to run a point-in-time snapshot via `s2_exec(cmd=\"{target}\")`."
     )
 }
@@ -519,6 +656,21 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tools_list_reflects_permit_and_read_only() {
+        let engine = fixture_engine();
+        let response = handle_jsonrpc_message_with_options(
+            &engine, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            McpOptions { read_only: true },
+        ).unwrap();
+        let exec = &response["result"]["tools"][1];
+        assert_eq!(exec["annotations"]["readOnlyHint"], true);
+        assert!(exec["_meta"]["s2/domains"].as_array().unwrap().contains(&json!("services")));
+        let schema = extract_tool_json(&call_tool(&engine, 2, "s2_discover",
+            json!({"mode":"describe", "domain":"services"})));
+        assert!(schema["wire_tool"]["inputSchema"]["x-linqr-entity"]["properties"]["id"].is_object());
+    }
+
+    #[test]
     fn tools_list_exposes_strictly_two_compact_tools() {
         let engine = fixture_engine();
         let resp = handle_jsonrpc_message(
@@ -540,6 +692,43 @@ mod tests {
             "tools/list schema too large ({} bytes): {serialized}",
             serialized.len()
         );
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[0]["annotations"]["destructiveHint"], false);
+        assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
+
+        // Read-only mode flips s2_exec annotations and blocks live mutations while allowing --dry-run
+        let ro_opts = McpOptions { read_only: true };
+        let ro_list = handle_jsonrpc_message_with_options(
+            &engine,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#,
+            ro_opts,
+        )
+        .unwrap();
+        assert_eq!(ro_list["result"]["tools"][1]["annotations"]["readOnlyHint"], true);
+        assert_eq!(ro_list["result"]["tools"][1]["annotations"]["destructiveHint"], false);
+
+        let ro_mutate = handle_jsonrpc_message_with_options(
+            &engine,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"service Spooler restart"}}}"#,
+            ro_opts,
+        )
+        .unwrap();
+        assert_eq!(ro_mutate["result"]["isError"], true);
+        assert!(
+            ro_mutate["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only MCP mode")
+        );
+
+        let ro_dry = handle_jsonrpc_message_with_options(
+            &engine,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"service Spooler restart --dry-run"}}}"#,
+            ro_opts,
+        )
+        .unwrap();
+        assert_eq!(ro_dry["result"]["isError"], false);
     }
 
     #[test]
@@ -670,7 +859,7 @@ mod tests {
         assert_eq!(watch_resp["result"]["isError"], true);
         let watch_msg = watch_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(watch_msg.contains("s2 watch services"));
-        assert!(watch_msg.contains("/api/watch/services"));
+        assert!(watch_msg.contains("/api/v1/s2?c=watch%20services"));
     }
 
     #[test]
@@ -747,7 +936,13 @@ mod tests {
             "\n"
         );
         let mut output = Vec::new();
-        run_mcp_io(&engine, Cursor::new(input.as_bytes()), &mut output).unwrap();
+        run_mcp_io(
+            &engine,
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            McpOptions::default(),
+        )
+        .unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = rendered.lines().collect();
@@ -815,8 +1010,8 @@ mod tests {
                     gpu: gpu.into(),
                     vram_mb,
                     storage_gb: 512,
-                    storage_buses: "nvme".into(),
-                    caps: "systemd,nvidia_smi".into(),
+                    storage_buses: vec!["nvme".into()],
+                    caps: vec!["systemd".into(), "nvidia_smi".into()],
                     health,
                     anomalies: u64::from(health == CardHealth::Attention),
                     coverage: CoverageState::Available,
@@ -893,6 +1088,7 @@ mod tests {
                     total_unfiltered: rows.len(),
                     rows,
                     details: true,
+                    evidence: None,
                     applied_wire_query: WireQuery::default(),
                 }
             }
@@ -909,6 +1105,7 @@ mod tests {
                     total_unfiltered: rows.len(),
                     rows,
                     details: true,
+                    evidence: None,
                     applied_wire_query: WireQuery::default(),
                 }
             }
@@ -1103,6 +1300,7 @@ mod tests {
             by_host(&cli_report, "peer-a").reason_codes,
             vec![
                 WorkloadReasonCode::EligibleBestCandidate,
+                WorkloadReasonCode::PowerUnknown,
                 WorkloadReasonCode::UnrelatedHealthWarningNoted,
             ]
         );

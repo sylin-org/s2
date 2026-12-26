@@ -409,15 +409,22 @@ pub fn execute_package_action(
             "s2 packages.updates",
         ),
         "install" => {
-            let raw = args.first().map(String::as_str).unwrap_or("");
-            let pkg = validate_package_name(raw).map_err(|message| S2Error::Parse {
+            let invalid = |message| S2Error::Parse {
                 message,
                 hint: "Example: `s2 run packages.install ripgrep --dry-run`.".into(),
-            })?;
+            };
+            if args.is_empty() {
+                return Err(invalid("missing package name".into()));
+            }
+            let names = args.iter().map(|s| validate_package_name(s).map_err(invalid))
+                .collect::<Result<Vec<_>, _>>()?;
+            let pkg = names.join(" ");
             let native = format!("pkg install -y {pkg}");
+            let mut command = vec!["install".into(), "-y".into()];
+            command.extend(names);
             (
-                Some(pkg.clone()),
-                vec!["install".into(), "-y".into(), pkg],
+                Some(pkg),
+                command,
                 native,
                 "s2 packages",
             )
@@ -1278,6 +1285,9 @@ Number of packages to be upgraded: 3
 
     #[test]
     fn package_actions_validate_names_and_enforce_dry_run_and_elevation() {
+        let several = execute_package_action(false, "install", &["ffmpeg".into(), "smartmontools".into()], true).unwrap();
+        assert_eq!(several.native_action.as_deref(), Some("pkg install -y ffmpeg smartmontools"));
+        assert!(execute_package_action(false, "install", &["ffmpeg".into(), "-f".into()], true).is_err());
         // Dry-run plans across all 4 actions
         let refresh = execute_package_action(false, "refresh", &[], true).unwrap();
         assert_eq!(refresh.outcome, "planned_dry_run");

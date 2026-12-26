@@ -377,6 +377,23 @@ pub fn parse_ethtool_wol(output: &str) -> (Option<bool>, Option<bool>, Option<St
     (wol_capable, wol_enabled, detail)
 }
 
+/// Ethernet-like wireless devices use a different wake mechanism (WoWLAN).
+pub(crate) fn wired_device(dir: &Path) -> bool {
+    dir.file_name().and_then(|n| n.to_str())
+        .is_some_and(|n| n != "lo" && !n.starts_with('-'))
+        && dir.join("device").is_dir()
+        && !dir.join("wireless").exists()
+        && !dir.join("phy80211").exists()
+        && fs::read_to_string(dir.join("type")).is_ok_and(|s| s.trim() == "1")
+}
+
+pub(crate) fn ethtool_command() -> Option<&'static str> {
+    ["/usr/sbin/ethtool", "/sbin/ethtool", "/usr/bin/ethtool",
+        "/nix/var/nix/profiles/default/bin/ethtool"]
+        .into_iter().find(|path| Path::new(path).is_file())
+        .or_else(|| crate::namespaces::command_in_path("ethtool").then_some("ethtool"))
+}
+
 /// Scans `/sys/class/net/<iface>/{address,type,operstate}` for physical non-loopback Ethernet NICs
 /// with valid non-zero MACs, enriched with IPv4 broadcast addresses and optional `ethtool` WoL state.
 pub fn scan_wol_nics_from(
@@ -393,21 +410,8 @@ pub fn scan_wol_nics_from(
         let Some(iface) = iface_os.to_str() else {
             continue;
         };
-        if iface == "lo" || iface.is_empty() {
-            continue;
-        }
         let dir = entry.path();
-
-        // Physical NICs in sysfs expose a `device` symlink/directory; skip virtual bridges/veth/tunnels.
-        if !dir.join("device").exists() {
-            continue;
-        }
-
-        // ARPHRD_ETHER == 1
-        let arp_type = fs::read_to_string(dir.join("type"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        if arp_type != Some(1) {
+        if !wired_device(&dir) {
             continue;
         }
 
@@ -479,15 +483,12 @@ pub fn read_power_status(scheduler: &PowerActionScheduler) -> PowerStatus {
     let broadcasts = BTreeMap::new();
 
     #[cfg(unix)]
-    let has_ethtool = command_in_path("ethtool");
+    let ethtool = ethtool_command();
 
     let wol_nics = scan_wol_nics_from(Path::new("/sys/class/net"), &broadcasts, |iface| {
         #[cfg(unix)]
         {
-            if !has_ethtool {
-                return None;
-            }
-            run_cmd_capture("ethtool", &[iface], PROBE_CMD_TIMEOUT)
+            run_cmd_capture(ethtool?, &[iface], PROBE_CMD_TIMEOUT)
                 .ok()
                 .filter(|o| o.success)
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())

@@ -281,7 +281,7 @@ pub(crate) fn classify_http_error(status: u16, body: &[u8]) -> (FleetFailureKind
     (kind, detail)
 }
 
-fn decode_json_response_classified<T: DeserializeOwned>(
+pub(crate) fn decode_json_response_classified<T: DeserializeOwned>(
     host: &str,
     port: u16,
     resp: HttpResponse,
@@ -488,8 +488,8 @@ struct ParsedHeaders {
     chunked: bool,
 }
 
-fn read_http_response_classified(
-    stream: &mut TcpStream,
+pub(crate) fn read_http_response_classified(
+    stream: &mut impl Read,
     host: &str,
     port: u16,
 ) -> Result<HttpResponse, (FleetFailureKind, String)> {
@@ -801,8 +801,8 @@ mod tests {
             gpu: "NVIDIA GeForce RTX 4090".to_owned(),
             vram_mb: 24_576,
             storage_gb: 2000,
-            storage_buses: "nvme".to_owned(),
-            caps: "dxgi_vram,win32_scm".to_owned(),
+            storage_buses: vec!["nvme".into()],
+            caps: vec!["dxgi_vram".into(), "win32_scm".into()],
             health: CardHealth::Ok,
             anomalies: 0,
             coverage: s2_spec::CoverageState::Available,

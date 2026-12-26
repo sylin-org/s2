@@ -1351,8 +1351,10 @@ pub struct MachineCard {
     pub gpu: String,
     pub vram_mb: u64,
     pub storage_gb: u64,
-    pub storage_buses: String,
-    pub caps: String,
+    #[serde(with = "card_tags")]
+    pub storage_buses: Vec<String>,
+    #[serde(with = "card_tags")]
+    pub caps: Vec<String>,
     pub health: CardHealth,
     pub anomalies: u64,
     #[serde(default)]
@@ -1361,6 +1363,36 @@ pub struct MachineCard {
     pub trust: CardTrust,
     #[serde(default)]
     pub https_url: String,
+}
+
+// LinqR operates on elements. The v1 card and DNS-SD formats carry CSV tokens.
+mod card_tags {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn parse(csv: &str) -> Vec<String> {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn serialize<S: Serializer>(tags: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&tags.join(","))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Tags {
+            Csv(String),
+            List(Vec<String>),
+        }
+        Ok(match Tags::deserialize(de)? {
+            Tags::Csv(csv) => parse(&csv),
+            Tags::List(list) => list,
+        })
+    }
 }
 
 fn truncate_clean(input: &str, max_chars: usize) -> String {
@@ -1378,9 +1410,9 @@ fn truncate_clean(input: &str, max_chars: usize) -> String {
 
 /// Truncates a comma-separated list cleanly on item boundaries so mDNS TXT entries
 /// never slice a capability token in half (e.g. `system.clock,syste`).
-fn truncate_csv_clean(input: &str, max_bytes: usize) -> String {
+fn truncate_csv_clean(input: &[String], max_bytes: usize) -> String {
     let mut out = String::new();
-    for raw in input.split(',') {
+    for raw in input {
         let item = raw.trim();
         if item.is_empty() {
             continue;
@@ -1506,8 +1538,8 @@ impl MachineCard {
             gpu: map.get("gpu").copied().unwrap_or("none").trim().to_owned(),
             vram_mb,
             storage_gb,
-            storage_buses: map.get("buses").copied().unwrap_or("").trim().to_owned(),
-            caps: map.get("caps").copied().unwrap_or("").trim().to_owned(),
+            storage_buses: card_tags::parse(map.get("buses").copied().unwrap_or("")),
+            caps: card_tags::parse(map.get("caps").copied().unwrap_or("")),
             health,
             anomalies,
             coverage,

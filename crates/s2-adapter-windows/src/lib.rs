@@ -4,6 +4,8 @@
 //! Manager APIs via the `windows` crate — zero PowerShell/WMIC/cmd subprocess spawning.
 
 #[cfg(windows)]
+mod battery_ffi;
+#[cfg(windows)]
 mod devices;
 #[cfg(windows)]
 mod display;
@@ -13,6 +15,10 @@ mod events;
 mod host;
 #[cfg(windows)]
 mod identity;
+#[cfg(windows)]
+pub mod koi_pipe;
+#[cfg(windows)]
+pub mod local_relay;
 #[cfg(windows)]
 mod media;
 #[cfg(windows)]
@@ -32,9 +38,13 @@ mod services;
 #[forbid(unsafe_code)]
 pub mod setup;
 #[cfg(windows)]
+mod telemetry;
+#[cfg(windows)]
 mod sockets;
 #[cfg(windows)]
 mod storage;
+#[cfg(windows)]
+mod suggestions;
 #[cfg(windows)]
 mod win32_util;
 
@@ -203,6 +213,42 @@ impl PlatformAdapter for WindowsAdapter {
         display::collect_display_monitors()
     }
 
+    fn thermal_readings(&self) -> Vec<s2_spec::ThermalReading> {
+        telemetry::thermal()
+    }
+
+    fn power_snapshot(&self) -> Result<(s2_spec::PowerTelemetry, Option<Vec<s2_spec::BatteryReading>>), S2Error> {
+        Ok(telemetry::snapshot())
+    }
+
+    fn batteries(&self) -> Option<Vec<s2_spec::BatteryReading>> {
+        telemetry::batteries()
+    }
+
+    fn power_telemetry(&self) -> Result<Vec<s2_spec::PowerTelemetry>, S2Error> {
+        Ok(vec![telemetry::power()])
+    }
+
+    fn diagnostics(&self) -> Result<Vec<s2_spec::DiagnosticReading>, S2Error> {
+        Ok(telemetry::diagnostics())
+    }
+
+    fn power_inhibitors(&self) -> Result<Vec<s2_spec::PowerInhibitor>, S2Error> {
+        telemetry::power_inhibitors().ok_or_else(|| S2Error::CapabilityUnavailable {
+            namespace: "system.power.inhibitors".into(), host: self.info().adapter_id,
+            reason: "The OS source is unavailable, access is restricted, or its output was not recognized".into(),
+            siblings: vec!["system.power.telemetry".into()],
+        })
+    }
+
+    fn power_history(&self) -> Result<Vec<s2_spec::PowerEvent>, S2Error> {
+        telemetry::power_history().ok_or_else(|| S2Error::CapabilityUnavailable {
+            namespace: "system.power.history".into(), host: self.info().adapter_id,
+            reason: "The OS source is unavailable, access is restricted, or its output was not recognized".into(),
+            siblings: vec!["system.power.telemetry".into()],
+        })
+    }
+
     fn power_status(&self) -> Result<PowerStatus, S2Error> {
         Ok(operator::read_power_status(&self.power_scheduler))
     }
@@ -236,6 +282,27 @@ impl PlatformAdapter for WindowsAdapter {
 
     fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
         Ok(packages::detect_package_managers())
+    }
+
+    fn package_suggestions(&self) -> Result<Vec<s2_spec::PackageSuggestion>, S2Error> {
+        let mut rows = suggestions::hardware();
+        if media::is_ffmpeg_available()
+            || !self.namespace_audio_devices().is_ok_and(|devices| !devices.is_empty())
+        {
+            return Ok(rows);
+        }
+        rows.push(s2_spec::PackageSuggestion {
+            id: "media-codecs".into(),
+            name: "Gyan.FFmpeg".into(),
+            manager: "winget".into(),
+            category: "media".into(),
+            capability: "system.audio.devices".into(),
+            benefit: "extend".into(),
+            helper: "ffmpeg".into(),
+            reason: "An audio device is present. FFmpeg adds optional MP3 encoding alongside native codecs.".into(),
+            installable: packages::find_winget_exe().is_some(),
+        });
+        Ok(rows)
     }
 
     fn namespace_packages(&self) -> Result<Vec<PackageRecord>, S2Error> {

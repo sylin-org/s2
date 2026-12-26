@@ -166,7 +166,7 @@ pub fn namespace_get(
 
     match path.canonical.as_str() {
         // ---- system.name ----
-        "system.name" => Ok(system_name::get_system_name_report()),
+        "system.name" | "system.host.name" => Ok(system_name::get_system_name_report()),
 
         // ---- system.audio ----
         "system.audio" => audio::get_audio_subtree(),
@@ -228,7 +228,7 @@ pub fn namespace_set(
 
     match path.canonical.as_str() {
         // ---- system.name ----
-        "system.name" => system_name::set_system_name(args, dry_run),
+        "system.name" | "system.host.name" => system_name::set_system_name(args, dry_run),
 
         // ---- system.audio ----
         "system.audio.volume" => audio::set_default_volume(args, dry_run),

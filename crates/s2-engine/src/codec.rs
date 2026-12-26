@@ -7,7 +7,8 @@
 //! (JSON, NDJSON, CBOR, CBOR-Seq, Protobuf v3, SSE).
 
 use crate::adapter::S2Error;
-use linqr_codec::{Codec, CodecError};
+use linqr::entity::Queryable;
+use linqr_codec::{Clause, Codec, CodecErgonomics, CodecError};
 use s2_spec::{
     AudioDeviceRecord, AudioSpectrumFrame, ClipboardMimeEntry, ConsoleVtRecord, DeviceExport,
     DeviceRecord, DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool,
@@ -15,6 +16,7 @@ use s2_spec::{
     ServiceRecord, SocketBinding, StorageVolume, SystemEventRecord,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use linqr_codec::{CodecDescriptor, DecodedQuery, HotCodecCache, HotCodecStats, WireFormat};
@@ -23,6 +25,23 @@ pub use linqr_codec::{CodecDescriptor, DecodedQuery, HotCodecCache, HotCodecStat
 pub const S2_CODEC_CACHE_CAPACITY: usize = 256;
 
 static S2_CODEC: OnceLock<Arc<HotCodecCache>> = OnceLock::new();
+static S2_POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current monotonic policy epoch used to key cached query plans in [`HotCodecCache`].
+pub fn current_policy_epoch() -> u64 {
+    S2_POLICY_EPOCH.load(Ordering::Acquire)
+}
+
+/// Advance the epoch so new scoped lookups cannot reuse stale plans.
+pub fn bump_policy_epoch() -> u64 {
+    S2_POLICY_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(super) const COLUMN_ALIASES: &[(&str, &str, &str)] = &[
+    ("processes", "pid", "id"),
+    ("dependencies", "target", "target_id"),
+    ("dependencies", "service", "service_id"),
+];
 
 /// Returns S²'s process-wide, load-once hot [`HotCodecCache`].
 ///
@@ -30,147 +49,125 @@ static S2_CODEC: OnceLock<Arc<HotCodecCache>> = OnceLock::new();
 /// SSE, and MCP threads for the lifetime of the process.
 pub fn s2_codec() -> &'static Arc<HotCodecCache> {
     S2_CODEC.get_or_init(|| {
-        let codec = Codec::builder()
+        let schemas: &[(&str, &[&str], &'static linqr::entity::Schema)] = &[
             // ---- Queryable S² Core Domains & Sub-Collections ----
-            .entity::<ProcessRecord>("processes")
-            .entity::<ServiceRecord>("services")
-            .entity_with_aliases::<ServiceDependency>("dependencies", &["deps"])
-            .entity::<DeviceRecord>("devices")
-            .entity::<DeviceExport>("exports")
-            .entity_with_aliases::<MemoryPool>("memory", &["pools"])
-            .entity::<StorageVolume>("storage")
-            .entity::<SocketBinding>("sockets")
-            .entity::<MetricSample>("metrics")
-            .entity::<MachineCard>("lan")
-            .entity::<NamespaceCapabilityRow>("capabilities")
+            ("processes", &[], ProcessRecord::schema()),
+            ("services", &[], ServiceRecord::schema()),
+            ("dependencies", &["deps"], ServiceDependency::schema()),
+            ("devices", &[], DeviceRecord::schema()),
+            ("exports", &[], DeviceExport::schema()),
+            ("memory", &["pools"], MemoryPool::schema()),
+            ("storage", &[], StorageVolume::schema()),
+            ("sockets", &[], SocketBinding::schema()),
+            ("metrics", &[], MetricSample::schema()),
+            ("lan", &[], MachineCard::schema()),
+            ("capabilities", &[], NamespaceCapabilityRow::schema()),
             // ---- Tier-0 Capability Collections & Reactive Streams ----
-            .entity_with_aliases::<AudioDeviceRecord>(
-                "system.audio.devices",
-                &[
+            ("system.audio.devices", &[
                     "audio.devices",
                     "system.audio.devices.playback",
                     "system.audio.devices.recording",
-                ],
-            )
-            .entity_with_aliases::<ClipboardMimeEntry>(
-                "system.clipboard.mime",
-                &["clipboard.mime"],
-            )
-            .entity_with_aliases::<DisplayMonitorRecord>(
-                "system.display.monitors",
-                &[
+                ], AudioDeviceRecord::schema()),
+            ("system.clipboard.mime", &["clipboard.mime"], ClipboardMimeEntry::schema()),
+            ("system.display.monitors", &[
                     "display.monitors",
                     "display.monitor",
                     "screen.monitors",
                     "screen.monitor",
-                ],
-            )
-            .entity_with_aliases::<ConsoleVtRecord>(
-                "system.console.vts",
-                &["console.vts", "tty.vts"],
-            )
-            .entity_with_aliases::<PackageRecord>(
-                "system.packages",
-                &[
+                ], DisplayMonitorRecord::schema()),
+            ("system.console.vts", &["console.vts", "tty.vts"], ConsoleVtRecord::schema()),
+            ("system.power.telemetry", &["power.telemetry"], s2_spec::PowerTelemetry::schema()),
+            ("system.power.thermal", &["power.thermal"], s2_spec::ThermalReading::schema()),
+            ("system.power.batteries", &["power.batteries"], s2_spec::BatteryReading::schema()),
+            ("system.power.coverage", &["power.coverage"], s2_spec::PowerCoverage::schema()),
+            ("system.conditions", &["conditions"], s2_spec::Condition::schema()),
+            ("system.diagnostics", &["diagnostics"], s2_spec::DiagnosticReading::schema()),
+            ("system.power.inhibitors", &["power.inhibitors"], s2_spec::PowerInhibitor::schema()),
+            ("system.power.readiness", &["power.readiness"], s2_spec::PowerReadiness::schema()),
+            ("system.power.history", &["power.history"], s2_spec::PowerEvent::schema()),
+            ("system.packages.suggestions", &["packages.suggestions", "pkg.suggestions", "package.suggestions"], s2_spec::PackageSuggestion::schema()),
+            ("system.packages", &[
                     "packages",
                     "package",
                     "pkg",
                     "system.packages.updates",
                     "packages.updates",
                     "pkg.updates",
-                ],
-            )
-            .schema_with_aliases(
+                ], PackageRecord::schema()),
+            (
                 "audio.spectrum",
                 &["system.audio.spectrum"],
                 AudioSpectrumFrame::schema(),
-            )
-            .entity_with_aliases::<DisplayPreviewScalar>(
-                "display.capture",
-                &[
+            ),
+            ("display.capture", &[
                     "system.display.capture",
                     "screen.capture",
                     "display.preview",
                     "system.display.preview",
                     "screen.preview",
-                ],
-            )
-            .entity_with_aliases::<SystemEventRecord>("system.events", &["events", "event"])
-            // ---- Declarative S² Host Clauses ----
-            .flag("details", &["--details"])
-            .clause_doc("details", "Show full column set and extended diagnostic fields.")
-            .flag(
-                "changes_only",
-                &[
+                ], DisplayPreviewScalar::schema()),
+            ("system.capability.transitions", &["capability.transitions"], s2_spec::CapabilityTransition::schema()),
+            ("system.events", &["events", "event"], SystemEventRecord::schema()),
+            ("system.power.battery", &[], crate::resource_models::Battery::schema()),
+            ("system.power.battery.inventory", &[], crate::resource_models::Battery::schema()),
+            ("system.audio.playback", &[], crate::resource_models::Endpoint::schema()),
+            ("system.audio.recording", &[], crate::resource_models::Endpoint::schema()),
+            ("system.power", &[], crate::resource_models::Power::schema()),
+            ("system.compute.cpu", &[], crate::resource_models::Cpu::schema()),
+            ("system.session.inventory", &[], s2_spec::SessionEntry::schema()),
+            ("system.package.manager.inventory", &[], s2_spec::PackageManagerInfo::schema()),
+            ("system.power.wake_on_lan.inventory", &[], s2_spec::WolNicInfo::schema()),
+            ("system.power.wake_on_lan.cache", &[], s2_spec::WolCacheEntry::schema()),
+            ("resource_summary", &[], crate::resource_models::InventorySummary::schema()),
+        ];
+        let mut builder = Codec::builder().ergonomics(CodecErgonomics {
+            analytics: true,
+            merge_multiple_where: true,
+            case_insensitive_string_ops: true,
+            normalize_enum_hyphens: true,
+        });
+        for &(entity, aliases, schema) in schemas {
+            builder = builder.schema(entity, aliases, schema);
+            // Only expose a short name if it uniquely identifies this nested column.
+            for column in &schema.columns {
+                if let [_, .., leaf] = column.path.as_slice()
+                    && !linqr_codec::is_reserved_keyword(leaf)
+                    && schema.columns.iter().filter(|c| c.path.last()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(leaf))).count() == 1
+                {
+                    builder = builder.column_alias(entity, leaf, &column.path.join("."));
+                }
+            }
+        }
+        for &(entity, alias, field) in COLUMN_ALIASES {
+            builder = builder.column_alias(entity, alias, field);
+        }
+        let codec = builder
+            .clause(Clause::flag("details").aliases(&["--details"]).doc("Show full column set and extended diagnostic fields."))
+            .clause(Clause::flag("changes_only").aliases(&[
                     "--changes-only",
                     "changes-only",
                     "--no-initial",
                     "no-initial",
                     "no_initial",
-                ],
-            )
-            .clause_doc(
-                "changes_only",
-                "Skip initial snapshot emission on watch streams; emit deltas only.",
-            )
-            .flag("dry_run", &["--dry-run", "dry-run", "--plan", "plan"])
-            .clause_doc("dry_run", "Preview a mutation or action without applying OS changes.")
-            .keyword("as", &["--as", "format"])
-            .clause_doc(
-                "as",
-                "Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, text/plain, text/x-ansi, image/png, image/jpeg, wav, aac, mp3, mp4).",
-            )
-            .clause_value_hint("as", "format|mime")
-            .keyword("every", &["--every", "interval"])
-            .clause_doc("every", "Sampling or polling cadence for watch streams (e.g. 500ms, .5s, 2s).")
-            .clause_value_hint("every", "duration")
-            .keyword("within", &["--within", "timeout", "for"])
-            .clause_doc("within", "Maximum wall-clock duration for a watch stream (e.g. 5s, 1m).")
-            .clause_value_hint("within", "duration")
-            .kv("width", &["--width"])
-            .clause_doc("width", "Target pixel width for display capture downscaling (32..=3840).")
-            .clause_value_hint("width", "32..=3840")
-            .kv("mode", &["--mode"])
-            .clause_doc("mode", "Display capture color mode.")
-            .clause_values("mode", &["rgb", "gray"])
-            .kv("compression", &["--compression"])
-            .clause_doc(
-                "compression",
-                "Display image compression tier (auto defaults to lossless PNG unless JPEG is requested).",
-            )
-            .clause_values("compression", &["auto", "lossless", "lossy", "none"])
-            .kv("bins", &["--bins"])
-            .clause_doc("bins", "Log-spaced perceptual FFT bin count for audio.spectrum.")
-            .clause_values("bins", &["3", "8", "16", "24", "32"])
-            .kv("channels", &["--channels"])
-            .clause_doc("channels", "Audio channel mixing layout alias.")
-            .clause_values("channels", &["mono", "stereo", "quad", "5.1", "7.1", "native"])
-            .kv("layout", &["--layout"])
-            .clause_doc("layout", "Audio channel mixing layout for audio.spectrum.")
-            .clause_values("layout", &["mono", "stereo", "quad", "5.1", "7.1", "native"])
-            .kv("gain", &["--gain"])
-            .clause_doc("gain", "Audio track linear gain multiplier (e.g. 0.0..=4.0, default 1.0).")
-            .clause_value_hint("gain", "0.0..=4.0")
-            .kv("hw", &["--hw"])
-            .clause_doc("hw", "Hardware video encoder acceleration preference (auto, on, off).")
-            .clause_values("hw", &["auto", "on", "off"])
-            .kv("bitrate", &["--bitrate"])
-            .clause_doc("bitrate", "Target video encoder bitrate in kbps or Mbps (e.g. 4000, 2500k, 4M).")
-            .clause_value_hint("bitrate", "kbps|2M")
-            .kv("audio", &["--audio"])
-            .clause_doc("audio", "Enable or disable audio track on bundled file media sources.")
-            .clause_values("audio", &["on", "off"])
-            .kv("video", &["--video"])
-            .clause_doc("video", "Enable or disable video track on bundled file media sources.")
-            .clause_values("video", &["on", "off"])
-            .kv("loop", &["--loop"])
-            .clause_doc("loop", "Loop finite file media sources continuously.")
-            .clause_values("loop", &["true", "false"])
-            .nested_query("having", &[])
-            .clause_doc(
-                "having",
-                "Filter parent entities by a nested sub-collection query (pools, exports, dependencies).",
-            )
+                ]).doc("Skip initial snapshot emission on watch streams; emit deltas only."))
+            .clause(Clause::flag("dry_run").aliases(&["--dry-run", "dry-run", "--plan"]).doc("Preview a mutation or action without applying OS changes."))
+            .clause(Clause::keyword("as").aliases(&["--as", "format"]).doc("Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, text/plain, text/x-ansi, image/png, image/jpeg, wav, aac, mp3, mp4).").hint("format|mime"))
+            .clause(Clause::keyword("every").aliases(&["--every", "interval"]).doc("Sampling or polling cadence for watch streams (e.g. 500ms, .5s, 2s).").hint("duration"))
+            .clause(Clause::keyword("within").aliases(&["--within", "timeout", "for"]).doc("Maximum wall-clock duration for a watch stream (e.g. 5s, 1m).").hint("duration"))
+            .clause(Clause::key_value("width").aliases(&["--width"]).doc("Target pixel width for display capture downscaling (32..=3840).").hint("32..=3840"))
+            .clause(Clause::key_value("mode").aliases(&["--mode"]).doc("Display capture color mode.").values(&["rgb", "gray"]))
+            .clause(Clause::key_value("compression").aliases(&["--compression"]).doc("Display image compression tier (auto defaults to lossless PNG unless JPEG is requested).").values(&["auto", "lossless", "lossy", "none"]))
+            .clause(Clause::key_value("bins").aliases(&["--bins"]).doc("Log-spaced perceptual FFT bin count for audio.spectrum.").values(&["3", "8", "16", "24", "32"]))
+            .clause(Clause::key_value("channels").aliases(&["--channels"]).doc("Audio channel mixing layout alias.").values(&["mono", "stereo", "quad", "5.1", "7.1", "native"]))
+            .clause(Clause::key_value("layout").aliases(&["--layout"]).doc("Audio channel mixing layout for audio.spectrum.").values(&["mono", "stereo", "quad", "5.1", "7.1", "native"]))
+            .clause(Clause::key_value("gain").aliases(&["--gain"]).doc("Audio track linear gain multiplier (e.g. 0.0..=4.0, default 1.0).").hint("0.0..=4.0"))
+            .clause(Clause::key_value("hw").aliases(&["--hw"]).doc("Hardware video encoder acceleration preference (auto, on, off).").values(&["auto", "on", "off"]))
+            .clause(Clause::key_value("bitrate").aliases(&["--bitrate"]).doc("Target video encoder bitrate in kbps or Mbps (e.g. 4000, 2500k, 4M).").hint("kbps|2M"))
+            .clause(Clause::key_value("audio").aliases(&["--audio"]).doc("Enable or disable audio track on bundled file media sources.").values(&["on", "off"]))
+            .clause(Clause::key_value("video").aliases(&["--video"]).doc("Enable or disable video track on bundled file media sources.").values(&["on", "off"]))
+            .clause(Clause::key_value("loop").aliases(&["--loop"]).doc("Loop finite file media sources continuously.").values(&["true", "false"]))
+            .clause(Clause::nested("having").doc("Filter parent entities by a nested sub-collection query (pools, exports, dependencies)."))
             .build()
             .expect("S² static codec definition must never collide or fail boot validation");
 
@@ -271,6 +268,10 @@ impl S2OutputFormat {
 /// Converts a span- and typo-rich [`CodecError`] into a clean [`S2Error::Parse`].
 pub fn codec_err_to_s2(err: CodecError) -> S2Error {
     match err {
+        CodecError::Refused(_) | CodecError::UnhandledClause { .. } => S2Error::Parse {
+            message: err.to_string(),
+            hint: "Check the allowed fields and clauses for this command.".into(),
+        },
         CodecError::UnknownEntity {
             entity,
             suggestion,
@@ -314,6 +315,23 @@ pub fn codec_err_to_s2(err: CodecError) -> S2Error {
                 hint: hint.trim().to_owned(),
             }
         }
+        CodecError::DisallowedField {
+            entity,
+            field,
+            clause,
+            valid_fields,
+            span,
+        } => S2Error::Parse {
+            message: format!(
+                "field `{field}` is not allowed in `{clause}` on `{entity}` (bytes {}..{})",
+                span.start, span.end
+            ),
+            hint: if valid_fields.is_empty() {
+                format!("Remove the `{clause}` clause.")
+            } else {
+                format!("Valid fields for `{clause}`: {}", valid_fields.join(", "))
+            },
+        },
         CodecError::UnknownToken {
             token,
             suggestion,
@@ -409,9 +427,49 @@ pub fn codec_err_to_s2(err: CodecError) -> S2Error {
     }
 }
 
+impl crate::S2Engine {
+    /// Describe only columns offered to this caller, without changing the shared hot codec.
+    pub fn permitted_codec_descriptor(&self) -> CodecDescriptor {
+        let mut descriptor = self.codec_descriptor();
+        for entity in &mut descriptor.entities {
+            if let Some(domain) = s2_spec::CanonicalDomain::parse(&entity.name)
+                && let Some(tool) = self.describe_tool(domain)
+            {
+                let fields = &tool["inputSchema"]["x-linqr-entity"]["properties"];
+                entity.columns.retain(|column| fields.get(&column.name).is_some());
+            }
+        }
+        descriptor
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disallowed_field_hints_use_only_clause_permitted_fields() {
+        for (valid_fields, expected_hint) in [
+            (vec!["id".into(), "name".into()], "Valid fields for `where`: id, name"),
+            (vec![], "Remove the `where` clause."),
+        ] {
+            let err = codec_err_to_s2(CodecError::DisallowedField {
+                entity: "processes".into(),
+                field: "command".into(),
+                clause: "where",
+                valid_fields,
+                span: linqr_codec::Span { start: 6, end: 13 },
+            });
+            let S2Error::Parse { message, hint } = err else {
+                panic!("expected a parse error");
+            };
+            assert_eq!(
+                message,
+                "field `command` is not allowed in `where` on `processes` (bytes 6..13)"
+            );
+            assert_eq!(hint, expected_hint);
+        }
+    }
 
     #[test]
     fn s2_codec_boots_with_all_entities_clauses_and_hot_cache() {

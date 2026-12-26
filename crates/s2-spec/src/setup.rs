@@ -127,6 +127,9 @@ pub struct SetupReport {
     pub action_needed_count: usize,
     pub manual_declarative_count: usize,
     pub optional_count: usize,
+    /// Advisory only. Excluded from readiness and every automatic setup action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_package_count: Option<usize>,
     pub satisfied_count: usize,
     pub items: Vec<SetupCheckItem>,
 }
@@ -157,6 +160,7 @@ impl SetupReport {
             action_needed_count: 0,
             manual_declarative_count: 0,
             optional_count: 0,
+            suggested_package_count: None,
             satisfied_count: 0,
             items,
         };

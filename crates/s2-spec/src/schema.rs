@@ -210,7 +210,7 @@ fn build_fields<T: Queryable>(
                 .map(|v| (*v).to_owned())
                 .collect();
             FieldDescriptor {
-                is_key: name == "id" || name == "namespace",
+                is_key: T::schema().key.iter().any(|&k| std::ptr::eq(T::schema().col(k), col)),
                 ty: format_col_type(col),
                 nullable: col.nullable,
                 synthetic,
@@ -239,8 +239,8 @@ fn machine_card_fields() -> Vec<FieldDescriptor> {
         "gpu" => (false, "Primary GPU adapter name or 'none'"),
         "vram_mb" => (false, "Total dedicated GPU VRAM in MiB (0 when integrated/headless)"),
         "storage_gb" => (false, "Total mounted storage capacity in GiB"),
-        "storage_buses" => (false, "Sorted unique comma-joined storage buses (e.g. 'nvme,sata,usb')"),
-        "caps" => (false, "Comma-joined active S² capability tags"),
+        "storage_buses" => (false, "Sorted unique storage bus tags (e.g. 'nvme,sata,usb')"),
+        "caps" => (false, "Array of active S² capability tags"),
         "health" => (true, "High-level health verdict ('ok' | 'attention' | 'indeterminate')"),
         "anomalies" => (true, "Active doctor anomaly count"),
         "coverage" => (true, "Observation coverage state ('available' | 'partial' | 'stale' | 'unavailable')"),
@@ -329,7 +329,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     cli: "s2 card".into(),
                     web: "GET /api/this/card".into(),
                 }],
-                json_schema: linqr_wire::entity_json_schema::<MachineCard>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MachineCard>::unrestricted()),
             }
         }
         CanonicalDomain::Lan => {
@@ -379,7 +379,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                         web: "GET /api/watch/lan?take=5&within=10s".into(),
                     },
                 ],
-                json_schema: linqr_wire::entity_json_schema::<MachineCard>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MachineCard>::unrestricted()),
             }
         }
         CanonicalDomain::Doctor => DomainDescriptor {
@@ -412,7 +412,19 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 "exposure" => (false, "Effective 4-ring policy exposure summary (e.g. `r:mesh w:local`, `stream:mesh`)"),
                 "status" => (true, "Reconciled availability (`available` | `permission_denied` | `session_unavailable` | `hardware_absent` | `unsupported`)"),
                 "implemented" => (true, "True when the host OS adapter implements this capability"),
-                "hardware_present" => (true, "True when required backing hardware (GPU, audio device, monitor) is present"),
+                "has_gap" => (false, "An identified boundary or evidence gap. False does not certify an untested provider."),
+                "gap" => (true, "Stable explanation code for this caller and observation."),
+                "explanation" => (true, "What the available evidence establishes and what remains unknown."),
+                "remediation" => (true, "Optional operator guidance. Never executable input."),
+                "suggestion_ids" => (true, "Matching optional feature IDs on this host, comma separated. Check package.suggestion.inventory before acting."),
+                "basis" => (true, "Evidence for this signal. Declared means registration only."),
+                "confidence" => (true, "Confidence in this observation, independent of caller access."),
+                "evidence_source" => (true, "Origin of evidence, without raw device identifiers."),
+                "observed_at_ms" => (true, "When the evidence was collected in Unix milliseconds."),
+                "last_known" => (true, "Prior evidence state, never asserted as current."),
+                "last_known_at_ms" => (true, "Timestamp of prior evidence in Unix milliseconds."),
+                "last_known_source" => (true, "Source of the previous observation."),
+                "hardware_present" => (true, "Current hardware presence where explicitly established, otherwise null."),
                 "session_available" => (true, "True when a compatible user/desktop/audio session is active"),
                 "caller_permitted" => (true, "True when current capability policy permits this caller to access the namespace"),
                 "setup_item_id" => (true, "Optional linked `s2 setup --check` item ID that can satisfy missing prerequisites (never auto-applied)"),
@@ -473,7 +485,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                         web: "POST /api/exec {\"cmd\":\"describe appearance.background.image\"}".into(),
                     },
                 ],
-                json_schema: linqr_wire::entity_json_schema::<NamespaceCapabilityRow>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<NamespaceCapabilityRow>::unrestricted()),
             }
         }
         CanonicalDomain::Memory => {
@@ -526,7 +538,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                         web: "GET /api/this/memory?q=where%20medium=vram%20and%20available_mb%20ge%204096".into(),
                     },
                 ],
-                json_schema: linqr_wire::entity_json_schema::<MemoryPool>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MemoryPool>::unrestricted()),
             }
         }
         CanonicalDomain::Storage => {
@@ -564,7 +576,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     cli: "s2 storage where available_mb ge 102400 orderby available_mb desc".into(),
                     web: "GET /api/this/storage?q=where%20available_mb%20ge%20102400".into(),
                 }],
-                json_schema: linqr_wire::entity_json_schema::<StorageVolume>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<StorageVolume>::unrestricted()),
             }
         }
         CanonicalDomain::Devices => {
@@ -633,7 +645,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                         web: "GET /api/this/devices?q=having%20exports%20where%20domain=storage".into(),
                     },
                 ],
-                json_schema: linqr_wire::entity_json_schema::<DeviceRecord>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<DeviceRecord>::unrestricted()),
             }
         }
         CanonicalDomain::Services => {
@@ -745,7 +757,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                         web: "GET /api/watch/services?q=where%20status=up&take=5".into(),
                     },
                 ],
-                json_schema: linqr_wire::entity_json_schema::<ServiceRecord>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<ServiceRecord>::unrestricted()),
             }
         }
         CanonicalDomain::Processes => {
@@ -779,7 +791,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     cli: "s2 processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads".into(),
                     web: "GET /api/this/processes?q=orderby%20working_set_mb%20desc%20take%2010".into(),
                 }],
-                json_schema: linqr_wire::entity_json_schema::<ProcessRecord>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<ProcessRecord>::unrestricted()),
             }
         }
         CanonicalDomain::Sockets => {
@@ -812,7 +824,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     cli: "s2 sockets where state=listen and exposure ne loopback orderby port asc".into(),
                     web: "GET /api/this/sockets?q=where%20state=listen%20and%20exposure%20ne%20loopback".into(),
                 }],
-                json_schema: linqr_wire::entity_json_schema::<SocketBinding>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<SocketBinding>::unrestricted()),
             }
         }
         CanonicalDomain::Metrics => {
@@ -845,7 +857,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     cli: "s2 metrics".into(),
                     web: "GET /api/this/metrics".into(),
                 }],
-                json_schema: linqr_wire::entity_json_schema::<MetricSample>(None),
+                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MetricSample>::unrestricted()),
             }
         }
     }

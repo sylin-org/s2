@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Per-NIC Wake-on-LAN capability & addressing observation (`system.power.wol`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(linqr::Queryable)]
 pub struct WolNicInfo {
     pub interface: String,
     pub mac: String,
@@ -47,6 +48,7 @@ pub struct PowerStatus {
 
 /// Single active interactive or remote login session observed on the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(linqr::Queryable)]
 pub struct SessionEntry {
     pub id: String,
     pub user: String,
@@ -100,6 +102,7 @@ pub struct SubstrateInfo {
 /// Cached Wake-on-LAN addressing entry persisted locally so offline machines can be woken
 /// even after they disappear from mDNS.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(linqr::Queryable)]
 pub struct WolCacheEntry {
     pub hostname: String,
     pub mac: String,

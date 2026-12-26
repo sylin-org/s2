@@ -12,9 +12,10 @@
 
   const SUBLENSES = [
     { id: "overview", label: "Overview" },
+    { id: "capabilities", label: "Capabilities", domain: "capability.inventory where has_gap=true select namespace,gap,explanation,remediation --details" },
     { id: "operations", label: "Operations", domain: "power" },
-    { id: "packages", label: "Packages", domain: "packages" },
-    { id: "controls", label: "Controls", domain: "capabilities" },
+    { id: "packages", label: "Packages", domain: "package.inventory" },
+    { id: "controls", label: "Controls", domain: "capability.inventory" },
     { id: "console", label: "Console", domain: "console" },
     { id: "devices", label: "Devices", domain: "devices" },
     { id: "services", label: "Services", domain: "services" },
@@ -132,6 +133,10 @@
   function prefixCmd(targetPrefix, cmd) {
     const clean = String(cmd || "").trim();
     return targetPrefix ? `${targetPrefix} ${clean}`.trim() : clean;
+  }
+
+  function safeTileUrl(raw) {
+    return /^\/api\/v1\/member\/[a-z0-9-]+\/s2\?/.test(raw) ? raw : safeHttpUrl(raw);
   }
 
   function safeHttpUrl(raw) {
@@ -555,6 +560,7 @@
     workloadProfile: "inference",
     workloadVram: "12GiB",
     workloadRam: "16GiB",
+    workloadDuration: "",
     workloadLoading: false,
     workloadReport: null,
     workloadError: null,
@@ -600,7 +606,7 @@
     active: false,
     bins: 24,
     layout: "mono",
-    devicePath: "audio.spectrum",
+    devicePath: "playback.spectrum",
     current: [],
     peaks: [],
     left: [],
@@ -649,21 +655,21 @@
 
   function buildConsoleReadUrl(vtId) {
     const clean = String(vtId || "").trim();
-    const cmd = (!clean || clean === "active") ? "console" : `console/${clean}`;
+    const cmd = (!clean || clean === "active") ? "console.screen" : `console/${clean}.screen`;
     return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function buildConsolePngUrl(vtId) {
     const clean = String(vtId || "").trim();
     const cmd = (!clean || clean === "active")
-      ? "get console as image/png"
-      : `get console/${clean} as image/png`;
+      ? "get console.screen as image/png"
+      : `get console/${clean}.screen as image/png`;
     return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
 
   function buildConsoleWatchUrl(vtId, cadence = "250ms") {
     const clean = String(vtId || "").trim();
-    const target = (!clean || clean === "active") ? "console" : `console/${clean}`;
+    const target = (!clean || clean === "active") ? "console.screen" : `console/${clean}.screen`;
     const cmd = cadence ? `watch ${target} every ${cadence}` : `watch ${target}`;
     return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
   }
@@ -1425,6 +1431,7 @@
   function navigate(viewName, updateHash = true) {
     const target = VIEWS.includes(viewName) ? viewName : "cards";
     if (target !== "cards") {
+      leaveTransitions();
       stopSpectrum();
       stopCardsConsoleStream();
       stopUpdateJobPoll();
@@ -1780,6 +1787,7 @@
 
     // ON THIS LAN group
     const filteredPeers = state.lanPeers.filter((p) => {
+      if (p.id === state.thisCard?.id && p.trust === "verified" && state.thisCard?.trust === "verified") return false;
       if (!needle) return true;
       const hay = `${p.id || ""} ${p.os || ""} ${p.distro || ""} ${p.gpu || ""} ${p.address || ""}`.toLowerCase();
       return hay.includes(needle);
@@ -1946,7 +1954,7 @@
   }
 
   async function loadSublensData(machineKey, lens) {
-    if (lens === "overview" || lens === "diff") return;
+    if (lens === "overview" || lens === "capabilities" || lens === "diff") return;
     if (lens === "operations") {
       await loadOperationsData(machineKey, false);
       return;
@@ -2446,6 +2454,9 @@
   }
 
   function renderCardsPane() {
+    if (state.activeSublens !== "capabilities" || state.selectedMachine !== transitionWatch?.key || state.offline) {
+      leaveTransitions();
+    }
     if (state.selectedMachine !== "this" || state.activeSublens !== "controls") {
       stopSpectrum();
     }
@@ -2484,7 +2495,7 @@
     const rollup = isThis ? state.thisRollup : null;
     const peerEntry = isThis ? null : getPeerEntry(peerId);
     const doctor = isThis ? state.thisDoctor : peerEntry?.doctor;
-    const targetPrefix = isThis ? "" : `lan/${peerId}`;
+    const targetPrefix = isThis ? "" : `fleet/${peerId}`;
 
     if (!peerCard && !rollup) {
       inner.appendChild(el("p", { class: "muted-note", text: "Machine card unavailable." }));
@@ -2652,6 +2663,15 @@
           renameControls.drawer
         ),
         el("div", { class: "machine-actions" },
+          !isThis && peerCard?.trust === "verified" && state.policyState?.caller_ring === "local"
+            ? el("a", {
+                class: "ghost-button sm",
+                href: `/?member=${encodeURIComponent(peerCard.id.toLowerCase())}#live`,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                text: "Live via Koi"
+              })
+            : null,
           cardHttpsUrl
             ? el("a", {
                 class: "ghost-button sm",
@@ -2687,9 +2707,24 @@
         )
       ),
       metrics,
-      capsList.length
-        ? el("div", { class: "cap-row" }, capsList.map((c) => el("span", { class: "cap-tag", text: c })))
-        : null
+      el("div", { class: "gap-head" },
+            el("details", { class:"gap-native" },
+              el("summary",{text:"Native providers · "+capsList.length}),
+              el("div",{class:"cap-row"},capsList.map(c=>el("span",{class:"cap-tag",text:c})))) ,
+            el("button", { class: "link-button", type: "button", text: "Suggested packages",
+              on: { click: () => {
+                stopSpectrum();
+                stopCardsConsoleStream();
+                stopUpdateJobPoll();
+                const slot = getPackagesSlot(state.selectedMachine);
+                slot.tab = "suggested";
+                slot.upgradeDrawerOpen = false;
+                slot.filter = "";
+                state.activeSublens = "packages";
+                renderCardsPane();
+                loadPackagesData(state.selectedMachine, true);
+              } }
+            }))
     );
 
     inner.appendChild(hero);
@@ -2754,7 +2789,10 @@
     inner.appendChild(lensBody);
 
     if (state.activeSublens === "overview") {
+      powerStrip(lensBody, state.selectedMachine, assessment(state.selectedMachine,false), false);
       renderOverviewSublens(lensBody, rollup, peerCard, targetPrefix);
+    } else if (state.activeSublens === "capabilities") {
+      capabilityLens(lensBody,state.selectedMachine);
     } else if (state.activeSublens === "operations") {
       renderOperationsSublens(lensBody, state.selectedMachine, peerCard, rollup, targetPrefix);
     } else if (state.activeSublens === "packages") {
@@ -2801,6 +2839,320 @@
       }
     }
   }
+
+  // Capability evidence belongs to one target and caller. No background polling.
+  const assessments = new Map();
+  const capQuery = "capability.inventory select namespace,status,basis,confidence,evidence_source,observed_at_ms,last_known,last_known_source,has_gap,gap,explanation,remediation,suggestion_ids --details";
+  const fleetGapQuery = "fleet/all capability.inventory where has_gap=true select namespace,gap --details";
+  function gapGroup(row) {
+    if (!row.has_gap) return "other";
+    if (row.gap === "policy") return "policy";
+    if (row.gap === "provider") return "provider";
+    return "evidence";
+  }
+  function gapLabel(value) {
+    return value == null || value === "" ? "Unknown" : String(value).replaceAll("_", " ");
+  }
+  function openCapabilities(key) {
+    stopUpdateJobPoll();
+    stopCardsConsoleStream();
+    stopSpectrum();
+    state.selectedMachine = key;
+    state.activeSublens = "capabilities";
+    renderCardsRail();
+    renderCardsPane();
+    $("cards-pane").querySelector(".sublens-bar")?.scrollIntoView({block:"nearest"});
+  }
+  function refreshAssessment(key) {
+    assessments.delete(key);
+    renderCardsPane();
+  }
+  function assessment(key, detailed) {
+    let s = assessments.get(key);
+    if (!s) {
+      s = { filter:"evidence", search:"" };
+      assessments.set(key,s);
+    }
+    const requests = {
+      readiness:"power.readiness select supply,sleep,wake,workload,continuity,unclean_recent,reboot_required",
+      battery:"battery select supported,support_basis,present,charge,runtime,firmware_nodes,bound_drivers"
+    };
+    if (detailed) requests.catalog = capQuery;
+    const pending = [];
+    for (const [name,cmd] of Object.entries(requests)) {
+      if (s[name]) continue;
+      s[name] = { loading:true };
+      pending.push(s2ExecForMachine(key,cmd,{timeoutMs:22000}).then(data => {
+        if (!Array.isArray(data?.rows) || !data.rows.length) throw new Error("No rows returned");
+        s[name] = { rows:data.rows, at:new Date() };
+      }).catch(err => { s[name] = { error:formatOpsError(err).message }; }));
+    }
+    if (pending.length) Promise.all(pending).then(() => {
+      if (assessments.get(key) === s && key === state.selectedMachine &&
+          ["overview","capabilities"].includes(state.activeSublens)) renderCardsPane();
+    });
+    return s;
+  }
+  function gapButton(text,click) {
+    return el("button",{type:"button",class:"ghost-button sm",text,on:{click}});
+  }
+  function powerStrip(container,key,s,detailed) {
+    const b=s.battery.rows?.[0], r=s.readiness.rows?.[0];
+    const field=(title,value,sub,tone="")=>el("div",{class:"gap-stat"},
+      el("span",{text:title}),el("strong",{class:tone,text:value}),el("small",{text:sub}));
+    const charge=b?.charge == null ? "" : " · "+b.charge+"%";
+    const presence=b?.present === true ? "Present"+charge : b?.present === false ? "Absent" : "Unconfirmed";
+    const observed=s.readiness.at || s.battery.at;
+    const section=el("section",{class:"gap-strip","aria-label":"Power and readiness"},
+      el("div",{class:"gap-head"},
+        el("h3",{text:"Power & readiness"}),
+        el("div",{class:"gap-tools"},
+          observed ? el("small",{text:"Checked "+observed.toLocaleTimeString()}) : null,
+          detailed ? null : gapButton("Inspect capabilities",()=>openCapabilities(key)),
+          gapButton("Refresh checks",()=>refreshAssessment(key)))),
+      el("div",{class:"gap-stats"},
+        field("Workload",r ? gapLabel(r.workload) : s.readiness.loading?"Checking…":"Unavailable",
+          r?.reboot_required?"Reboot required":"Continuity · "+gapLabel(r?.continuity),r?.workload==="clear"?"gap-ok":r?.workload==="hold"?"gap-stop":r?.workload==="review"?"gap-warn":""),
+        field("Supply",gapLabel(r?.supply),r?.unclean_recent==null?"History unknown":r.unclean_recent+" recent unclean endings"),
+        field("Battery",b ? presence : s.battery.loading?"Checking…":"Unavailable",
+          b?.support_basis==="firmware_only"?"Firmware only":b?.support_basis==="driver_bound"?"Driver bound":b?.runtime!=null?Math.round(b.runtime/60)+" min remaining":"Support · "+gapLabel(b?.support_basis)),
+        field("Sleep",gapLabel(r?.sleep),"Wake · "+gapLabel(r?.wake))));
+    for (const [name,v] of [["Power",s.readiness],["Battery",s.battery]]) {
+      if (v.error) section.appendChild(el("p",{class:"error-strip",text:name+" · "+v.error}));
+    }
+    container.appendChild(section);
+  }
+  function inspectSuggestions(key) {
+    const slot = getPackagesSlot(key);
+    slot.tab="suggested";
+    slot.upgradeDrawerOpen=false;
+    slot.filter="";
+    state.activeSublens="packages";
+    renderCardsPane();
+    loadPackagesData(key,true);
+  }
+  // A feed belongs to exactly one visible card. Navigation tears it down.
+  let transitionWatch = null;
+  function transitionPath(key) {
+    const query = "/s2?c=" + encodeURIComponent("watch capability.transitions");
+    if (key === "this") return "/api/v1" + query;
+    const peer = key.startsWith("peer:") ? key.slice(5) : "";
+    if (state.policyState?.caller_ring !== "local" ||
+        !/^[a-z0-9][a-z0-9-]{0,62}$/.test(peer) ||
+        !state.lanPeers.some(p=>p.id===peer && p.trust==="verified")) return null;
+    return "/api/v1/member/" + peer + query;
+  }
+  function leaveTransitions() {
+    transitionWatch?.source?.close();
+    transitionWatch = null;
+  }
+  function transitionPanel(container,key) {
+    const panel = el("section",{class:"gap-strip transition-panel","aria-label":"Capability transitions"});
+    container.appendChild(panel);
+    const path = transitionPath(key);
+    if (!transitionWatch || transitionWatch.key !== key) {
+      leaveTransitions();
+      transitionWatch = {key, rows:[], total:0};
+    }
+    const w = transitionWatch;
+    if (!path && w.source) {
+      w.source.close();
+      w.source=null;
+      w.rows=[];
+      w.total=0;
+    }
+    w.draw = () => {
+      if (transitionWatch!==w) return;
+      clearNode(panel);
+      const bar = el("div",{class:"gap-tools"});
+      const running=!!w.source;
+      if (path) {
+        if (w.rows.length) bar.appendChild(gapButton("Clear",()=>{w.rows=[];w.draw();}));
+        bar.appendChild(gapButton(running?"Stop watching":"Watch changes",()=>{
+          if (w.source) {
+            w.source.close();
+            w.source=null;
+            w.message="Stopped";
+            w.draw();
+            return;
+          }
+          const url=transitionPath(key);
+          if (!url || transitionWatch!==w) return;
+          w.message="Establishing baseline…";
+          w.ready=null;
+          w.total=0;
+          w.rows=[];
+          const source=new EventSource(url);
+          w.source=source;
+          const close=message=>{
+            if (w.source!==source) return;
+            source.close();
+            w.source=null;
+            w.message=message;
+            w.draw();
+          };
+          const receive=ev=>{
+            if (w.source!==source || transitionWatch!==w) return;
+            let frame;
+            try {frame=JSON.parse(ev.data);} catch {close("Invalid stream data");return;}
+            const r=frame?.row;
+            if (frame?.domain!=="system.capability.transitions" || !r?.event) {
+              close("Unexpected stream data");return;
+            }
+            if (r.event==="ready") {
+              w.ready=new Date(frame.timestamp_ms).toLocaleTimeString();
+              w.message="Watching";
+            } else {
+              w.rows.unshift(r);
+              if (w.rows.length>50) w.rows.pop();
+              w.total++;
+            }
+            w.counts=r.resources+" resources · "+r.conditions+" conditions";
+            w.draw();
+          };
+          source.addEventListener("snapshot",receive);
+          source.addEventListener("changed",receive);
+          source.addEventListener("done",()=>close("Stream ended"));
+          source.addEventListener("s2_error",()=>close("Stream ended · check host policy and reconnect"));
+          source.onerror=()=>close("Connection lost or denied · reconnect for a new baseline");
+          w.draw();
+        }));
+      }
+      panel.appendChild(el("div",{class:"gap-head"},el("h3",{text:"Capability transitions"}),bar));
+      const info = !path ? "Use the local console with a verified peer to watch remote changes."
+        : !w.message ? "Compare evidence, power and conditions every 10 seconds. Watching stops when you leave this card."
+        : [w.message,w.ready && "Baseline "+w.ready,w.ready && w.counts,w.ready && (w.total+" changes")].filter(Boolean).join(" · ");
+      panel.appendChild(el("div",{role:"status",class:running&&w.ready?"gap-ok":"gap-tools-note",text:info}));
+      if (w.total) panel.appendChild(el("p",{class:"gap-tools-note",text:"Refresh the assessment above for current values. This feed keeps the latest 50 changes."}));
+      const list=el("div",{class:"transition-list"});
+      for (const r of w.rows) {
+        const tone=r.event==="gap_closed"?"gap-ok":r.gap || r.severity==="warning"?"gap-warn":"";
+        const edge=r.previous!==r.current ? gapLabel(r.previous)+" → "+gapLabel(r.current)
+          : r.previous_gap!==r.gap ? gapLabel(r.previous_gap||"clear")+" → "+gapLabel(r.gap||"clear") : gapLabel(r.current);
+        list.appendChild(el("article",{class:"transition-row"},
+          el("div",{class:"gap-head"},el("code",{text:r.namespace.replace(/^system\./,"")}),
+            el("small",{text:new Date(r.ts_ms).toLocaleTimeString()})),
+          el("strong",{class:tone,text:gapLabel(r.event)+" · "+edge}),
+          el("p",{text:r.explanation}),
+          r.remediation ? el("p",{class:"gap-next",text:"Optional · "+r.remediation}):null,
+          r.suggestion_ids ? el("p",{text:"Suggested features · "+r.suggestion_ids}):null,
+          el("small",{text:r.source+" · "+gapLabel(r.confidence)+" confidence"})));
+      }
+      if (w.rows.length) panel.appendChild(list);
+    };
+    w.draw();
+  }
+
+
+  function capabilityLens(container,key) {
+    const s=assessment(key,true);
+    powerStrip(container,key,s,true);
+    transitionPanel(container,key);
+    if (!s.catalog.rows) {
+      container.appendChild(el("p",{class:s.catalog.error?"error-strip":"muted-note",text:s.catalog.error || "Checking the host catalog…"}));
+      return;
+    }
+    const rows=s.catalog.rows;
+    const probes=el("div",{class:"gap-diagnostics"});
+    const diagnose=gapButton(s.probes ? "Recheck diagnostics" : "Check drive & GPU data",async()=>{
+      diagnose.disabled=true;
+      diagnose.textContent="Checking…";
+      const requests=[["Drive health","storage.drive.health"],["Graphics acceleration","gpu.acceleration"]];
+      s.probes=await Promise.all(requests.map(async ([label,cmd])=>{
+        try {
+          const response=await s2ExecForMachine(key,cmd+" select state --details",{timeoutMs:30000});
+          const evidence=response?.evidence;
+          return {label,text:evidence?.gap?.explanation || gapLabel(evidence?.basis),next:evidence?.gap?.remediation};
+        }catch(err){return {label,text:formatOpsError(err).message};}
+      }));
+      if (assessments.get(key)===s && state.selectedMachine===key && state.activeSublens==="capabilities") renderCardsPane();
+    });
+    for (const probe of s.probes||[]) probes.appendChild(el("div",{class:"gap-body"},
+       el("strong",{text:probe.label}),el("p",{text:probe.text}),
+       probe.next ? el("p",{class:"gap-next",text:"Optional · "+probe.next}):null));
+    const withTools=rows.filter(r=>r.suggestion_ids);
+    const list=el("div",{class:"gap-list"});
+    const controls=el("div",{class:"gap-tools",role:"group","aria-label":"Filter capability checks"});
+    const input=el("input",{type:"search",class:"gap-search",placeholder:"Find a resource or reason","aria-label":"Find a resource or reason",value:s.search});
+    const tabs=[["evidence","Evidence gaps"],["provider","No provider"],["policy","Restricted"],["other","Other"],["all","All"]];
+    const render=()=>{
+      clearNode(list);
+      const needle=s.search.trim().toLowerCase();
+      const matches=rows.filter(r=>(s.filter==="all" || gapGroup(r)===s.filter) &&
+        [r.namespace,r.explanation,r.gap,r.basis,r.suggestion_ids].join(" ").toLowerCase().includes(needle));
+      if (!matches.length) list.appendChild(el("p",{class:"muted-note",text:needle?"No matching resources in this filter.":"No resources in this group."}));
+      for (const r of matches) {
+        const entry=el("details",{class:"gap-entry"},
+          el("summary",{},
+            el("code",{text:String(r.namespace).replace(/^system\./,"")}),
+            el("span",{class:gapGroup(r)==="evidence"?"gap-warn":"",text:gapLabel(r.gap || r.basis)})),
+          el("div",{class:"gap-body"},
+            el("p",{text:r.explanation || (r.basis==="declared"?"Registered by the provider. No live test was performed.":"No gap identified for this observation.")}),
+            r.remediation?el("p",{class:"gap-next",text:"Optional · "+r.remediation}):null,
+            r.suggestion_ids?el("p",{text:"Suggested features · "+r.suggestion_ids}):null,
+            el("small",{text:[r.status,r.basis,r.evidence_source,r.confidence==="unknown"?"Confidence unknown":r.confidence+" confidence",
+              r.last_known?"Previous "+r.last_known+" ("+r.last_known_source+")":"",
+              r.observed_at_ms?new Date(r.observed_at_ms).toLocaleString():""].filter(Boolean).map(gapLabel).join(" · ")})));
+        entry.open=s.filter==="evidence" || matches.length===1;
+        list.appendChild(entry);
+      }
+    };
+    for (const [id,title] of tabs) {
+      const count=rows.filter(r=>id==="all" || gapGroup(r)===id).length;
+      const btn=gapButton(title+" "+count,()=>{
+        s.filter=id;
+        for (const other of controls.children) other.setAttribute("aria-pressed",String(other===btn));
+        render();
+      });
+      btn.setAttribute("aria-pressed",String(id===s.filter));
+      controls.appendChild(btn);
+    }
+    input.addEventListener("input",()=>{s.search=input.value;render();});
+    container.appendChild(el("section",{class:"gap-catalog"},
+      el("div",{class:"gap-head"},el("h3",{text:"Capability checks"}),el("div",{class:"gap-tools"},diagnose,gapButton("Suggested packages",()=>inspectSuggestions(key)))),
+      el("p",{class:"muted-note",text:"These checks explain limits for the current caller. Optional steps are advisory. Other includes resources that have only been declared."}),
+      s.probes ? probes : null,
+      withTools.length?el("p",{class:"gap-tools-note",text:"Optional features · "+withTools.map(r=>r.suggestion_ids).join(", ")}):null,
+      el("div",{class:"gap-head"},controls,input),list));
+    render();
+  }
+  function fleetGapPanel() {
+    const s=assessments.get("all");
+    const section=el("section",{class:"gap-catalog"});
+    const check=gapButton(s?.loading?"Checking…":s?"Refresh gaps":"Check capability gaps",async()=>{
+      const pending={loading:true};
+      assessments.set("all",pending);
+      renderCardsPane();
+      try {
+        const v=await s2Get(fleetGapQuery,{timeoutMs:35000});
+        if (!Array.isArray(v?.results)) throw new Error("Fleet did not return a host list.");
+        pending.data=v;
+      }catch(e){pending.error=formatOpsError(e).message;}
+      pending.loading=false;
+      if (state.selectedMachine==="all" && assessments.get("all")===pending) renderCardsPane();
+    });
+    check.disabled=!!s?.loading;
+    section.appendChild(el("div",{class:"gap-head"},el("h3",{text:"Fleet capabilities"}),check));
+    if (!s?.data) {
+      section.appendChild(el("p",{class:s?.error?"error-strip":"muted-note",text:s?.error || "Compare missing evidence, adapter coverage and policy across the fleet. No changes will be made."}));
+      return section;
+    }
+    const v=s.data;
+    section.appendChild(el("p",{class:"muted-note",text:v.results.length+" replies · "+(v.failures||[]).length+" failed · "+(v.skipped_hosts||[]).length+" skipped"}));
+    for (const f of v.failures||[]) section.appendChild(el("p",{class:"error-strip",text:f.host+" · "+f.error}));
+    for (const f of v.skipped_hosts||[]) section.appendChild(el("p",{class:"muted-note",text:"Skipped · "+(f.host||f)}));
+    for (const item of v.results) {
+      const rows=item.response?.rows;
+      const key=item.host===state.thisCard?.id?"this":"peer:"+item.host;
+      const group=type=>rows.filter(r=>gapGroup({...r,has_gap:true})===type);
+      const label=Array.isArray(rows) ? group("evidence").length+" evidence gaps · "+group("provider").length+" without provider · "+group("policy").length+" restricted" : "No assessment";
+      const row=el("div",{class:"gap-fleet-row"},el("code",{text:item.host}),el("span",{text:label}));
+      if (key==="this" || state.lanPeers.some(p=>p.id===item.host)) row.appendChild(gapButton("Inspect",()=>openCapabilities(key)));
+      section.appendChild(row);
+    }
+    return section;
+  }
+
 
   function renderOverviewSublens(container, rollup, card, targetPrefix) {
     const facts = el("div", { class: "connect-facts", style: { marginTop: "0" } });
@@ -3114,7 +3466,7 @@
       if (state.selectedMachine === machineKey && state.activeSublens === "console") {
         renderCardsPane();
       }
-      const cmd = vtId && vtId !== "active" ? `console/${vtId}` : "console";
+      const cmd = vtId && vtId !== "active" ? `console/${vtId}.screen` : "console.screen";
       try {
         const resp = await s2Get(`fleet/${peerId} ${cmd}`);
         const inner = unwrapFleetResponse(resp);
@@ -3144,7 +3496,7 @@
       if (!cs.vtsLoaded || force) {
         cs.vtsLoading = true;
         try {
-          const vtsResp = await s2Get("console.vts");
+          const vtsResp = await s2Get("console.inventory");
           cs.vts = Array.isArray(vtsResp?.rows) ? vtsResp.rows : [];
         } catch (_) {
           cs.vts = [];
@@ -3166,7 +3518,7 @@
       const slot = getPeerConsoleSlot(peerId);
       if (!slot.vtsLoaded || force) {
         try {
-          const vtsResp = await s2Get(`fleet/${peerId} console.vts`);
+          const vtsResp = await s2Get(`fleet/${peerId} console.inventory`);
           const innerVts = unwrapFleetResponse(vtsResp);
           slot.vts = Array.isArray(innerVts?.rows) ? innerVts.rows : [];
         } catch (_) {
@@ -3794,10 +4146,10 @@
     if (state.wolCacheLoaded && !force) return;
     state.wolCacheLoading = true;
     try {
-      const resp = await s2Get("get power.wol.cache");
+      const resp = await s2Get("get power.wake_on_lan.cache");
       state.wolCache = extractWolEntries(resp);
     } catch {
-      // Keep existing cache cleanly if get power.wol.cache is unavailable
+      // Keep existing cache cleanly if get power.wake_on_lan.cache is unavailable
     } finally {
       state.wolCacheLoading = false;
       state.wolCacheLoaded = true;
@@ -3824,7 +4176,7 @@
           s2Get("get system.power"),
           s2Get("get system.session"),
           s2Get("get system.substrate"),
-          s2Get("get power.wol.cache"),
+          s2Get("get power.wake_on_lan.cache"),
           s2ExecForMachine("this", "get update", { method: "GET", timeoutMs: 25000 })
         ]);
       }
@@ -3837,7 +4189,7 @@
         execRemote("get power"),
         execRemote("get session"),
         execRemote("get substrate"),
-        s2Get("get power.wol.cache"),
+        s2Get("get power.wake_on_lan.cache"),
         s2ExecForMachine(machineKey, "get update", { method: "GET", timeoutMs: 25000 })
       ]);
     };
@@ -4879,6 +5231,10 @@
       managersError: null,
       packages: [],
       packagesError: null,
+      suggestions: [],
+      suggestionError: null,
+      selectedIds: new Set(),
+      previewedIds: null,
       updates: [],
       updatesError: null,
       filter: "",
@@ -4921,9 +5277,11 @@
 
   async function loadPackagesData(machineKey, force = false) {
     const slot = getPackagesSlot(machineKey);
-    if (slot.loading) return;
+    if (slot.loading || slot.busy) return;
     if (slot.loaded && !force) return;
 
+    slot.selectedIds.clear();
+    slot.previewedIds = null;
     slot.loading = true;
     slot.error = null;
     if (state.selectedMachine === machineKey && state.activeSublens === "packages") {
@@ -4931,12 +5289,17 @@
     }
 
     try {
-      const [mgrRes, pkgRes, updRes] = await Promise.allSettled([
-        s2ExecForMachine(machineKey, "get packages.managers", { method: "GET", timeoutMs: 25000 }),
-        s2ExecForMachine(machineKey, "packages", { method: "GET", timeoutMs: 30000 }),
-        s2ExecForMachine(machineKey, "packages.updates", { method: "GET", timeoutMs: 30000 })
+      const [mgrRes, pkgRes, updRes, suggested] = await Promise.allSettled([
+        s2ExecForMachine(machineKey, "package.manager.inventory", { method: "GET", timeoutMs: 25000 }),
+        s2ExecForMachine(machineKey, "package.inventory", { method: "GET", timeoutMs: 30000 }),
+        s2ExecForMachine(machineKey, "package.updates", { method: "GET", timeoutMs: 30000 }),
+        s2ExecForMachine(machineKey, "package.suggestion.inventory", { timeoutMs: 15000 })
       ]);
 
+      slot.suggestions = suggested.status === "fulfilled" ? extractPackageRows(suggested.value) : [];
+      slot.suggestionError = suggested.status === "rejected"
+        ? formatOpsError(suggested.reason).message
+        : !Array.isArray(suggested.value?.rows) ? "Suggestions unavailable on this host." : null;
       if (mgrRes.status === "fulfilled") {
         slot.managers = extractPackageManagers(mgrRes.value);
         slot.managersError = null;
@@ -4961,7 +5324,7 @@
         slot.updatesError = formatOpsError(updRes.reason).message;
       }
 
-      if (mgrRes.status === "rejected" && pkgRes.status === "rejected" && updRes.status === "rejected") {
+      if (mgrRes.status === "rejected" && pkgRes.status === "rejected" && updRes.status === "rejected" && slot.suggestionError) {
         slot.error = slot.packagesError || slot.managersError || slot.updatesError || "Failed to load package inventory";
       }
       slot.loaded = true;
@@ -4980,8 +5343,15 @@
     const slot = getPackagesSlot(machineKey);
     if (slot.busy) return;
     slot.busy = true;
-    const label = action === "refresh" ? "Refresh Index" : "Upgrade Packages";
-    const innerCmd = `run packages.${action}${dryRun ? " --dry-run" : ""}`;
+    const installing = action === "suggestions.install";
+    const ids = [...slot.selectedIds].sort().join(" ");
+    if (installing && (!ids || slot.loading || (!dryRun && slot.previewedIds !== ids))) {
+      slot.busy = false;
+      return;
+    }
+    slot.previewedIds = null;
+    const label = installing ? "Install selected packages" : action === "refresh" ? "Refresh Index" : "Upgrade Packages";
+    const innerCmd = `run package.${installing ? "suggestion.install" : action}${installing ? " " + ids : ""}${dryRun ? " --dry-run" : ""}`;
     slot.receipt = {
       tone: "muted",
       title: dryRun ? `Planning ${label}…` : `Running ${label}…`,
@@ -4997,8 +5367,19 @@
     try {
       const receipt = await s2ExecForMachine(machineKey, innerCmd, {
         method: dryRun ? "GET" : "POST",
-        timeoutMs: 60000
+        timeoutMs: installing ? 310000 : 60000
       });
+      if (installing) {
+        if (receipt?.namespace !== "system.package.suggestion.install" || receipt.dry_run !== dryRun) {
+          throw new Error("No matching package receipt. Refresh before trying again.");
+        }
+        if (dryRun && receipt.outcome === "planned_dry_run" &&
+            Array.isArray(receipt.current?.suggestion_ids) &&
+            [...receipt.current.suggestion_ids].sort().join(" ") === ids) {
+          slot.previewedIds = ids;
+        }
+        if (!dryRun) slot.selectedIds.clear();
+      }
       const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
       const message = receipt?.message || `${label} completed`;
       const nativeAction = receipt?.native_action || "";
@@ -5043,8 +5424,56 @@
     return "ops-badge-ok";
   }
 
-  function renderPackagesTableInto(hostNode, slot) {
+  function renderSuggestions(host, slot, machineKey, readOnly, reason) {
+    if (slot.suggestionError || !slot.suggestions.length) {
+      host.appendChild(el("p", { class: slot.suggestionError ? "error-strip" : "muted-note",
+        text: slot.suggestionError || "No optional packages suggested for this machine." }));
+      return;
+    }
+    const busy = slot.loading || slot.busy;
+    const count = slot.selectedIds.size;
+    const ready = count && slot.previewedIds === [...slot.selectedIds].sort().join(" ");
+    const controls = el("div", { class: "ops-confirm-actions" },
+      el("span", { class: "ops-section-note", text: `${count} selected · All optional` }),
+      el("button", { type: "button", class: "ghost-button sm", text: "Preview install",
+        disabled: busy || !count,
+        on: { click: () => executePackageAction(machineKey, "suggestions.install", { dryRun: true }) } }),
+      el("button", { type: "button", class: "primary-button sm", text: "Install selected",
+        disabled: busy || readOnly || !ready,
+        title: readOnly ? reason : ready ? "Install the previewed packages" : "Preview your selection first",
+        on: { click: () => executePackageAction(machineKey, "suggestions.install") } })
+    );
+    host.appendChild(controls);
+    if (readOnly) host.appendChild(el("p", { class: "ops-confirm-ro-note", text: reason }));
+    const query = slot.filter.trim().toLowerCase();
+    const matches = slot.suggestions.filter(s =>
+      [s.id, s.name, s.category, s.capability, s.reason, s.benefit, s.helper, s.manager].join(" ").toLowerCase().includes(query));
+    for (const s of matches) {
+      const eligible = s.installable === true && /^[a-z][a-z0-9-]*$/.test(s.id);
+      host.appendChild(el("label", { class: "pkg-suggestion" },
+        el("input", { type: "checkbox", checked: slot.selectedIds.has(s.id), disabled: busy || !eligible,
+          "aria-label": `Select ${s.name}`, on: { change: ev => {
+            if (ev.target.checked) slot.selectedIds.add(s.id);
+            else slot.selectedIds.delete(s.id);
+            slot.receipt = null;
+            slot.previewedIds = null;
+            renderCardsPane();
+          } } }),
+        el("span", { class: "pkg-suggestion-detail" },
+          el("strong", { text: s.name }),
+          el("span", { text: s.reason }),
+          el("code", { text: `${s.category} · ${s.manager} · ${s.helper} · ${s.capability}` })),
+        el("span", { class: "cap-tag", text: eligible ? s.benefit : "Manual setup" })
+      ));
+    }
+    if (!matches.length) host.appendChild(el("p", { class: "muted-note", text: "No suggestions match this filter." }));
+    if (count) host.appendChild(el("p", { class: "muted-note",
+      text: "Selected packages · " + slot.suggestions.filter(s => slot.selectedIds.has(s.id)).map(s => s.name).join(", ") }));
+  }
+
+  function renderPackagesTableInto(hostNode, slot, machineKey, readOnly, reason) {
     clearNode(hostNode);
+    if (slot.tab === "suggested") return renderSuggestions(hostNode, slot, machineKey, readOnly, reason);
 
     const updateByKey = new Map();
     for (const u of slot.updates) {
@@ -5233,7 +5662,7 @@
       on: {
         input: (ev) => {
           slot.filter = ev.target.value;
-          renderPackagesTableInto(tableHost, slot);
+          renderPackagesTableInto(tableHost, slot, machineKey, hostReadOnly || state.readOnly, hostReadOnlyReason);
         }
       }
     });
@@ -5266,17 +5695,27 @@
               renderCardsPane();
             }
           }
+        }),
+        el("button", {
+          class: `seg-btn${slot.tab === "suggested" ? " active" : ""}`,
+          type: "button", role: "tab", "aria-selected": String(slot.tab === "suggested"),
+          text: slot.suggestionError ? "Suggested" : `Suggested (${slot.suggestions.length})`,
+          on: { click: () => {
+            slot.tab = "suggested";
+            slot.upgradeDrawerOpen = false;
+            renderCardsPane();
+          } }
         })
       ),
       el("div", { class: "pkg-toolbar-actions" },
         el("button", {
           class: "ghost-button sm",
           type: "button",
-          disabled: slot.loading,
+          disabled: slot.loading || slot.busy,
           text: slot.loading ? "Refreshing…" : "Refresh",
           on: { click: () => loadPackagesData(machineKey, true) }
         }),
-        el("button", {
+        slot.tab !== "suggested" ? el("button", {
           class: `primary-button sm${slot.upgradeDrawerOpen ? " active" : ""}`,
           type: "button",
           "aria-expanded": String(slot.upgradeDrawerOpen),
@@ -5287,7 +5726,7 @@
               renderCardsPane();
             }
           }
-        })
+        }) : null
       )
     );
     wrap.appendChild(toolbar);
@@ -5299,7 +5738,7 @@
         el("div", { class: "ops-confirm-head" },
           el("div", { class: "ops-confirm-title-wrap" },
             el("strong", { class: "ops-confirm-title", text: `Package Maintenance — ${hostname}` }),
-            el("code", { class: "ops-confirm-cmd", text: "run packages.upgrade" })
+            el("code", { class: "ops-confirm-cmd", text: "run package.upgrade" })
           ),
           el("span", {
             class: "ops-confirm-desc",
@@ -5314,7 +5753,7 @@
             class: "ghost-button sm",
             type: "button",
             disabled: slot.busy || allDeclarative,
-            title: allDeclarative ? declarativeReason : `Preview packages.upgrade on ${hostname}`,
+            title: allDeclarative ? declarativeReason : `Preview package.upgrade on ${hostname}`,
             text: "Preview (--dry-run)",
             on: { click: () => executePackageAction(machineKey, "upgrade", { dryRun: true }) }
           }),
@@ -5377,7 +5816,7 @@
     }
 
     // ---- Packages Table ----
-    renderPackagesTableInto(tableHost, slot);
+    renderPackagesTableInto(tableHost, slot, machineKey, hostReadOnly || state.readOnly, hostReadOnlyReason);
     wrap.appendChild(tableHost);
 
     container.appendChild(wrap);
@@ -5484,12 +5923,12 @@
 
     try {
       const capResp = machineKey === "this"
-        ? await s2Get("capabilities")
-        : unwrapFleetResponse(await s2Get(`fleet/${machineKey.slice(5)} capabilities`));
+        ? await s2Get("capability.inventory")
+        : unwrapFleetResponse(await s2Get(`fleet/${machineKey.slice(5)} capability.inventory`));
 
       const caps = Array.isArray(capResp?.rows) ? capResp.rows : [];
-      slot.capabilities = caps;
-      const capNames = new Set(caps.map((c) => String(c.namespace || "").toLowerCase()));
+      slot.capabilities = caps.filter(c=>c.implemented!==false && c.caller_permitted!==false);
+      const capNames = new Set(caps.filter(c=>c.implemented!==false && c.caller_permitted!==false).map((c) => String(c.namespace || "").toLowerCase()));
       const hasPrefix = (prefix) => [...capNames].some((n) => n === prefix || n.startsWith(`${prefix}.`));
 
       const tasks = [];
@@ -5502,12 +5941,12 @@
       };
 
       if (hasPrefix("system.audio")) {
-        addTask("audio", "system.audio");
-        if (capNames.has("system.audio.devices.playback") || capNames.has("system.audio.devices")) {
-          addTask("playbackDevices", "system.audio.devices.playback");
+        addTask("audio", "system.audio.playback");
+        if (capNames.has("system.audio.playback.inventory")) {
+          addTask("playbackDevices", "system.audio.playback.inventory");
         }
-        if (capNames.has("system.audio.devices.recording") || capNames.has("system.audio.devices")) {
-          addTask("recordingDevices", "system.audio.devices.recording");
+        if (capNames.has("system.audio.recording.inventory")) {
+          addTask("recordingDevices", "system.audio.recording.inventory");
         }
       }
       if (hasPrefix("system.appearance")) {
@@ -5516,8 +5955,8 @@
       if (hasPrefix("system.clock")) {
         addTask("clock", "system.clock");
       }
-      if (hasPrefix("system.clipboard") && capNames.has("system.clipboard.mime")) {
-        addTask("clipboardMimes", "system.clipboard.mime");
+      if (hasPrefix("system.clipboard") && capNames.has("system.clipboard.formats")) {
+        addTask("clipboardMimes", "system.clipboard.formats");
       }
 
       const settled = await Promise.all(tasks);
@@ -5588,6 +6027,10 @@
     }
   }
 
+  function instancePath(resource, id) {
+    return String(id).includes(".") ? resource + "[" + id + "]" : resource + "/" + id;
+  }
+
   function renderAudioDeviceRows(title, dirNamespace, devices, machineKey, isReadOnly) {
     if (!Array.isArray(devices) || devices.length === 0) return null;
     const list = el("div", { class: "ctrl-dev-list" });
@@ -5609,7 +6052,7 @@
             const level = Number((Number(ev.target.value) / 100).toFixed(2));
             executeControlMutation(machineKey, {
               verb: "set",
-              nsPath: `${dirNamespace}/${dev.id}.volume`,
+              nsPath: instancePath(dirNamespace, dev.id) + ".volume",
               value: level,
               isReadOnly
             });
@@ -5625,7 +6068,7 @@
         on: {
           click: () => executeControlMutation(machineKey, {
             verb: "set",
-            nsPath: `${dirNamespace}/${dev.id}.muted`,
+            nsPath: instancePath(dirNamespace, dev.id) + ".muted",
             value: !muted,
             isReadOnly
           })
@@ -5692,7 +6135,7 @@
   }
 
   function buildSpectrumWatchCmd(devicePath, bins, layout) {
-    const target = quoteShellArg(String(devicePath || "audio.spectrum"));
+    const target = quoteShellArg(String(devicePath || "playback.spectrum"));
     return `watch ${target} bins=${bins} layout=${layout} every 33ms`;
   }
 
@@ -6177,22 +6620,22 @@
 
   function buildAudioSpectrumPanel(slot) {
     const sourceOptions = [
-      { value: "audio.spectrum", label: "Default playback" }
+      { value: "playback.spectrum", label: "Default playback" }
     ];
     for (const d of slot.playbackDevices || []) {
       sourceOptions.push({
-        value: `audio.devices.playback/${d.id}.spectrum`,
+        value: instancePath("playback", d.id) + ".spectrum",
         label: `Out · ${d.name || d.id}`
       });
     }
     for (const d of slot.recordingDevices || []) {
       sourceOptions.push({
-        value: `audio.devices.recording/${d.id}.spectrum`,
+        value: instancePath("recording", d.id) + ".spectrum",
         label: `Mic · ${d.name || d.id}`
       });
     }
     if (!sourceOptions.some((o) => o.value === spectrumState.devicePath)) {
-      spectrumState.devicePath = "audio.spectrum";
+      spectrumState.devicePath = "playback.spectrum";
     }
 
     const dotEl = el("span", {
@@ -6402,13 +6845,13 @@
       const audioEntries = slot.audio?.value?.entries || {};
       const audioBody = el("div", { class: "ctrl-body" });
 
-      if (hasCap("system.audio.volume") || hasCap("system.audio.muted")) {
+      if (hasCap("system.audio.playback.volume") || hasCap("system.audio.playback.muted")) {
         const masterPct = Math.max(0, Math.min(100, Math.round(Number(audioEntries.volume ?? 0) * 100)));
         const masterMuted = Boolean(audioEntries.muted);
         const masterReadout = el("span", { class: "ctrl-readout", text: `${masterPct}%` });
         const sliderWrap = el("div", { class: "ctrl-slider-wrap" });
 
-        if (hasCap("system.audio.volume")) {
+        if (hasCap("system.audio.playback.volume") && audioEntries.volume != null) {
           sliderWrap.appendChild(el("input", {
             class: "ctrl-range",
             type: "range",
@@ -6423,7 +6866,7 @@
                 const level = Number((Number(ev.target.value) / 100).toFixed(2));
                 executeControlMutation(machineKey, {
                   verb: "set",
-                  nsPath: "system.audio.volume",
+                  nsPath: "system.audio.playback.volume",
                   value: level,
                   isReadOnly
                 });
@@ -6433,7 +6876,7 @@
           sliderWrap.appendChild(masterReadout);
         }
 
-        if (hasCap("system.audio.muted")) {
+        if (hasCap("system.audio.playback.muted") && audioEntries.muted != null) {
           sliderWrap.appendChild(el("button", {
             class: `ctrl-mute-btn${masterMuted ? " is-muted" : ""}`,
             type: "button",
@@ -6441,7 +6884,7 @@
             on: {
               click: () => executeControlMutation(machineKey, {
                 verb: "set",
-                nsPath: "system.audio.muted",
+                nsPath: "system.audio.playback.muted",
                 value: !masterMuted,
                 isReadOnly
               })
@@ -6458,25 +6901,22 @@
         ));
       }
 
-      if (hasCap("system.audio.device.playback") && slot.playbackDevices.length > 0) {
-        const currentPlayback = String(
-          audioEntries["device.playback"]
-          || slot.playbackDevices.find((d) => d.is_default)?.id
-          || slot.playbackDevices[0]?.id
-          || ""
-        );
+      if (hasCap("system.audio.playback.default") && slot.playbackDevices.length > 0) {
+        const defaults = slot.playbackDevices.filter((d) => d.is_default);
+        const currentPlayback = defaults.length === 1 ? defaults[0].id : "";
         const sel = el("select", {
           class: "ctrl-select",
           "aria-label": "Default playback device",
           on: {
             change: (ev) => executeControlMutation(machineKey, {
               verb: "set",
-              nsPath: "system.audio.device.playback",
+              nsPath: "system.audio.playback.default",
               value: ev.target.value,
               isReadOnly
             })
           }
         },
+          !currentPlayback ? el("option", { value: "", selected: true, disabled: true, text: "No default selected" }) : null,
           slot.playbackDevices.map((d) => el("option", {
             value: d.id,
             selected: d.id === currentPlayback ? true : undefined,
@@ -6489,25 +6929,22 @@
         ));
       }
 
-      if (hasCap("system.audio.device.recording") && slot.recordingDevices.length > 0) {
-        const currentRec = String(
-          audioEntries["device.recording"]
-          || slot.recordingDevices.find((d) => d.is_default)?.id
-          || slot.recordingDevices[0]?.id
-          || ""
-        );
+      if (hasCap("system.audio.recording.default") && slot.recordingDevices.length > 0) {
+        const defaults = slot.recordingDevices.filter((d) => d.is_default);
+        const currentRec = defaults.length === 1 ? defaults[0].id : "";
         const sel = el("select", {
           class: "ctrl-select",
           "aria-label": "Default recording device",
           on: {
             change: (ev) => executeControlMutation(machineKey, {
               verb: "set",
-              nsPath: "system.audio.device.recording",
+              nsPath: "system.audio.recording.default",
               value: ev.target.value,
               isReadOnly
             })
           }
         },
+          !currentRec ? el("option", { value: "", selected: true, disabled: true, text: "No default selected" }) : null,
           slot.recordingDevices.map((d) => el("option", {
             value: d.id,
             selected: d.id === currentRec ? true : undefined,
@@ -6522,7 +6959,7 @@
 
       const playbackList = renderAudioDeviceRows(
         "Playback endpoints",
-        "audio.devices.playback",
+        "playback",
         slot.playbackDevices,
         machineKey,
         isReadOnly
@@ -6531,14 +6968,14 @@
 
       const recordingList = renderAudioDeviceRows(
         "Recording endpoints",
-        "audio.devices.recording",
+        "recording",
         slot.recordingDevices,
         machineKey,
         isReadOnly
       );
       if (recordingList) audioBody.appendChild(recordingList);
 
-      if (isThis && hasCap("system.audio.spectrum")) {
+      if (isThis && hasCap("system.audio.playback.spectrum")) {
         audioBody.appendChild(buildAudioSpectrumPanel(slot));
       } else if (spectrumState.active) {
         stopSpectrum();
@@ -6934,7 +7371,7 @@
     );
     container.appendChild(facts);
 
-    // Offline / Uninstrumented Wake-on-LAN support (check local get power.wol.cache)
+    // Offline / Uninstrumented Wake-on-LAN support (check local get power.wake_on_lan.cache)
     if (!state.wolCacheLoaded && !state.wolCacheLoading) {
       ensureWolCacheLoaded(false);
     }
@@ -7295,6 +7732,18 @@
           "lan cards where dram_mb lt 8192",
           "lan cards where vram_mb gt 0",
           "lan/all doctor",
+          "fleet/all package.suggestion.inventory",
+          "fleet/all condition.inventory where severity=critical select id,state,evidence",
+          "fleet/all condition.inventory where state=unknown select id,evidence",
+          "fleet/all condition.inventory where domain=thermal",
+          "lan/all power.readiness select sleep,wake,workload,unclean_recent,reboot_required",
+          "fleet/all power select source,plan,battery.charge,battery.runtime",
+          "lan/all power.coverage select os,capability,state,backend",
+          "fleet/all thermal.readings",
+          "fleet/all battery.inventory",
+          "lan/all power.inhibitors",
+          "lan/all power.history take 5",
+          "lan/all diagnostics where category=storage",
           "lan/all memory where medium=vram",
           "lan/all suitable inference vram=12GiB ram=16GiB"
         ].map((cmd) => el("button", {
@@ -7306,6 +7755,7 @@
       )
     ));
 
+    container.appendChild(fleetGapPanel());
     // Compact read-only Workload Suitability panel (GET /api/v1/s2?c=fleet/all suitable ...)
     container.appendChild(buildWorkloadSuitabilityPanel());
 
@@ -7396,6 +7846,8 @@
     const ram = String(state.workloadRam || "").trim();
     if (vram) parts.push(`vram=${vram}`);
     if (ram) parts.push(`ram=${ram}`);
+    const duration = state.workloadDuration.trim();
+    if (duration) parts.push("duration=" + duration);
 
     try {
       const data = await s2Get(parts.join(" "));
@@ -7493,6 +7945,23 @@
 
       const explainCell = el("td");
       explainCell.appendChild(el("div", { text: c.explanation || "" }));
+      if (c.power?.workload_conditions) {
+        explainCell.appendChild(el("div", { class: "muted-note", text: c.power.workload_conditions.split(",").join(" · ") }));
+      }
+      if (c.thermal) {
+        const t = c.thermal;
+        const margin = t.headroom_c == null ? "" : ' · ' + t.headroom_c.toFixed(1) + ' °C to limit';
+        explainCell.appendChild(el("div", { class: "muted-note", text: t.component.toUpperCase() + ' ' + t.temperature_c.toFixed(1) + ' °C · ' + t.state + margin }));
+      }
+      if (c.power?.battery_present) {
+        const p = c.power;
+        const charge = p.battery_percent == null ? "" : p.battery_percent + "%";
+        const time = p.time_remaining_minutes == null ? "" : p.time_remaining_minutes + " min left";
+        explainCell.appendChild(el("div", { class: "muted-note", text: ["Battery", charge, p.battery_state, time].filter(Boolean).join(" · ") }));
+      }
+      if (c.window?.reason && !c.explanation?.includes(c.window.reason)) {
+        explainCell.appendChild(el("div", { class: "muted-note", text: c.window.reason }));
+      }
       if (Array.isArray(c.unrelated_warnings) && c.unrelated_warnings.length > 0) {
         for (const w of c.unrelated_warnings) {
           explainCell.appendChild(el("div", {
@@ -7507,6 +7976,7 @@
         el("td", null, el("strong", { text: c.host || "host" })),
         el("td", null, el("span", { class: `badge ${tone}`, text: dec })),
         el("td", { text: rankLabel }),
+        el("td", { text: c.power?.workload || "—", title: c.power?.workload_reason || "" }),
         el("td", { text: gpuText }),
         el("td", { text: dramText }),
         el("td", { text: reasonsText }),
@@ -7518,7 +7988,7 @@
       el("caption", { class: "sr-only", text: "Workload suitability candidates" }),
       el("thead", null,
         el("tr", null, [
-          "Host", "Decision", "Rank", "Best GPU", "DRAM", "Reason codes", "Explanation"
+          "Host", "Decision", "Rank", "Power", "Best GPU", "DRAM", "Reason codes", "Explanation"
         ].map((h) => el("th", { scope: "col", text: h })))
       ),
       tbody
@@ -7586,6 +8056,19 @@
       on: { input: (ev) => { state.workloadRam = ev.target.value; } }
     });
 
+    const durationInput = el("input", {
+      class: "composer-input",
+      type: "text",
+      value: state.workloadDuration,
+      placeholder: "Duration (2h)",
+      "aria-label": "Expected job duration, for example 5m or 2h",
+      pattern: "[0-9]+[sSmMhHdD]?",
+      title: "Positive whole seconds, minutes, hours or days",
+      autocomplete: "off",
+      style: { maxWidth: "140px" },
+      on: { input: (ev) => { state.workloadDuration = ev.target.value; } }
+    });
+
     const evalBtn = el("button", {
       class: "primary-button",
       type: "submit",
@@ -7605,6 +8088,7 @@
       profileSelect,
       vramInput,
       ramInput,
+      durationInput,
       evalBtn
     );
 
@@ -7770,10 +8254,10 @@
     } else if (!tile) {
       kindLabel = "idle";
       body.appendChild(buildFleetWallTelemetryNode(metrics, "idle — click Load Wall to inspect"));
-    } else if (tile.kind === "pixel" && (tile.image_data_url || safeHttpUrl(tile.image_url))) {
+    } else if (tile.kind === "pixel" && (tile.image_data_url || safeTileUrl(tile.image_url))) {
       let src = tile.image_data_url || "";
       if (!src) {
-        const verifiedUrl = safeHttpUrl(tile.image_url);
+        const verifiedUrl = safeTileUrl(tile.image_url);
         const sep = verifiedUrl.includes("?") ? "&" : "?";
         src = `${verifiedUrl}${sep}_t=${entry?.fetchedAt || Date.now()}`;
       }
@@ -10428,6 +10912,7 @@
     playbackDevices: [],
     recordingDevices: [],
     monitors: [],
+    monitorsError: false,
     capabilities: [],
     statsTimer: null,
     lastStatsTs: 0,
@@ -10439,7 +10924,7 @@
       bins: 24,
       layout: "stereo",
       layouts: ["mono", "stereo", "native"],
-      devicePath: "audio.spectrum"
+      devicePath: "playback.spectrum"
     }),
     input: createLiveAudioChannel({
       key: "input",
@@ -10630,7 +11115,21 @@
     }
   };
 
+  let livePeerPolicy = null;
+  const liveMember = new URLSearchParams(window.location.search).get("member");
+  function livePath(path) {
+    if (liveMember === null) return path;
+    // A malformed or missing peer must never start a local capture.
+    const peer = /^[a-z0-9][a-z0-9-]{0,62}$/.test(liveMember) ? liveMember : "_unavailable";
+    return path.replace("/api/v1/", `/api/v1/member/${peer}/`);
+  }
+
+  function liveGet(cmd) {
+    return apiJson(livePath(`/api/v1/s2?c=${encodeURIComponent(cmd)}`));
+  }
+
   function buildLiveFullUrl(relPath) {
+    if (relPath.startsWith("/api/v1/member/")) return window.location.origin + relPath;
     const koiBase = state.koi?.connected
       ? safeHttpUrl(state.koi.s2_https_url).replace(/\/+$/, "")
       : "";
@@ -10757,10 +11256,9 @@
   }
 
   function isLiveScreenAvailable() {
-    if (liveState.monitorsLoaded && !liveState.monitorsPolicyDenied && liveState.monitors.length === 0) {
-      return false;
-    }
-    return true;
+    if (!liveState.monitorsLoaded || liveState.monitors.length) return true;
+    // A host may grant capture of the primary display without enumeration.
+    return liveState.monitorsPolicyDenied && !isDisplayStreamBlockedByPolicy();
   }
 
   function isLiveConsoleAvailable() {
@@ -10934,7 +11432,7 @@
 
   function buildLiveAudioRelUrl(ch) {
     const cmd = buildSpectrumWatchCmd(ch.devicePath, ch.bins, ch.layout);
-    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
+    return livePath(`/api/v1/s2?c=${encodeURIComponent(cmd)}`);
   }
 
   function resetLiveAudioBuffers(ch) {
@@ -11333,16 +11831,16 @@
     // Output (playback) select
     const outSel = liveState.output.sourceSelect;
     if (outSel) {
-      const opts = [{ value: "audio.spectrum", label: "Default playback" }];
+      const opts = [{ value: "playback.spectrum", label: "Default playback" }];
       for (const d of liveState.playbackDevices) {
         const suffix = d.is_default ? " (default)" : "";
         opts.push({
-          value: `audio.devices.playback/${d.id}.spectrum`,
+          value: instancePath("playback", d.id) + ".spectrum",
           label: `${d.name || d.id}${suffix}`
         });
       }
       if (!opts.some((o) => o.value === liveState.output.devicePath)) {
-        liveState.output.devicePath = "audio.spectrum";
+        liveState.output.devicePath = "playback.spectrum";
       }
       clearNode(outSel);
       for (const o of opts) {
@@ -11372,7 +11870,7 @@
       } else {
         inSel.disabled = false;
         const opts = recs.map((d) => ({
-          value: `audio.devices.recording/${d.id}.spectrum`,
+          value: instancePath("recording", d.id) + ".spectrum",
           label: `${d.name || d.id}${d.is_default ? " (default)" : ""}`,
           isDefault: Boolean(d.is_default)
         }));
@@ -11411,9 +11909,9 @@
 
     try {
       const results = await Promise.allSettled([
-        s2Get("system.audio.devices.playback"),
-        s2Get("system.audio.devices.recording"),
-        s2Get("capabilities")
+        liveGet("system.audio.playback.inventory"),
+        liveGet("system.audio.recording.inventory"),
+        liveGet("capability.inventory")
       ]);
 
       if (results[0].status === "fulfilled" && Array.isArray(results[0].value?.rows)) {
@@ -11462,7 +11960,9 @@
     }
 
     try {
-      const res = await s2Get("display.monitors");
+      if (liveMember !== null) livePeerPolicy = await apiJson(livePath("/api/v1/policy"));
+      const res = await liveGet("display.inventory");
+      liveState.monitorsError = !Array.isArray(res?.rows);
       if (Array.isArray(res?.rows)) {
         liveState.monitors = res.rows;
         liveState.monitorsPolicyDenied = false;
@@ -11472,13 +11972,9 @@
       }
       liveState.monitorsLoaded = true;
     } catch (err) {
-      if (isPolicyDenialError(err?.error || err?.message || "", err?.kind || "")) {
-        liveState.monitors = [];
-        liveState.monitorsPolicyDenied = true;
-      } else if (!liveState.monitorsLoaded) {
-        liveState.monitors = [];
-        liveState.monitorsPolicyDenied = false;
-      }
+      liveState.monitors = [];
+      liveState.monitorsPolicyDenied = isPolicyDenialError(err?.error || err?.message || "", err?.kind || "");
+      liveState.monitorsError = !liveState.monitorsPolicyDenied;
       liveState.monitorsLoaded = true;
     } finally {
       liveState.monitorsLoading = false;
@@ -11495,7 +11991,7 @@
 
   function buildLiveMetricsRelUrl() {
     const cmd = `watch metrics every ${liveState.metrics.cadence}`;
-    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
+    return livePath(`/api/v1/s2?c=${encodeURIComponent(cmd)}`);
   }
 
   function cadenceToMs(cadence) {
@@ -11971,7 +12467,7 @@
     const cmd = (selected.length === 0 || selected.length === LIVE_EVENT_CATEGORIES.length)
       ? "watch system.events every 1s"
       : `watch system.events where category in (${selected.join(",")}) every 1s`;
-    return `/api/v1/s2?c=${encodeURIComponent(cmd)}`;
+    return livePath(`/api/v1/s2?c=${encodeURIComponent(cmd)}`);
   }
 
   function classifyLiveEventTone(eventName) {
@@ -12714,7 +13210,7 @@
   }
 
   function getDisplayStreamPolicyRing() {
-    const ps = state.policyState;
+    const ps = liveMember === null ? state.policyState : livePeerPolicy;
     if (!ps?.policy) return "local";
     return computeEffectiveCeiling(
       ps.policy,
@@ -12724,10 +13220,23 @@
     );
   }
 
+  function displayPolicyMessage() {
+    const caller = state.policyState?.caller_ring;
+    if (caller === "lan") return "Unverified connection. Use the protected Koi viewer for Mesh access.";
+    return "Screen streaming is restricted by this host’s policy.";
+  }
+
+  function unavailableMonitorLabel() {
+    if (liveState.monitorsPolicyDenied) return "Monitor access restricted";
+    if (liveState.monitorsLoading) return "Checking displays…";
+    if (liveState.monitorsError) return "Display query failed";
+    return "No graphical display";
+  }
+
   function isDisplayStreamBlockedByPolicy() {
     const ringOrder = { off: 0, local: 1, mesh: 2, lan: 3 };
     const ceiling = getDisplayStreamPolicyRing();
-    const caller = String(state.policyState?.caller_ring || "local").toLowerCase();
+    const caller = liveMember === null ? String(state.policyState?.caller_ring || "local").toLowerCase() : "mesh";
     const ceilVal = ringOrder[ceiling] ?? 1;
     const callVal = ringOrder[caller] ?? 1;
     if (ceilVal === 0) return true;
@@ -12798,11 +13307,11 @@
         }
         cmdParts.push("as mp4");
       }
-      return `/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`;
+      return livePath(`/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`);
     }
 
     const target = s.monitorId
-      ? quoteShellArg(`display.capture/${s.monitorId}`)
+      ? quoteShellArg(instancePath("display", s.monitorId) + ".capture")
       : "display.capture";
 
     if (s.wire === "mp4") {
@@ -12820,7 +13329,7 @@
         cmdParts.push("+ audio/playback");
       }
       cmdParts.push("as mp4");
-      return `/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`;
+      return livePath(`/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`);
     }
 
     const cmdParts = [
@@ -12837,7 +13346,7 @@
     if (s.wire === "multipart") {
       cmdParts.push("as mjpeg");
     }
-    return `/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`;
+    return livePath(`/api/v1/s2?c=${encodeURIComponent(cmdParts.join(" "))}`);
   }
 
   function selectedLiveScreenMonitorLabel() {
@@ -12895,7 +13404,7 @@
     if (!startable) {
       ph.className = "live-ds-placeholder";
       ph.hidden = false;
-      ph.appendChild(el("span", { text: "No graphical display detected on this host." }));
+      ph.appendChild(el("span", { text: unavailableMonitorLabel() }));
       return;
     }
 
@@ -12906,8 +13415,8 @@
         text: isFile
           ? "Stopped — local-only (system.file.read). Enter a local .mp4, .mkv, or .wav path and click Start."
           : s.wire === "mp4"
-            ? "Stopped — local-only by default. Click Start for live H.264 MP4 stream."
-            : "Stopped — local-only by default. Click Start for live DS preview."
+            ? "Click Start for a live H.264 MP4 stream."
+            : "Click Start for a live screen preview."
       }));
       return;
     }
@@ -13148,7 +13657,7 @@
     if (s.dotEl) {
       const tone = active
         ? "live"
-        : (label === "local-only" || label === "unavailable")
+        : (label === "restricted" || label === "unavailable")
           ? "warn"
           : label === "error"
             ? "crit"
@@ -13170,7 +13679,7 @@
       s.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
       s.toggleBtn.textContent = active ? "Stop" : "Start";
       s.toggleBtn.setAttribute("aria-pressed", String(active));
-      s.toggleBtn.title = startable ? "" : "No graphical display detected on this host";
+      s.toggleBtn.title = startable ? "" : unavailableMonitorLabel();
     }
     if (s.copyBtn) {
       s.copyBtn.disabled = !startable;
@@ -13270,7 +13779,7 @@
     }
 
     if (!isLiveScreenStartable()) {
-      host.appendChild(el("span", null, "No graphical display · ", policySpan));
+      host.appendChild(el("span", null, unavailableMonitorLabel() + " · ", policySpan));
       host.appendChild(el("span", { class: "live-foot-rate", text: "idle" }));
       return;
     }
@@ -13350,7 +13859,7 @@
         });
       }
     } else {
-      opts.push({ value: "", label: "No graphical display" });
+      opts.push({ value: "", label: unavailableMonitorLabel() });
     }
     opts.push({
       value: LIVE_SCREEN_FILE_VALUE,
@@ -13492,9 +14001,9 @@
     const isFile = s.sourceKind === "file";
     const isAudioOnly = isFile && isAudioOnlyFilePath(s.filePath);
     const hasAudioTrack = isFile ? Boolean(s.fileAudio) : Boolean(s.withAudio);
-    const localOnlyMsg = isFile
+    const policyDeniedMsg = isFile
       ? "Local-only stream — system.file.read is strictly local"
-      : "Local-only stream — widen system.display.capture in Settings → Policy";
+      : displayPolicyMessage();
 
     const wireVideoEvents = () => {
       const onVideoReady = () => {
@@ -13553,7 +14062,7 @@
         }
         if (s.streamGen !== gen || !s.active) return;
         if (res.status === 403 || isPolicyDenialError(msg, kind)) {
-          stopLiveScreen("local-only", localOnlyMsg);
+          stopLiveScreen("restricted", policyDeniedMsg);
         } else if (
           res.status === 501 ||
           res.status === 400 ||
@@ -13822,11 +14331,8 @@
       if (err?.name === "AbortError" || s.streamGen !== gen || !s.active) {
         return;
       }
-      const isRemoteCaller = Boolean(
-        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
-      );
-      if (s.mp4TotalBytes === 0 && (isRemoteCaller || (!isFile && isDisplayStreamBlockedByPolicy()))) {
-        stopLiveScreen("local-only", localOnlyMsg);
+      if (s.mp4TotalBytes === 0 && !isFile && isDisplayStreamBlockedByPolicy()) {
+        stopLiveScreen("restricted", policyDeniedMsg);
       } else {
         stopLiveScreen("error", "", "MP4 stream disconnected");
         showToast("MP4 stream disconnected", true);
@@ -13869,10 +14375,10 @@
         if (s.streamGen !== gen || !s.active) return;
         if (res.status === 403 || isPolicyDenialError(msg, kind)) {
           stopLiveScreen(
-            "local-only",
+            "restricted",
             s.sourceKind === "file"
               ? "Local-only stream — system.file.read is strictly local"
-              : "Local-only stream — widen system.display.capture in Settings → Policy"
+              : displayPolicyMessage()
           );
         } else {
           stopLiveScreen("error", "", msg);
@@ -14105,11 +14611,8 @@
       if (err?.name === "AbortError" || s.streamGen !== gen || !s.active) {
         return;
       }
-      const isRemoteCaller = Boolean(
-        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
-      );
-      if (s.framesTotal === 0 && (isRemoteCaller || isDisplayStreamBlockedByPolicy())) {
-        stopLiveScreen("local-only", "Local-only stream — widen system.display.capture in Settings → Policy");
+      if (s.framesTotal === 0 && isDisplayStreamBlockedByPolicy()) {
+        stopLiveScreen("restricted", displayPolicyMessage());
       } else {
         stopLiveScreen("error", "");
         showToast("Screen preview stream disconnected", true);
@@ -14267,7 +14770,7 @@
         // Keep fallback message.
       }
       if (isPolicyDenialError(msg, kind)) {
-        stopLiveScreen("local-only", "Local-only stream — widen system.display.capture in Settings → Policy");
+        stopLiveScreen("restricted", displayPolicyMessage());
       } else {
         stopLiveScreen("error", "");
         showToast(msg, true);
@@ -14280,11 +14783,8 @@
 
     es.onerror = () => {
       if (!s.active || s.es !== es || s.streamGen !== gen) return;
-      const isRemoteCaller = Boolean(
-        state.policyState?.caller_ring && state.policyState.caller_ring !== "local"
-      );
-      if (s.framesTotal === 0 && (isRemoteCaller || isDisplayStreamBlockedByPolicy())) {
-        stopLiveScreen("local-only", "Local-only stream — widen system.display.capture in Settings → Policy");
+      if (s.framesTotal === 0 && isDisplayStreamBlockedByPolicy()) {
+        stopLiveScreen("restricted", displayPolicyMessage());
       } else {
         stopLiveScreen("error", "");
         showToast("Screen preview stream disconnected", true);
@@ -14881,7 +15381,7 @@
     if (liveState.consoleVtsLoaded && !force) return;
     liveState.consoleVtsLoading = true;
     try {
-      const resp = await s2Get("console.vts");
+      const resp = await liveGet("console.inventory");
       liveState.consoleVts = Array.isArray(resp?.rows) ? resp.rows : [];
       liveState.consoleVtsError = null;
     } catch (err) {
@@ -14933,7 +15433,7 @@
       c.copyBtn.disabled = !c.buffer;
     }
     if (c.pngLink) {
-      c.pngLink.href = buildConsolePngUrl(c.vtId);
+      c.pngLink.href = livePath(buildConsolePngUrl(c.vtId));
       c.pngLink.download = `${c.vtId || "console"}.png`;
     }
   }
@@ -15043,7 +15543,7 @@
     syncLiveConsoleUi(c.active ? "LIVE" : "IDLE");
 
     try {
-      const report = await apiJson(buildConsoleReadUrl(c.vtId));
+      const report = await apiJson(livePath(buildConsoleReadUrl(c.vtId)));
       if (report?.value?.type === "console_screen") {
         c.buffer = normalizeConsoleBuffer(report.value);
         c.errorInfo = null;
@@ -15077,7 +15577,7 @@
     c.fps = 0;
     c.kbps = 0;
 
-    const url = buildConsoleWatchUrl(c.vtId, c.cadence);
+    const url = livePath(buildConsoleWatchUrl(c.vtId, c.cadence));
     const es = new EventSource(url);
     c.es = es;
     let receivedDiff = false;
@@ -15124,7 +15624,7 @@
       if (!receivedDiff) {
         const probeVt = c.vtId;
         stopLiveConsole("ERROR");
-        apiJson(buildConsoleReadUrl(probeVt)).catch((err) => {
+        apiJson(livePath(buildConsoleReadUrl(probeVt))).catch((err) => {
           const info = classifyConsoleError(err);
           c.errorInfo = info;
           syncLiveConsoleUi(info.statusLabel);
@@ -15156,7 +15656,7 @@
         change: (ev) => {
           c.vtId = ev.target.value;
           if (c.pngLink) {
-            c.pngLink.href = buildConsolePngUrl(c.vtId);
+            c.pngLink.href = livePath(buildConsolePngUrl(c.vtId));
             c.pngLink.download = `${c.vtId || "console"}.png`;
           }
           if (c.active) {
@@ -15205,7 +15705,7 @@
 
     const pngLink = el("a", {
       class: "ghost-button sm",
-      href: buildConsolePngUrl(c.vtId),
+      href: livePath(buildConsolePngUrl(c.vtId)),
       target: "_blank",
       rel: "noopener noreferrer",
       download: `${c.vtId || "console"}.png`,
@@ -15263,6 +15763,9 @@
     const grid = $("live-grid");
     if (!grid) return;
 
+    if (liveMember !== null) {
+      $("live-heading").textContent = `Live · ${liveMember || "Unavailable peer"}`;
+    }
     clearNode(grid);
     grid.appendChild(buildLiveAudioPanel(liveState.output, "Audio Output"));
     grid.appendChild(buildLiveAudioPanel(liveState.input, "Audio Input / Mic"));
@@ -15350,12 +15853,14 @@
       liveState.devicesLoaded = false;
       liveState.monitorsLoaded = false;
       liveState.monitorsPolicyDenied = false;
+      liveState.monitorsError = false;
       liveState.consoleVtsLoaded = false;
       liveState.consoleVtsError = null;
       cardsConsoleState.vtsLoaded = false;
       cardsConsoleState.loaded = false;
       cardsConsoleState.buffer = null;
       cardsConsoleState.errorInfo = null;
+      assessments.clear();
       state.thisLenses.clear();
       state.thisControls = null;
       state.thisOperations = null;
@@ -15464,6 +15969,7 @@
     wireEvents();
     wireAskView();
     armHoloCard();
+    window.addEventListener("pagehide", leaveTransitions);
     window.addEventListener("pagehide", stopFleetWallAutoRefresh);
     navigate(readHashView(), false);
     bootstrap();

@@ -12,6 +12,8 @@ use std::fmt;
 /// declarative (NixOS) systems report honest boundaries instead of faking imperative installs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Queryable)]
+#[linqr(rename_all = "snake_case")]
 pub enum PackageParadigm {
     #[default]
     Imperative,
@@ -37,6 +39,7 @@ impl fmt::Display for PackageParadigm {
 
 /// Detected package manager metadata on a host (`system.packages.managers`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(linqr::Queryable)]
 pub struct PackageManagerInfo {
     pub name: String,
     pub paradigm: PackageParadigm,
@@ -62,6 +65,20 @@ pub struct PackageRecord {
     pub update_available: bool,
     pub security: bool,
     pub origin: String,
+}
+
+/// A host-resolved optional enhancement. IDs identify features, not native package names.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSuggestion {
+    pub id: String,
+    pub name: String,
+    pub manager: String,
+    pub category: String,
+    pub capability: String,
+    pub benefit: String,
+    pub helper: String,
+    pub reason: String,
+    pub installable: bool,
 }
 
 /// Scope selector for `system.update.run` (`scope=all|software|security|firmware`).

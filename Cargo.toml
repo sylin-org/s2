@@ -28,9 +28,12 @@ s2-web = { path = "crates/s2-web" }
 
 # Sibling LinqR query, policy, wire AST, codec, and reactive stream spine
 linqr = { path = "../LinqR/core/linqr", features = ["policy", "guard", "router"] }
-linqr-wire = { path = "../LinqR/adapters/linqr-wire" }
+linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
+linqr-wire = { path = "../LinqR/adapters/linqr-wire", features = ["router"] }
+linqr-fs = { path = "../LinqR/adapters/linqr-fs" }
 linqr-stream = { path = "../LinqR/adapters/linqr-stream" }
 linqr-codec = { path = "../LinqR/adapters/linqr-codec" }
+linqr-tracing = { path = "../LinqR/adapters/linqr-tracing" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
