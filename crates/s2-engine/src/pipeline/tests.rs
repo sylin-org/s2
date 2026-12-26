@@ -730,6 +730,10 @@ async fn file_image_stream_reacts_to_file_write_and_stops_on_drop() {
     assert_eq!(IMAGE_WATCHERS.load(Ordering::SeqCst), initial + 1);
     fs::write(&path, make_ppm_p6(12, 8, 255, 255, 255)).unwrap();
     assert_eq!(frames.next().await.unwrap().unwrap().frame.width, 12);
+    let temp = dir.join("next.ppm");
+    fs::write(&temp, make_ppm_p6(16, 8, 0, 0, 0)).unwrap();
+    fs::rename(temp, &path).unwrap();
+    assert_eq!(frames.next().await.unwrap().unwrap().frame.width, 16);
     drop(frames);
     assert_eq!(IMAGE_WATCHERS.load(Ordering::SeqCst), initial);
     fs::remove_file(path).unwrap();

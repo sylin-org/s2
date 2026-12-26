@@ -459,26 +459,20 @@ impl S2Engine {
         rows: &[Value],
         format: WireFormat,
     ) -> Result<Vec<u8>, S2Error> {
-        use linqr_codec::wire::{cbor, protobuf};
-        let mut out=Vec::new();
         match format {
             WireFormat::Protobuf => {
-                let schema=s2_codec().codec().schema(resources::codec_entity(entity)).ok_or_else(|| S2Error::UnknownDomain{requested:entity.into()})?;
-                return protobuf::encode_protobuf_rows(schema,rows).map_err(codec_err_to_s2);
+                let schema = s2_codec().codec().schema(resources::codec_entity(entity))
+                    .ok_or_else(|| S2Error::UnknownDomain { requested: entity.into() })?;
+                linqr_codec::wire::protobuf::encode_protobuf_rows(schema, rows).map_err(codec_err_to_s2)
             }
-            WireFormat::ProtoSchema => return self.proto_schema(entity).map(String::into_bytes),
-            WireFormat::Cbor => return Ok(cbor::encode_cbor_value(&Value::Array(rows.to_vec()))),
-            WireFormat::CborSeq => for row in rows {out.extend(cbor::encode_cbor_seq_item(row));},
-            WireFormat::Json => return serde_json::to_vec(rows).map_err(|e|S2Error::Adapter(e.to_string())),
-            WireFormat::Ndjson | WireFormat::Sse => for row in rows {
-                if format==WireFormat::Sse {out.extend(b"data: ");}
-                serde_json::to_writer(&mut out,row).map_err(|e| S2Error::Adapter(e.to_string()))?;
-                out.push(b'\n');
-                if format==WireFormat::Sse {out.push(b'\n');}
-            },
-            WireFormat::MultipartMixedReplace => return Err(S2Error::Adapter("Multipart requires a media stream".into())),
+            WireFormat::ProtoSchema => self.proto_schema(entity).map(String::into_bytes),
+            WireFormat::MultipartMixedReplace => Err(S2Error::Adapter("Multipart requires a media stream".into())),
+            _ => {
+                let mut bytes = Vec::new();
+                format.write_rows(rows, &mut bytes).map_err(|e| S2Error::Adapter(e.to_string()))?;
+                Ok(bytes)
+            }
         }
-        Ok(out)
     }
 
     /// Cold, zero-hardware-I/O adapter identity and caller privilege level.

@@ -76,7 +76,8 @@ fn encode_s2_response_wire(
     wire_fmt: Option<WireFormat>,
 ) -> Result<Response, ApiError> {
     use S2Response::{Card, QueryPage, QueryResult, ScalarCount, ScalarExists};
-    use WireFormat::{Cbor, CborSeq, Ndjson, ProtoSchema, Protobuf, Sse};
+    use WireFormat::{ProtoSchema, Protobuf, Sse};
+    use linqr_codec::WireFraming::{BareRows, TaggedAnswer};
 
     let format = wire_fmt.unwrap_or(WireFormat::Json);
     let encode_error = |e: serde_json::Error| ApiError::from_s2(S2Error::Adapter(e.to_string()));
@@ -93,15 +94,14 @@ fn encode_s2_response_wire(
             let row = serde_json::to_value(card).map_err(encode_error)?;
             return Ok(binary_wire_response(format.as_mime(), engine.encode_rows_for("lan", &[row], format)?));
         }
-        // Bare arrays and per-row streams predate the tagged answer format.
-        (Cbor | CborSeq | Ndjson | Protobuf, QueryResult { domain, rows, .. }) => {
+        (Protobuf, QueryResult { domain, rows, .. }) => {
             return Ok(binary_wire_response(format.as_mime(), engine.encode_rows_for(&domain, &rows, format)?));
         }
         (Protobuf, _) => return Err(ApiError::bad_request(
             "parse", "protobuf encoding requires a typed entity query result",
             "Query a typed domain (e.g. GET /api/v1/s2?c=processes%20as%20protobuf) or use `as cbor`.",
         )),
-        (Sse, QueryResult { rows, .. }) => WireResponse::Rows(rows),
+        (_, QueryResult { rows, .. }) => WireResponse::Rows(rows),
         (_, QueryPage { rows, next_cursor, has_more, .. }) => WireResponse::Page(WireSeekPage {
             items: rows, next_cursor, has_more,
         }),
@@ -115,7 +115,9 @@ fn encode_s2_response_wire(
         }
     };
     let mut bytes = Vec::new();
-    format.write(&answer, &mut bytes)
+    // V1 SSE carries one tagged answer. Other row streams use bare records.
+    let framing = if format == Sse { TaggedAnswer } else { BareRows };
+    format.write_with(&answer, framing, &mut bytes)
         .map_err(|e| ApiError::from_s2(S2Error::Adapter(e.to_string())))?;
     Ok(binary_wire_response(format.as_mime(), bytes))
 }

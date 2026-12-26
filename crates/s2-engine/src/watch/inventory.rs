@@ -1,56 +1,8 @@
 use super::*;
-// The event envelope always carries the authorized key, even for a narrow row projection.
-fn keyed_request(
-    schema: &'static linqr::entity::Schema,
-    query: &WireQuery,
-) -> Result<(WireQuery, &'static str, bool), S2Error> {
-    let [id] = schema.key else {
-        return Err(query_error(
-            schema.entity,
-            "A single declared row key is required",
-        ));
-    };
-    let [key] = schema.col(*id).path.as_slice() else {
-        return Err(query_error(schema.entity, "Expected a flat row key"));
-    };
-    let mut request = query.clone();
-    let mut hidden = false;
-    if let Some(fields) = request.select.as_mut()
-        && !fields.iter().any(|f| f == key)
-    {
-        fields.push((*key).into());
-        hidden = true;
-    }
-    Ok((request, key, hidden))
-}
+use linqr::prelude::{Rule, Scalar, Timestamp};
+use linqr_stream::SustainedTracker;
 
-fn split_row(mut value: Value, key: &str, hidden: bool) -> Result<(String, Value), S2Error> {
-    let id = match value.get(key) {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => return Err(query_error(key, "Missing or invalid row identity")),
-    };
-    if hidden && let Some(row) = value.as_object_mut() {
-        row.remove(key);
-    }
-    Ok((id, value))
-}
-
-type OrderedRows<T> = Box<dyn Fn(&[T]) -> Result<Rows, S2Error> + Send + Sync>;
-
-pub(crate) struct Selection<T: Queryable> {
-    ordered: Option<OrderedRows<T>>,
-    plan: Plan<T>,
-}
-
-enum Plan<T: Queryable> {
-    Keyed {
-        selection: Box<KeyedSelection<T>>,
-        key: &'static str,
-        hidden: bool,
-    },
-    Table(Permit<'static, T>),
-}
+pub(crate) struct Selection<T: Queryable>(KeyedSelection<T>);
 
 impl<T: Queryable> Selection<T> {
     pub(crate) fn new(query: &WireQuery) -> Result<Self, S2Error> {
@@ -67,143 +19,84 @@ impl<T: Queryable> Selection<T> {
         query: &WireQuery,
         permit: Permit<'static, T>,
     ) -> Result<Self, S2Error> {
-        let (mut request, key, hidden) = keyed_request(T::schema(), query)?;
-        let order = std::mem::take(&mut request.order_by);
-        let plan = permit
+        let schema = T::schema();
+        let [id] = schema.key else {
+            return Err(query_error(
+                T::NAME,
+                "A single declared row key is required",
+            ));
+        };
+        let [key] = schema.col(*id).path.as_slice() else {
+            return Err(query_error(T::NAME, "Expected a flat row key"));
+        };
+        Self::with_keys(query, permit, &[*key])
+    }
+
+    fn with_keys(
+        query: &WireQuery,
+        permit: Permit<'static, T>,
+        keys: &[&str],
+    ) -> Result<Self, S2Error> {
+        permit
             .answers(AllOrError {
                 max_rows: MAX_WATCH_ROWS,
             })
-            .compile(&request)
-            .map_err(|e| query_error(T::NAME, e))?;
-
-        let ordered = if order.is_empty() {
-            None
-        } else {
-            request.order_by = order;
-            Some(Self::ordered(&permit, &request, move |v| {
-                split_row(v, key, hidden)
-            })?)
-        };
-        Ok(Self {
-            plan: Plan::Keyed {
-                selection: Box::new(plan),
-                key,
-                hidden,
-            },
-            ordered,
-        })
-    }
-
-    fn ordered(
-        permit: &Permit<'static, T>,
-        request: &WireQuery,
-        split: impl Fn(Value) -> Result<(String, Value), S2Error> + Send + Sync + 'static,
-    ) -> Result<OrderedRows<T>, S2Error> {
-        let limits = WireLimits {
-            default_take: MAX_WATCH_ROWS + 1,
-            max_take: MAX_WATCH_ROWS + 1,
-        };
-        let plan = permit
-            .answers(limits)
-            .compile(request)
-            .map_err(|e| query_error(T::NAME, e))?;
-        Ok(Box::new(move |rows: &[T]| {
-            let WireResponse::Rows(rows) = rows.ask(&plan).map_err(|e| query_error(T::NAME, e))?
-            else {
-                return Err(query_error(T::NAME, "Expected inventory rows"));
-            };
-            if rows.len() > MAX_WATCH_ROWS {
-                return Err(query_error(T::NAME, "Watch snapshot exceeds the row limit"));
-            }
-            rows.into_iter().map(&split).collect()
-        }))
-    }
-
-    // A table without a declared schema key needs an observation identity supplied
-    // by the source. Keep it inside the permitted projection, even if hidden later.
-    fn table(
-        query: &WireQuery,
-        permit: Permit<'static, T>,
-        keys: &'static [&'static str],
-    ) -> Result<Self, S2Error> {
-        let mut predicate = query.clone();
-        predicate.select = None;
-        predicate.order_by.clear();
-        permit
-            .compile(&predicate)
-            .map_err(|e| query_error(T::NAME, e))?;
-        let mut request = query.clone();
-        let mut hidden = Vec::new();
-        if let Some(fields) = &mut request.select {
-            for &k in keys {
-                if !fields.iter().any(|f| f == k) {
-                    fields.push(k.into());
-                    hidden.push(k);
-                }
-            }
-        }
-        let read = Self::ordered(&permit, &request, move |mut v| {
-            let id = match keys {
-                [] => T::NAME.to_owned(),
-                [k] => return split_row(v, k, !hidden.is_empty()),
-                _ => Value::Array(keys.iter().map(|&k| v[k].clone()).collect()).to_string(),
-            };
-            if let Some(obj) = v.as_object_mut() {
-                for &f in &hidden {
-                    obj.remove(f);
-                }
-            }
-            Ok((id, v))
-        })?;
-        Ok(Self {
-            ordered: Some(read),
-            plan: Plan::Table(permit),
-        })
+            .allow_ordering()
+            .with_key_columns(keys)
+            .compile(query)
+            .map(Self)
+            .map_err(|e| query_error(T::NAME, e))
     }
 
     fn subscribe(&self, router: &mut Router<T>) -> Result<SubId, S2Error> {
-        match &self.plan {
-            Plan::Keyed { selection, .. } => selection
-                .subscribe(router)
-                .map_err(|e| query_error(T::NAME, e)),
-            // This is routing interest only. Reapply the compiled question on every edit.
-            Plan::Table(permit) => router
-                .subscribe_permitted(permit, &linqr::prelude::Rule::empty())
-                .map_err(|e| query_error(T::NAME, e)),
-        }
+        self.0
+            .subscribe(router)
+            .map_err(|e| query_error(T::NAME, e))
+    }
+
+    // Preserve the event envelope even when identity fields are omitted from the display.
+    fn envelope((keys, row): (Vec<Scalar>, Value)) -> Result<(String, Value), S2Error> {
+        let id = match keys.as_slice() {
+            [] => T::NAME.to_owned(),
+            [Scalar::Str(s)] => s.clone(),
+            [Scalar::I64(n)] => n.to_string(),
+            [Scalar::U64(n)] => n.to_string(),
+            [_] => return Err(query_error(T::NAME, "Invalid row identity")),
+            _ => Value::Array(
+                keys.into_iter()
+                    .map(|key| match key {
+                        Scalar::Str(s) => Ok(Value::String(s)),
+                        Scalar::I64(n) => Ok(n.into()),
+                        Scalar::U64(n) => Ok(n.into()),
+                        Scalar::Null => Ok(Value::Null),
+                        _ => Err(query_error(T::NAME, "Invalid composite identity")),
+                    })
+                    .collect::<Result<_, _>>()?,
+            )
+            .to_string(),
+        };
+        Ok((id, row))
     }
 
     fn snapshot(&self, rows: &[T]) -> Result<Rows, S2Error> {
-        if let Some(order) = &self.ordered {
-            return order(rows);
-        }
-        let Plan::Keyed {
-            selection,
-            key,
-            hidden,
-        } = &self.plan
-        else {
-            unreachable!()
-        };
-        rows.ask(selection.as_ref())
-            .map_err(|e| query_error(T::NAME, e))?
+        rows.ask(&self.0)
+            .map_err(|e| match e {
+                linqr_wire::WireExecError::Wire(
+                    linqr_wire::WireError::SnapshotCapacityExceeded { .. },
+                ) => query_error(T::NAME, "Watch snapshot exceeds the row limit"),
+                other => query_error(T::NAME, other),
+            })?
             .into_iter()
-            .map(|(_, v)| split_row(v, key, *hidden))
+            .map(Self::envelope)
             .collect()
     }
+
     pub(crate) fn event(&self, row: &T) -> Result<Option<(String, Value)>, S2Error> {
-        match &self.plan {
-            Plan::Keyed {
-                selection,
-                key,
-                hidden,
-            } => selection
-                .present(row)
-                .map_err(|e| query_error(T::NAME, e))?
-                .map(|(_, v)| split_row(v, key, *hidden))
-                .transpose(),
-            Plan::Table(_) => Ok(self.snapshot(std::slice::from_ref(row))?.pop()),
-        }
+        self.0
+            .present(row)
+            .map_err(|e| query_error(T::NAME, e))?
+            .map(Self::envelope)
+            .transpose()
     }
 }
 
@@ -286,7 +179,7 @@ fn prepare_inventory(
                 }).map(Prepared::Shared)
             }};
             (@plan $permit:ident) => { Selection::with_permit(q, $permit)? };
-            (@plan $permit:ident, $fields:expr) => { Selection::table(q, $permit, $fields)? };
+            (@plan $permit:ident, $fields:expr) => { Selection::with_keys(q, $permit, $fields)? };
         }
         macro_rules! table {
             ($hub:ident, $read:expr, $field:ident) => {
@@ -938,57 +831,47 @@ fn shared_inventory(
         _ => unreachable!(),
     }
 }
-// A metric that leaves the permitted selection has recovered or disappeared.
-// Only one start instant per visible key is needed, regardless of sample rate.
-#[derive(Default)]
-struct Sustained {
-    since: HashMap<String, (Option<linqr::prelude::Timestamp>, Value)>,
-}
+// The snapshot already passed the caller's predicate and permit. Keep only
+// positions in the tracker, so no projected payload needs to be re-encoded.
+type Episodes = SustainedTracker<String, u64>;
 
-impl Sustained {
-    fn apply(
-        &mut self,
-        input: linqr_stream::TimedInput<Rows>,
-        duration: Duration,
-    ) -> Result<Rows, S2Error> {
-        use linqr_stream::TimedInput;
-        match input {
-            TimedInput::Arrival { at, row } => {
-                if row.len() > MAX_WATCH_ROWS {
-                    return Err(query_error("metrics", "Window capacity exceeded"));
-                }
-                let mut next = HashMap::with_capacity(row.len());
-                for (key, value) in row {
-                    let since = self
-                        .since
-                        .remove(&key)
-                        .map(|(start, _)| start)
-                        .unwrap_or(Some(at));
-                    next.insert(key, (since, value));
-                }
-                self.since = next;
-                Ok(Vec::new())
-            }
-            TimedInput::Tick(at) => {
-                let mut fired = Rows::new();
-                for (key, (since, value)) in &mut self.since {
-                    if since.is_some_and(|start| {
-                        i128::from(at.micros()) - i128::from(start.micros())
-                            >= duration.as_micros() as i128
-                    }) {
-                        fired.push((key.clone(), value.clone()));
-                        *since = None;
-                    }
-                }
-                fired.sort_by(|a, b| a.0.cmp(&b.0));
-                Ok(fired)
+fn sustained_tick(
+    tracker: &mut Episodes,
+    view: &mut KeyedView<String, Value>,
+    at: Timestamp,
+    rows: Rows,
+) -> Result<Rows, S2Error> {
+    let keys = rows
+        .iter()
+        .map(|(key, _)| (key.clone(), Value::Null))
+        .collect();
+    let change = view
+        .refresh(CompleteSnapshot::new(keys))
+        .map_err(|e| query_error("metrics", e))?;
+    let error = |e| query_error("metrics", e);
+    // Release departed keys before admitting replacements at capacity.
+    if let Some(KeyedChange::Batch(batch)) = change {
+        for edit in batch {
+            if let Delta::Exited((key, _)) = edit {
+                tracker.mark_absent(at, &key).map_err(error)?;
             }
         }
     }
+    for (index, (key, _)) in rows.iter().enumerate() {
+        tracker
+            .push_arrival(at, key.clone(), index as u64)
+            .map_err(error)?;
+    }
+    Ok(tracker
+        .advance_tick(at)
+        .map_err(error)?
+        .into_iter()
+        .map(|alert| rows[alert.row as usize].clone())
+        .collect())
 }
 
 struct Inventory {
-    sustained: Sustained,
+    sustained: Option<Episodes>,
     origin: tokio::time::Instant,
     read: ReadSnapshot,
     view: KeyedView<String, Value>,
@@ -1021,11 +904,24 @@ pub(crate) fn inventory_stream(
         Ok(Prepared::Shared(stream)) => return stream,
         Err(e) => return watch_error(e),
     };
+    let sustained = match spec.temporal {
+        Some(Temporal::Sustained(duration)) => {
+            match Episodes::new(duration, MAX_WATCH_ROWS, Rule::empty()) {
+                Ok(tracker) => Some(tracker),
+                Err(e) => return watch_error(query_error("metrics", e)),
+            }
+        }
+        _ => None,
+    };
     let state = Inventory {
-        sustained: Sustained::default(),
+        sustained,
         origin: tokio::time::Instant::now(),
         read,
-        view: KeyedView::new(MAX_WATCH_ROWS),
+        view: if spec.wire_query.order_by.is_empty() {
+            KeyedView::new(MAX_WATCH_ROWS)
+        } else {
+            KeyedView::preserving_baseline_order(MAX_WATCH_ROWS)
+        },
         pending: VecDeque::new(),
         seq: 0,
     };
@@ -1033,7 +929,6 @@ pub(crate) fn inventory_stream(
         .namespace
         .as_ref()
         .map(|n| n.event_bus_namespace().to_owned());
-    let ordered = !spec.wire_query.order_by.is_empty();
     let interval = spec.interval.max(Duration::from_millis(10));
     let stream = stream::try_unfold(state, move |mut st| {
         let (adapter, domain, bus) = (adapter.clone(), domain.clone(), bus.clone());
@@ -1069,22 +964,9 @@ pub(crate) fn inventory_stream(
                 let rows = tokio::task::spawn_blocking(move || read())
                     .await
                     .map_err(|e| S2Error::Adapter(e.to_string()))??;
-                // KeyedView returns the baseline in key order. Preserve the requested
-                // presentation order only for the initial emission, after validation.
-                let initial =
-                    (ordered && !spec.no_initial && !st.view.has_baseline()).then(|| rows.clone());
-                if let Some(Temporal::Sustained(duration)) = spec.temporal {
-                    use linqr_stream::TimedInput;
-                    // Validate keys, duplicate rows and capacity before advancing time.
-                    st.view
-                        .refresh(CompleteSnapshot::new(rows.clone()))
-                        .map_err(|e| query_error(&domain, e))?;
-                    let now = linqr::prelude::Timestamp::from_micros(
-                        st.origin.elapsed().as_micros() as i64,
-                    );
-                    st.sustained
-                        .apply(TimedInput::arrival(now, rows), duration)?;
-                    for pair in st.sustained.apply(TimedInput::tick(now), duration)? {
+                if let Some(tracker) = &mut st.sustained {
+                    let now = Timestamp::from_micros(st.origin.elapsed().as_micros() as i64);
+                    for pair in sustained_tick(tracker, &mut st.view, now, rows)? {
                         st.pending.push_back(event(
                             &domain,
                             now_epoch_ms(),
@@ -1116,7 +998,7 @@ pub(crate) fn inventory_stream(
                 match change {
                     KeyedChange::Baseline(rows) => {
                         if !spec.no_initial {
-                            for pair in initial.unwrap_or(rows) {
+                            for pair in rows {
                                 emit(StreamEventKind::snapshot, pair, vec![]);
                             }
                         }

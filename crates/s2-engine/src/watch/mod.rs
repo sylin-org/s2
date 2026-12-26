@@ -20,7 +20,7 @@ use linqr_stream::{CompleteSnapshot, KeyedChange, KeyedView};
 #[cfg(feature = "media")]
 use linqr_wire::AuthorizedRule;
 use linqr_wire::{AllOrError, KeyedSelection, Questions};
-use linqr_wire::{WireLimits, WireQuery, WireResponse};
+use linqr_wire::WireQuery;
 #[cfg(feature = "media")]
 use s2_spec::AudioSpectrumFrame;
 use s2_spec::{

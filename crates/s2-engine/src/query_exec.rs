@@ -441,45 +441,23 @@ fn ask_rows<T: Queryable>(
 ) -> Result<WireResponse, S2Error> {
     // User input (including namespace item keys) must never become a trace label.
     let label = CanonicalDomain::parse(domain).map_or(T::NAME, |d| d.name());
-    let execute = || {
-        let question = permit
-            .answers(DEFAULT_WIRE_LIMITS)
-            .compile(query)
-            .map_err(WireExecError::<linqr::EvalError>::Wire)?;
+    let question = permit.answers(DEFAULT_WIRE_LIMITS).compile(query)
+        .map_err(|e| {
+            let err = WireExecError::<linqr::EvalError>::Wire(e);
+            tracing::warn!(target: "linqr", event="s2.query.rejected", operation=label, error_kind=err.kind_label());
+            map_schema_wire_error(schema, domain, err)
+        })?;
+    let answer = if tracing::enabled!(target: "linqr", tracing::Level::WARN)
+        || tracing::enabled!(target: "linqr", tracing::Level::INFO)
+        || tracing::enabled!(target: "linqr", tracing::Level::DEBUG)
+    {
+        let monitor = linqr_tracing::TracingMonitor::new(label)
+            .with_error_kinds_only(true).monitor();
+        rows.observe(monitor).ask(&question).map(|(answer, _)| answer)
+    } else {
         rows.ask(&question)
     };
-    let answer = if tracing::enabled!(target:"linqr", tracing::Level::INFO)
-        || tracing::enabled!(target:"linqr", tracing::Level::DEBUG)
-    {
-        let span = tracing::info_span!(target:"linqr", "s2.query", domain=label);
-        let _entered = span.enter();
-        let mut monitor = linqr_tracing::TracingMonitor::new(label).monitor();
-        linqr::Observe::<T>::on_start(&mut monitor, linqr::RunFacts::input(rows.len() as u64));
-        let started = std::time::Instant::now();
-        let result = execute();
-        // PreparedAnswer cannot be observed directly. Report the materialized
-        // answer once, without formatting a query, row, bound value or error.
-        let (status, error_kind, returned) = match &result {
-            Ok(WireResponse::Rows(v) | WireResponse::Groups(v)) => ("ok", "none", v.len()),
-            Ok(WireResponse::Page(page)) => ("ok", "none", page.items.len()),
-            Ok(_) => ("ok", "none", 1),
-            Err(WireExecError::Wire(_)) => ("error", "wire", 0),
-            Err(WireExecError::Source(_)) => ("error", "source", 0),
-        };
-        tracing::info!(target:"linqr", event="s2.query.finish", domain=label,
-            elapsed_us=started.elapsed().as_micros() as u64,
-            input_rows=rows.len(), output_rows=returned, status, error_kind);
-        result
-    } else {
-        execute()
-    };
     answer.map_err(|err| map_schema_wire_error(schema, domain, err))
-}
-
-#[derive(linqr::Queryable, Clone)]
-struct RelationKey {
-    key: String,
-    position: u64,
 }
 
 fn join_budget(domain: &str, parents: usize, children: usize) -> Result<usize, S2Error> {
@@ -494,8 +472,7 @@ fn join_budget(domain: &str, parents: usize, children: usize) -> Result<usize, S
     Ok(budget)
 }
 
-// Wire questions return presented values. Only expose the permitted key to
-// the local relationship, preserving the original parent spelling and order.
+// Only the approved child key crosses into the local relationship.
 fn correlate<P: Clone, C: Queryable>(
     parents: Vec<P>,
     key: impl Fn(&P) -> String,
@@ -507,44 +484,24 @@ fn correlate<P: Clone, C: Queryable>(
 ) -> Result<Vec<P>, S2Error> {
     use linqr::prelude::*;
     let budget = join_budget(domain, parents.len(), children.len())?;
-    let request = WireQuery {
-        select: Some(vec![field.into()]),
-        take: clause.wire_query.take.or(Some(budget)),
-        ..clause.wire_query.clone()
-    };
-    let WireResponse::Rows(values) = ask_rows(permit, children, &request, domain, C::schema())?
-    else {
-        return Err(S2Error::Query {
-            domain: domain.into(),
-            message: "Expected related rows".into(),
-            hint: "Use a nested row filter.".into(),
-        });
-    };
-    let right: Vec<_> = values
-        .into_iter()
-        .filter_map(|row| {
-            let key = match &row[field] {
-                Value::String(s) if field == "service_id" => s.to_ascii_lowercase(),
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => return None,
-            };
-            Some(RelationKey { key, position: 0 })
-        })
-        .collect();
-    let left: Vec<_> = parents
-        .iter()
-        .enumerate()
-        .map(|(position, row)| RelationKey {
-            key: key(row),
-            position: position as u64,
-        })
-        .collect();
+    let keys = permit.compile(&clause.wire_query)
+        .map_err(WireExecError::Wire)
+        .and_then(|rule| rule.matching_keys(children, &[field], budget - parents.len()))
+        .map_err(|err| map_schema_wire_error(C::schema(), domain, err))?;
+    let right: Vec<_> = keys.into_iter().filter_map(|mut tuple| match tuple.pop()? {
+        Scalar::Str(s) if field == "service_id" => Some(s.to_ascii_lowercase()),
+        Scalar::Str(s) => Some(s),
+        Scalar::U64(n) => Some(n.to_string()),
+        Scalar::I64(n) => Some(n.to_string()),
+        _ => None,
+    }).collect();
+    let left: Vec<_> = parents.iter().enumerate()
+        .map(|(position, row)| (key(row), position as u64)).collect();
     let (outer, inner) = locally((&left, &right), budget);
     let matches = if clause.negated {
-        outer.without(inner.on(|p, c| p.key == c.key)).all()
+        outer.without(inner.on(|p, c| p.0 == *c)).all()
     } else {
-        outer.with(inner.on(|p, c| p.key == c.key)).all()
+        outer.with(inner.on(|p, c| p.0 == *c)).all()
     }
     .map_err(|err| S2Error::Query {
         domain: domain.into(),
@@ -553,7 +510,7 @@ fn correlate<P: Clone, C: Queryable>(
     })?;
     Ok(matches
         .into_iter()
-        .map(|row| parents[row.position as usize].clone())
+        .map(|row| parents[row.1 as usize].clone())
         .collect())
 }
 
@@ -878,10 +835,10 @@ mod tracing_tests {
         });
         let log = capture.0.lock().unwrap();
         assert!(log.contains("linqr.start"));
-        assert!(log.contains("domain=") && log.contains("services"));
-        assert_eq!(log.matches("elapsed_us=").count(), 3);
-        assert!(log.contains("output_rows=") && log.contains("error_kind="));
-        assert!(log.contains("wire"));
+        assert!(log.contains("operation=") && log.contains("services"));
+        assert_eq!(log.matches("linqr.finish").count(), 2);
+        assert!(log.contains("elapsed") && log.contains("yielded="));
+        assert!(log.contains("s2.query.rejected") && log.contains("access_denied"));
         assert!(!log.contains(SECRET));
     }
 }
@@ -946,6 +903,8 @@ mod analytics_tests {
         e.set_policy(CapabilityPolicy::for_posture(
             s2_spec::PolicyPosture::OpenLanRead,
         ));
+        assert!(e.for_caller(TrustRing::Lan, true)
+            .execute_str("services having processes where id > 0").is_ok());
         assert!(matches!(
             e.for_caller(TrustRing::Lan, true)
                 .execute_str("services having processes where exe_path = probe"),

@@ -5,35 +5,26 @@ use s2_spec::ServiceRecord;
 mod window {
     use super::*;
     use linqr::prelude::Timestamp;
-    use linqr_stream::TimedInput;
 
     #[test]
     fn sustained_threshold_cancels_when_metric_recovers_before_deadline() {
-        let mut state = Sustained::default();
-        let duration = Duration::from_micros(10);
-        let sample = |us, high| {
-            TimedInput::arrival(
-                Timestamp::from_micros(us),
-                if high {
-                    vec![("cpu".into(), serde_json::json!({"value":90}))]
-                } else {
-                    vec![]
-                },
-            )
+        let mut tracker = Episodes::new(Duration::from_micros(10), 1, Rule::empty()).unwrap();
+        let mut view = KeyedView::new(1);
+        let mut tick = |us, value: Option<u64>| {
+            let rows = value
+                .into_iter()
+                .map(|v| ("cpu".into(), serde_json::json!({"value":v})))
+                .collect();
+            sustained_tick(&mut tracker, &mut view, Timestamp::from_micros(us), rows).unwrap()
         };
-        let tick = |us| TimedInput::tick(Timestamp::from_micros(us));
-        for input in [
-            sample(0, true),
-            tick(0),
-            sample(9, false),
-            tick(10),
-            sample(11, true),
-            tick(20),
-        ] {
-            assert!(state.apply(input, duration).unwrap().is_empty());
+        for (us, value) in [(0, Some(90)), (9, None), (11, Some(90)), (20, Some(92))] {
+            assert!(tick(us, value).is_empty());
         }
-        assert_eq!(state.apply(tick(21), duration).unwrap()[0].0, "cpu");
-        assert!(state.apply(tick(30), duration).unwrap().is_empty());
+        assert_eq!(
+            tick(21, Some(95)),
+            vec![("cpu".into(), serde_json::json!({"value":95}))]
+        );
+        assert!(tick(30, Some(96)).is_empty());
         let spec = crate::parse_watch_query_str(
             CanonicalDomain::Metrics,
             "where current_value > 80 for 10s within 1m",
@@ -175,6 +166,12 @@ fn ordered_inventory_preserves_hidden_keys_and_rejects_partial_snapshots() {
     let rows = read().unwrap();
     assert!(rows.iter().all(|(_, row)| row.get("id").is_none()));
     assert!(rows.iter().any(|(id, _)| id == "EventLog"));
+    let mut expected = FixtureAdapter.services(None).unwrap();
+    expected.sort_by_key(|r| std::cmp::Reverse(r.working_set_mb));
+    assert_eq!(
+        rows.iter().map(|r| &r.0).collect::<Vec<_>>(),
+        expected.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
 
     let overflow = inventory_reader(permit(), &query, || {
         let service = FixtureAdapter.services(None)?.remove(0);

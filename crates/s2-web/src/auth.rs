@@ -243,7 +243,7 @@ pub(super) async fn resolve_caller_ring_and_validate(
 // the listener also drops the OS watcher, with no detached worker to stop.
 struct PolicyWatch {
     path: std::path::PathBuf,
-    signals: linqr_fs::FsSignals,
+    signals: linqr_fs::PathSignals,
     previous: Option<String>,
 }
 
@@ -251,7 +251,7 @@ impl PolicyWatch {
     fn open(path: std::path::PathBuf) -> Option<Self> {
         let parent = path.parent()?;
         std::fs::create_dir_all(parent).ok()?;
-        let signals = linqr_fs::fs.files(parent).signals().ok()?;
+        let signals = linqr_fs::fs.file_signals(&path).ok()?;
         Some(Self {
             path,
             signals,
@@ -283,8 +283,7 @@ impl PolicyWatch {
                 return false;
             }
         };
-        // Directory invalidations can also describe unrelated files or several
-        // notifications for the same atomic rename. Never reapply a stale edit.
+        // Several notifications can describe one edit. Apply it only once.
         if self.previous.as_ref() == Some(&raw) {
             return false;
         }
@@ -352,7 +351,9 @@ mod policy_watch_tests {
         } else {
             "{broken".to_string()
         };
-        fs::write(&path, &raw).unwrap();
+        let temp = dir.join("policy.tmp");
+        fs::write(&temp, &raw).unwrap();
+        fs::rename(temp, &path).unwrap();
         let applied = tokio::time::timeout(Duration::from_secs(4), watcher.next(&engine))
             .await
             .unwrap()

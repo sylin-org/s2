@@ -4,20 +4,14 @@ use super::*;
 // Reactive File Image Stream (`watch '.\pic.jpg' as mjpeg`)
 // ============================================================================
 
-// Watch the parent to survive atomic replacement. FsSignals invalidates the
-// directory, so always check the requested file before decoding another frame.
-pub(super) struct ImageSignals(linqr_fs::FsSignals);
+pub(super) struct ImageSignals(linqr_fs::PathSignals);
 
 #[cfg(test)]
 pub(super) static IMAGE_WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl ImageSignals {
     pub(super) fn attach(path: &str) -> Option<Self> {
-        let parent = Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let signals = linqr_fs::fs.files(parent).signals().ok()?;
+        let signals = linqr_fs::fs.file_signals(path).ok()?;
         #[cfg(test)]
         IMAGE_WATCHERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(Self(signals))
@@ -123,7 +117,7 @@ pub fn stream_file_image_raw(
                 }
                 let sig = file_signature(&st.path);
                 let previous = std::mem::replace(&mut st.last_sig, sig);
-                if sig.is_none() || sig == previous {
+                if sig.is_none() || (st.signals.is_none() && sig == previous) {
                     continue;
                 }
             } else {

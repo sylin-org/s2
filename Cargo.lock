@@ -346,7 +346,7 @@ dependencies = [
 [[package]]
 name = "linqr"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "linqr-macros",
 ]
@@ -354,7 +354,7 @@ dependencies = [
 [[package]]
 name = "linqr-codec"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "linqr",
  "linqr-wire",
@@ -365,7 +365,7 @@ dependencies = [
 [[package]]
 name = "linqr-fs"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "futures-core",
  "linqr",
@@ -377,7 +377,7 @@ dependencies = [
 [[package]]
 name = "linqr-macros"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "linqr-sqlite"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "linqr",
  "linqr-store",
@@ -397,7 +397,7 @@ dependencies = [
 [[package]]
 name = "linqr-store"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "linqr",
  "linqr-store-macros",
@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "linqr-store-macros"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -416,7 +416,7 @@ dependencies = [
 [[package]]
 name = "linqr-stream"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -426,7 +426,7 @@ dependencies = [
 [[package]]
 name = "linqr-tracing"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "linqr",
  "tracing",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "linqr-wire"
 version = "0.2.0"
-source = "git+https://github.com/sylin-org/LinqR?rev=147a5e4#147a5e49d268aa48d3ecce8bc4079e6984777581"
+source = "git+https://github.com/sylin-org/LinqR?rev=63866c2#63866c269ca38604977faaebff903abc7a00851c"
 dependencies = [
  "linqr",
  "serde",

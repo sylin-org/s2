@@ -4,7 +4,7 @@ use crate::{
     DEFAULT_WIRE_LIMITS, DomainQuery, S2Engine, S2Error, S2Response, permits::permit_for_ring,
 };
 use linqr::prelude::{LinqSource, Queryable};
-use linqr_sqlite::{Db, Sqlite, SqliteDriver, quote_ident};
+use linqr_sqlite::{Db, HistoryRetention::MaxRows, HistoryTable, Sqlite, SqliteDriver};
 use linqr_wire::{Questions, WireQuery, WireResponse};
 use s2_spec::{
     CanonicalDomain, DeviceRecord, HostSnapshot, MemoryPool, MetricSample, MutationReceipt,
@@ -14,7 +14,8 @@ use s2_spec::{
 use std::path::Path;
 
 const DEFAULT_CAPACITY: usize = 10_000;
-type Database = Db<'static, SqliteDriver>;
+type Database = Db<'static, SqliteDriver<linqr::SyncAdapter>>;
+type Archive<T> = HistoryTable<linqr::SyncAdapter, T>;
 
 fn failure(e: impl std::fmt::Display) -> S2Error {
     S2Error::Adapter(format!("history: {e}"))
@@ -40,76 +41,17 @@ pub struct Record {
 
 pub struct History {
     db: Database,
-}
-
-fn schema_sql(db: &Database, name: &str) -> Result<Option<String>, S2Error> {
-    db.with_connection(|conn| {
-        conn.query_row(
-            "SELECT (SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1)",
-            [name],
-            |row| row.get(0),
-        )
-    })
-    .map_err(failure)?
-    .map_err(failure)
-}
-
-fn verify<T: Queryable>(db: &Database, name: &str, fresh: bool) -> Result<(), S2Error> {
-    if fresh {
-        db.create_table_named::<T>(name).map_err(failure)?;
-    }
-    db.blocking()
-        .dataset_named::<T>(name)
-        .verify()
-        .map_err(failure)
-}
-
-// Live entity IDs are unique within one snapshot, not across time. LinqR validates
-// and encodes each input. A trigger moves its columns to a sequence-keyed archive
-// inside the same insert savepoint. Only fixed domain names reach this function.
-fn prepare<T: Queryable>(
-    db: &Database,
-    name: &str,
-    fresh: bool,
-    writable: bool,
-) -> Result<(), S2Error> {
-    let input = format!("input_{name}");
-    verify::<T>(db, &input, fresh)?;
-    let fields = db
-        .with_connection(|conn| {
-            conn.query_row(
-            "SELECT group_concat(printf('\"%w\" %s',name,type), ', ') FROM pragma_table_info(?1)",
-            [&input], |row| row.get::<_, String>(0))
-        })
-        .map_err(failure)?
-        .map_err(failure)?;
-    let ddl = format!(
-        "CREATE TABLE {} (sample_sequence INTEGER PRIMARY KEY, {fields})",
-        quote_ident(name)
-    );
-    match schema_sql(db, name)? {
-        None if fresh => db.execute_batch(&ddl).map_err(failure)?,
-        None => return Err(failure(format!("missing history table {name}"))),
-        Some(existing) if existing != ddl => {
-            return Err(failure(format!("schema drift on {name}")));
-        }
-        _ => {}
-    }
-    if !writable {
-        return Ok(());
-    }
-    db.execute_batch(&format!(r#"
-        CREATE TEMP TRIGGER capture_{name} AFTER INSERT ON "{input}" BEGIN
-            INSERT INTO journal(recorded_at_ms, category, source)
-            VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'sample', '{name}');
-            INSERT INTO "{name}" SELECT last_insert_rowid(), * FROM "{input}" WHERE rowid = NEW.rowid;
-            DELETE FROM "{input}" WHERE rowid = NEW.rowid;
-        END;
-        CREATE TEMP TRIGGER expire_{name} AFTER DELETE ON journal
-        WHEN OLD.source = '{name}' AND OLD.category = 'sample' BEGIN
-            DELETE FROM "{name}" WHERE sample_sequence = OLD.sequence;
-        END;
-    "#)).map_err(failure)
+    journal: Archive<Record>,
+    processes: Archive<ProcessRecord>,
+    services: Archive<ServiceRecord>,
+    memory: Archive<MemoryPool>,
+    storage: Archive<StorageVolume>,
+    devices: Archive<DeviceRecord>,
+    sockets: Archive<SocketBinding>,
+    metrics: Archive<MetricSample>,
+    capacity: Option<usize>,
+    // Keep other users of this connection outside the multi-table transaction.
+    access: std::sync::Mutex<()>,
 }
 
 impl History {
@@ -121,45 +63,102 @@ impl History {
     }
 
     fn connect(path: &Path, capacity: Option<usize>) -> Result<Self, S2Error> {
-        let db = Sqlite::open(path).map_err(failure)?;
-        let writable = capacity.is_some();
-        db.execute_batch(if writable {
+        if capacity.is_none() && !path.is_file() {
+            return Err(failure("missing history archive"));
+        }
+        let db = Sqlite::open(path).map_err(failure)?.blocking();
+        db.execute_batch(if capacity.is_some() {
             "BEGIN IMMEDIATE"
         } else {
             "PRAGMA query_only=ON; BEGIN"
         })
         .map_err(failure)?;
-        let fresh = db
-            .with_connection(|conn| {
-                conn.query_row(
-                    "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-            })
-            .map_err(failure)?
-            .map_err(failure)?;
-        verify::<Record>(&db, "journal", fresh)?;
-        prepare::<ProcessRecord>(&db, "processes", fresh, writable)?;
-        prepare::<ServiceRecord>(&db, "services", fresh, writable)?;
-        prepare::<MemoryPool>(&db, "memory", fresh, writable)?;
-        prepare::<StorageVolume>(&db, "storage", fresh, writable)?;
-        prepare::<DeviceRecord>(&db, "devices", fresh, writable)?;
-        prepare::<SocketBinding>(&db, "sockets", fresh, writable)?;
-        prepare::<MetricSample>(&db, "metrics", fresh, writable)?;
-        if let Some(capacity) = capacity {
-            db.execute_batch(&format!(
-                "
-            DELETE FROM journal WHERE sequence IN
-                (SELECT sequence FROM journal ORDER BY sequence DESC LIMIT -1 OFFSET {capacity});
-            CREATE TEMP TRIGGER bound_history AFTER INSERT ON journal BEGIN
-                DELETE FROM journal WHERE sequence <= NEW.sequence - {capacity};
-            END;"
-            ))
-            .map_err(failure)?;
+        let fresh = capacity.is_some()
+            && db
+                .with_connection(|conn| {
+                    conn.query_row(
+                        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .map_err(failure)?
+                .map_err(failure)?;
+
+        // A missing table in an existing archive is drift, even for a writer.
+        fn open<T: Queryable>(
+            db: &Database,
+            name: &str,
+            fresh: bool,
+            cap: Option<usize>,
+        ) -> Result<Archive<T>, S2Error> {
+            if !fresh {
+                let table = db.open_history_readonly::<T>(name).map_err(failure)?;
+                if cap.is_none() {
+                    return Ok(table);
+                }
+            }
+            db.open_history(
+                name,
+                MaxRows(cap.ok_or_else(|| failure("missing history capacity"))?),
+            )
+            .map_err(failure)
         }
-        db.execute_batch("COMMIT").map_err(failure)?;
-        Ok(Self { db })
+        let history = Self {
+            journal: open(&db, "journal", fresh, capacity)?,
+            processes: open(&db, "processes", fresh, capacity)?,
+            services: open(&db, "services", fresh, capacity)?,
+            memory: open(&db, "memory", fresh, capacity)?,
+            storage: open(&db, "storage", fresh, capacity)?,
+            devices: open(&db, "devices", fresh, capacity)?,
+            sockets: open(&db, "sockets", fresh, capacity)?,
+            metrics: open(&db, "metrics", fresh, capacity)?,
+            db,
+            capacity,
+            access: std::sync::Mutex::new(()),
+        };
+        if !fresh && capacity.is_some() {
+            history.reconcile()?;
+        }
+        history.db.execute_batch("COMMIT").map_err(failure)?;
+        Ok(history)
+    }
+
+    // The journal owns the shared budget. Each domain retains exactly the
+    // suffix represented by its remaining sample records, even on a smaller reopen.
+    fn reconcile(&self) -> Result<(), S2Error> {
+        let counts = self
+            .journal
+            .table()
+            .query(|r| r.category == "sample")
+            .group_by(|r| r.source)
+            .select(|g| (g.key(), g.count()))
+            .all()
+            .map_err(failure)?;
+        macro_rules! retain {
+            ($($name:ident),+) => {$({
+                let name = stringify!($name);
+                let keep = counts.iter().find(|(s,_)|s==name).map_or(0,|(_,n)|*n);
+                if self.$name.count().map_err(failure)? > keep as u64 {
+                    if keep == 0 {
+                        self.db.clear_table_named(name).map_err(failure)?;
+                    } else {
+                        self.trim(&self.$name, name, keep as usize)?;
+                    }
+                }
+            })+};
+        }
+        retain!(
+            processes, services, memory, storage, devices, sockets, metrics
+        );
+        Ok(())
+    }
+
+    fn trim<T: Queryable>(&self, _: &Archive<T>, name: &str, keep: usize) -> Result<(), S2Error> {
+        self.db
+            .open_history::<T>(name, MaxRows(keep))
+            .map_err(failure)?;
+        Ok(())
     }
 
     fn default_path() -> Result<std::path::PathBuf, S2Error> {
@@ -185,17 +184,51 @@ impl History {
 
     fn append(&self, category: &str, payload: &impl serde::Serialize) -> Result<(), S2Error> {
         let json = serde_json::to_string(payload).map_err(failure)?;
-        self.db
-            .with_connection(|conn| {
-                conn.execute(
-                    "INSERT INTO journal(recorded_at_ms, category, source, payload)
-             VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), ?1, 'local', ?2)",
-                    [category, &json],
-                )
-            })
-            .map_err(failure)?
-            .map_err(failure)?;
-        Ok(())
+        self.write(category, "local", Some(json), || Ok(1))
+            .map(|_| ())
+    }
+
+    fn write(
+        &self,
+        category: &str,
+        source: &str,
+        mut payload: Option<String>,
+        append: impl FnOnce() -> Result<usize, S2Error>,
+    ) -> Result<usize, S2Error> {
+        let cap = self.capacity.ok_or_else(|| failure("read-only archive"))?;
+        let _guard = self.access.lock().map_err(failure)?;
+        self.db.execute_batch("BEGIN IMMEDIATE").map_err(failure)?;
+        let result = (|| {
+            let n = append()?;
+            let previous = self
+                .journal
+                .latest_sequence()
+                .map_err(failure)?
+                .unwrap_or(0);
+            let last = previous
+                .checked_add(i64::try_from(n).map_err(failure)?)
+                .ok_or_else(|| failure("journal sequence exhausted"))?;
+            let recorded_at_ms = crate::adapter::now_epoch_ms();
+            let records: Vec<_> = (previous..last)
+                .map(|seq| Record {
+                    sequence: seq + 1,
+                    recorded_at_ms,
+                    category: category.into(),
+                    source: source.into(),
+                    payload: payload.take(),
+                })
+                .collect();
+            self.journal.append(&records).map_err(failure)?;
+            if last > cap as i64 {
+                self.reconcile()?;
+            }
+            self.db.execute_batch("COMMIT").map_err(failure)?;
+            Ok(n)
+        })();
+        if result.is_err() {
+            self.db.execute_batch("ROLLBACK").map_err(failure)?;
+        }
+        result
     }
 
     pub fn record_snapshot(&self, snapshot: &HostSnapshot) -> Result<(), S2Error> {
@@ -212,10 +245,9 @@ impl History {
 
     /// Owner-only journal. Never expose opaque payloads through the query command.
     pub fn records(&self) -> Result<Vec<Record>, S2Error> {
-        self.db
-            .blocking()
-            .table_named::<Record>("journal")
-            .query(Record::rule(|r| r.sequence > 0).test())
+        let _guard = self.access.lock().map_err(failure)?;
+        self.journal
+            .table()
             .order_by(|r| r.sequence)
             .all()
             .map_err(failure)
@@ -230,21 +262,24 @@ impl History {
             ));
         }
         authorize(engine, domain)?;
-        fn store<T: Queryable>(db: &Database, name: &str, rows: &[T]) -> Result<usize, S2Error> {
-            db.insert_named(name, rows).map_err(failure)?;
-            Ok(rows.len())
-        }
-        let db = &self.db;
         let adapter = engine.adapter();
-        let name = &format!("input_{}", domain.name());
+        let name = domain.name();
+        macro_rules! store {
+            ($table:ident, $read:expr) => {{
+                let rows = $read;
+                self.write("sample", name, None, || {
+                    self.$table.append(&rows).map_err(failure)
+                })
+            }};
+        }
         match domain {
-            CanonicalDomain::Processes => store(db, name, &adapter.processes()?),
-            CanonicalDomain::Services => store(db, name, &adapter.services(None)?),
-            CanonicalDomain::Memory => store(db, name, &adapter.memory_pools()?),
-            CanonicalDomain::Storage => store(db, name, &adapter.storage_volumes()?),
-            CanonicalDomain::Devices => store(db, name, &adapter.devices()?.0),
-            CanonicalDomain::Sockets => store(db, name, &adapter.sockets()?),
-            CanonicalDomain::Metrics => store(db, name, &adapter.metrics()?),
+            CanonicalDomain::Processes => store!(processes, adapter.processes()?),
+            CanonicalDomain::Services => store!(services, adapter.services(None)?),
+            CanonicalDomain::Memory => store!(memory, adapter.memory_pools()?),
+            CanonicalDomain::Storage => store!(storage, adapter.storage_volumes()?),
+            CanonicalDomain::Devices => store!(devices, adapter.devices()?.0),
+            CanonicalDomain::Sockets => store!(sockets, adapter.sockets()?),
+            CanonicalDomain::Metrics => store!(metrics, adapter.metrics()?),
             _ => Err(invalid(domain, "unsupported collection")),
         }
     }
@@ -263,27 +298,27 @@ impl History {
             ));
         }
         macro_rules! ask {
-            ($ty:ty) => {{
-                let permit = permit_for_ring::<$ty>(domain, engine.caller_ring, &policy);
+            ($table:ident) => {{
+                let permit = permit_for_ring(domain, engine.caller_ring, &policy);
                 let plan = permit
                     .answers(DEFAULT_WIRE_LIMITS)
                     .compile(query)
                     .map_err(|e| invalid(domain, e))?;
-                self.db
-                    .blocking()
-                    .table_named::<$ty>(domain.name())
+                let _guard = self.access.lock().map_err(failure)?;
+                self.$table
+                    .table()
                     .ask(&plan)
                     .map_err(|e| invalid(domain, e))
             }};
         }
         match domain {
-            CanonicalDomain::Processes => ask!(ProcessRecord),
-            CanonicalDomain::Services => ask!(ServiceRecord),
-            CanonicalDomain::Memory => ask!(MemoryPool),
-            CanonicalDomain::Storage => ask!(StorageVolume),
-            CanonicalDomain::Devices => ask!(DeviceRecord),
-            CanonicalDomain::Sockets => ask!(SocketBinding),
-            CanonicalDomain::Metrics => ask!(MetricSample),
+            CanonicalDomain::Processes => ask!(processes),
+            CanonicalDomain::Services => ask!(services),
+            CanonicalDomain::Memory => ask!(memory),
+            CanonicalDomain::Storage => ask!(storage),
+            CanonicalDomain::Devices => ask!(devices),
+            CanonicalDomain::Sockets => ask!(sockets),
+            CanonicalDomain::Metrics => ask!(metrics),
             _ => Err(invalid(domain, "unsupported collection")),
         }
     }
@@ -514,6 +549,19 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_history_rolls_back_samples_if_journal_append_fails() {
+        let (engine, history) = fixture(4);
+        history.capture(&engine, PROCESSES).unwrap();
+        history
+            .db
+            .execute_batch("CREATE UNIQUE INDEX reject_repeat ON journal(source)")
+            .unwrap();
+        assert!(history.capture(&engine, PROCESSES).is_err());
+        assert_eq!(history.records().unwrap().len(), 1);
+        assert_eq!(history.processes.count().unwrap(), 1);
+    }
+
+    #[test]
     fn sqlite_history_reopens_and_rejects_schema_drift() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         std::fs::create_dir_all(&dir).unwrap();
@@ -525,13 +573,18 @@ mod tests {
         let engine = S2Engine::new(Arc::new(FixtureAdapter));
         let store = History::open(&path, 4).unwrap();
         store.capture(&engine, PROCESSES).unwrap();
+        store.capture(&engine, PROCESSES).unwrap();
+        store
+            .record_snapshot(&crate::capture_host_snapshot(engine.adapter().as_ref()).unwrap())
+            .unwrap();
         drop(store);
         let reader = History::connect(&path, None).unwrap();
-        assert_eq!(reader.records().unwrap().len(), 1);
+        assert_eq!(reader.records().unwrap().len(), 3);
         assert!(reader.capture(&engine, PROCESSES).is_err());
         drop(reader);
-        let store = History::open(&path, 4).unwrap();
-        assert_eq!(store.records().unwrap().len(), 1);
+        let store = History::open(&path, 2).unwrap();
+        assert_eq!(store.records().unwrap().len(), 2);
+        assert_eq!(store.processes.count().unwrap(), 1);
         store
             .db
             .execute_batch("ALTER TABLE journal RENAME COLUMN source TO broken")
