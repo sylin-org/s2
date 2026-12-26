@@ -588,12 +588,19 @@ mod tests {
             .filter(|p| matches!(p.medium, MemoryMedium::vram | MemoryMedium::shared_gpu))
         {
             assert!(pool.total_mb > 0);
-            assert_eq!(
-                pool.used_mb + pool.available_mb,
-                pool.total_mb,
-                "expected used_mb + available_mb == total_mb for {}",
-                pool.id
-            );
+            if pool.available_measured {
+                assert_eq!(
+                    pool.used_mb + pool.available_mb,
+                    pool.total_mb,
+                    "expected used_mb + available_mb == total_mb for measured pool {}",
+                    pool.id
+                );
+            } else {
+                // Headless / Microsoft Basic Render Driver reports capacity_only:
+                // S² must never fabricate free headroom when live usage is unmeasured.
+                assert_eq!(pool.measurement_kind, s2_spec::MemoryMeasurementKind::capacity_only);
+                assert_eq!(pool.available_mb, 0);
+            }
             if pool.medium == MemoryMedium::vram {
                 assert!(pool.id.starts_with("vram-gpu-"));
                 assert!(pool.dedicated);
@@ -1438,10 +1445,22 @@ mod tests {
         let devices = adapter
             .namespace_audio_devices()
             .expect("namespace_audio_devices");
-        let default_pb = devices
+        let Some(default_pb) = devices
             .iter()
             .find(|d| d.direction == AudioDirection::Playback && d.is_default)
-            .expect("expected active default playback device on Windows host");
+        else {
+            // Headless Windows VMs (e.g. GitHub Actions) have no active playback endpoint:
+            // verify audio capture fails honestly rather than panicking or fabricating audio.
+            let (tx, _rx) = broadcast::channel::<Arc<RawAudioChunk>>(4);
+            let stop = Arc::new(AtomicBool::new(false));
+            assert!(
+                adapter
+                    .start_audio_capture(None, AudioDirection::Playback, tx, stop)
+                    .is_err(),
+                "expected honest error when no default playback endpoint exists"
+            );
+            return;
+        };
         assert!(default_pb.channels >= 1);
         assert!(default_pb.sample_rate_hz >= 8_000);
         assert!(!default_pb.layout.is_empty());
