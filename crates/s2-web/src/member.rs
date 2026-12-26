@@ -12,10 +12,11 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use koi_wire::member;
 use s2_spec::TrustRing;
 use std::{io, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     time::timeout,
 };
 
@@ -41,7 +42,7 @@ pub(super) async fn metrics(
             .get(header::CONTENT_TYPE)
             .is_some_and(|v| v == "application/json")
         || has_forwarding_headers(&headers)
-        || !id(&pin)
+        || !member::valid_key_id(&pin)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -171,23 +172,6 @@ pub(super) async fn relay(
     })
 }
 
-fn id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn validate(line: &str, name: &str, pin: &str) -> bool {
-    let Some(line) = line.strip_suffix('\n') else {
-        return false;
-    };
-    let mut fields = line.split(' ');
-    matches!((fields.next(),fields.next(),fields.next(),fields.next(),fields.next(),fields.next()),
-        (Some("KOI/2"),Some("member"),Some(host),Some(caller),Some(target),None)
-        if host == name && caller != target && id(caller) && id(target) && target == pin)
-}
-
 fn valid_request(req: &Request, name: &str) -> bool {
     let h = req.headers();
     let mut hosts = h.get_all(header::HOST).iter();
@@ -206,31 +190,34 @@ fn valid_request(req: &Request, name: &str) -> bool {
             .any(|k| k.as_str().starts_with("x-koi-") || k.as_str().starts_with("x-forwarded-"))
 }
 
+async fn identity(lookup: MemberLookup) -> io::Result<(String, String)> {
+    tokio::task::spawn_blocking(move || lookup())
+        .await
+        .map_err(io::Error::other)?
+        .filter(|(name, key)| {
+            name.starts_with("s2.") && member::valid_name(name) && member::valid_key_id(key)
+        })
+        .ok_or_else(denied)
+}
+
+#[cfg(any(unix, test))]
 async fn serve<S>(mut stream: S, app: Router, lookup: MemberLookup) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let name = timeout(Duration::from_secs(3), async {
-        let mut line = Vec::with_capacity(200);
-        while line.len() < 400 {
-            let byte = stream.read_u8().await?;
-            line.push(byte);
-            if byte == b'\n' {
-                break;
-            }
-        }
-        let line = std::str::from_utf8(&line).map_err(|_| denied())?;
-        let (name, pin) = tokio::task::spawn_blocking(move || lookup())
-            .await
-            .map_err(io::Error::other)?
-            .ok_or_else(denied)?;
-        if !validate(line, &name, &pin) {
-            return Err(denied());
-        }
-        stream.write_all(format!("READY {line}").as_bytes()).await?;
+        let (name, pin) = identity(lookup).await?;
+        member::accept_on(&mut stream, &name, &pin).await?;
         Ok::<_, io::Error>(name)
     })
     .await??;
+    serve_http(stream, app, name).await
+}
+
+async fn serve_http<S>(stream: S, app: Router, name: String) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let app = app
         .layer(axum::Extension(Ingress(TrustRing::Mesh)))
         .layer(from_fn(move |req: Request, next: Next| {
@@ -254,50 +241,36 @@ where
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::sync::Arc;
-    use tokio::net::windows::named_pipe::NamedPipeClient;
-    use tokio::sync::Semaphore;
-
-    async fn next() -> io::Result<NamedPipeClient> {
-        let mut pipe =
-            timeout(Duration::from_secs(3), s2_adapter_windows::koi_pipe::open()).await??;
-        timeout(Duration::from_secs(3), pipe.write_all(b"KOI/2 accept s2\n")).await??;
-        // No handshake clock runs until Koi assigns an authenticated member.
-        pipe.readable().await?;
-        Ok(pipe)
-    }
-
     pub(super) async fn listen(app: Router, lookup: MemberLookup) -> io::Result<()> {
-        let slots = Arc::new(Semaphore::new(64));
-        let mut waiters = tokio::task::JoinSet::new();
-        for _ in 0..4 {
-            let (slots, app, lookup) = (slots.clone(), app.clone(), lookup.clone());
-            waiters.spawn(async move {
-                let mut active = tokio::task::JoinSet::new();
-                let mut delay = 1;
-                loop {
-                    let permit = slots.clone().acquire_owned().await.expect("open");
-                    let before = tokio::time::Instant::now();
-                    if let Ok(pipe) = next().await {
-                        let (app, lookup) = (app.clone(), lookup.clone());
-                        active.spawn(async move {
-                            let _permit = permit;
-                            let _ = serve(pipe, app, lookup).await;
-                        });
-                        while active.try_join_next().is_some() {}
-                        delay = 1;
-                        if before.elapsed() < Duration::from_millis(10) {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                    } else {
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
-                        delay = (2 * delay).min(15);
-                    }
+        let mut listener =
+            member::MemberListener::bind_with("s2", s2_adapter_windows::koi_pipe::open)?;
+        let mut active = tokio::task::JoinSet::new();
+        let mut delay = 1;
+        loop {
+            while active.try_join_next().is_some() {}
+            if active.len() >= 64 {
+                active.join_next().await;
+            }
+            let Ok((name, key)) = identity(lookup.clone()).await else {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(15);
+                continue;
+            };
+            delay = 1;
+            let Ok((stream, _caller)) = listener.accept(&name, &key).await else {
+                continue;
+            };
+            // A registration can wait across a rename or key change. Recheck
+            // the current binding before granting Mesh access to HTTP.
+            let (lookup, app) = (lookup.clone(), app.clone());
+            active.spawn(async move {
+                let (current, pin) = identity(lookup).await?;
+                if current != name || key != pin {
+                    return Err(denied());
                 }
+                serve_http(stream, app, name).await
             });
         }
-        let _ = waiters.join_next().await;
-        Err(io::Error::other("Koi accept worker stopped"))
     }
 }
 
@@ -398,12 +371,22 @@ pub(super) async fn run(app: Router, lookup: Option<MemberLookup>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn exact_member_only() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn exact_member_only() {
+        async fn check(line: &str, pin: &str) -> bool {
+            let (mut client, mut stream) = tokio::io::duplex(512);
+            client.write_all(line.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            member::accept_on(&mut stream, "s2.test.lab", pin)
+                .await
+                .is_ok()
+        }
         let a = "a".repeat(64);
         let b = "b".repeat(64);
         let line = format!("KOI/2 member s2.test.lab {a} {b}\n");
-        assert!(validate(&line, "s2.test.lab", &b));
+        assert!(check(&line, &b).await);
         for bad in [
             line.replace("member", "local"),
             line.replace(&a, &b),
@@ -412,7 +395,7 @@ mod tests {
             line.replace(&a, &a.to_uppercase()),
             line.replace('\n', "\r\n"),
         ] {
-            assert!(!validate(&bad, "s2.test.lab", &b));
+            assert!(!check(&bad, &b).await);
         }
     }
     #[tokio::test]
@@ -434,6 +417,9 @@ mod tests {
         for (host, ok) in [
             ("s2.test.lab", true),
             ("localhost", false),
+            ("s2.test.lab\r\nForwarded: for=127.0.0.1", false),
+            ("s2.test.lab\r\nX-Forwarded-Host: localhost", false),
+            ("s2.test.lab\r\nHost: s2.test.lab", false),
             ("s2.test.lab\r\nX-Koi-Caller: local", false),
             ("s2.test.lab\r\nOrigin: https://elsewhere", false),
         ] {

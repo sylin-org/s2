@@ -1,11 +1,11 @@
 //! One registration worker per ordinary S² server. Koi's lifecycle stream
 //! wakes it on restart without polling the host or keeping media active.
+use futures_util::{Stream, StreamExt};
+use koi_wire::{ClientError, DaemonLifecycle};
 use s2_engine::{S2Engine, assemble_machine_card};
-use s2_fleet::{KoiBridge, KoiRegistrar, http_client};
+use s2_fleet::{KoiBridge, KoiRegistrar};
 use s2_spec::CardMode;
-use std::{io, sync::Arc, time::Duration};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -20,10 +20,9 @@ pub(super) fn start(
     proxy_port: u16,
 ) -> Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
     let bridge = KoiBridge::from_env();
-    let endpoint = http_client::parse_peer_url(bridge.url()?).ok()?;
-    let registrar = KoiRegistrar::pending(bridge, port, proxy_port)?;
+    let registrar = KoiRegistrar::pending(bridge.clone(), port, proxy_port)?;
     let (stop, rx) = oneshot::channel();
-    let worker = tokio::spawn(run(engine, mode, port, registrar, endpoint, rx));
+    let worker = tokio::spawn(run(engine, mode, port, registrar, bridge, rx));
     Some((stop, worker))
 }
 
@@ -32,7 +31,7 @@ async fn run(
     mode: CardMode,
     port: u16,
     mut registrar: KoiRegistrar,
-    endpoint: http_client::ParsedPeerUrl,
+    bridge: KoiBridge,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut delay = RETRY;
@@ -40,12 +39,19 @@ async fn run(
         let connected = tokio::select! {
             biased;
             _ = &mut stop => break,
-            result = timeout(Duration::from_secs(4), connect(&endpoint)) => result,
+            result = timeout(Duration::from_secs(4), session(&bridge)) => result,
         };
         if let Ok(Ok(session)) = connected {
             let mut instance = session.as_ref().map(|(id, _)| id.clone());
             let mut retry_local = false;
-            let lost = wait_for_stop(session);
+            let lost = async move {
+                let Some((_, mut stream)) = session else {
+                    return std::future::pending::<()>().await;
+                };
+                // Stopping, a new Ready, lost transport or malformed data all
+                // require a fresh connection and a new instance check.
+                let _ = stream.next().await;
+            };
             tokio::pin!(lost);
             loop {
                 // A single owner serializes offer replacement, health, and
@@ -103,101 +109,29 @@ async fn run(
     let _ = tokio::task::spawn_blocking(move || registrar.shutdown()).await;
 }
 
-type Session = Option<(String, BufReader<TcpStream>)>;
-
-async fn connect(endpoint: &http_client::ParsedPeerUrl) -> io::Result<Session> {
-    let http_client::ParsedPeerUrl {
-        host,
-        port,
-        base_path,
-    } = endpoint;
-    if host
-        .chars()
-        .chain(base_path.chars())
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut socket = TcpStream::connect((host.as_str(), *port)).await?;
-    let authority = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.clone()
+async fn session(
+    bridge: &KoiBridge,
+) -> Result<
+    Option<(
+        String,
+        impl Stream<Item = Result<DaemonLifecycle, ClientError>> + Unpin + use<>,
+    )>,
+    (),
+> {
+    let client = bridge.client().ok_or(())?;
+    let mut stream = match client.watch_lifecycle().await {
+        Ok(stream) => stream,
+        Err(ClientError::Api { status: 404, .. }) => return Ok(None), // 2.0 heartbeat only
+        Err(_) => return Err(()),
     };
-    // Request a close-delimited HTTP/1.0 body. No HTTP chunk framing is
-    // allowed to become part of the SSE data.
-    socket.write_all(format!(
-        "GET {base_path}/v1/lifecycle HTTP/1.0\r\nHost: {authority}:{port}\r\nAccept: text/event-stream\r\n\r\n"
-    ).as_bytes()).await?;
-    let mut input = BufReader::new(socket);
-    Ok(ready(&mut input).await?.map(|id| (id, input)))
-}
-
-async fn line(input: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {
-    let mut buf = String::new();
-    (&mut *input).take(4096).read_line(&mut buf).await?;
-    if !buf.ends_with('\n') {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(buf.trim_end().to_owned())
-}
-
-async fn ready(input: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<String>> {
-    let status = line(input).await?;
-    match status.split_whitespace().nth(1) {
-        Some("200") => {}
-        // A daemon without the stream still gets instance checks at heartbeat.
-        Some("404") => return Ok(None),
-        _ => return Err(io::ErrorKind::InvalidData.into()),
-    }
-    let mut sse = false;
-    loop {
-        let header = line(input).await?;
-        if header.is_empty() {
-            break;
+    match stream.next().await {
+        Some(Ok(DaemonLifecycle::Ready { instance_id })) if !instance_id.trim().is_empty() => {
+            Ok(Some((instance_id, stream)))
         }
-        if let Some((name, value)) = header.split_once(':') {
-            if name.eq_ignore_ascii_case("transfer-encoding") {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            if name.eq_ignore_ascii_case("content-type") {
-                sse = value
-                    .split(';')
-                    .next()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
-            }
-        }
-    }
-    if !sse {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    #[derive(serde::Deserialize)]
-    struct Event {
-        state: String,
-        instance_id: String,
-    }
-    loop {
-        let field = line(input).await?;
-        if let Some(data) = field.strip_prefix("data:") {
-            let event: Event = serde_json::from_str(data)?;
-            if event.state != "ready" || event.instance_id.trim().is_empty() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            return Ok(Some(event.instance_id));
-        }
-    }
-}
-
-async fn wait_for_stop(session: Session) {
-    let Some((_, mut input)) = session else {
-        return std::future::pending().await;
-    };
-    // Koi sends keepalive comments and at most one further event (stopping).
-    // Reconnect on that transition, a silent connection, EOF or malformed data.
-    while let Ok(Ok(field)) = timeout(Duration::from_secs(45), line(&mut input)).await {
-        if !field.is_empty() && !field.starts_with(':') {
-            return;
-        }
+        Some(Ok(DaemonLifecycle::Stopping { .. }))
+        | Some(Ok(DaemonLifecycle::Ready { .. }))
+        | Some(Err(_))
+        | None => Err(()),
     }
 }
 
@@ -205,39 +139,70 @@ async fn wait_for_stop(session: Session) {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
 
-    const SSE: &str = "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+    const SSE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
     #[tokio::test]
     async fn only_ready_starts_a_session() {
-        let mut missing = b"HTTP/1.0 404 Not Found\r\n\r\n".as_slice();
-        assert!(ready(&mut missing).await.unwrap().is_none());
-        for event in [
-            r#"{"state":"stopping","instance_id":"abc"}"#,
-            r#"{"state":"ready","instance_id":""}"#,
-            r#"{"state":"unknown","instance_id":"abc"}"#,
-            "not-json",
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge = KoiBridge::new(Some(format!("http://{}", listener.local_addr().unwrap())));
+        for (event, expected) in [
+            ("404", 0),
+            ("403", -1),
+            (r#"{"state":"stopping","instance_id":"abc"}"#, -1),
+            (r#"{"state":"ready","instance_id":""}"#, -1),
+            (r#"{"state":"unknown","instance_id":"abc"}"#, -1),
+            ("not-json", -1),
+            (r#"{"state":"ready","instance_id":"abc"}"#, 1),
         ] {
-            let msg = format!("{SSE}event: lifecycle\ndata: {event}\n\n");
-            assert!(ready(&mut msg.as_bytes()).await.is_err());
+            let response = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap() > 0 && !line.ends_with("\r\n\r\n")
+                {
+                }
+                let msg = if matches!(event, "404" | "403") {
+                    format!("HTTP/1.1 {event} Error\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    let data = format!("event: lifecycle\ndata: {event}\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{data}\r\n0\r\n\r\n",
+                        data.len()
+                    )
+                };
+                socket.write_all(msg.as_bytes()).await.unwrap();
+            };
+            let ((), result) = tokio::join!(response, session(&bridge));
+            assert_eq!(
+                match result {
+                    Err(()) => -1,
+                    Ok(None) => 0,
+                    Ok(Some((id, _))) => {
+                        assert_eq!(id, "abc");
+                        1
+                    }
+                },
+                expected
+            );
         }
-        let long = format!("{SSE}{}\n", "a".repeat(4097));
-        assert!(ready(&mut long.as_bytes()).await.is_err());
-        let chunked = SSE.replace("200 OK", "200 OK\r\nTransfer-Encoding: chunked");
-        assert!(ready(&mut chunked.as_bytes()).await.is_err());
     }
 
     #[tokio::test]
     async fn lifecycle_eof_restores_offers_before_heartbeat_and_stops_cleanly() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let endpoint = http_client::parse_peer_url(&url).unwrap();
-        let registrar = KoiRegistrar::pending(KoiBridge::new(Some(url)), 7722, 17722).unwrap();
+        let bridge = KoiBridge::new(Some(url));
+        let registrar = KoiRegistrar::pending(bridge.clone(), 7722, 17722).unwrap();
         let engine = Arc::new(S2Engine::new(Arc::new(s2_engine::FixtureAdapter)));
         let (tx, rx) = oneshot::channel();
         let mut stop = Some(tx);
-        let task = tokio::spawn(run(engine, CardMode::Ro, 7722, registrar, endpoint, rx));
+        let task = tokio::spawn(run(engine, CardMode::Ro, 7722, registrar, bridge, rx));
         let mut events = None;
         let mut epoch = 0;
         let mut counts = [0; 3];
@@ -246,11 +211,13 @@ mod tests {
             loop {
                 let (socket,_) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(socket);
-                let request = line(&mut reader).await.unwrap();
+                let mut request=String::new();
+                reader.read_line(&mut request).await.unwrap();
                 let mut length = 0;
                 loop {
-                    let header = line(&mut reader).await.unwrap();
-                    if header.is_empty() {break;}
+                    let mut header=String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {break;}
                     if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = v.trim().parse::<usize>().unwrap();
                     }
@@ -269,7 +236,7 @@ mod tests {
                         events=Some(socket);
                         continue;
                     }
-                    "/v1/status" => json!({"instance_id":epoch.to_string()}),
+                    "/v1/status" => json!({"version":"2.1","api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"instance_id":epoch.to_string()}),
                     "/v1/certmesh/https-info" => json!({"active":false}),
                     "/v1/routes" => {route_writes+=1;json!({})}
                     "/v1/offers" => {
@@ -284,13 +251,13 @@ mod tests {
                             assert_eq!(offers[1]["port"],17722);
                             counts[epoch]+=1;
                         }
-                        json!({})
+                        json!({"revision":1})
                     }
-                    "/v1/evidence/readiness" => {
+                    "/v1/evidence/readiness/batch" => {
                         assert_eq!(counts[epoch],1);
                         let req:Value=serde_json::from_slice(&buf).unwrap();
-                        doctor=req["observer"]=="s2.doctor";
-                        json!({})
+                        doctor=req[2]["observer"]=="s2.doctor";
+                        json!({"revision":1})
                     }
                     "/v1/routes/s2" => json!({}),
                     other=>panic!("unexpected path {other}"),

@@ -9,3 +9,7 @@ linqr-fs = { path = "../LinqR/adapters/linqr-fs" }
 linqr-stream = { path = "../LinqR/adapters/linqr-stream" }
 linqr-codec = { path = "../LinqR/adapters/linqr-codec" }
 linqr-tracing = { path = "../LinqR/adapters/linqr-tracing" }
+
+# Optional sibling Koi checkout
+# [patch."https://github.com/sylin-org/koi"]
+# koi-wire = { path = "../koi/crates/koi-wire" }

@@ -6,8 +6,8 @@ records package ownership, verification and outstanding LinqR requests. The
 
 ## 1. Where the project stands
 
-Start with Rust 1.91 or newer and `cargo build --locked`. Cargo fetches LinqR
-at `147a5e4`. To change both repositories together, follow the
+Start with Rust 1.92 or newer and `cargo build --locked`. Cargo fetches LinqR
+at `63866c2` and `koi-wire` at `df9d75fb`. For local LinqR changes, follow the
 [local patch instructions](CONTRIBUTING.md#local-linqr-development). Before a
 release check, disable local patches and verify the Git source with `cargo tree -i linqr`.
 
@@ -84,7 +84,7 @@ builds passed. See the ledger for the tested revision and per-package counts.
 4. **0% Idle Load:** All capture hubs, audio taps, event bridges, console watches, update polls, and Web Console streams MUST be demand-activated and tear down completely when the last subscriber disconnects.
 5. **Strictest-Ring Privacy & Zero Downgrade:**
    - Default `TrustRing::Local`: `system.display.capture`, `system.display.preview`, `system.display.virtual`, `system.console`, `system.audio.devices.recording`, `system.file.read`, `system.clipboard` (`stream=Off`).
-   - Verified Koi peers MUST use `KoiVerifiedTransport` (CA PEM from `/v1/certmesh/web-root`, strict TLS, zero `-k`, zero silent downgrade to ambient HTTP).
+   - Use `koi-wire` for verified `KOI/2` requests. A failed member call must never fall back to ambient HTTP.
    - Live remote mutations require verified Koi mesh identity AND explicit policy authorization (`--posture mesh_ops` or explicit grants).
 6. **Greenfield Cleanliness & Single-Flow Discipline:** Keep `/api/v1/s2` as the single execution pipeline — never add duplicate bespoke REST endpoints for capabilities that flow through `S2Engine::execute`. Keep `s2-spec` as the single source of truth for contracts.
 7. **Zero Secrets / Zero Hardware PII in Git:** Never commit LAN IPs, usernames, SSH keys, tokens, serial numbers, or real desktop/audio captures.
@@ -99,7 +99,7 @@ builds passed. See the ledger for the tested revision and per-package counts.
 - **Cross-target Clippy locally on Windows:** `.\scripts\build-release.ps1 -Check` runs strict Clippy for `x86_64-unknown-linux-musl` and `x86_64-unknown-freebsd` directly on Windows, catching `#[cfg(unix)]` / Linux / FreeBSD lints before shipping!
 - **PowerShell -> SSH script line endings:** Always strip `\r` (or write LF bytes) when piping inline shell scripts from Windows PowerShell to remote Unix hosts (`systemd` / `runit` / `OpenRC` treat trailing `\r` as part of unit names!).
 - **Deployment.** Check which service manager owns the installed binary. Use the existing service name and restart only after verifying the artifact. Typical commands for a service named `s2` are `sudo systemctl restart s2` on systemd, `sudo sv restart s2` on runit, `sudo rc-service s2 restart` on OpenRC and `sudo service s2 restart` on FreeBSD. Restore the executable's SELinux context if the platform requires it. Windows desktop capture and audio need an interactive session.
-- **Windows `curl.exe` + private Koi CA:** Windows `curl.exe` uses Schannel, which fails with error 60 against private CAs lacking public CRL/OCSP endpoints. `KoiVerifiedTransport` passes `--ssl-no-revoke` strictly on `#[cfg(windows)]` while keeping full `--cacert` + hostname + expiry verification.
+- **Windows member calls** use the SYSTEM Koi pipe. See the [pipe identity and broker checks](docs/adapters/windows.md#14-koi-member-calls-on-windows).
 - **Serde tagged-enum `"kind"` collision trap:** `S2Response` uses `#[serde(tag = "kind")]` — never give a flattened payload struct a serialized field named `"kind"` (use `#[serde(rename = "node_kind")]`, as on `NamespaceReadReport` and `NamespaceDescriptor`).
 
 ---

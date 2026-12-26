@@ -23,7 +23,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-windows/src/identity.r
 | `dxgi_capture_60hz` | Tracked capability (`system.display.capture`) | Persistent DXGI Desktop Duplication + on-GPU `VideoProcessorBlt` + WIC encoders (`display.rs`) |
 | `win32_media_foundation` | Tracked capability (media pipelines) | Inbox Media Foundation H.264/AAC MFTs (including AMD AMF hardware MFT quirks) + WIC decode (`media.rs`) |
 | `win32_push_events` | Tracked capability (`system.events`) | Native COM `IMMNotificationClient` + kernel `RegNotifyChangeKeyValue` push bus (`events.rs`, `audio.rs`) |
-| `koi_verified_https` | Fleet verified transport (`s2-fleet`) | Windows `curl.exe` Schannel `--ssl-no-revoke` with strict private Certmesh CA verification (`s2-fleet/src/lib.rs`) |
+| `KOI/2` | [Member calls](../../crates/s2-fleet/src/member.rs) | SYSTEM pipe identity checks and limited local broker access for standard users. |
 
 ## Recorded lessons
 
@@ -174,14 +174,11 @@ Declared cold (no hardware probing) in `crates/s2-adapter-windows/src/identity.r
   - `crates/s2-adapter-windows/src/media.rs`: `MfH264Encoder::populate_sps_pps`, `live_open_h264_encoder_with_options_auto_and_off`
   - `crates/s2-engine/src/fmp4.rs`: `annex_b_to_avcc`
 
-### 14. Windows `curl.exe` Schannel revocation failure against private mesh CAs (`--ssl-no-revoke`)
+### 14. Koi member calls on Windows
 
-- OS quirk / trap: Windows' inbox `curl.exe` uses Schannel instead of OpenSSL, and Schannel enforces external CRL/OCSP revocation checks by default even with an explicit `--cacert <pem>`. Private LAN certmesh CAs (such as Koi's `*.internal` Web Root CA fetched from `/v1/certmesh/web-root`) do not publish public OCSP/CRL endpoints, so Schannel fails every HTTPS request with `curl: (60) schannel: the revocation status is unknown`.
-- Observed live symptom: rolling out `s2` across the 8-machine LAN and running `s2 lan/all suitable inference` from `workstation-01` failed all 5 Koi-verified HTTPS peers (`https://s2.*.internal`) with error 60 while S2-03's zero-downgrade guard refused to fall back to ambient HTTP.
-- Adapter decision: pass `--ssl-no-revoke` strictly on `#[cfg(windows)]` in `KoiVerifiedTransport` alongside `--cacert <koi-web-root.pem> --proto =https --proto-redir =https`. This skips only external CRL/OCSP revocation lookups while keeping full CA signature chain, hostname, and certificate expiry verification (never `-k` or `--insecure`).
-- Capability handle: `koi_verified_https` *(fleet verified transport)*
-- Code and test anchor:
-  - `crates/s2-fleet/src/lib.rs`: `KoiVerifiedTransport::post_json_verified`
+S² uses `koi-wire` to reach a verified peer through local Koi. The [Windows pipe adapter](../../crates/s2-adapter-windows/src/koi_pipe.rs) checks the server identity before the `KOI/2` handshake.
+
+If Windows denies a standard user access to the pipe before the handshake, the CLI can request supported reads through the elevated local S² service on `127.0.0.1:7722`. The service checks the target key again. A failed member handshake ends the request. See [Check a member route](../HOWTO.md#check-a-member-route).
 
 ### GPU readings and driver limits can have different quality
 

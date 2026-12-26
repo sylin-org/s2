@@ -7,7 +7,7 @@ The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://git
 **Explore the namespace** with `s2 capability.inventory`. Try `s2 playback.volume`, `s2 recording.inventory`, `s2 battery.present` and `s2 power select source,battery.charge,external.online`. [Read the resource guide](docs/namespaces/USAGE.md).
 
 [![S²:Prelude](https://img.shields.io/badge/Release-S%C2%B2%3APrelude%20(pre--1.0)-indigo.svg)](VISION.md#prelude)
-[![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.91%2B)-orange.svg)](Cargo.toml)
+[![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.92%2B)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20FreeBSD-blue.svg)](#workspace-architecture)
 [![Memory Safety](https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D%20core-brightgreen.svg)](#workspace-architecture)
 [![Interfaces](https://img.shields.io/badge/Interfaces-CLI%20%7C%20HTTP%2FSSE%20%7C%202--Tool%20MCP-purple.svg)](#cli-http-and-mcp-interfaces)
@@ -17,8 +17,10 @@ The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://git
 
 S² is currently in [S²:Prelude](VISION.md#prelude) (all releases before `1.0.0`); everyday CLI, HTTP, and MCP workflows are the working baseline, and APIs can evolve cleanly before `1.0.0`.
 
-Install Rust 1.91 or newer. Cargo fetches LinqR at `147a5e4` on the first build.
+Install Rust 1.92 or newer. Cargo fetches LinqR (`63866c2`) and `koi-wire` (`df9d75fb`) on the first build.
 You only need the S² repository.
+
+For [Koi 2.1](#koi-mesh-integration-optional), set `KOI_URL` if the local API uses a custom address and `KOI_TOKEN_FILE` if it requires a token. Set `KOI_DISABLED=1` to run without Koi.
 
 ```sh
 git clone https://github.com/sylin-org/s2.git
@@ -86,7 +88,7 @@ The same [discovery rules](docs/CODEC.md#caller-scoped-discovery) cover all 41 r
 | :--- | :--- | :--- |
 | CLI (`s2 ...`) | Agents with shell access | Preview a mutation with `--dry-run`. |
 | Stdio MCP (`s2 mcp --read-only`) | Claude Desktop, Cursor, Windsurf, or sandboxed local agents | `--read-only` blocks live mutations (allows `--dry-run`) and sets `readOnlyHint: true`; `--posture local_only` tightens local rules |
-| Streamable HTTP MCP (`POST /mcp`) | Remote or mesh-attached agents via `s2 serve --read-only` or Koi HTTPS | Enforces `--read-only`, `--locked`, `CapabilityPolicy`, and `Host`/`Origin` validation |
+| Streamable HTTP MCP (`POST /mcp`) | Local agents via `s2 serve --read-only` or LAN callers via Koi HTTPS | Enforces `--read-only`, `--locked`, `CapabilityPolicy`, and `Host`/`Origin` validation |
 
 Add S² to Claude Code in read-only mode:
 
@@ -208,16 +210,21 @@ All capture, audio FFT, media pipelines (`as mjpeg`, `as mp4`, `as wav`), and ev
 
 ## Koi mesh integration (optional)
 
-**Joined a Koi Certmesh?** With member routing available on both machines and the elevated S² services running, run `s2 lan/all metrics --json` or choose **Live via Koi** on a verified card in the [local console](http://localhost:7722/). [Automatic member routing](docs/findings/automatic-members.md) needs no curl, viewer files or per-target tokens. Check the queried hosts as well as failures and skips. An offline machine can disappear from discovery.
+S² runs on its own. If you use [Koi](https://github.com/sylin-org/koi) 2.1, the same three settings work across companion apps.
 
-Ordinary Koi HTTPS enters S² as `lan`. The authenticated member path earns `mesh` and each receiving machine applies its capability policy. Screen access defaults to `local`. The separate v1 experiments for [one protected target](docs/epics/koi-caller-trust.md#outbound-cli-queries) and [multiple pinned viewers](docs/epics/multi-target-viewers.md) use curl and explicit configuration.
+| Setting | When to use it |
+| --- | --- |
+| `KOI_URL` | Set the local daemon’s HTTP base URL. The default is `http://127.0.0.1:5641`. |
+| `KOI_DISABLED=1` | Skip Koi and keep standalone commands, the web console and mDNS available. |
+| `KOI_TOKEN_FILE` | Point to a private API bearer file if the local daemon requires authentication. S² sends it only to a literal loopback address. |
 
-[Koi](https://github.com/sylin-org/koi) is an optional local LAN service providing mDNS/DNS discovery and Certmesh HTTPS routing. S² has zero Cargo dependency on Koi and works standalone when Koi is absent. When a local Koi daemon responds at `http://localhost:5641` (override via `S2_KOI_URL`; disable via `S2_NO_KOI=1` or `--no-koi`):
+For legacy deployments, `S2_KOI_URL` is the fallback URL and `S2_NO_KOI=1` still disables Koi. See [companion settings](docs/HOWTO.md#koi-companion-settings) for precedence and file permissions.
 
-- `s2 serve` registers an ordinary HTTPS route and publishes `s2-web` and `s2-mcp` together. It [restores the offers after Koi restarts](docs/findings/verified-fleet-routes.md#automatic-offer-recovery), including when Koi starts after S². The two endpoints report listener readiness separately from `s2.doctor` host health.
-- `s2 lan cards` tags peers as `verified` (matched against Koi's signed Certmesh roster) or `ambient` (unverified mDNS), so `s2 lan cards where trust=verified` filters to verified peers.
-- `s2 explain <target>` joins Koi routing, offers, and readiness with S² listening sockets, owning processes, services, and `doctor` anomalies in one trace.
-- `s2 lan/all suitable inference vram=12GiB ram=16GiB` evaluates verified fleet hosts read-only, enforcing single-device VRAM limits and honest measurement scopes.
+On joined machines with the elevated S² service running, try `s2 lan cards where trust=verified` followed by `s2 lan/all metrics --json`. In the [local console](http://127.0.0.1:7722/), choose **Live via Koi** on a verified card. Check which hosts replied and which failed or were skipped.
+
+S² uses the pure-Rust `koi-wire` client for `KOI/2` member connections. Local Koi handles mutual machine authentication automatically. The receiving service applies its `mesh` policy. A failed member connection never falls back to ambient HTTP. No external HTTP client is required.
+
+The ordinary HTTPS route published by `s2 serve` has `lan` permissions. The server also publishes `s2-web` and `s2-mcp` together and [restores them after a Koi restart](docs/findings/verified-fleet-routes.md#automatic-offer-recovery). Use `s2 explain s2` to compare route and readiness information with local sockets and processes.
 
 ## Security, footprint, and uninstall
 
@@ -248,7 +255,7 @@ S² is an 8-crate Rust 2024 workspace. `#![forbid(unsafe_code)]` is enforced eve
 | [`crates/s2-adapter-windows`](crates/s2-adapter-windows) | Win32, DXGI 1.4 + GPU `VideoProcessorBlt`, PDH GPU memory, WIC, WASAPI, Media Foundation H.264/AAC, SetupAPI/CfgMgr32, IP Helper, `NtQuerySystemInformation`, and Win32 SCM via `windows-rs`. | Windows, isolated FFI modules |
 | [`crates/s2-adapter-linux`](crates/s2-adapter-linux) | `/proc`, `/sys`, DRM + `0x10de`-gated `nvidia-smi`, `systemd`/`OpenRC`/`runit`, PipeWire/PulseAudio, modular `desktop/` sub-adapters (GNOME D-Bus portal, KDE, COSMIC, Hyprland, wlroots, X11, headless), `/dev/vcsa*`+`/dev/vcsu*`, and `ffmpeg` media ladder. | `#![forbid(unsafe_code)]`, compiles on Linux and Windows |
 | [`crates/s2-adapter-freebsd`](crates/s2-adapter-freebsd) | `sysctl`, reclaimable ZFS ARC, ZFS multi-dataset pool dedup + `geom`, `pciconf` + `ifconfig`, `rc.d` + `daemon(8)` child aggregation, `sockstat`, native OSS `/dev/sndstat` + `mixer`, and `pkg`/`freebsd-update`. | `#![forbid(unsafe_code)]`, zero third-party deps |
-| [`crates/s2-fleet`](crates/s2-fleet) | LAN mDNS (`_s2._tcp.local.`) discovery/advertising, strict `KoiVerifiedTransport` (Certmesh CA PEM, zero downgrade), parallel fan-out, and workload recommender. | `#![forbid(unsafe_code)]`, platform-agnostic |
+| [`crates/s2-fleet`](crates/s2-fleet) | LAN mDNS (`_s2._tcp.local.`) discovery/advertising, verified `KOI/2` member calls through `koi-wire`, parallel fan-out, and workload recommender. | `#![forbid(unsafe_code)]`, platform-agnostic |
 | [`crates/s2-web`](crates/s2-web) | Axum HTTP/1.1 router (`/api/v1/s2`, `/api/v1/policy`, `/api/v1/tile/{target}`, `/api/v1/{koi,codec,proto}`, `POST /mcp`), embedded zero-CDN Web Console, and SSE/Multipart/fMP4/binary streaming. | `#![forbid(unsafe_code)]`, platform-agnostic |
 | [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` CLI (`serve`, `launch`, `mcp`, `setup`), text/JSON/binary renderers, and NDJSON/multipart `watch`. | `#![forbid(unsafe_code)]`, Windows, Linux, FreeBSD |
 

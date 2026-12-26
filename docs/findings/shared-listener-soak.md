@@ -2,13 +2,15 @@
 
 **23 December 2026** · Koi local main `1887cdb4` · Linux x86-64 · Debian 13
 
+These measurements cover an earlier test harness. For current deployments, use [automatic member routing](automatic-members.md).
+
 ## What ran
 
 Three four-thread physical hosts ran a disposable, isolated Certmesh space. The viewer used one loopback port with two TLS names. An HTTPS client on that host validated each certificate against the disposable CA, sent the corresponding SNI, Host and capability, and consumed both streams concurrently. Koi transported the responses over direct LAN connections with the v1 member protocol. SSH carried setup and measurement commands only.
 
-- **Metrics target** ran the S² release with `serve-protected --read-only` under a separate dynamic UID. It sampled the native Linux adapter every 500 ms. The [watch engine](../../crates/s2-engine/src/watch.rs) emits the initial rows and subsequent changes. The client counted JSON records containing `cpu.total`. An interval without a CPU change can span multiple polls.
-- **Frame target** ran the S² web server with the [fixture adapter](../../crates/s2-web/examples/protected_fixture.rs). It generated moving 640 × 360 RGB test frames at 10 Hz. The client checked multipart boundaries, sequence numbers, content length, image signature and width and discarded each payload. Only this temporary consumer allowed Mesh display capture. The test never accessed a real screen, camera, microphone or audio device.
-- **Viewer** used the [Koi release-mode driver](../../scripts/interop/koi_soak.rs), which embeds Koi’s Certmesh, protected listener and HTTPS handler. The installed daemon, its DNS integration, browser trust store and ordinary fleet traffic were outside the test. The two existing control connections count toward its idle TCP baseline.
+- **Metrics target** ran the read-only S² test service under a separate dynamic UID. It sampled the native Linux adapter every 500 ms. The [watch engine](../../crates/s2-engine/src/watch/mod.rs) emits the initial rows and subsequent changes. The client counted JSON records containing `cpu.total`. An interval without a CPU change can span multiple polls.
+- **Frame target** ran the S² web server with a synthetic adapter. It generated moving 640 × 360 RGB test frames at 10 Hz. The client checked multipart boundaries, sequence numbers, content length, image signature and width and discarded each payload. Only this temporary consumer allowed Mesh display capture. The test never accessed a real screen, camera, microphone or audio device.
+- **Viewer** used the [Koi release-mode driver](../../scripts/interop/koi_soak.rs), which embeds Koi’s Certmesh, test listener and HTTPS handler. The installed daemon, its DNS integration, browser trust store and ordinary fleet traffic were outside the test. The two existing control connections count toward its idle TCP baseline.
 
 The test recorded 20 seconds before client launch and 32 seconds after client exit. From seconds 100–150 a second reader consumed the same image stream at around two frames per second. From seconds 200–250 a fresh reader requested the same stream at full speed. The primary streams stayed open throughout.
 
@@ -57,20 +59,9 @@ The largest CPU cost came from producing and encoding the test pattern. Adding a
 
 Resident memory remained above the cold baseline after disconnect. The native metrics process returned to its original thread count about nine seconds after client exit. A single recovery period cannot distinguish retained allocator capacity from a leak. The next useful test is repeated connect and disconnect cycles over several hours, checking for a rising post-disconnect baseline. The moving pattern compresses well, so this run cannot predict the cost of a busy desktop at 30 Hz, a particular compositor, or saturation of transport buffers.
 
-## Repeat the check
+## Historical setup
 
-Use a workstation with PowerShell 7, Python 3.11+, OpenSSH, a Linux x86-64 Rust container image and an offline Cargo registry matching Koi. Use three distinct physical Debian 13 x86-64 machines with strict pinned OpenSSH aliases, Python 3, systemd, noninteractive sudo and mutual LAN connectivity. Set `$Viewer`, `$Metrics` and `$Frames` to those aliases. The temporary Koi processes require high TCP ports reachable on the test LAN. The driver checks the existing S² and Koi service states and the availability of the private local fixture socket.
-
-```powershell
-.\scripts\build-release.ps1 -Check
-.\scripts\build-koi-soak.ps1 -KoiRoot ..\koi-prepare-main -Registry koi-linux-cargo
-python -X utf8 scripts/interop/soak_lab.py --koi .build/soak/koi_soak --desk $Viewer --metrics $Metrics --frames $Frames --seconds 300 > .build/soak-full.jsonl
-python -X utf8 scripts/interop/soak_report.py .build/soak-full.jsonl
-```
-
-The [controller](../../scripts/interop/soak_lab.py) transfers only locally built artifacts over verified SSH and checks their hashes. It starts transient units with a 15-minute lifetime, creates in-memory identities, and supplies configuration through private pipes. The [load client](../../scripts/interop/soak_client.py) runs on the viewer. Per-process sampling covers the three Koi processes and the two S² consumers. The client and monitoring tools are excluded. The [report](../../scripts/interop/soak_report.py) uses the anonymized JSONL counters. Keep raw logs local.
-
-After the run, verify the final `clean` record. If the controller is interrupted, use the unique `run` value in the first log record to inspect the corresponding temporary units and paths under `/run` and `/opt` on all three machines. Remove only that run’s files after its units stop.
+The [controller](../../scripts/interop/soak_lab.py) transferred locally built artifacts over verified SSH and checked their hashes. The [load client](../../scripts/interop/soak_client.py) ran on the viewer. The [report](../../scripts/interop/soak_report.py) used anonymized counters from three Koi processes and two S² consumers, excluding the client and monitoring tools.
 
 | Tested artifact | SHA-256 prefix |
 | --- | --- |
@@ -78,4 +69,4 @@ After the run, verify the final `clean` record. If the controller is interrupted
 | S² native release | `54baf23599dda9e8` |
 | S² synthetic consumer | `ab8f5d07e7360984` |
 
-See also the [collection contract and isolated integration checks](../epics/multi-target-viewers.md).
+See the [multi-target results](../epics/multi-target-viewers.md#joint-acceptance-checks) for the earlier isolation tests.

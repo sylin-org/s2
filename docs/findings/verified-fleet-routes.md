@@ -34,15 +34,15 @@ Interface removal and reattachment after a successful join was a separate failur
 
 Koi main now includes startup and interface recovery at `977d7c77`. A persisted web mapping survived a Koi restart in the specialist's test while the session MCP offer needed republication.
 
-The [opt-in outbound viewers](../epics/multi-target-viewers.md) can address configured protected peers directly. Ordinary fleet coverage still depends on Koi publication and multicast recovery.
+On Koi 2.1, [check the member route](../HOWTO.md#check-a-member-route) with `GET /v1/peers/s2`. A verified roster entry can lack a callable route.
 
 ## Automatic offer recovery
 
-The [ordinary server worker](../../crates/s2-cli/src/koi_lifecycle.rs) keeps a separate LAN-classified loopback listener for the lifetime of `s2 serve`. It can start before Koi. It listens to the local Operator's `GET /v1/lifecycle` SSE stream, pauses on stopping or loss of the connection, and retries with a delay that doubles from one second to a maximum of 30 seconds. A successful registration resets the delay. `--no-koi`, `S2_NO_KOI=1` and the protected listener bypass the worker.
+The [ordinary server worker](../../crates/s2-cli/src/koi_lifecycle.rs) keeps a separate LAN-classified loopback listener for the lifetime of `s2 serve`. It can start before Koi. It listens to the local Operator's `GET /v1/lifecycle` SSE stream, pauses on stopping or loss of the connection, and retries with a delay that doubles from one second to a maximum of 30 seconds. A successful registration resets the delay. `--no-koi` or `KOI_DISABLED=1` skips the worker.
 
 On every ready event, including a reconnect to the same instance, the [registrar](../../crates/s2-fleet/src/koi.rs) checks the live daemon ID and current HTTPS mapping. It replaces the complete `s2` owner set with one `PUT /v1/offers`. Both offers use the same isolated upstream and generation. After confirming that the instance ID still matches, it reports HTTP readiness for each endpoint and separate host health for `s2.doctor`. Failed submissions retry. Reconnects leave the durable operator route alone. A route pointing elsewhere blocks republication.
 
-If HTTPS is still starting, S² can initially report local-only offers. It checks again after five seconds. The 60-second health refresh checks the instance and current URL, refreshing evidence with a 90-second lifetime. A daemon returning 404 for lifecycle uses that periodic check. Without an instance ID, S² replaces the pair on each heartbeat. Only the ordinary web and MCP offers participate. No viewer credential or protected route enters the catalog.
+If HTTPS is still starting, S² can initially report local-only offers. It checks again after five seconds. The 60-second health refresh checks the instance and current URL, refreshing evidence with a 90-second lifetime. A daemon returning 404 for lifecycle uses that periodic check. Without an instance ID, S² replaces the pair on each heartbeat. Only the ordinary web and MCP offers participate. The registrar batches the three reports and retries them individually only on HTTP 404.
 
 ### Restart check
 
@@ -52,6 +52,6 @@ If HTTPS is still starting, S² can initially report local-only offers. It check
 
 With one Linux release process running throughout, the first pair and three evidence rows appeared 0.82 seconds after Koi began accepting requests. The next two Koi instances restored the pair and all three reports in 1.03 seconds each. These are local observations in a network-isolated container. They measure registration, not multicast propagation to other machines.
 
-### Separate client prerequisite
+### Check the current client
 
-Two Debian 13 observers each queried 14 cards. Eleven hosts had verified routes including the observer. All eleven failed locally because curl was absent. Installing the distribution packages `curl` and `libcurl4t64` restored projected metrics from all eleven on each observer, without a service restart. A later sample found 12 routed responses from 15 cards on each observer. All twelve returned projected rows. Three cards on each observer still had no route. The updated transport reports a missing curl executable as `capability_unavailable` and names the calling machine as the place to install it. This diagnostic was verified separately with curl absent from the test CLI search path.
+Run `s2 lan/all metrics --json` on the observer. Compare per-host failures with the routes that observer sees. The pure-Rust `koi-wire` client asks local Koi to prove both machines’ identities over `KOI/2`. If that fails, S² reports the failure for that peer and keeps the successful replies.

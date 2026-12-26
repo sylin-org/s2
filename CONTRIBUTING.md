@@ -4,9 +4,7 @@ Contributions are welcome, especially OS/distro audits, sub-adapters for Linux c
 
 ## Prerequisites and workspace setup
 
-Install Rust 1.91 or newer with Cargo and Clippy. From a clean checkout, the
-first build downloads LinqR from Git. The [manifest](Cargo.toml) pins all seven
-direct dependencies to `147a5e4` and [Cargo.lock](Cargo.lock) records the full commit.
+Install Rust 1.92 or newer with Cargo and Clippy. The first build fetches the Git revisions pinned in the [manifest](Cargo.toml). LinqR uses `63866c2` and `koi-wire` uses `df9d75fb`. [Cargo.lock](Cargo.lock) records both full commits.
 
 ```sh
 git clone https://github.com/sylin-org/s2.git

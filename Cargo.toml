@@ -14,10 +14,11 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+koi-wire = { git = "https://github.com/sylin-org/koi", rev = "df9d75fb" }
 s2-spec = { path = "crates/s2-spec" }
 s2-adapter-windows = { path = "crates/s2-adapter-windows" }
 s2-adapter-linux = { path = "crates/s2-adapter-linux" }

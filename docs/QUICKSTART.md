@@ -4,8 +4,8 @@ Build `s2` from source and walk through host triage, unquoted queries, dry-run s
 
 ## Prerequisites and build
 
-Use Rust 1.91 or newer on Windows, Linux or FreeBSD. Cargo fetches the
-pinned LinqR revision automatically. A sibling checkout is only useful for
+Use Rust 1.92 or newer on Windows, Linux or FreeBSD. Cargo fetches the
+pinned LinqR and `koi-wire` revisions automatically. A sibling checkout is useful for
 [local LinqR development](../CONTRIBUTING.md#local-linqr-development).
 
 ```bash
@@ -186,7 +186,7 @@ s2 serve --port 7722
 # s2 serve --bind 0.0.0.0:7722 --no-mdns --no-koi
 ```
 
-Open `http://127.0.0.1:7722/` (`Accept: text/html`) in a browser, or `https://s2.<machine>.<suffix>` when local [Koi](https://github.com/sylin-org/koi) is running (`http://127.0.0.1:5641`, overridable via `S2_KOI_URL`), to open the embedded Web Console (Cards, Live, Workbench, Connect, Ask, Settings, About):
+Open the [local Web Console](http://127.0.0.1:7722/) on the machine running S².
 
 - Live streams Audio Output, Audio Input / Mic, Host Metrics, Live OS Events, Screen Preview (`<canvas>` `createImageBitmap`), and Linux Console (`system.console`).
 - Settings > Policy adjusts the persistent 4-ring exposure matrix (`off < local < mesh < lan` across `read`, `stream`, `write`, and `run`, stored in `~/.s2/policy.json`).
@@ -207,16 +207,16 @@ curl -s -N "http://127.0.0.1:7722/api/v1/s2?c=watch%20processes%20--changes-only
 
 ### Optional Koi mesh triage and trust filtering
 
-When local [Koi](https://github.com/sylin-org/koi) is present (no Cargo dependency; S² runs standalone without it), `s2` adds signed Certmesh provenance to fleet cards and joins Koi routes with local OS telemetry:
+S² looks for Koi at `KOI_URL` (default `http://127.0.0.1:5641`). Use `KOI_DISABLED=1` to skip it or `KOI_TOKEN_FILE` to supply the path to a private local API token. See [companion settings](HOWTO.md#koi-companion-settings) for PowerShell and shell examples.
 
-```bash
-# Filter LAN fleet cards to Certmesh-verified machines (vs ambient unverified mDNS)
+```sh
 s2 lan cards where trust=verified
-
-# Full-stack causal trace: Koi routes/offers/readiness + S² sockets/processes/services/doctor
+s2 lan/all metrics --json
 s2 explain s2
 s2 explain 7722
 ```
+
+For a verified remote call, run the elevated S² service on each joined machine. The pure-Rust `koi-wire` client opens a `KOI/2` connection through local Koi, which proves both machine identities. In the local console, choose **Live via Koi**. If a verified machine is missing from the results, [check its member route](HOWTO.md#check-a-member-route).
 
 ### Connect an MCP client (stdio or Streamable HTTP, 2 tools, under 250 tokens)
 
@@ -225,7 +225,7 @@ s2 explain 7722
 s2 mcp --read-only
 ```
 
-You can also call the same 2-tool JSON-RPC 2.0 MCP surface over Streamable HTTP (`POST /mcp`) on `s2 serve`, or over Koi Mesh HTTPS at `https://s2.<machine>.internal/mcp` (respecting `--read-only`):
+For Streamable HTTP, use `POST /mcp` on `s2 serve`. A published Koi HTTPS URL such as `https://s2.<machine>.<suffix>/mcp` carries `lan` permissions. The server’s `--read-only` flag applies on both paths.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7722/mcp \

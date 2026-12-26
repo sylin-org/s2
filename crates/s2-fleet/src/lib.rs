@@ -9,7 +9,6 @@ pub use member::open_member;
 pub use member::open_pinned;
 #[cfg(windows)]
 pub use member::{suggestion_read, workload_read};
-mod viewer;
 
 pub use advertise::MdnsAdvertiser;
 pub use koi::{KoiBridge, KoiRegistrar, KoiSpaceContext, PeerSignals, TransportAssurance};
@@ -23,13 +22,10 @@ use s2_spec::{CardTrust, FleetFailureKind, KoiSpaceSummary, MachineCard, Version
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 /// Canonical mDNS service type advertised and browsed by S² LAN nodes.
@@ -43,10 +39,6 @@ const STATIC_CARD_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_EXEC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_EXEC_READ_TIMEOUT: Duration = Duration::from_secs(6);
 const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
-const KOI_CA_CACHE_TTL: Duration = Duration::from_secs(300);
-
-static CA_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Returns `true` when `cmd` performs a live remote state mutation (not `--dry-run`).
 ///
 /// Mutating commands include:
@@ -199,22 +191,8 @@ pub trait VerifiedHttpsTransport: Send + Sync + 'static {
     }
 }
 
-struct CachedWebRoot {
-    pem_path: PathBuf,
-    fetched_at: Instant,
-}
-
-impl Drop for CachedWebRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.pem_path);
-    }
-}
-
-/// Joined peers use Koi's authenticated member transport. Explicit pinned
-/// viewer configurations use the separate HTTPS viewer contract.
 pub struct KoiVerifiedTransport {
     koi: KoiBridge,
-    cached_ca: Mutex<Option<CachedWebRoot>>,
 }
 
 impl fmt::Debug for KoiVerifiedTransport {
@@ -226,223 +204,8 @@ impl fmt::Debug for KoiVerifiedTransport {
 }
 
 impl KoiVerifiedTransport {
-    /// Creates a verified HTTPS transport sourcing its Certmesh Web Root CA from `koi`.
     pub fn new(koi: KoiBridge) -> Self {
-        Self {
-            koi,
-            cached_ca: Mutex::new(None),
-        }
-    }
-
-    fn ensure_ca_pem_path(&self) -> Result<PathBuf, S2Error> {
-        let mut guard = self
-            .cached_ca
-            .lock()
-            .map_err(|_| S2Error::Adapter("Koi CA cache mutex poisoned".to_owned()))?;
-
-        if let Some(ref cached) = *guard
-            && cached.fetched_at.elapsed() < KOI_CA_CACHE_TTL
-            && cached.pem_path.is_file()
-        {
-            return Ok(cached.pem_path.clone());
-        }
-
-        let pem = self.koi.fetch_web_root_pem().map_err(|e| {
-            S2Error::Adapter(format!(
-                "failed to fetch Koi certmesh web-root CA: {e}"
-            ))
-        })?;
-
-        let path = write_private_temp_pem(&pem)?;
-        *guard = Some(CachedWebRoot {
-            pem_path: path.clone(),
-            fetched_at: Instant::now(),
-        });
-        Ok(path)
-    }
-    fn post_json_verified_classified(
-        &self,
-        https_url: &str,
-        payload: &[u8],
-        connect_timeout: Duration,
-        read_timeout: Duration,
-        viewer: Option<(&viewer::Origin, &str)>,
-    ) -> Result<S2Response, (FleetFailureKind, String)> {
-        if viewer.is_none() {
-            return member::post(&self.koi, https_url, payload, connect_timeout, read_timeout);
-        }
-        if let Some((origin, _)) = viewer
-            && origin.url != https_url
-        {
-            return Err((
-                FleetFailureKind::TransportError,
-                "protected viewer origin mismatch".into(),
-            ));
-        }
-        let normalized_base = normalize_https_base_url(https_url)
-            .map_err(|e| (FleetFailureKind::TransportError, e.to_string()))?;
-        let pem_path = self
-            .ensure_ca_pem_path()
-            .map_err(|e| (FleetFailureKind::TransportError, e.to_string()))?;
-
-        let exec_url = format!("{normalized_base}/api/v1/s2");
-        let connect_secs = format!("{:.3}", connect_timeout.as_secs_f64().max(0.1));
-        let max_secs = format!(
-            "{:.3}",
-            (connect_timeout + read_timeout).as_secs_f64().max(0.5)
-        );
-        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-
-        let mut cmd = Command::new(curl_bin);
-        // Disable user curlrc files before any other argument.
-        cmd.arg("--disable")
-            .arg("--cacert")
-            .arg(&pem_path)
-            .arg("--silent")
-            .arg("--show-error")
-            .arg("--proto")
-            .arg("=https")
-            .arg("--proto-redir")
-            .arg("=https");
-        // Windows `curl.exe` uses Schannel, which fails with error 60 ("revocation status is
-        // unknown") against private mesh CAs that do not publish public OCSP/CRL endpoints.
-        // `--ssl-no-revoke` skips only external revocation lookups while preserving strict
-        // CA chain, hostname, and certificate expiry validation against `--cacert`.
-        #[cfg(windows)]
-        cmd.arg("--ssl-no-revoke");
-
-        let private_input;
-        let input = if let Some((origin, token)) = viewer {
-            private_input = viewer::curl_input(token, payload)?;
-            cmd.args([
-                "--http1.1",
-                "--noproxy",
-                "*",
-                "--resolve",
-                &origin.resolve,
-                "--basic",
-                "--config",
-                "-",
-            ]);
-            private_input.as_slice()
-        } else {
-            cmd.args(["--data-binary", "@-"]);
-            payload
-        };
-
-        let mut child = cmd
-            .arg("--connect-timeout")
-            .arg(&connect_secs)
-            .arg("--max-time")
-            .arg(&max_secs)
-            .arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("-H")
-            .arg("Accept: application/json")
-            .arg("-X")
-            .arg("POST")
-            .arg("-w")
-            .arg("\n%{http_code}")
-            .arg(&exec_url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return (FleetFailureKind::CapabilityUnavailable,
-                        format!("capability_unavailable: verified Koi HTTPS requires local `{curl_bin}`. Install curl on the calling machine and check PATH."));
-                }
-                (
-                    FleetFailureKind::TransportError,
-                    format!(
-                        "failed to invoke `{curl_bin}` for verified Koi HTTPS transport to `{normalized_base}`: {e}"
-                    ),
-                )
-            })?;
-
-        if let Some(mut stdin) = child.stdin.take()
-            && let Err(err) = stdin.write_all(input)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err((
-                http_client::classify_io_error(&err),
-                format!("failed to write verified request to {curl_bin}"),
-            ));
-        }
-
-        let output = child.wait_with_output().map_err(|e| {
-            (
-                http_client::classify_io_error(&e),
-                format!(
-                    "failed awaiting `{curl_bin}` verified HTTPS response from `{normalized_base}`: {e}"
-                ),
-            )
-        })?;
-
-        if !output.status.success() {
-            let stderr_text = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr_text.trim();
-            let reason = if viewer.is_some() || detail.is_empty() {
-                output.status.to_string()
-            } else {
-                detail.to_owned()
-            };
-            let kind = match output.status.code() {
-                Some(28) => FleetFailureKind::Timeout,
-                Some(6 | 7) => FleetFailureKind::Unreachable,
-                _ => FleetFailureKind::TransportError,
-            };
-            return Err((
-                kind,
-                format!("verified Koi HTTPS request to `{normalized_base}` failed: {reason}"),
-            ));
-        }
-
-        let (body_bytes, status) = split_curl_status_trailer(&output.stdout).ok_or_else(|| {
-            (
-                FleetFailureKind::InvalidResponse,
-                format!(
-                    "verified Koi HTTPS endpoint `{normalized_base}` returned no HTTP status code"
-                ),
-            )
-        })?;
-
-        if !(200..300).contains(&status) {
-            let (kind, detail) = http_client::classify_http_error(status, body_bytes);
-            if viewer.is_some() {
-                let reason = match status {
-                    401 => "local viewer credential rejected",
-                    403 => "request denied by viewer or target policy",
-                    502 | 503 => "protected target unavailable",
-                    _ => "protected request failed",
-                };
-                return Err((
-                    if status == 401 {
-                        FleetFailureKind::PolicyDenied
-                    } else {
-                        kind
-                    },
-                    format!("protected Koi viewer HTTP {status}: {reason}"),
-                ));
-            }
-            return Err((
-                kind,
-                format!(
-                    "verified Koi HTTPS endpoint `{normalized_base}` returned HTTP {status}: {detail}"
-                ),
-            ));
-        }
-
-        serde_json::from_slice(body_bytes).map_err(|e| {
-            (
-                FleetFailureKind::InvalidResponse,
-                format!(
-                    "invalid JSON response from verified Koi HTTPS endpoint `{normalized_base}`: {e}"
-                ),
-            )
-        })
+        Self { koi }
     }
 }
 
@@ -457,7 +220,7 @@ impl VerifiedHttpsTransport for KoiVerifiedTransport {
         let payload = serde_json::to_vec(&ExecRequest { cmd }).map_err(|e| {
             S2Error::Adapter(format!("failed to serialize verified exec request JSON: {e}"))
         })?;
-        self.post_json_verified_classified(https_url, &payload, connect_timeout, read_timeout, None)
+        member::post(&self.koi, https_url, &payload, connect_timeout, read_timeout)
             .map_err(|(_, msg)| S2Error::Adapter(msg))
     }
 
@@ -474,13 +237,13 @@ impl VerifiedHttpsTransport for KoiVerifiedTransport {
                 format!("failed to serialize verified wire_query request JSON: {e}"),
             )
         })?;
-        self.post_json_verified_classified(https_url, &payload, connect_timeout, read_timeout, None)
+        member::post(&self.koi, https_url, &payload, connect_timeout, read_timeout)
     }
 }
 
 fn normalize_https_base_url(raw: &str) -> Result<String, S2Error> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed.len() <= 8 || !trimmed.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return Err(S2Error::Adapter(format!(
             "verified Koi HTTPS route `{raw}` must start with `https://`"
         )));
@@ -491,48 +254,6 @@ fn normalize_https_base_url(raw: &str) -> Result<String, S2Error> {
         )));
     }
     Ok(trimmed.to_owned())
-}
-
-fn split_curl_status_trailer(raw: &[u8]) -> Option<(&[u8], u16)> {
-    let trimmed_end = if raw.ends_with(b"\r\n") {
-        &raw[..raw.len() - 2]
-    } else if raw.ends_with(b"\n") {
-        &raw[..raw.len() - 1]
-    } else {
-        raw
-    };
-    let nl_pos = trimmed_end.iter().rposition(|&b| b == b'\n')?;
-    let code_str = std::str::from_utf8(&trimmed_end[nl_pos + 1..]).ok()?.trim();
-    let code = code_str.parse::<u16>().ok()?;
-    Some((&trimmed_end[..nl_pos], code))
-}
-
-fn write_private_temp_pem(pem: &str) -> Result<PathBuf, S2Error> {
-    let seq = CA_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("s2-koi-web-root-{pid}-{seq}.pem"));
-
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts.open(&path).map_err(|e| {
-        S2Error::Adapter(format!(
-            "failed to create Koi CA PEM cache file `{}`: {e}",
-            path.display()
-        ))
-    })?;
-    file.write_all(pem.as_bytes()).map_err(|e| {
-        S2Error::Adapter(format!(
-            "failed to write Koi CA PEM cache file `{}`: {e}",
-            path.display()
-        ))
-    })?;
-    Ok(path)
 }
 
 #[derive(Clone)]
@@ -568,7 +289,6 @@ pub struct MdnsFleetProvider {
     static_peers: Vec<String>,
     koi: KoiBridge,
     transport: TransportSlot,
-    viewers: viewer::Config,
     exec_connect_timeout: Duration,
     exec_read_timeout: Duration,
 }
@@ -613,13 +333,6 @@ impl MdnsFleetProvider {
         Self::with_config(Duration::from_millis(timeout_ms), static_peers)
     }
 
-    /// Explicit opt-in for a direct CLI caller only. An HTTP or MCP server
-    /// must not delegate its own local viewer capability to incoming clients.
-    pub fn with_viewer_from_env(mut self) -> Self {
-        self.viewers = viewer::from_env();
-        self
-    }
-
     /// Constructs a provider with an explicit mDNS browse duration and optional static fallback peer URLs.
     pub fn with_config(browse_timeout: Duration, static_peers: Vec<String>) -> Self {
         let koi = KoiBridge::from_env();
@@ -629,7 +342,6 @@ impl MdnsFleetProvider {
             static_peers,
             koi,
             transport,
-            viewers: Ok(Vec::new()),
             exec_connect_timeout: REMOTE_EXEC_CONNECT_TIMEOUT,
             exec_read_timeout: REMOTE_EXEC_READ_TIMEOUT,
         }
@@ -663,31 +375,7 @@ impl MdnsFleetProvider {
     /// Derives decoupled identity, discovery, transport assurance, endpoint readiness, and host health signals for `peer`.
     pub fn peer_signals(&self, peer: &MachineCard) -> PeerSignals {
         let ctx = self.koi.fetch_space_context();
-        let mut signals = PeerSignals::from_card_and_koi(peer, ctx.as_ref());
-        if self.viewers.is_err() {
-            signals.https_url = None;
-            signals.endpoint_ready = None;
-            signals.assurance = TransportAssurance::Unavailable;
-        } else if let Some(viewer) = self.viewer_for(&peer.id) {
-            signals.https_url = ctx
-                .as_ref()
-                .and_then(|ctx| viewer.resolve_in(&self.koi, ctx).ok())
-                .map(|origin| origin.url);
-            signals.endpoint_ready = None;
-            signals.assurance = if signals.https_url.is_some() {
-                TransportAssurance::KoiVerified
-            } else {
-                TransportAssurance::Unavailable
-            };
-        }
-        signals
-    }
-
-    fn viewer_for(&self, id: &str) -> Option<&viewer::Viewer> {
-        let viewers = self.viewers.as_ref().ok()?;
-        let key = id.to_ascii_lowercase();
-        let i = viewers.binary_search_by(|v| v.target.cmp(&key)).ok()?;
-        Some(&viewers[i])
+        PeerSignals::from_card_and_koi(peer, ctx.as_ref())
     }
 
     /// Returns the configured mDNS browse window.
@@ -892,19 +580,6 @@ impl MdnsFleetProvider {
             }
         }
 
-        if let Some(ctx) = self.koi.fetch_space_context() {
-            for card in cards.values_mut() {
-                let key = card.id.to_ascii_lowercase();
-                if ctx.verified_set.contains(&key) && !ctx.expired_or_revoked_set.contains(&key) {
-                    card.trust = CardTrust::Verified;
-                    card.https_url = ctx.mesh_s2_urls.get(&key).cloned().unwrap_or_default();
-                } else {
-                    card.trust = CardTrust::Ambient;
-                    card.https_url.clear();
-                }
-            }
-        }
-
         cards
     }
 }
@@ -914,16 +589,38 @@ struct ExecRequest<'a> {
     cmd: &'a str,
 }
 
+fn bounded_map<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = items.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..items.len().min(s2_spec::DEFAULT_FLEET_MAX_CONCURRENCY) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    results[i].get_or_init(|| f(item));
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().expect("completed card job"))
+        .collect()
+}
+
 impl FleetProvider for MdnsFleetProvider {
     fn local_fleet_id(&self) -> Option<String> {
         let (host, _) = self.koi.local_member()?;
         let label = host.split('.').nth(1)?;
-        self.viewer_for(label).is_none().then(|| label.to_owned())
+        Some(label.to_owned())
     }
 
     fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
-        // Inventory has no per-host failure field. Never replace a missing
-        // protected card with a less trusted advertisement.
         self.discover_for_query("all").map(|(cards, _)| cards)
     }
 
@@ -931,41 +628,45 @@ impl FleetProvider for MdnsFleetProvider {
         &self,
         target: &str,
     ) -> Result<(Vec<MachineCard>, Vec<s2_engine::FleetHostFailure>), S2Error> {
-        let viewers = self
-            .viewers
-            .as_ref()
-            .map_err(|e| S2Error::Adapter((*e).to_owned()))?;
         let all = target.eq_ignore_ascii_case("all") || target == "*";
-        let selected: Vec<_> = if all {
-            viewers.iter().collect()
-        } else {
-            self.viewer_for(target).into_iter().collect()
-        };
-        let mut cards = if !all && !selected.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.ordinary_cards()
-        };
-        // Remove every ordinary advertisement for a protected target before
-        // attempting any protected exchanges, including when Koi is offline.
-        for viewer in &selected {
-            cards.remove(&viewer.target);
-        }
+        let mut cards = self.ordinary_cards();
         let mut failures = Vec::new();
+        let context = self.koi.fetch_space_context();
+        if let Some(ctx) = &context {
+            cards.retain(|key, card| {
+                // An advertisement cannot replace a denied roster identity.
+                if ctx.expired_or_revoked_set.contains(key) {
+                    if all || key.eq_ignore_ascii_case(target) {
+                        failures.push(s2_engine::FleetHostFailure {
+                            host: key.clone(),
+                            kind: FleetFailureKind::PolicyDenied,
+                            error: "Koi membership is stale or unverified".into(),
+                        });
+                    }
+                    return false;
+                }
+                if ctx.verified_set.contains(key) {
+                    card.trust = CardTrust::Verified;
+                    card.https_url = ctx.mesh_s2_urls.get(key).cloned().unwrap_or_default();
+                } else {
+                    card.trust = CardTrust::Ambient;
+                    card.https_url.clear();
+                }
+                true
+            });
+        }
         // Koi may have a current route even when this process received no
         // multicast cards. Fetch missing cards only through member IPC.
         if matches!(self.transport, TransportSlot::DefaultFromKoi(Some(_)))
-            && (all || selected.is_empty())
-            && let Some(ctx) = self.koi.fetch_space_context().filter(|ctx| !ctx.roster_stale)
+            && let Some(ctx) = context.filter(|ctx| !ctx.roster_stale)
         {
             let missing: Vec<_> = ctx.mesh_s2_urls.iter().filter(|(key, _)| {
                 (all || key.eq_ignore_ascii_case(target))
                     && !key.eq_ignore_ascii_case(&ctx.summary.machine_name)
                     && ctx.verified_set.contains(*key)
                     && !cards.contains_key(*key)
-                    && self.viewer_for(key).is_none()
             }).collect();
-            let responses = viewer::bounded_map(&missing, |(key,url)| {
+            let responses = bounded_map(&missing, |(key,url)| {
                 let response = member::post(&self.koi,url,br#"{"cmd":"card"}"#,
                     self.exec_connect_timeout,self.exec_read_timeout)?;
                 if let S2Response::Card(mut card) = response
@@ -984,32 +685,10 @@ impl FleetProvider for MdnsFleetProvider {
                 }
             }
         }
-        for result in viewer::discover(self, &selected, all) {
-            match result {
-                Ok(card) => {
-                    cards.insert(card.id.to_ascii_lowercase(), card);
-                }
-                Err(failure) => failures.push(failure),
-            }
-        }
         Ok((cards.into_values().collect(), failures))
     }
 
     fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
-        if let Err(msg) = self.viewers {
-            return Err(S2Error::Adapter(msg.to_owned()));
-        }
-        if let Some(viewer) = self.viewer_for(&peer.id) {
-            return viewer
-                .post(
-                    &self.koi,
-                    &ExecRequest { cmd },
-                    self.exec_connect_timeout,
-                    self.exec_read_timeout,
-                )
-                .map(|(response, _)| response)
-                .map_err(|(_, reason)| S2Error::Adapter(reason));
-        }
         let mutating = is_mutating_remote_cmd(cmd);
 
         // Rule 1: Live remote mutations ALWAYS require verified Koi HTTPS identity + route.
@@ -1069,19 +748,6 @@ impl FleetProvider for MdnsFleetProvider {
         peer: &MachineCard,
         req: &VersionedWireQuery,
     ) -> Result<S2Response, (FleetFailureKind, String)> {
-        if let Err(msg) = self.viewers {
-            return Err((FleetFailureKind::TransportError, msg.to_owned()));
-        }
-        if let Some(viewer) = self.viewer_for(&peer.id) {
-            return viewer
-                .post(
-                    &self.koi,
-                    req,
-                    self.exec_connect_timeout,
-                    self.exec_read_timeout,
-                )
-                .map(|(response, _)| response);
-        }
         // Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
         if peer.trust == CardTrust::Verified {
             return self.wire_query_verified(peer, req);
@@ -1790,7 +1456,7 @@ mod tests {
         let koi_server = CountingHttpServer::start(move |req| {
             let phase = mode_c.load(Ordering::Acquire);
             if req.starts_with("GET /v1/status ") {
-                (200, br#"{"version":"0.1.0-dev.0"}"#.to_vec())
+                (200, br#"{"api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"version":"0.1.0-dev.0"}"#.to_vec())
             } else if req.starts_with("GET /v1/certmesh/https-info ") {
                 if phase == 4 {
                     return (503, b"temporarily unavailable".to_vec());
@@ -1805,13 +1471,13 @@ mod tests {
             } else if req.starts_with("POST /v1/query ") {
                 if req.contains("\"machines\"") {
                     let body = if phase == 3 {
-                        r#"{"value":[{"machine_key_id":"mk_gpu2","name":"gpu-rig-02","is_local":false,"state":"expired"}]}"#
+                        r#"{"value":[{"machine_key_id":"mk_gpu2","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"gpu-rig-02","is_local":false,"state":"expired"}],"revision":1,"coverage":{"state":"available"}}"#
                     } else {
-                        r#"{"value":[{"machine_key_id":"mk_gpu2","name":"gpu-rig-02","is_local":false,"state":"member"}]}"#
+                        r#"{"value":[{"machine_key_id":"mk_gpu2","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"gpu-rig-02","is_local":false,"state":"member"}],"revision":1,"coverage":{"state":"available"}}"#
                     };
                     (200, body.as_bytes().to_vec())
                 } else {
-                    (200, br#"{"value":[]}"#.to_vec())
+                    (200, br#"{"value":[],"revision":1,"coverage":{"state":"available"}}"#.to_vec())
                 }
             } else {
                 (404, br#"{"error":"not found"}"#.to_vec())
@@ -1880,73 +1546,6 @@ mod tests {
             0,
             "expired trust / route changes must NEVER downgrade to ambient HTTP"
         );
-    }
-
-    #[test]
-    fn unavailable_viewer_preserves_other_results_and_never_uses_another_transport() {
-        use s2_engine::{FixtureAdapter, S2Engine};
-        let ambient = CountingHttpServer::start(|req| {
-            assert!(!req.to_lowercase().contains("authorization:"));
-            let response = if req.starts_with("GET ") {
-                S2Response::Card(sample_card("other", 0))
-            } else {
-                S2Response::ScalarCount {
-                    domain: "metrics".into(),
-                    count: 1,
-                }
-            };
-            (200, serde_json::to_vec(&response).unwrap())
-        });
-        let transport = Arc::new(RecordingVerifiedTransport::succeeding());
-        let mut provider = MdnsFleetProvider::with_config(
-            Duration::ZERO,
-            vec![format!("http://127.0.0.1:{}", ambient.port)],
-        )
-        .with_koi_url(None)
-        .with_verified_transport(Some(transport.clone()));
-        provider.viewers = Ok(vec![viewer::Viewer::new(
-            "https://s2.node.via.desk.lab.internal/",
-            PathBuf::new(),
-        )]);
-        let mut peer = sample_card("NODE", 0);
-        peer.address = "127.0.0.1".into();
-        peer.port = u64::from(ambient.port);
-        peer.https_url = "https://s2.node.lab.internal".into();
-        for trust in [CardTrust::Ambient, CardTrust::Verified] {
-            peer.trust = trust;
-            assert!(provider.remote_exec(&peer, "doctor").is_err());
-            assert!(
-                provider
-                    .remote_wire_query(
-                        &peer,
-                        &VersionedWireQuery::new("metrics", None, Default::default(), false)
-                    )
-                    .is_err()
-            );
-            assert_eq!(
-                provider.peer_signals(&peer).assurance,
-                TransportAssurance::Unavailable
-            );
-        }
-        let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(provider));
-        for (cmd, expected) in [("lan/node metrics", 0), ("lan/all metrics", 1)] {
-            let S2Response::FleetResult {
-                results, failures, ..
-            } = engine.execute_str(cmd).unwrap()
-            else {
-                panic!("expected fleet response")
-            };
-            assert_eq!(results.len(), expected);
-            assert_eq!(failures.len(), 1);
-            assert_eq!(failures[0].host, "node");
-            if expected == 0 {
-                assert_eq!(ambient.hit_count(), 0);
-            } else {
-                assert_eq!(results[0].host, "other");
-            }
-        }
-        assert_eq!(ambient.hit_count(), 2);
-        assert!(transport.recorded_calls().is_empty());
     }
 
     #[test]
@@ -2041,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn default_koi_verified_transport_reports_explicit_boundary_when_koi_ca_unavailable() {
+    fn default_koi_verified_transport_reports_explicit_boundary_when_membership_unavailable() {
         let ambient_server = CountingHttpServer::start(|_| {
             (
                 200,
@@ -2077,14 +1676,14 @@ mod tests {
         );
 
         // An unavailable membership snapshot must fail before opening IPC.
-        let no_ca_koi = CountingHttpServer::start(|_| {
-            (503, br#"{"error":"no Certmesh web root is active"}"#.to_vec())
+        let offline_koi = CountingHttpServer::start(|_| {
+            (503, br#"{"error":"membership unavailable"}"#.to_vec())
         });
         let transport = KoiVerifiedTransport::new(KoiBridge::new(Some(format!(
             "http://127.0.0.1:{}",
-            no_ca_koi.port
+            offline_koi.port
         ))));
-        let ca_err = transport
+        let member_err = transport
             .post_exec_verified(
                 "https://s2.gpu-rig-02.internal",
                 "memory",
@@ -2093,8 +1692,8 @@ mod tests {
             )
             .expect_err("missing membership must return explicit error");
         assert!(
-            ca_err.to_string().contains("member"),
-            "unexpected CA error: {ca_err}"
+            member_err.to_string().contains("member"),
+            "unexpected membership error: {member_err}"
         );
     }
 

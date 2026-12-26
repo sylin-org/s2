@@ -1,6 +1,7 @@
 //! Koi owns the authenticated network connection. This client never dials
 //! a peer address and waits for an exact, target-bound ACK before sending HTTP.
-use super::{KoiBridge, S2Response, http_client, viewer};
+use super::{KoiBridge, S2Response, http_client};
+use koi_wire::{Coverage, TrustState, member, sanitize_dns_label};
 use s2_spec::FleetFailureKind;
 use std::{io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -8,22 +9,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 type Failure = (FleetFailureKind, String);
 
 pub(super) fn authority(name: &str, suffix: &str) -> Option<String> {
-    // Same label normalization as koi-wire::sanitize_dns_label.
-    let mut label = String::new();
-    for ch in name.trim().chars() {
-        if label.len() == 63 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            label.push(ch.to_ascii_lowercase());
-        } else if !label.is_empty() && !label.ends_with('-') {
-            label.push('-');
-        }
-    }
-    let label = label.trim_end_matches('-');
-    let suffix = suffix.to_ascii_lowercase();
-    let fqdn = format!("s2.{label}.{suffix}");
-    (fqdn.len() <= 253 && fqdn.split('.').all(viewer::label)).then_some(fqdn)
+    let fqdn = format!(
+        "s2.{}.{}",
+        sanitize_dns_label(name),
+        suffix.to_ascii_lowercase()
+    );
+    member::valid_name(&fqdn).then_some(fqdn)
 }
 
 fn denied() -> io::Error {
@@ -34,10 +25,20 @@ fn denied() -> io::Error {
 #[cfg(any(windows, test))]
 pub fn workload_read(query: &s2_spec::VersionedWireQuery) -> bool {
     if query.version == s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION && query.point_key.is_none() {
-        return matches!(query.domain.as_str(), "system.metric.inventory" | "system.power.battery" |
-            "system.power.battery.inventory" | "system.condition.inventory" | "system.thermal.readings" |
-            "system.package.suggestion.inventory" | "system.diagnostics" | "system.power.readiness" |
-            "system.power.history" | "system.power.inhibitors" | "system.power.coverage");
+        return matches!(
+            query.domain.as_str(),
+            "system.metric.inventory"
+                | "system.power.battery"
+                | "system.power.battery.inventory"
+                | "system.condition.inventory"
+                | "system.thermal.readings"
+                | "system.package.suggestion.inventory"
+                | "system.diagnostics"
+                | "system.power.readiness"
+                | "system.power.history"
+                | "system.power.inhibitors"
+                | "system.power.coverage"
+        );
     }
     matches!(query.domain.as_str(), "memory" | "storage")
         && *query == s2_spec::VersionedWireQuery::new(&query.domain, None, Default::default(), true)
@@ -71,13 +72,38 @@ pub fn suggestion_read(body: &[u8]) -> Option<Vec<u8>> {
     }
     match s2_engine::parse_command_str(&request.cmd).ok()? {
         s2_engine::S2Command::NamespaceGet {
-            path, output_format: None, mime_hint: None, capture_opts: None, ..
-        } if (path.collection.as_deref() == Some("system.conditions") && path.item_key.is_some())
-            || matches!(path.canonical.as_str(), "system.condition.inventory" | "system.package.suggestion.inventory" | "system.thermal.readings")
+            path,
+            output_format: None,
+            mime_hint: None,
+            capture_opts: None,
+            ..
+        } if (path.collection.as_deref() == Some("system.conditions")
+            && path.item_key.is_some())
+            || matches!(
+                path.canonical.as_str(),
+                "system.condition.inventory"
+                    | "system.package.suggestion.inventory"
+                    | "system.thermal.readings"
+            )
             || path.canonical == "system.power.battery"
-            || path.canonical.starts_with("system.power.battery.") && s2_spec::manifest::resolve(&path).is_some()
-            || path.collection.as_deref() == Some("system.power.battery") && s2_spec::manifest::resolve(&path).is_some()
-            || matches!(path.canonical.as_str(), "system.conditions" | "system.packages.suggestions" | "system.power.telemetry" | "system.power.batteries" | "system.power.thermal" | "system.power.coverage" | "system.power.inhibitors" | "system.power.history" | "system.power.readiness" | "system.diagnostics") && path.item_key.is_none() => {
+            || path.canonical.starts_with("system.power.battery.")
+                && s2_spec::manifest::resolve(&path).is_some()
+            || path.collection.as_deref() == Some("system.power.battery")
+                && s2_spec::manifest::resolve(&path).is_some()
+            || matches!(
+                path.canonical.as_str(),
+                "system.conditions"
+                    | "system.packages.suggestions"
+                    | "system.power.telemetry"
+                    | "system.power.batteries"
+                    | "system.power.thermal"
+                    | "system.power.coverage"
+                    | "system.power.inhibitors"
+                    | "system.power.history"
+                    | "system.power.readiness"
+                    | "system.diagnostics"
+            ) && path.item_key.is_none() =>
+        {
             serde_json::to_vec(&request).ok()
         }
         _ => None,
@@ -87,10 +113,10 @@ pub fn suggestion_read(body: &[u8]) -> Option<Vec<u8>> {
 #[test]
 fn broker_admits_only_supported_read_collections() {
     for (cmd, allowed) in [
-        ("conditions where severity=warning select id,state",true),
-        ("conditions/thermal.pressure --details",true),
-        ("conditions; run power.suspend",false),
-        ("run conditions",false),
+        ("conditions where severity=warning select id,state", true),
+        ("conditions/thermal.pressure --details", true),
+        ("conditions; run power.suspend", false),
+        ("run conditions", false),
         ("power.telemetry select source", true),
         ("power.coverage select capability,state", true),
         ("power.thermal select temperature_c", true),
@@ -124,39 +150,19 @@ fn broker_admits_only_supported_read_collections() {
 }
 
 #[cfg(unix)]
-async fn connect() -> io::Result<tokio::net::UnixStream> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let path = "/var/run/koi-mesh.sock";
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.uid() != 0 || !meta.file_type().is_socket() {
-        return Err(denied());
-    }
-    let stream = tokio::net::UnixStream::connect(path).await?;
-    if stream.peer_cred()?.uid() != 0 {
-        return Err(denied());
-    }
-    Ok(stream)
+async fn dial(
+    fqdn: &str,
+    pin: &str,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
+    member::dial_member(fqdn, pin).await
 }
 
 #[cfg(windows)]
-async fn connect() -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    s2_adapter_windows::koi_pipe::open().await
-}
-
-async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn dial(
     fqdn: &str,
     pin: &str,
-) -> io::Result<()> {
-    let line = format!("KOI/2 connect {fqdn} {pin}\n");
-    stream.write_all(line.as_bytes()).await?;
-    let ack = format!("READY {line}");
-    let mut buf = vec![0; ack.len()];
-    stream.read_exact(&mut buf).await?;
-    if buf != ack.as_bytes() {
-        return Err(denied());
-    }
-    Ok(())
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    member::dial_with(fqdn, pin, s2_adapter_windows::koi_pipe::open).await
 }
 
 async fn exchange(
@@ -166,30 +172,36 @@ async fn exchange(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    let opened = tokio::time::timeout(connect_timeout, connect()).await?;
-    // Only a denied open (before a Koi request exists) can use the broker.
-    // Never retry a failed handshake, failed proof or transmitted query.
+    #[cfg(unix)]
+    let stream = tokio::time::timeout(connect_timeout, dial(fqdn, pin)).await??;
     #[cfg(windows)]
-    if opened.as_ref().is_err_and(|e| e.raw_os_error() == Some(5))
-        && (body == br#"{"cmd":"card"}"#
-            || suggestion_read(body).is_some()
-            || serde_json::from_slice::<s2_spec::VersionedWireQuery>(body)
-                .is_ok_and(|q| q.domain == "metrics" || workload_read(&q)))
-    {
-        let name = fqdn.split('.').nth(1).ok_or_else(denied)?;
-        let local = tokio::time::timeout(
-            connect_timeout,
-            tokio::net::TcpStream::connect("127.0.0.1:7722"),
-        )
-        .await??;
-        if !s2_adapter_windows::local_relay::verified(local.local_addr()?) {
-            return Err(denied());
+    let stream = {
+        let opened =
+            tokio::time::timeout(connect_timeout, s2_adapter_windows::koi_pipe::open()).await?;
+        // Only a denied open (before a Koi request exists) can use the broker.
+        // Never retry a failed handshake, failed proof or transmitted query.
+        if opened.as_ref().is_err_and(|e| e.raw_os_error() == Some(5))
+            && (body == br#"{"cmd":"card"}"#
+                || suggestion_read(body).is_some()
+                || serde_json::from_slice::<s2_spec::VersionedWireQuery>(body)
+                    .is_ok_and(|q| q.domain == "metrics" || workload_read(&q)))
+        {
+            let name = fqdn.split('.').nth(1).ok_or_else(denied)?;
+            let local = tokio::time::timeout(
+                connect_timeout,
+                tokio::net::TcpStream::connect("127.0.0.1:7722"),
+            )
+            .await??;
+            if !s2_adapter_windows::local_relay::verified(local.local_addr()?) {
+                return Err(denied());
+            }
+            let path = format!("/api/v1/member/{name}/metrics/{pin}");
+            return request(local, "127.0.0.1:7722", &path, body, read_timeout).await;
         }
-        let path = format!("/api/v1/member/{name}/metrics/{pin}");
-        return request(local, "127.0.0.1:7722", &path, body, read_timeout).await;
-    }
-    let mut stream = opened?;
-    tokio::time::timeout(connect_timeout, handshake(&mut stream, fqdn, pin)).await??;
+        let mut stream = opened?;
+        tokio::time::timeout(connect_timeout, member::connect_on(&mut stream, fqdn, pin)).await??;
+        stream
+    };
     request(stream, fqdn, "/api/v1/s2", body, read_timeout).await
 }
 
@@ -213,35 +225,54 @@ async fn request(
     }).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-fn resolve(koi: &KoiBridge, url: &str) -> Result<(String, String), Failure> {
+enum Target<'a> {
+    Url(&'a str),
+    Name(&'a str),
+}
+
+fn resolve(koi: &KoiBridge, target: Target<'_>) -> Result<(String, String), Failure> {
     let unavailable = || {
         (
             FleetFailureKind::TransportError,
             "Koi member route unavailable or ambiguous".to_owned(),
         )
     };
-    let (local, suffix) = koi.viewer_labels().ok_or_else(unavailable)?;
-    let ctx = koi
-        .fetch_space_context()
-        .filter(|ctx| !ctx.roster_stale)
-        .ok_or_else(unavailable)?;
-    let mut matches = ctx.verified_identities.iter().filter_map(|(name, pin)| {
-        let fqdn = authority(name, &suffix)?;
-        (url.trim_end_matches('/') == format!("https://{fqdn}")).then_some((name, fqdn, pin))
-    });
-    let (name, fqdn, pin) = matches.next().ok_or_else(unavailable)?;
-    if matches.next().is_some()
-        || name.eq_ignore_ascii_case(&local)
-        || !viewer::hex(pin, 64)
-        || !koi.viewer_member(name, pin)
-        || !ctx
-            .mesh_s2_urls
-            .get(name)
-            .is_some_and(|route| route.trim_end_matches('/') == url.trim_end_matches('/'))
-    {
+    if !koi.is_local() {
         return Err(unavailable());
     }
-    Ok((fqdn, pin.clone()))
+    if let Some(view) = koi.inventory().map_err(|_| unavailable())? {
+        if view.roster_stale || view.coverage != Coverage::Available {
+            return Err(unavailable());
+        }
+        let peer = view
+            .peers
+            .into_iter()
+            .find(|p| match target {
+                Target::Url(url) => p.https_url == url.trim_end_matches('/'),
+                Target::Name(name) => p.machine_name == name,
+            })
+            .filter(|p| {
+                !p.is_local
+                    && p.member_callable
+                    && p.endpoint_ready != Some(false)
+                    && p.trust_state == TrustState::Verified
+                    && member::valid_key_id(&p.machine_key_id)
+            })
+            .ok_or_else(unavailable)?;
+        return Ok((peer.fqdn, peer.machine_key_id));
+    }
+    koi.legacy_target(|name, url| match target {
+        Target::Name(expected) => name == expected,
+        Target::Url(expected) => url == expected.trim_end_matches('/'),
+    })
+    .ok_or_else(unavailable)
+}
+
+pub(super) fn resolve_name(koi: &KoiBridge, name: &str) -> io::Result<(String, String)> {
+    if name.is_empty() || name != sanitize_dns_label(name) {
+        return Err(denied());
+    }
+    resolve(koi, Target::Name(name)).map_err(|_| denied())
 }
 
 /// Authenticated duplex connection for a local console stream. Only roster
@@ -256,21 +287,14 @@ pub async fn open_pinned(
     name: String,
     expected: Option<String>,
 ) -> io::Result<(String, impl AsyncRead + AsyncWrite + Unpin + Send + 'static)> {
-    let (fqdn, pin) = tokio::task::spawn_blocking(move || {
-        let koi = KoiBridge::from_env();
-        let (_, suffix) = koi.viewer_labels().ok_or_else(denied)?;
-        if !viewer::label(&name) {
-            return Err(denied());
-        }
-        resolve(&koi, &format!("https://s2.{name}.{suffix}")).map_err(|_| denied())
-    })
-    .await
-    .map_err(io::Error::other)??;
+    let (fqdn, pin) =
+        tokio::task::spawn_blocking(move || resolve_name(&KoiBridge::from_env(), &name))
+            .await
+            .map_err(io::Error::other)??;
     if expected.is_some_and(|id| id != pin) {
         return Err(denied());
     }
-    let mut stream = connect().await?;
-    handshake(&mut stream, &fqdn, &pin).await?;
+    let stream = dial(&fqdn, &pin).await?;
     Ok((fqdn, stream))
 }
 
@@ -281,7 +305,7 @@ pub(super) fn post(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<S2Response, Failure> {
-    let (fqdn, pin) = resolve(koi, url)?;
+    let (fqdn, pin) = resolve(koi, Target::Url(url))?;
     // The synchronous provider may already run inside a Tokio executor.
     let raw = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -337,7 +361,10 @@ mod tests {
                     .await
                     .unwrap();
             };
-            let (result, ()) = tokio::join!(handshake(&mut client, "s2.node.lab", &pin), responder);
+            let (result, ()) = tokio::join!(
+                member::connect_on(&mut client, "s2.node.lab", &pin),
+                responder
+            );
             assert_eq!(result.is_ok(), ok);
         }
     }

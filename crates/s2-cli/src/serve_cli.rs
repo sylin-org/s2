@@ -1,26 +1,5 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
-pub(super) async fn run_protected(socket: &str, fqdn: &str, koi_uid: u32, read_only: bool) -> ExitCode {
-    // No TCP, discovery, Koi route registration or outbound fleet execution.
-    let engine = Arc::new(S2Engine::new(native_adapter()));
-    engine.set_policy(CapabilityPolicy::load_or_default());
-    let opts = ServeOptions { read_only, initial_locked: false };
-    match s2_web::protected::serve(engine, opts, Path::new(socket), fqdn, koi_uid).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("protected listener failed: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) async fn run_protected(_: &str, _: &str, _: u32, _: bool) -> ExitCode {
-    eprintln!("serve-protected requires a Linux Unix socket and peer credentials");
-    ExitCode::FAILURE
-}
-
 pub(super) async fn run_serve(
     addr: SocketAddr,
     serve_opts: ServeOptions,
@@ -37,6 +16,8 @@ pub(super) async fn run_serve(
         }
     };
     let addr = listener.local_addr().unwrap_or(addr);
+    let bridge = s2_fleet::KoiBridge::from_env();
+    let no_koi = no_koi || !bridge.is_enabled();
     let engine = Arc::new(native_engine_with_koi(!no_koi, posture));
     let card_mode = if serve_opts.read_only {
         CardMode::Ro
@@ -59,7 +40,7 @@ pub(super) async fn run_serve(
 
     let mut proxy = None;
     let koi_handle = if no_koi {
-        eprintln!("s2 Koi integration disabled (--no-koi)");
+        eprintln!("s2 Koi integration disabled");
         None
     } else {
         // Bind the untrusted upstream before publishing it. Share the router
@@ -76,9 +57,8 @@ pub(super) async fn run_serve(
         handle
     };
 
-    let bridge = s2_fleet::KoiBridge::from_env();
-    let lookup: s2_web::MemberLookup = Arc::new(move || bridge.local_member());
-    let serve_result = s2_web::serve_with_member(engine, listener, proxy, serve_opts, Some(lookup)).await;
+    let lookup = (!no_koi).then(|| Arc::new(move || bridge.local_member()) as s2_web::MemberLookup);
+    let serve_result = s2_web::serve_with_member(engine, listener, proxy, serve_opts, lookup).await;
 
     if let Some((stop_tx, handle)) = koi_handle {
         let _ = stop_tx.send(());

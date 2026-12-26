@@ -2,7 +2,7 @@
 
 Start with [the quickstart](QUICKSTART.md) to install `s2`. To work from
 source, run `cargo build --locked` at the root of the S² checkout with
-Rust 1.91 or newer. Cargo fetches the pinned LinqR revision.
+Rust 1.92 or newer. Cargo fetches the pinned LinqR and `koi-wire` revisions.
 
 The examples assume `s2` is on your path. Quote shell operators or use
 `gt` and `lt` for comparisons. The multiline `curl` examples use POSIX shell syntax.
@@ -353,7 +353,7 @@ curl -s -X POST http://localhost:7722/api/v1/s2 \
 | :--- | :--- | :--- | :--- |
 | CLI (`s2 ...`) | Agents that already have shell access (Claude Code, Codex, local shell loops) | Human text on TTY; JSON with `--json --compact` | Caller OS token + `--dry-run` |
 | Stdio MCP (`s2 mcp --read-only`) | Claude Desktop, Cursor, Windsurf, sandboxed local agents | Compact JSON string inside `result.content[0].text` | `--read-only`, `--posture`, `CapabilityPolicy`, MCP tool annotations |
-| Streamable HTTP MCP (`POST /mcp`) | Remote / Koi Mesh agents (`s2 serve --read-only`) | Compact JSON string inside `result.content[0].text` | `--read-only`, `--locked`, `CapabilityPolicy`, `Host`/`Origin` checks |
+| Streamable HTTP MCP (`POST /mcp`) | Remote agents over LAN or ordinary Koi HTTPS (`s2 serve --read-only`) | Compact JSON string inside `result.content[0].text` | `--read-only`, `--locked`, `CapabilityPolicy`, `Host`/`Origin` checks |
 
 ### Client configurations
 
@@ -376,7 +376,7 @@ Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`):
 }
 ```
 
-On Windows without `s2.exe` on `PATH`, point `"command"` at your installed path such as `"C:\\Users\\<you>\\.s2\\bin\\s2.exe"`. For remote or network-attached MCP clients over HTTP or Koi Mesh HTTPS, see [Section 6: Streamable HTTP MCP (`POST /mcp`)](#connecting-remote-mcp-clients-via-streamable-http-post-mcp).
+On Windows without `s2.exe` on `PATH`, point `"command"` at your installed path such as `"C:\\Users\\<you>\\.s2\\bin\\s2.exe"`. For remote MCP over HTTP or ordinary Koi HTTPS, see [Streamable HTTP MCP (`POST /mcp`)](#connecting-remote-mcp-clients-via-streamable-http-post-mcp).
 
 ### Discover the caller's schema before execution
 
@@ -452,48 +452,58 @@ printf '%s\n' \
   | s2 mcp --read-only
 ```
 
-## 6. Koi mesh: trusted HTTPS, trust filtering, `explain`, and Streamable HTTP MCP
+## 6. Koi mesh
 
-[Koi](https://github.com/sylin-org/koi) is an optional local LAN daemon for mDNS/DNS and Certmesh HTTPS routing. S² talks to Koi only at runtime over HTTP/JSON (`/v1/*` at `http://localhost:5641`, zero Cargo dependency) and works standalone without it. Set `S2_KOI_URL` for a custom endpoint, or opt out with `S2_NO_KOI=1` or `s2 serve --no-koi`.
+### Koi companion settings
 
-### Publish portless trusted HTTPS and mesh offers
+Set these variables in the process that runs `s2`. If S² runs as a service, configure its service environment. A shell export affects only programs launched from that shell.
 
-```bash
-# Opportunistically registers with local Koi when reachable (binds localhost:7722 by default)
-s2 serve --port 7722
+| Variable | Behavior |
+| --- | --- |
+| `KOI_URL` | HTTP base URL of the Koi API, without `/v1`. Defaults to `http://127.0.0.1:5641`. Use a numeric loopback address for member calls and credentials. |
+| `KOI_DISABLED=1` | Disables Koi probes, registration and member calls. S² can still discover LAN peers over mDNS. For one server invocation, use `s2 serve --no-koi`. |
+| `KOI_TOKEN_FILE` | Path to a private file containing the local API bearer. Omit it for a daemon that accepts unauthenticated local requests. |
 
-# Opt out of Koi integration on a specific run
-s2 serve --port 7722 --no-koi
+For compatibility, S² checks `S2_KOI_URL` when `KOI_URL` is unset or blank. Either `KOI_DISABLED` or its legacy equivalent `S2_NO_KOI` disables integration when set to `1` or `true`, ignoring case.
 
-# Safe read-only web + remote MCP mode (blocks mutating service verbs)
+To use an authenticated daemon, point S² at an existing file readable by the account running S². Substitute the actual path in these examples.
+
+```sh
+KOI_URL=http://127.0.0.1:5641 KOI_TOKEN_FILE="$HOME/.config/koi/api.token" s2 explain s2
+KOI_DISABLED=1 s2 serve --read-only
+```
+
+```powershell
+$env:KOI_URL = "http://127.0.0.1:5641"
+$env:KOI_TOKEN_FILE = "$HOME\.config\koi\api.token"
+s2 explain s2
+```
+
+The file must be a regular file of at most 4,096 bytes. S² trims surrounding whitespace and requires a nonempty token of printable ASCII characters with no spaces. On Unix use `chmod 600`. On Windows restrict the file ACL to the account running S². S² rejects symlinks, Windows reparse points and Unix files with group or other permissions. Use a literal loopback IP without a path. S² rejects an invalid token file and never forwards the bearer to fleet peers.
+
+### Publish the server
+
+```sh
 s2 serve --port 7722 --read-only
 ```
 
-When local Koi is present, `s2 serve`:
-1. Publishes a portless trusted HTTPS route at `https://s2.<machine>.<suffix>` (for example `https://s2.example.invalid`).
-2. Registers `s2-web` (`_http._tcp`) and `s2-mcp` (`_mcp._tcp`) offers in Koi's catalog.
-3. Periodically reports `s2.doctor` readiness evidence and cleans up routes and offers on shutdown.
+With Operator access to Koi, S² registers a separate loopback upstream for `https://s2.<machine>.<suffix>`. Keep the local console port out of proxy mappings. A scoped workload token alone cannot create an Operator route.
 
-In the Web Console (backed by `GET /api/v1/koi`):
-- The top ribbon shows a `koi · <space>.<suffix>` status pill.
-- Cards shows `VERIFIED`/`AMBIENT` badges, an `Open HTTPS` action, a collapsible list of Koi-verified machines without S², and horizontal routes on the current host with one-click `Explain`.
-- Workbench includes `verified LAN` and `explain s2` presets plus a horizontal and vertical trace view.
-- Connect includes a Koi Mesh & HTTP MCP panel with ready-to-copy URLs.
+S² publishes `s2-web` and `s2-mcp` together. It batches listener readiness for both endpoints with the separate `s2.doctor` host health report. If the batch endpoint returns HTTP 404, S² sends individual reports. The server can start before Koi and uses `/v1/lifecycle` to [restore the offers after a restart](findings/verified-fleet-routes.md#automatic-offer-recovery). On shutdown it attempts to withdraw its offers and route.
 
-### Filter fleet cards by Certmesh trust provenance
+### Check a member route
 
-`s2 card` and `s2 lan cards` expose `trust` (`verified` against Koi's signed Certmesh roster versus `ambient` unverified mDNS) and `https_url`:
-
-```bash
-# Inspect this machine's card (including https_url and trust provenance)
-s2 card
-
-# List all discovered LAN peers
+```sh
 s2 lan cards
-
-# Filter strictly to Certmesh-verified fleet members
 s2 lan cards where trust=verified
+s2 lan/all metrics --json
 ```
+
+A `verified` card identifies a machine in the signed roster. An `ambient` card comes from ordinary discovery. A verified machine can still be unreachable. Check the local Koi API’s `GET /v1/peers/s2` response for current coverage, `roster_stale: false`, a verified remote identity and `member_callable: true`. If `endpoint_ready` is `false`, check the remote listener. Verify that the elevated S² service runs on both machines.
+
+The pure-Rust `koi-wire` client opens a `KOI/2` member connection through local Koi. Koi proves both machine identities. S² checks the requested name and key before sending the query. A failed call returns a host error without a retry over ambient HTTP. If an older daemon returns HTTP 404 for peer inventory, S² looks up the roster and HTTPS routes separately.
+
+In the [local Web Console](http://127.0.0.1:7722/), choose **Live via Koi** on a verified card to use the member path. The receiver enforces its `mesh` policy on each request. Opening the ordinary HTTPS URL directly gives `lan` access. See [caller classification](../SECURITY.md#trust-rings-and-caller-classification).
 
 ### Horizontal and vertical causal trace (`s2 explain`) and combined blast radius
 
@@ -514,27 +524,13 @@ s2 service Spooler stop --dry-run --json
 
 ### Connecting remote MCP clients via Streamable HTTP (`POST /mcp`)
 
-Alongside stdio `s2 mcp`, `s2 serve` exposes the same 2-tool JSON-RPC 2.0 MCP surface (`s2_discover`, `s2_exec`) over Streamable HTTP at `POST /mcp`, either locally at `http://localhost:7722/mcp` or over Koi Mesh HTTPS at `https://s2.<machine>.internal/mcp` (respecting `--read-only`):
-
-```bash
-# List the 2-tool schema over Streamable HTTP MCP
-curl -s -X POST http://localhost:7722/mcp \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-
-# Execute an S² query over Koi Mesh HTTPS MCP
-curl -s -X POST https://s2.example.invalid/mcp \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"explain s2"}}}'
-```
-
-Point any Streamable HTTP MCP client at your machine's mesh endpoint:
+Use `http://127.0.0.1:7722/mcp` for a local Streamable HTTP client. If you connect through `https://s2.<machine>.<suffix>/mcp`, the server applies its `lan` policy. The `--read-only` clamp applies to both.
 
 ```json
 {
   "mcpServers": {
-    "s2-mesh": {
-      "url": "https://s2.example.invalid/mcp"
+    "s2-local": {
+      "url": "http://127.0.0.1:7722/mcp"
     }
   }
 }
@@ -561,12 +557,12 @@ request. `PlatformAdapter` methods block, so call them through
 name = "host-inspector"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.92"
 
 [dependencies]
 s2-spec = { path = "../s2/crates/s2-spec" }
 s2-engine = { path = "../s2/crates/s2-engine" }
-linqr = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4", features = ["policy"] }
+linqr = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2", features = ["policy"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -859,11 +855,11 @@ Every capability namespace and core telemetry domain is guarded by a 4-ring by 4
 | `system.clipboard` | `read=local`, `stream=off` | Clipboard contents stay local and are never streamed by default. |
 | `system.audio.spectrum` | `stream=mesh` | Frequency-domain FFT bars (non-reversible audio) are allowed across trusted Koi mesh peers. |
 
-### Testing protected screen access
+### Testing member screen access
 
-Use the [Linux protected listener and synthetic consumer](epics/koi-caller-trust.md) to exercise Local and Mesh policies. The normal Koi HTTPS URL is an unverified LAN ingress. Granting Mesh access never authorizes that URL. `s2 launch` opens the direct local console.
+Use [automatic member routing](findings/automatic-members.md) to check the receiver’s `mesh` policy. Open the direct local console with `s2 launch` to check `local` permissions.
 
-Check `GET /api/v1/policy` through each connection first. A verified member should see `caller_ring=mesh` and must be denied policy edits. A local operator can change preview reads and capture streams independently in the protected service's policy. The TCP service and the protected service are separate processes. A policy change to one is not a live update to the other.
+Check `GET /api/v1/policy` through each connection. A member should see `caller_ring=mesh` and must be denied policy edits. Use the local console to grant preview reads and capture streams independently.
 
 ### Reload policy file edits
 

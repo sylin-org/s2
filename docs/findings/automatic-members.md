@@ -4,7 +4,7 @@
 
 ## Using it
 
-Start the normal elevated S² service on a joined machine running Koi. Keep the existing Koi integration enabled. Koi selects the route and proves both machine identities. The receiving S² service applies its own policy to every request. No viewer files, per-target ports or user-managed tokens are needed.
+Start the normal elevated S² service on a joined machine running Koi. Keep the existing Koi integration enabled. Koi selects the route and proves both machine identities. The receiving S² service applies its own policy to every request. S² uses `koi-wire` for `KOI/2`. See [companion settings](../HOWTO.md#koi-companion-settings) for local API authentication.
 
 - From the command line, run `s2 lan/all metrics select id,current_value --json`. A read query targeting this machine uses the local engine. Remote card discovery can use authenticated member requests when the local multicast browser misses an announcement.
 - In the **local** console, choose **Live via Koi** on a verified machine card. A direct link has the form `http://127.0.0.1:7722/?member=garden#live`. The Live view reads that peer through the local service. The surrounding console continues to describe the local machine.
@@ -24,7 +24,7 @@ The lab contained 13 x86-64 Linux machines, one i686 Linux machine, one amd64 Fr
 
 The standard Windows CLI returned 16 results with zero failures and zero skips after the Windows-only broker update. A later check timed out on the Wayland machine. Once it disappeared from discovery, the CLI returned 15 results from 15 queried machines with zero failures. Compare the queried set with the expected inventory when assessing coverage. A successful query alone cannot establish that every machine is online.
 
-For the isolated test, run `scripts/test-koi-members.ps1 -KoiRoot <checkout> -Registry <offline-cache>` after building the Linux release. The disposable container uses real Koi membership, TLS and IPC with fixture discovery metadata. It checks the S² CLI, stream relay, caller classification and denied requests. The earlier [explicit viewer experiment](../epics/multi-target-viewers.md) is separate.
+For the isolated test, run `scripts/test-koi-members.ps1 -KoiRoot <checkout> -Registry <offline-cache>` after building the Linux release. The disposable container uses real Koi membership, TLS and IPC with fixture discovery metadata. It checks the S² CLI, stream relay, caller classification and denied requests.
 
 ## Native capture and reconnects
 

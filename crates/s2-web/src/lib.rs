@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-#[cfg(target_os = "linux")]
-pub mod protected;
 mod member;
 
 mod auth;

@@ -20,12 +20,6 @@ pub(super) enum CliAction {
         no_koi: bool,
     },
     ServeHelp,
-    ServeProtected {
-        socket: String,
-        fqdn: String,
-        koi_uid: u32,
-        read_only: bool,
-    },
     Launch {
         addr: SocketAddr,
         read_only: bool,
@@ -120,23 +114,6 @@ pub(super) fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliActi
     }
 
     if let Some(first) = tokens.first() {
-        if first.eq_ignore_ascii_case("serve-protected") {
-            let usage = "Usage: s2 serve-protected <socket> <fqdn> <koi-uid> [--read-only]";
-            if matches!(tokens.get(1).map(String::as_str), Some("-h" | "--help")) {
-                return Ok((opts, CliAction::ServeHelp));
-            }
-            if !(tokens.len() == 4 || (tokens.len() == 5 && tokens[4] == "--read-only")) {
-                return Err((usage.into(), None));
-            }
-            let koi_uid = tokens[3].parse::<u32>().ok().filter(|id| *id != u32::MAX)
-                .ok_or_else(|| ("Expected numeric Koi UID".into(), Some(usage.into())))?;
-            return Ok((opts, CliAction::ServeProtected {
-                socket: tokens[1].clone(),
-                fqdn: tokens[2].clone(),
-                koi_uid,
-                read_only: tokens.len() == 5,
-            }));
-        }
         if first.eq_ignore_ascii_case("serve") {
             let action = parse_serve_args(&tokens[1..])?;
             return Ok((opts, action));

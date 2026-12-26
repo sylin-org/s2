@@ -13222,7 +13222,7 @@
 
   function displayPolicyMessage() {
     const caller = state.policyState?.caller_ring;
-    if (caller === "lan") return "Unverified connection. Use the protected Koi viewer for Mesh access.";
+    if (caller === "lan") return "Unverified connection. Use a verified Koi member connection for Mesh access.";
     return "Screen streaming is restricted by this host’s policy.";
   }
 

@@ -25,5 +25,5 @@ Moving from **S²:Prelude** to `1.0.0` requires:
 
 1. Freezing the canonical CLI grammar, `/api/v1/s2` wire envelopes, MCP tool contracts, and core `s2-spec` / `s2-engine` Rust APIs so downstream users can upgrade across `1.x` without breaking changes.
 2. Publishing `LinqR` `1.0.0` (so `S²` depends on versioned crates rather than a pinned Git revision).
-3. Completing the verified remote caller-trust contract across all supported fleet transports (see [docs/epics/koi-caller-trust.md](docs/epics/koi-caller-trust.md)).
+3. Keeping [Koi caller permissions](docs/epics/koi-caller-trust.md) consistent across platforms as fleet features expand.
 4. Maintaining green automated CI and reproducible release builds across Windows, Linux musl, and FreeBSD.

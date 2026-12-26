@@ -23,19 +23,6 @@ fn fixture_engine() -> Arc<S2Engine> {
 }
 
 #[test]
-fn protected_serve_has_no_tcp_fallback() {
-    let base = ["serve-protected", "/run/s2/verified.sock", "s2.protected.node.test", "0"];
-    let (_, action) = parse_cli_args(&args(&base)).unwrap();
-    assert!(matches!(action, CliAction::ServeProtected { koi_uid: 0, .. }));
-    for bad in ["--bind", "--port", "--no-koi", "--no-mdns", "extra"] {
-        let mut params = args(&base);
-        params.push(bad.into());
-        assert!(parse_cli_args(&params).is_err());
-    }
-    assert!(parse_cli_args(&args(&base[..3])).is_err());
-}
-
-#[test]
 fn parses_global_flags_anywhere_in_argv() {
     let (opts, action) =
         parse_cli_args(&args(&["this", "--json", "services", "--compact", "take", "5"]))

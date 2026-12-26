@@ -5,6 +5,12 @@ commands, resource names and output options. The [shared codec](../crates/s2-eng
 maps query clauses to a LinqR `WireQuery`. A structured HTTP or MCP request
 can supply that query directly. Both paths must pass the caller's permit.
 
+## Fleet query transport
+
+The workspace requires Rust 1.92 or newer. For [Koi 2.1 companion settings](HOWTO.md#koi-companion-settings), use `KOI_URL`, `KOI_DISABLED=1` and `KOI_TOKEN_FILE`. The daemon is optional.
+
+For a verified peer, [S² fleet](../crates/s2-fleet/src/member.rs) sends a structured `VersionedWireQuery` to `POST /api/v1/s2` over a `KOI/2` member stream. The pure-Rust `koi-wire` client checks the target acknowledgement before sending HTTP. Local Koi handles mutual authentication. The receiver evaluates the query under its `mesh` permit. If the handshake fails, S² reports a transport failure without trying ambient HTTP.
+
 ## Caller-scoped discovery
 
 The [registry](../crates/s2-engine/src/codec.rs) contains 41 entities.
@@ -24,8 +30,8 @@ over either transport.
 `s2_codec()` initializes a `HotCodecCache` once with a capacity of 256 entries.
 The builder registers entity schemas, command clauses and per-entity aliases.
 For example, `pid` resolves to `id` for processes. S² opts into four
-`CodecErgonomics` settings in LinqR v0.2.0 at the [pinned revision](../Cargo.toml)
-`147a5e4`. The [shell helpers](../crates/s2-engine/src/linq_parser/shell_sugar.rs)
+`CodecErgonomics` settings in LinqR at the [pinned revision](../Cargo.toml)
+`63866c2`. The [shell helpers](../crates/s2-engine/src/linq_parser/shell_sugar.rs)
 handle forms such as PowerShell comparisons and bare Boolean fields.
 [Watch parsing](../crates/s2-engine/src/linq_parser/watch_parse.rs) separates
 timing and output controls from the row query.

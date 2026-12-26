@@ -15,7 +15,7 @@ This document describes S²'s trust boundaries, default network exposure, caller
 - CLI mode (`s2 this`, `s2 doctor`, `s2 mcp`): opens no listening sockets and sends no network broadcasts unless you explicitly invoke a fleet command (`lan ...`, `fleet/...`).
 - Web/HTTP mode (`s2 serve`, `s2 launch`): binds the IPv4 loopback interface on port `7722` by default.
 - mDNS advertising (`_s2._tcp.local.`, UDP `5353`): skipped automatically when bound to an IPv4 or IPv6 loopback address so local console launches do not broadcast host hardware, OS, or anomaly metadata on untrusted Wi-Fi or office networks. mDNS advertising starts only when you bind a non-loopback address, and can be disabled with `--no-mdns`.
-- Optional Koi daemon registration (`http://localhost:5641`): enabled opportunistically when a local [Koi](https://github.com/sylin-org/koi) daemon is running. Pass `--no-koi` or set `S2_NO_KOI=1` to disable it completely.
+- Optional [Koi registration](docs/HOWTO.md#koi-companion-settings) uses `KOI_URL` (default `http://127.0.0.1:5641`). Set `KOI_DISABLED=1` or pass `--no-koi` to `s2 serve` or `s2 launch` to opt out.
 - Safe startup flags:
   - `--read-only` (`--ro`): clamps all `write` and `run` operations to `off` (allowing `--dry-run` previews). Works on `s2 serve`, `s2 launch`, and stdio `s2 mcp`.
   - `--locked`: starts `s2 serve` or `s2 launch` with a runtime safety lock blocking live mutations until unlocked from localhost (`PUT /api/v1/policy {"locked":false}`).
@@ -25,11 +25,11 @@ This document describes S²'s trust boundaries, default network exposure, caller
 
 S² classifies every HTTP caller into one of three active trust rings (`off (0) < local (1) < mesh (2) < lan (3)`):
 
-1. `local` applies to direct loopback TCP with a loopback Host and no forwarding hints, or to a private Koi v1 connection classified as local.
-2. `mesh` requires a member connection on the [Linux protected listener](docs/epics/koi-caller-trust.md). S² verifies the Koi process UID, expected route name and active registration generation. Koi verifies machine membership. A web certificate, address, host suffix or forwarded header cannot grant membership.
+1. `local` applies to direct loopback TCP with a loopback Host and no forwarding hints.
+2. `mesh` requires an [authenticated member connection](docs/findings/automatic-members.md). Koi proves the identities of both machines. S² authenticates the local Koi process and validates the target name and key ID in the `KOI/2` handoff. Each HTTP request must have the exact target Host and, if supplied, a matching HTTPS Origin. Forwarding headers and caller-supplied Koi headers are rejected.
 3. `lan` covers other TCP callers, including the separate loopback upstream registered for ordinary Koi HTTPS. A machine in the signed roster using this route still reaches the application as LAN. Existing clients may receive 403 under the default posture.
 
-Keep the direct TCP listener out of proxy configuration. Remove old mappings to the operator port before migration. An opaque relay to a trusted local socket can act with the authority of that socket. Keep sensitive services on the private listener exclusively. Protected mode never publishes a route or opens a TCP port.
+Keep the direct TCP listener out of proxy configuration. Remove old mappings to the operator port. An opaque proxy to a trusted local socket can act with the authority of that socket.
 
 ## Query access and discovery
 
@@ -57,9 +57,11 @@ Submitting a hand-written `wire_query` still runs the same checks.
 - `GET` read-only invariant: `GET /api/v1/s2` rejects live mutations with `HTTP 405 Method Not Allowed`.
 - `policy_path` privacy: `GET /api/v1/policy` omits the local filesystem path (`~/.s2/policy.json`) for non-local callers so OS usernames are not exposed to remote peers.
 
-## Outbound Koi viewer
+## Koi API credentials and peer identity
 
-Only direct CLI commands opt into the [protected viewer](docs/epics/koi-caller-trust.md#outbound-cli-queries). In [collection mode](docs/epics/multi-target-viewers.md), protect the configuration from untrusted writes. Bind each viewer ID to an independently verified full machine key, label, exact origin and unique token file. A binding never gains permission from its position in the Operator inventory. Protect the original capability file and its parent directory with owner-only permissions. Windows operators must set the ACL. The CLI sends the credential to the exact configured loopback HTTPS viewer through curl's standard input. Ordinary Koi routes, ambient peers and inbound server requests never receive that capability. Koi owns target key pinning and membership. The target's S² policy still applies to the member.
+`KOI_TOKEN_FILE` names a private file for the local daemon API. S² reads the file again when creating a client. Use a literal loopback IP and protect the file and its parent directory. The bearer stays on that API connection. Peer requests carry no daemon credential.
+
+For verified peers the [fleet client](crates/s2-fleet/src/member.rs) checks the roster, route, target key and member acknowledgement before sending application data. It refuses stale or ambiguous identities and never retries a failed member request through ambient HTTP. On Windows a standard user can ask the elevated local S² service for a limited set of reads when opening the Koi pipe is denied. The broker rechecks the target pin and accepts only supported read requests.
 
 ## Standalone authentication boundaries (without Koi)
 

@@ -3,7 +3,7 @@
 mod args;
 use args::{CliAction, CliOptions, parse_cli_args};
 mod serve_cli;
-use serve_cli::{run_launch, run_protected, run_serve};
+use serve_cli::{run_launch, run_serve};
 mod exec;
 use exec::{emit_proto_schema, execute_and_emit_with_tty, media_output_extension};
 mod watch_cli;
@@ -122,17 +122,10 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
     };
 
     match action {
-        CliAction::ServeProtected {
-            socket,
-            fqdn,
-            koi_uid,
-            read_only,
-        } => run_protected(&socket, &fqdn, koi_uid, read_only).await,
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
                 "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi]\n\n\
-                 Linux private listener: s2 serve-protected <socket> <fqdn> <koi-uid> [--read-only]\n\n\
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
@@ -236,8 +229,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             setup::run_setup(&engine, &setup_opts, opts.json, opts.compact)
         }
         CliAction::Execute { tokens } => {
-            // Only direct CLI invocations may use the operator's local viewer.
-            let fleet = MdnsFleetProvider::new().with_viewer_from_env();
+            let fleet = MdnsFleetProvider::new();
             let engine = Arc::new(S2Engine::with_fleet_and_policy(
                 native_adapter(),
                 Arc::new(fleet),
