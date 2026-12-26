@@ -1,28 +1,14 @@
 use crate::{ApiError, ErrorBody};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, StatusCode, header};
-use s2_engine::{
-    PipelineSource, PipelineSpec, S2Command, S2Engine, S2Error, WatchSpec, parse_command_str,
-    parse_fleet_scope_prefix,
+use s2_engine::{S2Command, S2Engine, parse_command_str, parse_fleet_scope_prefix};
+pub(super) use s2_engine::mcp::{
+    check_command_policy, check_pipeline_policy, command_contains_mutation, watch_policy_target,
 };
-use s2_spec::{CanonicalDomain, KoiSpaceSummary, PolicyDenial, PolicyVerb, TrustRing};
+use s2_spec::{KoiSpaceSummary, TrustRing};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-
-pub(super) fn command_contains_mutation(cmd: &S2Command) -> bool {
-    match cmd {
-        S2Command::ServiceAction { dry_run: false, .. }
-        | S2Command::NamespaceSet { dry_run: false, .. }
-        | S2Command::NamespaceRun { dry_run: false, .. } => true,
-        S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
-        S2Command::FleetExec { inner_cmd, .. } => {
-            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
-            parse_command_str(stripped).is_ok_and(|inner| command_contains_mutation(&inner))
-        }
-        _ => false,
-    }
-}
 
 pub(super) fn force_dry_run(cmd: &mut S2Command) {
     match cmd {
@@ -251,154 +237,6 @@ pub(super) async fn resolve_caller_ring_and_validate(
         || classify_caller_ring(connect_info.addr.map(|a| a.ip()), headers),
         |ingress| ingress.0,
     ))
-}
-
-pub(super) fn watch_policy_target(spec: &WatchSpec) -> String {
-    if let Some(ref sp) = spec.spectrum {
-        sp.policy_namespace()
-    } else if let Some(ref disp) = spec.display {
-        disp.policy_namespace()
-    } else if let Some(ref con) = spec.console {
-        con.policy_namespace()
-    } else if let Some(ref ns) = spec.namespace {
-        ns.policy_namespace().to_owned()
-    } else {
-        format!("system.telemetry.{}", spec.domain.name())
-    }
-}
-
-pub(super) fn check_pipeline_policy(
-    engine: &S2Engine,
-    pipeline: &PipelineSpec,
-    caller_ring: TrustRing,
-    read_only: bool,
-) -> Result<(), S2Error> {
-    for target in pipeline.policy_targets() {
-        engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)?;
-    }
-    for source in &pipeline.sources {
-        if let PipelineSource::Audio { direction, device_key, .. } = source {
-            let role = direction.as_str();
-            let key = device_key.as_ref().map_or(String::new(), |id| format!("/{id}"));
-            engine.check_policy(&format!("system.audio.{role}{key}.samples"), PolicyVerb::Stream, caller_ring, read_only)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_mutation_policy(
-    engine: &S2Engine,
-    namespace: &str,
-    verb: PolicyVerb,
-    caller_ring: TrustRing,
-) -> Result<(), S2Error> {
-    if caller_ring == TrustRing::Lan {
-        return Err(S2Error::PolicyDenied(Box::new(PolicyDenial {
-            namespace: namespace.to_owned(),
-            verb: verb.as_str().to_owned(),
-            required_ring: TrustRing::Mesh.as_str().to_owned(),
-            caller_ring: caller_ring.as_str().to_owned(),
-            message: format!(
-                "remote mutation `{verb}` on `{namespace}` requires verified Koi mesh identity and explicit authorization (unverified `lan` callers are rejected)"
-            ),
-            hint: "Authenticate through a verified Koi mesh HTTPS route and explicitly grant policy authorization for this namespace, or append `--dry-run` to preview."
-                .to_owned(),
-        })));
-    }
-    engine.check_policy(namespace, verb, caller_ring, false)
-}
-
-pub(super) fn check_command_policy(
-    engine: &S2Engine,
-    cmd: &S2Command,
-    caller_ring: TrustRing,
-    read_only: bool,
-) -> Result<(), S2Error> {
-    match cmd {
-        S2Command::NamespaceGet { path, .. } => {
-            engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::NamespaceSet { path, dry_run, .. } => {
-            if *dry_run {
-                engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
-            } else {
-                check_mutation_policy(engine, &path.canonical, PolicyVerb::Write, caller_ring)
-            }
-        }
-        S2Command::NamespaceRun { path, dry_run, .. } => {
-            if *dry_run {
-                engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
-            } else {
-                check_mutation_policy(engine, &path.canonical, PolicyVerb::Run, caller_ring)
-            }
-        }
-        S2Command::ServiceAction { dry_run, .. } => {
-            if *dry_run {
-                Ok(())
-            } else {
-                check_mutation_policy(engine, "system.services", PolicyVerb::Write, caller_ring)
-            }
-        }
-        S2Command::FleetExec { inner_cmd, .. } => {
-            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
-            if let Ok(inner) = parse_command_str(stripped) {
-                check_command_policy(engine, &inner, caller_ring, read_only)
-            } else {
-                Ok(())
-            }
-        }
-        S2Command::Watch(spec) => {
-            if let Some(ref pipeline) = spec.pipeline {
-                check_pipeline_policy(engine, pipeline, caller_ring, read_only)
-            } else {
-                let target = watch_policy_target(spec);
-                engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
-            }
-        }
-        S2Command::Batch { clauses, .. } => {
-            for clause in clauses {
-                check_command_policy(engine, clause, caller_ring, read_only)?;
-            }
-            Ok(())
-        }
-        S2Command::Help
-        | S2Command::DescribeOverview
-        | S2Command::DescribeDomain(_)
-        | S2Command::DescribeNamespace(_)
-        | S2Command::Ask(_) => Ok(()),
-        S2Command::HostRollup => {
-            engine.check_policy("system.telemetry.this", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Card => {
-            engine.check_policy("system.telemetry.card", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Doctor => {
-            engine.check_policy("system.telemetry.doctor", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Setup { .. } => {
-            engine.check_policy("system.telemetry.setup", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Explain(_) => {
-            engine.check_policy("system.telemetry.explain", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Snapshot { .. } => {
-            engine.check_policy("system.telemetry.snapshot", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Diff { .. } => {
-            engine.check_policy("system.telemetry.diff", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::WorkloadRecommend { .. } => {
-            engine.check_policy("system.telemetry.suitable", PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::Query(q) => {
-            if q.domain == CanonicalDomain::Capabilities {
-                Ok(())
-            } else {
-                let target = format!("system.telemetry.{}", q.domain.name());
-                engine.check_policy(&target, PolicyVerb::Read, caller_ring, read_only)
-            }
-        }
-    }
 }
 
 // Only the server opts in. The server future owns the subscription so dropping

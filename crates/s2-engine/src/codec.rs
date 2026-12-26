@@ -10,7 +10,7 @@ use crate::adapter::S2Error;
 use linqr::entity::Queryable;
 use linqr_codec::{Clause, Codec, CodecErgonomics, CodecError};
 use s2_spec::{
-    AudioDeviceRecord, AudioSpectrumFrame, ClipboardMimeEntry, ConsoleVtRecord, DeviceExport,
+    AudioDeviceRecord, AudioSpectrumScalar, ClipboardMimeEntry, ConsoleVtRecord, DeviceExport,
     DeviceRecord, DisplayMonitorRecord, DisplayPreviewScalar, MachineCard, MemoryPool,
     MetricSample, NamespaceCapabilityRow, PackageRecord, ProcessRecord, ServiceDependency,
     ServiceRecord, SocketBinding, StorageVolume, SystemEventRecord,
@@ -43,90 +43,105 @@ pub(super) const COLUMN_ALIASES: &[(&str, &str, &str)] = &[
     ("dependencies", "service", "service_id"),
 ];
 
-/// Returns S²'s process-wide, load-once hot [`HotCodecCache`].
-///
-/// Built declaratively on first access and shared lock-free across CLI, HTTP,
-/// SSE, and MCP threads for the lifetime of the process.
-pub fn s2_codec() -> &'static Arc<HotCodecCache> {
-    S2_CODEC.get_or_init(|| {
-        let schemas: &[(&str, &[&str], &'static linqr::entity::Schema)] = &[
+// Keep each schema and its typed permit constructor together.
+struct RegisteredEntity {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    schema: &'static linqr::entity::Schema,
+    describe: fn(&crate::S2Engine, s2_spec::CanonicalDomain, &str) -> serde_json::Value,
+}
+
+fn registry() -> &'static [RegisteredEntity] {
+    fn entity<T: Queryable>(name: &'static str, aliases: &'static [&'static str]) -> RegisteredEntity {
+        RegisteredEntity {
+            name, aliases, schema: T::schema(), describe: crate::S2Engine::permitted_tool::<T>,
+        }
+    }
+    static ENTITIES: OnceLock<Vec<RegisteredEntity>> = OnceLock::new();
+    ENTITIES.get_or_init(|| {
+        vec![
             // ---- Queryable S² Core Domains & Sub-Collections ----
-            ("processes", &[], ProcessRecord::schema()),
-            ("services", &[], ServiceRecord::schema()),
-            ("dependencies", &["deps"], ServiceDependency::schema()),
-            ("devices", &[], DeviceRecord::schema()),
-            ("exports", &[], DeviceExport::schema()),
-            ("memory", &["pools"], MemoryPool::schema()),
-            ("storage", &[], StorageVolume::schema()),
-            ("sockets", &[], SocketBinding::schema()),
-            ("metrics", &[], MetricSample::schema()),
-            ("lan", &[], MachineCard::schema()),
-            ("capabilities", &[], NamespaceCapabilityRow::schema()),
+            entity::<ProcessRecord>("processes", &[]),
+            entity::<ServiceRecord>("services", &[]),
+            entity::<ServiceDependency>("dependencies", &["deps"]),
+            entity::<DeviceRecord>("devices", &[]),
+            entity::<DeviceExport>("exports", &[]),
+            entity::<MemoryPool>("memory", &["pools"]),
+            entity::<StorageVolume>("storage", &[]),
+            entity::<SocketBinding>("sockets", &[]),
+            entity::<MetricSample>("metrics", &[]),
+            entity::<MachineCard>("lan", &[]),
+            entity::<NamespaceCapabilityRow>("capabilities", &[]),
             // ---- Tier-0 Capability Collections & Reactive Streams ----
-            ("system.audio.devices", &[
+            entity::<AudioDeviceRecord>("system.audio.devices", &[
                     "audio.devices",
                     "system.audio.devices.playback",
                     "system.audio.devices.recording",
-                ], AudioDeviceRecord::schema()),
-            ("system.clipboard.mime", &["clipboard.mime"], ClipboardMimeEntry::schema()),
-            ("system.display.monitors", &[
+                ]),
+            entity::<ClipboardMimeEntry>("system.clipboard.mime", &["clipboard.mime"]),
+            entity::<DisplayMonitorRecord>("system.display.monitors", &[
                     "display.monitors",
                     "display.monitor",
                     "screen.monitors",
                     "screen.monitor",
-                ], DisplayMonitorRecord::schema()),
-            ("system.console.vts", &["console.vts", "tty.vts"], ConsoleVtRecord::schema()),
-            ("system.power.telemetry", &["power.telemetry"], s2_spec::PowerTelemetry::schema()),
-            ("system.power.thermal", &["power.thermal"], s2_spec::ThermalReading::schema()),
-            ("system.power.batteries", &["power.batteries"], s2_spec::BatteryReading::schema()),
-            ("system.power.coverage", &["power.coverage"], s2_spec::PowerCoverage::schema()),
-            ("system.conditions", &["conditions"], s2_spec::Condition::schema()),
-            ("system.diagnostics", &["diagnostics"], s2_spec::DiagnosticReading::schema()),
-            ("system.power.inhibitors", &["power.inhibitors"], s2_spec::PowerInhibitor::schema()),
-            ("system.power.readiness", &["power.readiness"], s2_spec::PowerReadiness::schema()),
-            ("system.power.history", &["power.history"], s2_spec::PowerEvent::schema()),
-            ("system.packages.suggestions", &["packages.suggestions", "pkg.suggestions", "package.suggestions"], s2_spec::PackageSuggestion::schema()),
-            ("system.packages", &[
+                ]),
+            entity::<ConsoleVtRecord>("system.console.vts", &["console.vts", "tty.vts"]),
+            entity::<s2_spec::PowerTelemetry>("system.power.telemetry", &["power.telemetry"]),
+            entity::<s2_spec::ThermalReading>("system.power.thermal", &["power.thermal"]),
+            entity::<s2_spec::BatteryReading>("system.power.batteries", &["power.batteries"]),
+            entity::<s2_spec::PowerCoverage>("system.power.coverage", &["power.coverage"]),
+            entity::<s2_spec::Condition>("system.conditions", &["conditions"]),
+            entity::<s2_spec::DiagnosticReading>("system.diagnostics", &["diagnostics"]),
+            entity::<s2_spec::PowerInhibitor>("system.power.inhibitors", &["power.inhibitors"]),
+            entity::<s2_spec::PowerReadiness>("system.power.readiness", &["power.readiness"]),
+            entity::<s2_spec::PowerEvent>("system.power.history", &["power.history"]),
+            entity::<s2_spec::PackageSuggestion>("system.packages.suggestions", &["packages.suggestions", "pkg.suggestions", "package.suggestions"]),
+            entity::<PackageRecord>("system.packages", &[
                     "packages",
                     "package",
                     "pkg",
                     "system.packages.updates",
                     "packages.updates",
                     "pkg.updates",
-                ], PackageRecord::schema()),
-            (
-                "audio.spectrum",
-                &["system.audio.spectrum"],
-                AudioSpectrumFrame::schema(),
-            ),
-            ("display.capture", &[
+                ]),
+            entity::<AudioSpectrumScalar>("audio.spectrum", &["system.audio.spectrum"]),
+            entity::<DisplayPreviewScalar>("display.capture", &[
                     "system.display.capture",
                     "screen.capture",
                     "display.preview",
                     "system.display.preview",
                     "screen.preview",
-                ], DisplayPreviewScalar::schema()),
-            ("system.capability.transitions", &["capability.transitions"], s2_spec::CapabilityTransition::schema()),
-            ("system.events", &["events", "event"], SystemEventRecord::schema()),
-            ("system.power.battery", &[], crate::resource_models::Battery::schema()),
-            ("system.power.battery.inventory", &[], crate::resource_models::Battery::schema()),
-            ("system.audio.playback", &[], crate::resource_models::Endpoint::schema()),
-            ("system.audio.recording", &[], crate::resource_models::Endpoint::schema()),
-            ("system.power", &[], crate::resource_models::Power::schema()),
-            ("system.compute.cpu", &[], crate::resource_models::Cpu::schema()),
-            ("system.session.inventory", &[], s2_spec::SessionEntry::schema()),
-            ("system.package.manager.inventory", &[], s2_spec::PackageManagerInfo::schema()),
-            ("system.power.wake_on_lan.inventory", &[], s2_spec::WolNicInfo::schema()),
-            ("system.power.wake_on_lan.cache", &[], s2_spec::WolCacheEntry::schema()),
-            ("resource_summary", &[], crate::resource_models::InventorySummary::schema()),
-        ];
+                ]),
+            entity::<s2_spec::CapabilityTransition>("system.capability.transitions", &["capability.transitions"]),
+            entity::<SystemEventRecord>("system.events", &["events", "event"]),
+            entity::<crate::resource_models::Battery>("system.power.battery", &[]),
+            entity::<crate::resource_models::Battery>("system.power.battery.inventory", &[]),
+            entity::<crate::resource_models::Endpoint>("system.audio.playback", &[]),
+            entity::<crate::resource_models::Endpoint>("system.audio.recording", &[]),
+            entity::<crate::resource_models::Power>("system.power", &[]),
+            entity::<crate::resource_models::Cpu>("system.compute.cpu", &[]),
+            entity::<s2_spec::SessionEntry>("system.session.inventory", &[]),
+            entity::<s2_spec::PackageManagerInfo>("system.package.manager.inventory", &[]),
+            entity::<s2_spec::WolNicInfo>("system.power.wake_on_lan.inventory", &[]),
+            entity::<s2_spec::WolCacheEntry>("system.power.wake_on_lan.cache", &[]),
+            entity::<crate::resource_models::InventorySummary>("resource_summary", &[]),
+        ]
+    })
+}
+
+/// Returns S²'s process-wide, load-once hot [`HotCodecCache`].
+///
+/// Built declaratively on first access and shared lock-free across CLI, HTTP,
+/// SSE, and MCP threads for the lifetime of the process.
+pub fn s2_codec() -> &'static Arc<HotCodecCache> {
+    S2_CODEC.get_or_init(|| {
         let mut builder = Codec::builder().ergonomics(CodecErgonomics {
             analytics: true,
             merge_multiple_where: true,
             case_insensitive_string_ops: true,
             normalize_enum_hyphens: true,
         });
-        for &(entity, aliases, schema) in schemas {
+        for &RegisteredEntity { name: entity, aliases, schema, .. } in registry() {
             builder = builder.schema(entity, aliases, schema);
             // Only expose a short name if it uniquely identifies this nested column.
             for column in &schema.columns {
@@ -428,16 +443,47 @@ pub fn codec_err_to_s2(err: CodecError) -> S2Error {
 }
 
 impl crate::S2Engine {
+    /// Resolve aliases through the same registry used by the shell decoder.
+    pub fn describe_tool_for_entity(&self, entity: &str) -> Option<serde_json::Value> {
+        use s2_spec::*;
+        if entity == "card" {
+            return Some(self.permitted_tool::<MachineCard>(CanonicalDomain::Card, entity));
+        }
+        let name = crate::codec::s2_codec().codec().resolve_entity(entity)?;
+        let domain = match name {
+            "dependencies" => CanonicalDomain::Services,
+            "exports" => CanonicalDomain::Devices,
+            _ => CanonicalDomain::parse(name).unwrap_or(CanonicalDomain::Capabilities),
+        };
+        if domain == CanonicalDomain::Capabilities && name != "capabilities" {
+            let source = match entity {
+                "system.audio.devices.recording" | "system.audio.devices.playback" => entity,
+                "system.packages.updates" | "packages.updates" | "pkg.updates" => "system.packages.updates",
+                "display.preview" | "system.display.preview" | "screen.preview" => "system.display.preview",
+                _ => match name {
+                "display.capture" => "system.display.capture",
+                "audio.spectrum" => "system.audio.spectrum",
+                _ => name,
+                },
+            };
+            if !self.policy().effective_ceiling(source, PolicyVerb::Read, self.caller_read_only)
+                .allows(self.caller_ring)
+            {
+                return None;
+            }
+        }
+        let entry = registry().iter().find(|entry| entry.name == name)?;
+        Some((entry.describe)(self, domain, name))
+    }
+
     /// Describe only columns offered to this caller, without changing the shared hot codec.
     pub fn permitted_codec_descriptor(&self) -> CodecDescriptor {
         let mut descriptor = self.codec_descriptor();
         for entity in &mut descriptor.entities {
-            if let Some(domain) = s2_spec::CanonicalDomain::parse(&entity.name)
-                && let Some(tool) = self.describe_tool(domain)
-            {
-                let fields = &tool["inputSchema"]["x-linqr-entity"]["properties"];
-                entity.columns.retain(|column| fields.get(&column.name).is_some());
-            }
+            let tool = self.describe_tool_for_entity(&entity.name);
+            entity.columns.retain(|column| tool.as_ref().is_some_and(|tool| {
+                tool["inputSchema"]["x-linqr-entity"]["properties"].get(&column.name).is_some()
+            }));
         }
         descriptor
     }

@@ -210,29 +210,31 @@ async fn root_content_negotiation_json_manifest_and_html_console() {
     assert!(manifest["next_step"].as_str().unwrap().contains("/api/v1/s2"));
 
     // Verify ablated legacy routes return 404
-    for legacy in [
-        "/api",
-        "/api/help",
-        "/api/describe",
-        "/api/this",
-        "/api/this/card",
-        "/api/lan/cards",
-        "/api/policy",
-        "/api/koi",
-        "/api/watch/services",
+    let old_route = |suffix: &str| format!("/api{suffix}");
+    for suffix in [
+        "",
+        "/help",
+        "/describe",
+        "/this",
+        "/this/card",
+        "/lan/cards",
+        "/policy",
+        "/koi",
+        "/watch/services",
     ] {
-        let res = http_request(srv.addr, "GET", legacy, &[], None).await;
+        let legacy = old_route(suffix);
+        let res = http_request(srv.addr, "GET", &legacy, &[], None).await;
         assert_eq!(res.status, 404, "expected ablated route `{legacy}` to return 404");
     }
     let legacy_exec = http_request(
         srv.addr,
         "POST",
-        "/api/exec",
+        &old_route("/exec"),
         &[("Content-Type", "application/json")],
         Some(r#"{"cmd":"card"}"#),
     )
     .await;
-    assert_eq!(legacy_exec.status, 404, "expected ablated POST /api/exec to return 404");
+    assert_eq!(legacy_exec.status, 404, "expected the old command endpoint to return 404");
 
     // 2. Default curl `Accept: */*` -> also Discovery Manifest JSON
     let curl_res = http_request(srv.addr, "GET", "/", &[("Accept", "*/*")], None).await;

@@ -110,7 +110,7 @@ pub struct SetupCheckItem {
     pub auto_applicable: bool,
 }
 
-/// Categorized host setup, privilege, and readiness report returned by `s2 setup` and `GET /api/this/setup`.
+/// Categorized host setup, privilege, and readiness report returned by `s2 setup` and `GET /api/v1/s2?c=setup`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupReport {
     pub host: String,

@@ -618,48 +618,28 @@ fn hide_projection_only(schema: &mut Value, hidden: &[String]) {
 impl S2Engine {
     /// Describe the same permitted question that this request can execute.
     pub fn describe_tool(&self, domain: CanonicalDomain) -> Option<Value> {
-        let policy = self.policy();
-        macro_rules! describe {
-            ($ty:ty) => {{
-                let permit = permit_for_ring::<$ty>(domain, self.caller_ring, &policy);
-                let questions = permit.answers(DEFAULT_WIRE_LIMITS);
-                let mut tool = questions.describe_tool(domain.name());
-                if self.caller_ring != TrustRing::Local {
-                    // Veiled fields are projectable, but are not usable as operands.
-                    // Keep them out of the public discovery catalog as well.
-                    let hidden: Vec<_> = tool["inputSchema"]["x-linqr-entity"]["properties"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter(|(_, field)| {
-                            field["x-linqr-usages"] == serde_json::json!(["project"])
-                        })
-                        .map(|(name, _)| name.clone())
-                        .collect();
-                    if !hidden.is_empty() {
-                        hide_projection_only(&mut tool, &hidden);
-                    }
-                }
-                tool
-            }};
-        }
-        use s2_spec::*;
-        Some(match domain {
-            CanonicalDomain::Processes => describe!(ProcessRecord),
-            CanonicalDomain::Services => describe!(ServiceRecord),
-            CanonicalDomain::Devices => describe!(DeviceRecord),
-            CanonicalDomain::Storage => describe!(StorageVolume),
-            CanonicalDomain::Sockets => describe!(SocketBinding),
-            CanonicalDomain::Metrics => describe!(MetricSample),
-            CanonicalDomain::Lan => describe!(MachineCard),
-            CanonicalDomain::Memory => describe!(MemoryPool),
-            CanonicalDomain::Capabilities => describe!(NamespaceCapabilityRow),
-            _ => return None,
-        })
+        self.describe_tool_for_entity(domain.name())
     }
-}
 
-impl S2Engine {
+    pub(super) fn permitted_tool<T: Queryable>(&self, domain: CanonicalDomain, entity: &str) -> Value {
+        let permit = permit_for_ring::<T>(domain, self.caller_ring, &self.policy());
+        let mut tool = permit.answers(DEFAULT_WIRE_LIMITS).describe_tool(entity);
+        if self.caller_ring != TrustRing::Local {
+            // Projection-only fields are masked and must not be advertised as operands.
+            let hidden: Vec<_> = tool["inputSchema"]["x-linqr-entity"]["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, field)| field["x-linqr-usages"] == serde_json::json!(["project"]))
+                .map(|(name, _)| name.clone())
+                .collect();
+            if !hidden.is_empty() {
+                hide_projection_only(&mut tool, &hidden);
+            }
+        }
+        tool
+    }
+
     /// Compact index for tools/list. Expand individual schemas on demand.
     pub fn wire_domains(&self) -> Vec<&'static str> {
         let policy = self.policy();
@@ -722,6 +702,54 @@ impl S2Engine {
 mod discovery_tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn describe_tool_for_entity_covers_typed_namespaces_and_respects_caller_ring() {
+        let engine = S2Engine::new(Arc::new(crate::FixtureAdapter));
+        engine.set_policy(CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead));
+        let lan = engine.for_caller(TrustRing::Lan, true);
+        let registered = engine.codec_descriptor().entities;
+        assert_eq!(registered.len(), 41);
+        for item in registered {
+            let name = &item.name;
+            let local = engine.describe_tool_for_entity(name).unwrap_or_else(|| panic!("{name}"));
+            let props = &local["inputSchema"]["x-linqr-entity"]["properties"];
+            assert!(props.is_object(), "{name}");
+        }
+        assert!(lan.describe_tool_for_entity("system.packages").is_some());
+        assert!(lan.describe_tool_for_entity("system.display.capture").is_none());
+        assert!(lan.describe_tool_for_entity("system.clipboard.mime").is_none());
+        assert!(lan.describe_tool_for_entity("system.audio.devices.recording").is_none());
+        assert!(lan.permitted_codec_descriptor().entities.iter().any(|e|
+            e.name == "system.clipboard.mime" && e.columns.is_empty()
+        ));
+        let processes = lan.describe_tool_for_entity("processes").unwrap();
+        assert!(!processes.to_string().contains("exe_path"));
+        // Exercise the namespace guard with a projection-only column.
+        let typed = lan.permitted_tool::<s2_spec::ProcessRecord>(
+            CanonicalDomain::Capabilities, "system.test.processes",
+        );
+        assert!(typed["inputSchema"]["x-linqr-entity"]["properties"]["id"].is_object());
+        assert!(!typed.to_string().contains("exe_path"));
+        assert_eq!(lan.describe_tool_for_entity("packages"), lan.describe_tool_for_entity("system.packages"));
+        assert!(lan.describe_tool_for_entity("unknown.entity").is_none());
+    }
+
+    #[test]
+    fn schema_examples_use_v1_s2_routes_exclusively() {
+        let adapter = S2Engine::new(Arc::new(crate::FixtureAdapter)).adapter_info();
+        for &domain in CanonicalDomain::ALL {
+            for example in s2_spec::describe_domain(domain, &adapter).examples {
+                let command = example.cli.strip_prefix("s2 ").unwrap();
+                if command.ends_with("--dry-run") {
+                    let body = example.web.strip_prefix("POST /api/v1/s2 ").unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(body).unwrap()["c"], command);
+                } else {
+                    assert_eq!(example.web, format!("GET /api/v1/s2?c={}", command.replace(' ', "%20")));
+                }
+            }
+        }
+    }
+
     #[test]
     fn caller_permit_applies_to_batch_describe() {
         let engine = S2Engine::new(Arc::new(crate::FixtureAdapter));

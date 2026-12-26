@@ -12,6 +12,7 @@ pub mod fmp4;
 #[cfg(feature = "history")]
 pub mod history;
 pub mod linq_parser;
+pub mod mcp;
 #[path = "pipeline/model.rs"]
 pub mod pipeline_model;
 pub mod operator;

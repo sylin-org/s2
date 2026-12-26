@@ -56,3 +56,32 @@ fn what_if_workload_diff_identifies_added_and_dropped_hosts() {
     assert_eq!(gained, ["new"]);
     assert_eq!(lost, ["old"]);
 }
+
+#[test]
+fn workload_headroom_requires_installed_capacity_and_excludes_busy_devices() {
+    use s2_spec::WorkloadCapacity;
+    let installed = WorkloadCapacity::installed(8192);
+    let ready = WorkloadCapacity::sufficient(8192);
+    use linqr::prelude::*;
+    let busy = WorkloadCapacity::rule(|c| c.total_mb >= 8192 && c.available_mb < 8192);
+    assert!(matches!(ready.implies(&installed), Proof::Proven));
+    assert!(matches!(ready.is_disjoint(&busy), Proof::Proven));
+    assert!(matches!(
+        WorkloadCapacity::sufficient(16384).implies(&ready),
+        Proof::Proven
+    ));
+    assert!(matches!(
+        installed.except(&ready).implies(&busy),
+        Proof::Proven
+    ));
+    let witness = busy.is_satisfiable().materialize().unwrap().unwrap();
+    assert!(witness.total_mb >= 8192 && witness.available_mb < 8192);
+    assert!(
+        ready
+            .matches(&WorkloadCapacity {
+                total_mb: 8192,
+                available_mb: 8192
+            })
+            .unwrap()
+    );
+}

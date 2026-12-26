@@ -2987,6 +2987,13 @@ async fn stream_watch_tier0_namespaces_with_fixture_adapter() {
         S2Command::Watch(spec) => spec,
         other => panic!("expected Watch, got {other:?}"),
     };
+    assert!(matches!(
+        engine.watch(clip_spec.clone()).next().await,
+        Some(Err(S2Error::PolicyDenied(_)))
+    ));
+    let mut policy = engine.policy();
+    policy.overrides.get_mut("system.clipboard").unwrap().stream = Some(TrustRing::Local);
+    engine.set_policy(policy);
     let clip_events: Vec<_> = engine
         .watch(clip_spec)
         .collect::<Vec<_>>()

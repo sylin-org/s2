@@ -126,7 +126,7 @@ pub struct FleetAggregation {
     pub rows: Vec<Value>,
 }
 
-/// Versioned structured LinqR query envelope exchanged between fleet peers over `POST /api/exec`.
+/// Versioned structured LinqR query envelope exchanged between fleet peers over `POST /api/v1/s2`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VersionedWireQuery {
     #[serde(default = "default_wire_query_version")]

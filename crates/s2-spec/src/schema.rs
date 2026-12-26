@@ -279,6 +279,41 @@ pub fn describe_overview(adapter: &AdapterInfo) -> SubstrateOverview {
     }
 }
 
+fn example(intent: &str, command: &str) -> ExampleDescriptor {
+    let web = if command.ends_with("--dry-run") {
+        format!("POST /api/v1/s2 {}", serde_json::json!({"c": command}))
+    } else {
+        format!("GET /api/v1/s2?c={}", command.replace(' ', "%20"))
+    };
+    ExampleDescriptor { intent: intent.into(), cli: format!("s2 {command}"), web }
+}
+
+/// Static column metadata only. The engine supplies the caller's permitted schema.
+fn base_schema<T: Queryable>() -> Value {
+    use serde_json::json;
+    let mut properties = serde_json::Map::new();
+    for col in &T::schema().columns {
+        let mut field = match col.ty {
+            ColType::U64 => json!({"type":"integer","format":"uint64","minimum":0}),
+            ColType::I64 => json!({"type":"integer","format":"int64"}),
+            ColType::F64 => json!({"type":"number"}),
+            ColType::Bool => json!({"type":"boolean"}),
+            ColType::Array(_) => json!({"type":"array"}),
+            _ => json!({"type":"string"}),
+        };
+        if let Some(variants) = col.variants {
+            field["enum"] = json!(variants);
+        }
+        if col.nullable {
+            field = json!({"anyOf":[field, {"type":"null"}]});
+        }
+        properties.insert(col.path.join("."), field);
+    }
+    json!({"$schema":"https://json-schema.org/draft/2020-12/schema",
+        "title":T::schema().entity, "type":"object", "additionalProperties":false,
+        "required":properties.keys().collect::<Vec<_>>(), "properties":properties})
+}
+
 pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> DomainDescriptor {
     let elev = format!("{:?}", adapter.elevation);
     match domain {
@@ -296,16 +331,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
             sub_collections: Vec::new(),
             verbs: Vec::new(),
             examples: vec![
-                ExampleDescriptor {
-                    intent: "Instant 1-turn host orientation & anomaly summary".into(),
-                    cli: "s2 this".into(),
-                    web: "GET /api/this".into(),
-                },
-                ExampleDescriptor {
-                    intent: "Scatter-gather memory, storage, and live metrics in one turn".into(),
-                    cli: "s2 memory also storage also metrics".into(),
-                    web: "POST /api/exec {\"cmd\":\"memory also storage also metrics\"}".into(),
-                },
+                example("Instant 1-turn host orientation & anomaly summary", "this"),
+                example("Scatter-gather memory, storage, and live metrics in one turn", "memory also storage also metrics"),
             ],
             json_schema: serde_json::json!({"type": "object", "title": "ThisRollup"}),
         },
@@ -324,12 +351,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 fields,
                 sub_collections: Vec::new(),
                 verbs: Vec::new(),
-                examples: vec![ExampleDescriptor {
-                    intent: "Inspect this host's compact MachineCard (OS, CPU, DRAM, GPU/VRAM, storage buses, capabilities, health)".into(),
-                    cli: "s2 card".into(),
-                    web: "GET /api/this/card".into(),
-                }],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MachineCard>::unrestricted()),
+                examples: vec![example("Inspect this host's compact MachineCard (OS, CPU, DRAM, GPU/VRAM, storage buses, capabilities, health)", "card")],
+                json_schema: base_schema::<MachineCard>(),
             }
         }
         CanonicalDomain::Lan => {
@@ -348,38 +371,14 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 sub_collections: Vec::new(),
                 verbs: Vec::new(),
                 examples: vec![
-                    ExampleDescriptor {
-                        intent: "List all discovered LAN peer MachineCards zero-TCP via mDNS".into(),
-                        cli: "s2 lan cards".into(),
-                        web: "GET /api/lan".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "List cryptographically verified LAN machines enrolled in Koi Certmesh".into(),
-                        cli: "s2 lan cards where trust=verified".into(),
-                        web: "GET /api/lan?q=where%20trust=verified".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Count LAN machines with less than 8 GiB RAM".into(),
-                        cli: "s2 lan cards where dram_mb lt 8192 count".into(),
-                        web: "GET /api/lan?q=where%20dram_mb%20lt%208192%20count".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Fan out a doctor audit across all discovered LAN peers".into(),
-                        cli: "s2 lan/all doctor".into(),
-                        web: "POST /api/exec {\"cmd\":\"lan/all doctor\"}".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Query dedicated GPU VRAM across capable LAN peers (auto-skips hosts with vram_mb=0)".into(),
-                        cli: "s2 lan/all memory where medium=vram".into(),
-                        web: "POST /api/exec {\"cmd\":\"lan/all memory where medium=vram\"}".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Stream live LAN peer arrival, health changes, and departure events".into(),
-                        cli: "s2 watch lan cards take 5 within 10s".into(),
-                        web: "GET /api/watch/lan?take=5&within=10s".into(),
-                    },
+                    example("List all discovered LAN peer MachineCards zero-TCP via mDNS", "lan cards"),
+                    example("List cryptographically verified LAN machines enrolled in Koi Certmesh", "lan cards where trust=verified"),
+                    example("Count LAN machines with less than 8 GiB RAM", "lan cards where dram_mb lt 8192 count"),
+                    example("Fan out a doctor audit across all discovered LAN peers", "lan/all doctor"),
+                    example("Query dedicated GPU VRAM across capable LAN peers (auto-skips hosts with vram_mb=0)", "lan/all memory where medium=vram"),
+                    example("Stream live LAN peer arrival, health changes, and departure events", "watch lan cards take 5 within 10s"),
                 ],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MachineCard>::unrestricted()),
+                json_schema: base_schema::<MachineCard>(),
             }
         }
         CanonicalDomain::Doctor => DomainDescriptor {
@@ -395,11 +394,7 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
             fields: Vec::new(),
             sub_collections: Vec::new(),
             verbs: Vec::new(),
-            examples: vec![ExampleDescriptor {
-                intent: "Run cross-domain synthetic anomaly & bottleneck audit".into(),
-                cli: "s2 doctor".into(),
-                web: "GET /api/this/doctor".into(),
-            }],
+            examples: vec![example("Run cross-domain synthetic anomaly & bottleneck audit", "doctor")],
             json_schema: serde_json::json!({"type": "object", "title": "DoctorReport"}),
         },
         CanonicalDomain::Capabilities => {
@@ -469,23 +464,11 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     },
                 ],
                 examples: vec![
-                    ExampleDescriptor {
-                        intent: "List all active host capability namespaces".into(),
-                        cli: "s2 capabilities".into(),
-                        web: "GET /api/this/capabilities".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Filter writable capabilities under `system.audio`".into(),
-                        cli: "s2 capabilities where namespace startswith system.audio and access=rw".into(),
-                        web: "GET /api/this/capabilities?q=where%20namespace%20startswith%20system.audio%20and%20access=rw".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Inspect full parameter schema for a single capability".into(),
-                        cli: "s2 describe appearance.background.image".into(),
-                        web: "POST /api/exec {\"cmd\":\"describe appearance.background.image\"}".into(),
-                    },
+                    example("List all active host capability namespaces", "capabilities"),
+                    example("Filter writable capabilities under `system.audio`", "capabilities where namespace startswith system.audio and access=rw"),
+                    example("Inspect full parameter schema for a single capability", "describe appearance.background.image"),
                 ],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<NamespaceCapabilityRow>::unrestricted()),
+                json_schema: base_schema::<NamespaceCapabilityRow>(),
             }
         }
         CanonicalDomain::Memory => {
@@ -520,25 +503,17 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 supports_watch: true,
                 sub_collections: vec![SubCollectionDescriptor {
                     name: "pools".into(),
-                    usage: "s2 memory having pools where medium=vram and available_mb ge 4096".into(),
+                    usage: "s2 memory where medium=vram and available_mb ge 4096".into(),
                     description: "Memory pool collection supporting scoped multi-field element predicates.".into(),
                     fields: fields.clone(),
                 }],
                 fields,
                 verbs: Vec::new(),
                 examples: vec![
-                    ExampleDescriptor {
-                        intent: "Inspect all DRAM, commit, and GPU VRAM pools".into(),
-                        cli: "s2 memory".into(),
-                        web: "GET /api/this/memory".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Find dedicated GPU VRAM pools with >= 4 GiB free".into(),
-                        cli: "s2 memory having pools where medium=vram and available_mb ge 4096".into(),
-                        web: "GET /api/this/memory?q=where%20medium=vram%20and%20available_mb%20ge%204096".into(),
-                    },
+                    example("Inspect all DRAM, commit, and GPU VRAM pools", "memory"),
+                    example("Find dedicated GPU VRAM pools with >= 4 GiB free", "memory where medium=vram and available_mb ge 4096"),
                 ],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MemoryPool>::unrestricted()),
+                json_schema: base_schema::<MemoryPool>(),
             }
         }
         CanonicalDomain::Storage => {
@@ -571,12 +546,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 fields,
                 sub_collections: Vec::new(),
                 verbs: Vec::new(),
-                examples: vec![ExampleDescriptor {
-                    intent: "List NVMe or USB volumes with > 100 GiB free".into(),
-                    cli: "s2 storage where available_mb ge 102400 orderby available_mb desc".into(),
-                    web: "GET /api/this/storage?q=where%20available_mb%20ge%20102400".into(),
-                }],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<StorageVolume>::unrestricted()),
+                examples: vec![example("List NVMe or USB volumes with > 100 GiB free", "storage where available_mb ge 102400 orderby available_mb desc")],
+                json_schema: base_schema::<StorageVolume>(),
             }
         }
         CanonicalDomain::Devices => {
@@ -629,23 +600,11 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 }],
                 verbs: Vec::new(),
                 examples: vec![
-                    ExampleDescriptor {
-                        intent: "Inspect GPUs with PCIe link physics, VRAM, and driver versions".into(),
-                        cli: "s2 devices where class=gpu select id,name,vendor,link_detail,vram_mb,driver_service,driver_version".into(),
-                        web: "GET /api/this/devices?q=where%20class=gpu".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Detect PCIe, NIC (e.g. 2.5GbE at 1GbE), or USB-C link speed bottlenecks and degraded drivers".into(),
-                        cli: "s2 devices where binding=degraded or bus.bottlenecked select id,name,port.connector,link_detail,problem_reason".into(),
-                        web: "GET /api/this/devices?q=where%20binding=degraded%20or%20bus.bottlenecked".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Trace storage hardware devices exporting mounted volumes".into(),
-                        cli: "s2 devices having exports where domain=storage select id,parent_id,name,link_detail,export_target".into(),
-                        web: "GET /api/this/devices?q=having%20exports%20where%20domain=storage".into(),
-                    },
+                    example("Inspect GPUs with PCIe link physics, VRAM, and driver versions", "devices where class=gpu select id,name,vendor,link_detail,vram_mb,driver_service,driver_version"),
+                    example("Detect PCIe, NIC (e.g. 2.5GbE at 1GbE), or USB-C link speed bottlenecks and degraded drivers", "devices where binding=degraded or bus.bottlenecked select id,name,port.connector,link_detail,problem_reason"),
+                    example("Trace storage hardware devices exporting mounted volumes", "devices having exports where domain=storage select id,parent_id,name,link_detail,export_target"),
                 ],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<DeviceRecord>::unrestricted()),
+                json_schema: base_schema::<DeviceRecord>(),
             }
         }
         CanonicalDomain::Services => {
@@ -731,33 +690,13 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                     },
                 ],
                 examples: vec![
-                    ExampleDescriptor {
-                        intent: "Point-lookup one service with its full semantic description, memory, and recovery policy".into(),
-                        cli: "s2 service EventLog".into(),
-                        web: "GET /api/this/services/EventLog".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Find services that depend on a critical upstream service (blast-radius discovery)".into(),
-                        cli: "s2 services having dependencies where target=RpcSs select id,status,dependents_running,description".into(),
-                        web: "GET /api/this/services?q=having%20dependencies%20where%20target=RpcSs".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Find running services exposed on wildcard sockets sorted by memory usage".into(),
-                        cli: "s2 services where status=up and exposure=wildcard orderby working_set_mb desc select id,display_name,listening_ports,working_set_mb,exposure".into(),
-                        web: "GET /api/this/services?q=where%20status=up%20and%20exposure=wildcard%20orderby%20working_set_mb%20desc".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Dry-run plan enabling, disabling, or restarting a service with blast-radius check".into(),
-                        cli: "s2 service Spooler disable --dry-run".into(),
-                        web: "POST /api/exec {\"cmd\":\"service Spooler disable --dry-run\"}".into(),
-                    },
-                    ExampleDescriptor {
-                        intent: "Stream live service lifecycle state changes".into(),
-                        cli: "s2 watch services where status=up take 5".into(),
-                        web: "GET /api/watch/services?q=where%20status=up&take=5".into(),
-                    },
+                    example("Point-lookup one service with its full semantic description, memory, and recovery policy", "service EventLog"),
+                    example("Find services that depend on a critical upstream service (blast-radius discovery)", "services having dependencies where target=RpcSs select id,status,dependents_running,description"),
+                    example("Find running services exposed on wildcard sockets sorted by memory usage", "services where status=up and exposure=wildcard orderby working_set_mb desc select id,display_name,listening_ports,working_set_mb,exposure"),
+                    example("Dry-run plan enabling, disabling, or restarting a service with blast-radius check", "service Spooler disable --dry-run"),
+                    example("Stream live service lifecycle state changes", "watch services where status=up take 5"),
                 ],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<ServiceRecord>::unrestricted()),
+                json_schema: base_schema::<ServiceRecord>(),
             }
         }
         CanonicalDomain::Processes => {
@@ -786,12 +725,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 fields,
                 sub_collections: Vec::new(),
                 verbs: Vec::new(),
-                examples: vec![ExampleDescriptor {
-                    intent: "Top 10 memory-consuming processes".into(),
-                    cli: "s2 processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads".into(),
-                    web: "GET /api/this/processes?q=orderby%20working_set_mb%20desc%20take%2010".into(),
-                }],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<ProcessRecord>::unrestricted()),
+                examples: vec![example("Top 10 memory-consuming processes", "processes orderby working_set_mb desc take 10 select id,name,working_set_mb,threads")],
+                json_schema: base_schema::<ProcessRecord>(),
             }
         }
         CanonicalDomain::Sockets => {
@@ -819,12 +754,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 fields,
                 sub_collections: Vec::new(),
                 verbs: Vec::new(),
-                examples: vec![ExampleDescriptor {
-                    intent: "Find TCP ports exposed beyond localhost (wildcard or LAN)".into(),
-                    cli: "s2 sockets where state=listen and exposure ne loopback orderby port asc".into(),
-                    web: "GET /api/this/sockets?q=where%20state=listen%20and%20exposure%20ne%20loopback".into(),
-                }],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<SocketBinding>::unrestricted()),
+                examples: vec![example("Find TCP ports exposed beyond localhost (wildcard or LAN)", "sockets where state=listen and exposure ne loopback orderby port asc")],
+                json_schema: base_schema::<SocketBinding>(),
             }
         }
         CanonicalDomain::Metrics => {
@@ -852,12 +783,8 @@ pub fn describe_domain(domain: CanonicalDomain, adapter: &AdapterInfo) -> Domain
                 fields,
                 sub_collections: Vec::new(),
                 verbs: Vec::new(),
-                examples: vec![ExampleDescriptor {
-                    intent: "Check live CPU, RAM, and GPU saturation signals".into(),
-                    cli: "s2 metrics".into(),
-                    web: "GET /api/this/metrics".into(),
-                }],
-                json_schema: linqr_wire::Questions::schema(&linqr::prelude::Permit::<MetricSample>::unrestricted()),
+                examples: vec![example("Check live CPU, RAM, and GPU saturation signals", "metrics")],
+                json_schema: base_schema::<MetricSample>(),
             }
         }
     }

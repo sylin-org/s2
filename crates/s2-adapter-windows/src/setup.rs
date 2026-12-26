@@ -608,8 +608,6 @@ fn is_s2_startup_filename(name: &str) -> bool {
 struct CommandResult {
     success: bool,
     stdout: String,
-    #[allow(dead_code)]
-    stderr: String,
 }
 
 /// Runs an external command with a strict wall-clock timeout while draining stdout/stderr
@@ -641,11 +639,9 @@ fn run_bounded_command(program: &str, args: &[&str], timeout: Duration) -> Optio
     });
 
     let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
         }
-        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let deadline = Instant::now() + timeout;
@@ -669,12 +665,11 @@ fn run_bounded_command(program: &str, args: &[&str], timeout: Duration) -> Optio
     };
 
     let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let _ = stderr_handle.join();
 
     status.map(|s| CommandResult {
         success: s.success(),
         stdout,
-        stderr,
     })
 }
 

@@ -1,0 +1,337 @@
+use super::*;
+use crate::{FixtureAdapter, parse_domain_query_str};
+use s2_spec::ServiceRecord;
+
+mod window {
+    use super::*;
+    use linqr::prelude::Timestamp;
+    use linqr_stream::TimedInput;
+
+    #[test]
+    fn sustained_threshold_cancels_when_metric_recovers_before_deadline() {
+        let mut state = Sustained::default();
+        let duration = Duration::from_micros(10);
+        let sample = |us, high| {
+            TimedInput::arrival(
+                Timestamp::from_micros(us),
+                if high {
+                    vec![("cpu".into(), serde_json::json!({"value":90}))]
+                } else {
+                    vec![]
+                },
+            )
+        };
+        let tick = |us| TimedInput::tick(Timestamp::from_micros(us));
+        for input in [
+            sample(0, true),
+            tick(0),
+            sample(9, false),
+            tick(10),
+            sample(11, true),
+            tick(20),
+        ] {
+            assert!(state.apply(input, duration).unwrap().is_empty());
+        }
+        assert_eq!(state.apply(tick(21), duration).unwrap()[0].0, "cpu");
+        assert!(state.apply(tick(30), duration).unwrap().is_empty());
+        let spec = crate::parse_watch_query_str(
+            CanonicalDomain::Metrics,
+            "where current_value > 80 for 10s within 1m",
+        )
+        .unwrap();
+        assert_eq!(
+            spec.temporal,
+            Some(Temporal::Sustained(Duration::from_secs(10)))
+        );
+        assert_eq!(spec.within, Some(Duration::from_secs(60)));
+    }
+}
+
+#[tokio::test]
+async fn shared_router_fans_out_single_poll_to_multiple_subscribers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let polls = Arc::new(AtomicUsize::new(0));
+    let hub = Samplers::<ServiceRecord>::default();
+    let spec = WatchSpec::new(CanonicalDomain::Services);
+    let attach = || {
+        let count = polls.clone();
+        subscribe(
+            &hub,
+            "services",
+            &spec,
+            Selection::new(&spec.wire_query).unwrap(),
+            |weak| {
+                sample(
+                    weak,
+                    Duration::from_secs(3600),
+                    move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        FixtureAdapter.services(None)
+                    },
+                    |s| s.id.clone(),
+                    None,
+                )
+            },
+        )
+        .unwrap()
+    };
+    let (mut a, mut b, mut c) = (attach(), attach(), attach());
+    let (x, y, z) = tokio::join!(a.next(), b.next(), c.next());
+    let first = x.unwrap().unwrap();
+    assert_eq!(first.key, y.unwrap().unwrap().key);
+    assert_eq!(first.key, z.unwrap().unwrap().key);
+    assert_eq!(first.key, attach().next().await.unwrap().unwrap().key);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dropping_last_subscriber_stops_backing_sampler() {
+    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let mut spec = WatchSpec::new(CanonicalDomain::Processes);
+    spec.interval = Duration::from_secs(3600);
+    let mut a = engine.watch(spec.clone());
+    let b = engine.watch(spec);
+    a.next().await.unwrap().unwrap();
+    let group = engine
+        .watch_hubs
+        .processes
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let task = group.lock().unwrap().task.clone().unwrap();
+    drop(a);
+    assert_eq!(group.lock().unwrap().clients.len(), 1);
+    assert!(!task.is_finished());
+    drop(b);
+    assert!(group.lock().unwrap().clients.is_empty());
+    tokio::task::yield_now().await;
+    assert!(task.is_finished());
+}
+
+#[tokio::test]
+async fn editing_unselected_or_veiled_field_is_silent_for_subscriber() {
+    let hub = Samplers::<ServiceRecord>::default();
+    let mut spec = WatchSpec::new(CanonicalDomain::Services);
+    spec.no_initial = true;
+    spec.wire_query.select = Some(vec!["account".into(), "display_name".into()]);
+    let policy = CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead);
+    let selection = Selection::with_permit(
+        &spec.wire_query,
+        permit_for_ring(spec.domain, TrustRing::Lan, &policy),
+    )
+    .unwrap();
+    let mut sub = subscribe(&hub, "services", &spec, selection, |_| {
+        std::future::pending()
+    })
+    .unwrap();
+    let group = hub
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    let first = FixtureAdapter.services(None).unwrap().remove(0);
+    let mut second = first.clone();
+    second.account = "private-change".into();
+    second.working_set_mb += 1;
+    let mut third = second.clone();
+    third.display_name.push_str("-changed");
+    {
+        let mut g = group.lock().unwrap();
+        g.baseline(vec![first.clone()]).unwrap();
+        g.route(1, Some(&first), Some(&second)).unwrap();
+        assert!(g.clients.values().all(|c| c.batch.is_empty()));
+        g.route(2, Some(&second), Some(&third)).unwrap();
+        g.flush();
+    }
+    let item = sub.next().await.unwrap().unwrap();
+    assert_eq!(item.seq, 1);
+    assert_eq!(item.changed_fields, ["display_name"]);
+    assert!(!item.row.to_string().contains("private-change"));
+}
+
+#[test]
+fn ordered_inventory_preserves_hidden_keys_and_rejects_partial_snapshots() {
+    let mut query = parse_domain_query_str(
+        CanonicalDomain::Services,
+        "orderby working_set_mb desc select status",
+    )
+    .unwrap()
+    .wire_query;
+    let permit = || {
+        permit_for_ring(
+            CanonicalDomain::Services,
+            TrustRing::Local,
+            &CapabilityPolicy::default(),
+        )
+    };
+    let read = inventory_reader(permit(), &query, || FixtureAdapter.services(None)).unwrap();
+    let rows = read().unwrap();
+    assert!(rows.iter().all(|(_, row)| row.get("id").is_none()));
+    assert!(rows.iter().any(|(id, _)| id == "EventLog"));
+
+    let overflow = inventory_reader(permit(), &query, || {
+        let service = FixtureAdapter.services(None)?.remove(0);
+        Ok(vec![service; MAX_WATCH_ROWS + 1])
+    })
+    .unwrap();
+    assert!(matches!(
+        overflow(),
+        Err(S2Error::Query { message, .. }) if message.contains("row limit")
+    ));
+
+    query.take = Some(1);
+    assert!(inventory_reader::<ServiceRecord>(permit(), &query, || unreachable!()).is_err());
+}
+
+#[tokio::test]
+async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
+    use s2_spec::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counter(AtomicUsize);
+    impl PlatformAdapter for Counter {
+        fn info(&self) -> AdapterInfo {
+            FixtureAdapter.info()
+        }
+        fn power_telemetry(&self) -> Result<Vec<PowerTelemetry>, S2Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            FixtureAdapter.power_telemetry()
+        }
+        fn host_facts(&self) -> Result<crate::adapter::HostFacts, S2Error> {
+            FixtureAdapter.host_facts()
+        }
+        fn memory_pools(&self) -> Result<Vec<MemoryPool>, S2Error> {
+            FixtureAdapter.memory_pools()
+        }
+        fn storage_volumes(&self) -> Result<Vec<StorageVolume>, S2Error> {
+            FixtureAdapter.storage_volumes()
+        }
+        fn devices(&self) -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Error> {
+            FixtureAdapter.devices()
+        }
+        fn services(&self, key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
+            FixtureAdapter.services(key)
+        }
+        fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
+            FixtureAdapter.processes()
+        }
+        fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
+        fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
+        fn service_verb(
+            &self,
+            id: &str,
+            verb: ServiceVerb,
+            dry_run: bool,
+        ) -> Result<MutationReceipt, S2Error> {
+            FixtureAdapter.service_verb(id, verb, dry_run)
+        }
+    }
+    let adapter = Arc::new(Counter(AtomicUsize::new(0)));
+    let engine = Arc::new(S2Engine::new(adapter.clone()));
+    let S2Command::Watch(mut spec) =
+        crate::parse_command_str("watch system.power.telemetry select source every 60s").unwrap()
+    else {
+        panic!()
+    };
+    let mut denied = inventory_stream(engine.clone(), spec.clone(), TrustRing::Off, true);
+    assert!(matches!(
+        denied.next().await,
+        Some(Err(S2Error::PolicyDenied(_)))
+    ));
+    assert_eq!(adapter.0.load(Ordering::SeqCst), 0);
+    let mut a = engine.watch(spec.clone());
+    spec.wire_query.select = Some(vec!["backend".into()]);
+    let mut b = engine.watch(spec);
+    assert_eq!(
+        a.next().await.unwrap().unwrap().row,
+        serde_json::json!({"source":"external"})
+    );
+    assert_eq!(
+        b.next().await.unwrap().unwrap().row,
+        serde_json::json!({"backend":"fixture"})
+    );
+    assert_eq!(adapter.0.load(Ordering::SeqCst), 1);
+    let group = engine
+        .watch_hubs
+        .telemetry
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    assert_eq!(group.lock().unwrap().clients.len(), 2);
+    drop((a, b));
+    assert!(group.lock().unwrap().task.is_none());
+}
+
+#[tokio::test]
+async fn typed_namespace_inventory_commands_compile_before_sampling() {
+    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    for name in [
+        "system.packages",
+        "system.packages.updates",
+        "system.packages.suggestions",
+        "system.power.telemetry",
+        "system.power.thermal",
+        "system.power.batteries",
+        "system.power.coverage",
+        "system.power.inhibitors",
+        "system.power.readiness",
+        "system.power.history",
+        "system.diagnostics",
+        "system.session.inventory",
+        "system.package.manager.inventory",
+        "system.power.wake_on_lan.inventory",
+        "system.power.wake_on_lan.cache",
+    ] {
+        let cmd = crate::parse_command_str(&format!("watch {name} take 1"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let S2Command::Watch(spec) = cmd else {
+            panic!("{name}")
+        };
+        let plan = prepare_inventory(engine.clone(), &spec, TrustRing::Local, false)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(matches!(plan, Prepared::Shared(_)), "{name}");
+    }
+}
+
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn frame_select_merges_only_requested_payloads() {
+    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    for (command, fields) in [
+        (
+            "watch audio.spectrum select peak,bands take 1 within 5s",
+            ["bands", "peak"],
+        ),
+        (
+            "watch display.preview select width,height take 1 within 5s",
+            ["height", "width"],
+        ),
+    ] {
+        let S2Command::Watch(spec) = crate::parse_command_str(command).unwrap() else {
+            panic!()
+        };
+        let row = engine.watch(spec).next().await.unwrap().unwrap().row;
+        let mut names = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, fields);
+    }
+}

@@ -4,6 +4,7 @@ use crate::domains::{
 };
 use crate::fleet_query::{FleetFailureKind, can_conclusively_prune_peer_for_vram};
 use crate::observation::{CoverageState, ObservationCoverage, SourceObservation};
+use linqr::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
@@ -126,6 +127,53 @@ impl WorkloadSpec {
             max_evidence_age_secs: DEFAULT_WORKLOAD_MAX_EVIDENCE_AGE_SECS,
             permissible_gpu_scopes: profile.default_permissible_gpu_scopes(),
         }
+    }
+}
+
+/// Comparable capacity evidence for a single device or an explicitly allowed aggregate.
+/// The caller validates measurement scope before using the free-space rule.
+#[derive(Clone, Debug, Default, Queryable)]
+pub struct WorkloadCapacity {
+    pub total_mb: u64,
+    pub available_mb: u64,
+}
+
+impl WorkloadCapacity {
+    pub fn installed(required: u64) -> Rule<Self> {
+        Self::rule(|c| c.total_mb >= required)
+    }
+
+    pub fn sufficient(required: u64) -> Rule<Self> {
+        Self::rule(|c| c.total_mb >= required && c.available_mb >= required)
+    }
+}
+
+/// Build once per request, then apply the same thresholds to every peer.
+/// Keep installed capacity and live headroom separate for the two failure reasons.
+struct CapacityRules {
+    installed: Rule<WorkloadCapacity>,
+    sufficient: Rule<WorkloadCapacity>,
+}
+
+impl CapacityRules {
+    fn new(required: Option<u64>) -> Self {
+        let required = required.unwrap_or_default();
+        Self {
+            installed: WorkloadCapacity::installed(required),
+            sufficient: WorkloadCapacity::sufficient(required),
+        }
+    }
+
+    fn installed(&self, total_mb: u64) -> bool {
+        self.installed
+            .matches(&WorkloadCapacity { total_mb, ..Default::default() })
+            .expect("integer capacity comparison")
+    }
+
+    fn sufficient(&self, total_mb: u64, available_mb: u64) -> bool {
+        self.sufficient
+            .matches(&WorkloadCapacity { total_mb, available_mb })
+            .expect("integer headroom comparison")
     }
 }
 
@@ -672,6 +720,11 @@ pub fn evaluate_workload_recommendations(
     let mut candidates = Vec::with_capacity(peers.len());
     let mut observations = Vec::with_capacity(peers.len());
     let mut eligible_scores = Vec::new();
+    let vram = CapacityRules::new(spec.min_vram_mb);
+    let ram = CapacityRules::new(spec.min_ram_mb);
+    let disk = CapacityRules::new(spec.min_disk_mb);
+    let min_cores = spec.min_cpu_cores.unwrap_or_default();
+    let cpu = MachineCard::rule(|card| card.cpu_cores >= min_cores);
 
     for peer in peers {
         let host = peer.card.id.clone();
@@ -966,7 +1019,7 @@ pub fn evaluate_workload_recommendations(
                 let capable_devices: Vec<&MemoryPool> = vram_pools
                     .iter()
                     .copied()
-                    .filter(|p| p.total_mb >= req_vram_mb)
+                    .filter(|p| vram.installed(p.total_mb))
                     .collect();
 
                 if capable_devices.is_empty() {
@@ -1052,7 +1105,7 @@ pub fn evaluate_workload_recommendations(
                 eval.best_gpu_available_mb = Some(best_gpu.available_mb);
                 eval.best_gpu_measurement_kind = Some(best_gpu.measurement_kind);
 
-                if best_gpu.available_mb < req_vram_mb {
+                if !vram.sufficient(best_gpu.total_mb, best_gpu.available_mb) {
                     eval.decision = WorkloadDecision::Busy;
                     eval.reason_codes
                         .push(WorkloadReasonCode::VramCurrentlyBusy);
@@ -1077,7 +1130,7 @@ pub fn evaluate_workload_recommendations(
             } else {
                 // Multi-GPU split explicitly allowed by caller/profile.
                 let total_installed: u64 = vram_pools.iter().map(|p| p.total_mb).sum();
-                if total_installed < req_vram_mb {
+                if !vram.installed(total_installed) {
                     eval.decision = WorkloadDecision::InsufficientPerDevice;
                     eval.reason_codes
                         .push(WorkloadReasonCode::InsufficientPerDeviceVram);
@@ -1106,7 +1159,7 @@ pub fn evaluate_workload_recommendations(
                     })
                     .map(|p| p.available_mb)
                     .sum();
-                if measured_sum < req_vram_mb {
+                if !vram.sufficient(total_installed, measured_sum) {
                     eval.decision = WorkloadDecision::Busy;
                     eval.reason_codes
                         .push(WorkloadReasonCode::VramCurrentlyBusy);
@@ -1146,7 +1199,7 @@ pub fn evaluate_workload_recommendations(
                 candidates.push(eval);
                 continue;
             };
-            if dram.total_mb < req_ram_mb {
+            if !ram.installed(dram.total_mb) {
                 eval.decision = WorkloadDecision::InsufficientPerDevice;
                 eval.reason_codes
                     .push(WorkloadReasonCode::InsufficientInstalledRam);
@@ -1180,7 +1233,7 @@ pub fn evaluate_workload_recommendations(
                 candidates.push(eval);
                 continue;
             }
-            if dram.available_mb < req_ram_mb {
+            if !ram.sufficient(dram.total_mb, dram.available_mb) {
                 eval.decision = WorkloadDecision::Busy;
                 eval.reason_codes.push(WorkloadReasonCode::RamCurrentlyBusy);
                 eval.explanation = format!(
@@ -1203,7 +1256,7 @@ pub fn evaluate_workload_recommendations(
 
         // 5. CPU core requirement check (used by `build` or explicit `cores=N`).
         if let Some(req_cores) = spec.min_cpu_cores.filter(|&c| c > 0)
-            && peer.card.cpu_cores < req_cores
+            && !cpu.matches(&peer.card).expect("integer CPU core comparison")
         {
             eval.decision = WorkloadDecision::InsufficientPerDevice;
             eval.reason_codes
@@ -1240,7 +1293,7 @@ pub fn evaluate_workload_recommendations(
                 candidates.push(eval);
                 continue;
             };
-            if vol.total_mb < req_disk_mb {
+            if !disk.installed(vol.total_mb) {
                 eval.decision = WorkloadDecision::InsufficientPerDevice;
                 eval.reason_codes
                     .push(WorkloadReasonCode::InsufficientInstalledDisk);
@@ -1259,7 +1312,7 @@ pub fn evaluate_workload_recommendations(
                 candidates.push(eval);
                 continue;
             }
-            if vol.available_mb < req_disk_mb {
+            if !disk.sufficient(vol.total_mb, vol.available_mb) {
                 eval.decision = WorkloadDecision::Busy;
                 eval.reason_codes
                     .push(WorkloadReasonCode::DiskCurrentlyBusy);

@@ -1,7 +1,7 @@
 use super::media::{
     build_multipart_display_response, dispatch_media_pipeline_response, media_format_from_accept,
 };
-use super::query::proto_schema_response;
+use super::query::{encode_document, proto_schema_response};
 use crate::auth::watch_policy_target;
 use crate::sse::sse_watch_response;
 use crate::{ApiError, AppState};
@@ -169,8 +169,10 @@ pub(super) fn streaming_response_with_headers(content_type: &'static str, body: 
     response
 }
 
-fn build_cbor_seq_watch_response(engine: Arc<S2Engine>, spec: WatchSpec, caller: TrustRing, read_only: bool) -> Response {
-    if spec.display.is_some() {
+fn build_event_stream(
+    engine: Arc<S2Engine>, spec: WatchSpec, caller: TrustRing, read_only: bool, format: WireFormat,
+) -> Response {
+    if spec.display.is_some() && format == WireFormat::CborSeq {
         let raw_stream = Arc::new(engine.for_caller(caller, read_only)).subscribe_display_raw(spec);
         let byte_stream = futures_util::stream::unfold(
             (raw_stream, 0u64),
@@ -206,20 +208,13 @@ fn build_cbor_seq_watch_response(engine: Arc<S2Engine>, spec: WatchSpec, caller:
         );
     }
 
-    let raw_stream = engine.watch_for_caller(spec, caller, read_only);
-    let byte_stream = futures_util::stream::unfold(raw_stream, |mut raw_stream| async move {
-        let item = raw_stream.next().await?;
-        match item {
-            Ok(ev) => {
-                let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                let bytes = cbor::encode_cbor_seq_item(&val);
-                Some((Ok::<Bytes, Infallible>(Bytes::from(bytes)), raw_stream))
-            }
-            Err(_) => None,
-        }
+    let events = engine.watch_for_caller(spec, caller, read_only);
+    let stream = futures_util::stream::unfold(events, move |mut events| async move {
+        let event = events.next().await?.ok()?;
+        let bytes = encode_document(&event, format).map(Bytes::from);
+        Some((bytes, events))
     });
-
-    streaming_response_with_headers(WireFormat::CborSeq.as_mime(), Body::from_stream(byte_stream))
+    streaming_response_with_headers(format.as_mime(), Body::from_stream(stream))
 }
 
 fn build_protobuf_watch_response(
@@ -287,22 +282,6 @@ fn build_protobuf_watch_response(
         WireFormat::Protobuf.as_mime(),
         Body::from_stream(byte_stream),
     ))
-}
-
-fn build_ndjson_watch_response(engine: Arc<S2Engine>, spec: WatchSpec, caller: TrustRing, read_only: bool) -> Response {
-    let raw_stream = engine.watch_for_caller(spec, caller, read_only);
-    let byte_stream = futures_util::stream::unfold(raw_stream, |mut raw_stream| async move {
-        let item = raw_stream.next().await?;
-        match item {
-            Ok(ev) => {
-                let mut line = serde_json::to_vec(&ev).unwrap_or_else(|_| b"{}".to_vec());
-                line.push(b'\n');
-                Some((Ok::<Bytes, Infallible>(Bytes::from(line)), raw_stream))
-            }
-            Err(_) => None,
-        }
-    });
-    streaming_response_with_headers(WireFormat::Ndjson.as_mime(), Body::from_stream(byte_stream))
 }
 
 pub(super) async fn dispatch_watch_spec_response(
@@ -398,14 +377,12 @@ pub(super) async fn dispatch_watch_spec_response(
         Some(WireFormat::MultipartMixedReplace) => {
             return build_multipart_display_response(Arc::new(state.engine.for_caller(caller_ring, state.is_effective_read_only())), spec);
         }
-        Some(WireFormat::CborSeq | WireFormat::Cbor) => {
-            return Ok(build_cbor_seq_watch_response(Arc::clone(&state.engine), spec, caller_ring, state.is_effective_read_only()));
+        Some(format @ (WireFormat::CborSeq | WireFormat::Cbor | WireFormat::Ndjson)) => {
+            let format = if format == WireFormat::Cbor { WireFormat::CborSeq } else { format };
+            return Ok(build_event_stream(Arc::clone(&state.engine), spec, caller_ring, state.is_effective_read_only(), format));
         }
         Some(WireFormat::Protobuf) => {
             return build_protobuf_watch_response(Arc::clone(&state.engine), spec, caller_ring, state.is_effective_read_only());
-        }
-        Some(WireFormat::Ndjson) => {
-            return Ok(build_ndjson_watch_response(Arc::clone(&state.engine), spec, caller_ring, state.is_effective_read_only()));
         }
         Some(WireFormat::ProtoSchema) => {
             let Some(entity) = watch_codec_entity(&spec) else {

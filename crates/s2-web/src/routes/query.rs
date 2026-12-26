@@ -11,8 +11,7 @@ use axum::body::Body;
 use axum::extract::{Query, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use linqr_codec::wire::cbor;
-use linqr_wire::WireQuery;
+use linqr_wire::{WireQuery, WireResponse, WireSeekPage};
 use s2_engine::{
     S2Command, S2Engine, S2Error, S2OutputFormat, S2Response, WireFormat, parse_command_str,
 };
@@ -76,77 +75,59 @@ fn encode_s2_response_wire(
     resp: S2Response,
     wire_fmt: Option<WireFormat>,
 ) -> Result<Response, ApiError> {
-    // V1 JSON retains the S2Response envelope. New page streams use LinqR's
-    // framing so the cursor cannot be lost by sending only the individual rows.
-    if let Some(format @ (WireFormat::Ndjson | WireFormat::Cbor | WireFormat::CborSeq | WireFormat::Sse)) = wire_fmt
-        && let S2Response::QueryPage { rows, next_cursor, has_more, .. } = resp
-    {
-        let page = linqr_wire::WireResponse::Page(linqr_wire::WireSeekPage {
-            items: rows,
-            next_cursor,
-            has_more,
-        });
-        let mut bytes = Vec::new();
-        format.write(&page, &mut bytes)
-            .map_err(|e| ApiError::from_s2(S2Error::Adapter(e.to_string())))?;
-        return Ok(binary_wire_response(format.as_mime(), bytes));
-    }
-    match wire_fmt {
-        None | Some(WireFormat::Json | WireFormat::Sse | WireFormat::MultipartMixedReplace) => {
-            Ok(Json(resp).into_response())
+    use S2Response::{Card, QueryPage, QueryResult, ScalarCount, ScalarExists};
+    use WireFormat::{Cbor, CborSeq, Ndjson, ProtoSchema, Protobuf, Sse};
+
+    let format = wire_fmt.unwrap_or(WireFormat::Json);
+    let encode_error = |e: serde_json::Error| ApiError::from_s2(S2Error::Adapter(e.to_string()));
+    let answer = match (format, resp) {
+        // V1 JSON always returns the original S² envelope.
+        (WireFormat::Json | WireFormat::MultipartMixedReplace, response) => return Ok(Json(response).into_response()),
+        (ProtoSchema, QueryResult { domain, .. } | QueryPage { domain, .. }) => return proto_schema_response(engine, &domain),
+        (ProtoSchema, Card(_)) => return proto_schema_response(engine, "lan"),
+        (ProtoSchema, _) => return Err(ApiError::bad_request(
+            "parse", "proto3 schema output requires a typed entity domain",
+            "Fetch a schema directly via GET /api/v1/proto/{entity} (e.g. processes, services, metrics).",
+        )),
+        (Protobuf, Card(card)) => {
+            let row = serde_json::to_value(card).map_err(encode_error)?;
+            return Ok(binary_wire_response(format.as_mime(), engine.encode_rows_for("lan", &[row], format)?));
         }
-        Some(WireFormat::ProtoSchema) => match &resp {
-            S2Response::QueryResult { domain, .. } | S2Response::QueryPage { domain, .. } => {
-                proto_schema_response(engine, domain)
-            }
-            S2Response::Card(_) => proto_schema_response(engine, "lan"),
-            _ => Err(ApiError::bad_request(
-                "parse",
-                "proto3 schema output requires a typed entity domain",
-                "Fetch a schema directly via GET /api/v1/proto/{entity} (e.g. processes, services, metrics).",
-            )),
-        },
-        Some(wf @ (WireFormat::Cbor | WireFormat::CborSeq | WireFormat::Protobuf | WireFormat::Ndjson)) => {
-            match &resp {
-                S2Response::QueryResult { domain, rows, .. } => {
-                    let bytes = engine.encode_rows_for(domain, rows, wf)?;
-                    Ok(binary_wire_response(wf.as_mime(), bytes))
-                }
-                S2Response::Card(card) if wf == WireFormat::Protobuf => {
-                    let val = serde_json::to_value(card).map_err(|e| {
-                        ApiError::from_s2(S2Error::Adapter(format!(
-                            "failed to serialize MachineCard for protobuf: {e}"
-                        )))
-                    })?;
-                    let bytes = engine.encode_rows_for("lan", &[val], wf)?;
-                    Ok(binary_wire_response(wf.as_mime(), bytes))
-                }
-                _ if matches!(wf, WireFormat::Cbor | WireFormat::CborSeq) => {
-                    let val = serde_json::to_value(&resp).map_err(|e| {
-                        ApiError::from_s2(S2Error::Adapter(format!(
-                            "failed to serialize response for CBOR: {e}"
-                        )))
-                    })?;
-                    let bytes = cbor::encode_cbor_value(&val);
-                    Ok(binary_wire_response(wf.as_mime(), bytes))
-                }
-                _ if wf == WireFormat::Ndjson => {
-                    let mut bytes = serde_json::to_vec(&resp).map_err(|e| {
-                        ApiError::from_s2(S2Error::Adapter(format!(
-                            "failed to serialize response for NDJSON: {e}"
-                        )))
-                    })?;
-                    bytes.push(b'\n');
-                    Ok(binary_wire_response(wf.as_mime(), bytes))
-                }
-                _ => Err(ApiError::bad_request(
-                    "parse",
-                    "protobuf encoding requires a typed entity query result",
-                    "Query a typed domain (e.g. GET /api/v1/s2?c=processes%20as%20protobuf) or use `as cbor`.",
-                )),
-            }
+        // Bare arrays and per-row streams predate the tagged answer format.
+        (Cbor | CborSeq | Ndjson | Protobuf, QueryResult { domain, rows, .. }) => {
+            return Ok(binary_wire_response(format.as_mime(), engine.encode_rows_for(&domain, &rows, format)?));
         }
+        (Protobuf, _) => return Err(ApiError::bad_request(
+            "parse", "protobuf encoding requires a typed entity query result",
+            "Query a typed domain (e.g. GET /api/v1/s2?c=processes%20as%20protobuf) or use `as cbor`.",
+        )),
+        (Sse, QueryResult { rows, .. }) => WireResponse::Rows(rows),
+        (_, QueryPage { rows, next_cursor, has_more, .. }) => WireResponse::Page(WireSeekPage {
+            items: rows, next_cursor, has_more,
+        }),
+        (_, ScalarCount { count, .. }) => WireResponse::Count(count),
+        (_, ScalarExists { exists, .. }) => WireResponse::Exists(exists),
+        (Sse, response) => return Ok(Json(response).into_response()),
+        // Reports and mutation receipts are single S² documents.
+        (_, response) => {
+            let bytes = encode_document(&response, format).map_err(encode_error)?;
+            return Ok(binary_wire_response(format.as_mime(), bytes));
+        }
+    };
+    let mut bytes = Vec::new();
+    format.write(&answer, &mut bytes)
+        .map_err(|e| ApiError::from_s2(S2Error::Adapter(e.to_string())))?;
+    Ok(binary_wire_response(format.as_mime(), bytes))
+}
+
+pub(super) fn encode_document(doc: &impl serde::Serialize, format: WireFormat) -> serde_json::Result<Vec<u8>> {
+    if format == WireFormat::Ndjson {
+        let mut bytes = serde_json::to_vec(doc)?;
+        bytes.push(b'\n');
+        return Ok(bytes);
     }
+    debug_assert!(matches!(format, WireFormat::Cbor | WireFormat::CborSeq));
+    Ok(linqr_codec::wire::cbor::encode_cbor_seq_item(&serde_json::to_value(doc)?))
 }
 
 fn is_raw_blob_output_format(fmt: S2OutputFormat) -> bool {
@@ -677,6 +658,24 @@ pub(crate) async fn s2_v1_post_handler(
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scalar_count_and_exists_use_unified_wire_format_write() {
+        let engine = S2Engine::new(Arc::new(s2_engine::FixtureAdapter));
+        for (result, answer) in [
+            (S2Response::ScalarCount { domain: "services".into(), count: 0 }, WireResponse::Count(0)),
+            (S2Response::ScalarExists { domain: "services".into(), exists: false }, WireResponse::Exists(false)),
+        ] {
+            for format in [WireFormat::Cbor, WireFormat::CborSeq, WireFormat::Ndjson, WireFormat::Sse] {
+                let response = encode_s2_response_wire(&engine, result.clone(), Some(format)).unwrap();
+                assert_eq!(response.headers()[header::CONTENT_TYPE], format.as_mime());
+                let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+                let mut expected = Vec::new();
+                format.write(&answer, &mut expected).unwrap();
+                assert_eq!(bytes.as_ref(), expected);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn page_formats_preserve_continuation_and_v1_json_envelope() {
