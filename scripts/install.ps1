@@ -26,6 +26,10 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
     if (-not $SkipBuild) {
+        $LinQRPath = Join-Path (Split-Path -Parent $RepoRoot) "LinqR\core\linqr"
+        if (-not (Test-Path -LiteralPath $LinQRPath)) {
+            throw "Sibling '../LinqR' workspace not found next to '$RepoRoot'. Clone it first: git clone https://github.com/sylin-org/LinqR.git `"$(Join-Path (Split-Path -Parent $RepoRoot) 'LinqR')`""
+        }
         Write-Host "Building S² release binary..." -ForegroundColor Cyan
         Push-Location $RepoRoot
         try {

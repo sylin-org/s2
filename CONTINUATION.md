@@ -1,17 +1,22 @@
 # S² (Semantic Substrate) — Agent Continuation & Handover Guide
 
-> **Baseline:** `main` @ `4d056e9`+ (with local 3-OS release build pipeline `scripts/build-release.ps1`)  
-> **Status:** Core substrate, **Trustworthy Fleet Queries (S2-01..S2-05)**, **`system.console` & Live ANSI Viewer**, **Host Rename & Runtime Safety Lock**, **Slice 1 Operator Lifecycle (`power`/`session`/`substrate`/`WoL`/`TrustedMeshOps` + Operations Pane)**, **Slice 2 Fleet Scope + `system.packages.*` + `system.update.*` + UEFI `fwupdmgr` + Packages Lens**, **Single-Flow `/api/v1/s2` Ablation**, **Native Boot Services across all 9 live hosts**, and **Local-Only 3-OS Release Cross-Compilation (Windows + Linux musl + FreeBSD)** are all shipped, verified on real hardware, and pushed.
-
-Read **[`AGENTS.md`](AGENTS.md)** first — all invariants there are non-negotiable. This document captures exact project state, engineering discipline, hard-won cross-OS lessons, and the prioritized next queue so incoming agents can resume cleanly with zero drift.
-
----
+Read [AGENTS.md](AGENTS.md) first. The [modernization ledger](docs/epics/s2-linqr-modernization/LEDGER.md)
+tracks the S² and LinqR work packages, verification results and open upstream requests.
 
 ## 1. Where the Project Stands
 
-### Shipped & Verified Capabilities
+### Where to change query behavior
+
+- Start with [engine dispatch](crates/s2-engine/src/lib.rs) and the [HTTP routes](crates/s2-web/src/routes/mod.rs). The engine and web entry points delegate to smaller modules. [Platform adapters](crates/s2-engine/src/adapter/mod.rs) and [media pipelines](crates/s2-engine/src/pipeline/mod.rs) have separate module trees.
+- Check the source grant and [ring permit](crates/s2-engine/src/permits.rs) before sharing data. Keep CLI, HTTP, typed namespaces, resource queries and both MCP transports aligned. Test discovery, masked output and denied predicates together. Query tracing must exclude rows and user input.
+- Use [the codec](docs/CODEC.md) for aliases, enum and string handling, repeated filters and analytics. [Query execution](crates/s2-engine/src/query_exec.rs) handles bounded joins and cursor responses. [Fleet execution](crates/s2-engine/src/fleet_exec.rs) merges associative groups across peers and rejects incomplete inputs.
+- For [watches](crates/s2-engine/src/watch.rs), exercise first and last subscriber teardown, lag recovery and silent changes to hidden fields. Drive `Feed::window` with `TimedInput::arrival` and `TimedInput::tick`. Use `linqr-fs` for image invalidation and opt-in policy reload.
+- [History](crates/s2-engine/src/history.rs) is optional. Keep the default dependency graph free of SQLite. Test schema drift, shared retention, repeated IDs and live versus persisted permit behavior.
+- The [rule proofs](crates/s2-engine/tests/verify_rules.rs) cover readiness, continuity and pre-refresh placement eligibility. `is_disjoint` separates blocked from ready and critical from stable. `implies` checks that the verified GPU tier requires verification. `is_satisfiable().materialize()` produces boundary witnesses. Compare `proposed.except(&current)` and its reverse to inspect gained and lost candidates. Keep `linqr/verify` in dev dependencies and preserve the JSON shape of `DoctorReport` and `WorkloadRecommendationReport`.
+
+### Platform capabilities
 1. **Core Substrate, Hot Codec & Single-Flow Pipeline (`s2-spec`, `s2-engine`, `s2-fleet`, `s2-cli`, `s2-web`):**
-   - Load-once `linqr-codec` instance, Shell-Native LINQ across 9 domains (`host`, `memory`, `storage`, `devices`, `services`, `sockets`, `processes`, `metrics`, `capabilities`) + Tier-0 `system.*` namespaces (`audio`, `appearance`, `clock`, `clipboard`, `display`/`screen`, `console`/`tty`, `name`/`hostname`, `power`, `session`, `substrate`, `packages`, `update`, `events`).
+   - Load-once `linqr-codec` instance, Shell-Native LINQ across domains (`host`, `memory`, `storage`, `devices`, `services`, `sockets`, `processes`, `metrics`, `capabilities`) + Tier-0 `system.*` namespaces (`audio`, `appearance`, `clock`, `clipboard`, `display`/`screen`, `console`/`tty`, `name`/`hostname`, `power`, `session`, `substrate`, `packages`, `update`, `events`).
    - **Single-Flow Web API (`5cbcd52`):** Ablated 22+ duplicate bespoke REST routes (`-2,395` net lines). `s2-web` serves one unified surface: `/`, `/ui/*`, **`GET`/`POST /api/v1/s2`** (`GET` strictly reads/queries/`--dry-run`/blobs/streams with `405` CSRF guard on live mutations; `POST` handles mutations + `VersionedWireQuery`), `/api/v1/policy`, `/api/v1/tile/{target}`, `/api/v1/{koi,codec,proto}`, and `/mcp`. CLI, Web Console, Fleet client, and 2-tool MCP all ride the same canonical execution pipeline.
    - Zero-`protoc` binary wire formats (`json`, `ndjson`, `cbor`, `cbor-seq`, `protobuf`, `.proto3`) and demand-activated zero-idle streaming (`SSE`, `multipart/x-mixed-replace`, WAV, pure-Rust `fMP4` H.264/AAC hardware-first media pipelines).
    - Consent-driven OS-aware `s2 setup --check` / `--apply` (never silently mutates declarative OS configs like NixOS).
@@ -37,19 +42,20 @@ Read **[`AGENTS.md`](AGENTS.md)** first — all invariants there are non-negotia
    - Verified live across all **9 real-hardware hosts** (Windows 11, Ubuntu 24.04, Pop!_OS, CachyOS, Fedora Bluefin, NixOS, Void Linux, Alpine Linux, FreeBSD 15.2) running native unlocked elevated boot services with `--posture mesh_ops`.
 
 6. **Local-Only 3-OS Release Build Pipeline (`scripts/build-release.ps1`):**
-   - Builds **all 3 targets locally on Windows** with zero Docker and zero C compiler via `rustup` + `rust-lld`:
+   - Builds three x86_64 targets by default on Windows using `rustup` and `rust-lld`, without Docker or a C compiler.
      - `dist/s2-windows-x86_64.exe` (`x86_64-pc-windows-msvc`)
      - `dist/s2-linux-x86_64-musl` (`x86_64-unknown-linux-musl`, static single binary)
      - `dist/s2-freebsd-x86_64` (`x86_64-unknown-freebsd`, linked against official cached FreeBSD base sysroot under `.build/freebsd-sysroot/` with pure-PowerShell CRT debug stripping)
-     - `dist/SHA256SUMS.txt`
-   - Also runs local cross-target strict Clippy (`-Check`) across Windows, Linux `musl`, and FreeBSD before emitting artifacts!
+   - Select `-Targets linux-i686` for 32-bit x86 Linux. This builds `dist/s2-linux-i686-musl` from `i686-unknown-linux-musl`.
+   - `-Check` runs strict Clippy on the host workspace and each selected cross target. `dist/SHA256SUMS.txt` covers all artifacts present in `dist/`.
 
-### Verified Test Baselines
-- **Workspace tests (`cargo test --workspace -- --test-threads=1`):** `519 passed, 0 failed` (`s2-spec`: 30, `s2-engine`: 87, `s2-fleet`: 26, `s2-web`: 42, `s2-cli`: 45, `s2-adapter-linux`: 149, `s2-adapter-freebsd`: 43, `s2-adapter-windows`: 97).
-- **Clippy (`-D warnings`):** `0` warnings across host workspace, `x86_64-unknown-linux-musl`, and `x86_64-unknown-freebsd`.
-- **Web UI JS:** `node --check crates/s2-web/ui/app.js` passes; `0` `.innerHTML` occurrences; `0` external CDN links.
+### Wave 4 code verification
 
----
+The [recorded runs](docs/epics/s2-linqr-modernization/LEDGER.md) cover 653
+workspace tests passed, one ignored Windows adapter test and no failures.
+The engine passed 101 tests without defaults and 163 with history enabled.
+The history filter selected eight tests. Four tests cover the rule proofs.
+Strict Clippy and the Windows, Linux musl and FreeBSD release checks passed.
 
 ## 2. Non-Negotiable Engineering Discipline
 
@@ -68,7 +74,7 @@ Read **[`AGENTS.md`](AGENTS.md)** first — all invariants there are non-negotia
 
 ---
 
-## 3. Operational & Testing Gotchas (Save Hours!)
+## 3. Operational and testing notes
 
 - **Windows parallel test flake (`amfrt64.dll`):** Running `cargo test -p s2-adapter-windows` with parallel threads can hit an AMD AMF driver crash (`0xc0000005`) when two live Media Foundation H.264 tests run concurrently. Always run `cargo test --workspace -- --test-threads=1`.
 - **Cross-target Clippy locally on Windows:** `.\scripts\build-release.ps1 -Check` runs strict Clippy for `x86_64-unknown-linux-musl` and `x86_64-unknown-freebsd` directly on Windows, catching `#[cfg(unix)]` / Linux / FreeBSD lints before shipping!
@@ -97,7 +103,7 @@ Work these in order unless the user directs otherwise:
 3. **FreeBSD Cold-Cache `service -e` Timeout Resilience:**
    - Under heavy disk/CPU load on low-power Wyse 5070 hardware, FreeBSD's `service -e` (`rcorder`) can occasionally exceed `5000ms` (honestly surfaced as `INDETERMINATE` by S2-01). Raise timeout modestly (e.g. `10s`) or cache `rcorder` topology with `/etc/rc.conf` + `/etc/rc.d` mtime invalidation.
 4. **Module Decomposition & Next Epic:**
-   - Split large modules (`crates/s2-engine/src/lib.rs`, `crates/s2-web/ui/app.js`) along clean domain seams and unify stdio/HTTP MCP dispatch.
+   - Review remaining Web Console modules and duplicate transport dispatch. Keep the caller ring and read-only flag explicit across both MCP entry points.
    - Next epic: **Verified Agent Sessions** built on snapshots, diffs, and attributed mutation receipts.
    - **macOS adapter:** Intentionally parked until Apple Silicon test hardware or a contributor is available.
 
@@ -106,6 +112,15 @@ Work these in order unless the user directs otherwise:
 ## 5. Quick Verification Commands
 
 ```powershell
+# Engine feature isolation, proofs and history
+cargo check -p s2-engine --no-default-features
+cargo check -p s2-engine --no-default-features --features media
+cargo check -p s2-engine --no-default-features --features fleet
+cargo test -p s2-engine --no-default-features -- --test-threads=1
+cargo test -p s2-engine --test verify_rules
+cargo test -p s2-engine --features history -- --test-threads=1
+cargo tree -p s2-cli -e normal
+
 # Full workspace tests (Windows — single-threaded for AMD AMF safety)
 cargo test --workspace -- --test-threads=1
 
@@ -114,6 +129,9 @@ cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
 # Local 3-OS release build + cross-target Clippy (Windows, Linux musl, FreeBSD)
 .\scripts\build-release.ps1 -Check
+
+# Include optional 32-bit Linux alongside the three defaults
+.\scripts\build-release.ps1 -Check -Targets windows,linux,freebsd,linux-i686
 
 # Web Console JS syntax & zero-innerHTML check
 node --check crates/s2-web/ui/app.js

@@ -1,65 +1,89 @@
-# S² Hot Query Codec (`linqr-codec`)
+# S² query codec and wire formats
 
-S² boots **one** immutable, lock-free [`linqr-codec`](../../LinqR/adapters/linqr-codec/README.md) engine once per process (`OnceLock<Arc<HotCodecCache>>`) and shares it across CLI, HTTP, SSE, Multipart, and MCP.
+The [shell parser](../crates/s2-engine/src/linq_parser.rs) handles S²
+commands, resource names and output options. The [shared codec](../crates/s2-engine/src/codec.rs)
+maps query clauses to a LinqR `WireQuery`. A structured HTTP or MCP request
+can supply that query directly. Both paths must pass the caller's permit.
 
-- **`linqr` core stays 100% pure** (`no tokio`, `no serde`, `no HTTP`, `no MIME`)—focused strictly on relational algebra, `Permit` governance, and multi-backend execution.
-- **`linqr-codec` owns the open, reusable codec engine**: full LinqR relational grammar (`where`, `orderby`, `select`, `distinct`, `skip`, `take`, `count`, `exists`), boot-time keyword collision checks, bidirectional formatting, `HotCodecCache` with `policy_epoch` invalidation, and zero-dependency binary wire encoders (CBOR, CBOR-Seq, Protobuf v3, and live `.proto3` schema synthesis).
-- **S² owns a declarative bootloader** ([`crates/s2-engine/src/codec.rs`](../crates/s2-engine/src/codec.rs)) registering all **17 `#[derive(Queryable)]` entities** (core domains, Tier-0 capability collections, media frames, and `system.events`) and **13 host clauses** (`details`, `changes_only`, `dry_run`, `as`, `every`, `within`, `width=`, `mode=`, `compression=`, `bins=`, `channels=`, `layout=`, `having`).
+## Decoding and cache scope
 
----
+`s2_codec()` initializes a `HotCodecCache` once with a capacity of 256 entries.
+The builder registers entity schemas, command clauses and per-entity aliases.
+For example, `pid` resolves to `id` for processes. S² opts into four
+`CodecErgonomics` settings in LinqR v0.2.0.
 
-## How to Build Your Own Hot LinqR Codec
+| Setting | Effect in the shell |
+| --- | --- |
+| `analytics` | Parse `groupby` or `group_by` and `aggregate`. `Codec::encode` can round-trip these clauses. |
+| `merge_multiple_where` | Combine repeated `where` predicates with AND. |
+| `case_insensitive_string_ops` | Use case-insensitive matching for supported string operations. |
+| `normalize_enum_hyphens` | Accept hyphenated spellings for enum values with underscores. |
 
-```rust
-use linqr_codec::{Codec, HotCodecCache};
-use std::sync::{Arc, OnceLock};
+The shell decodes prepared tokens through
+`scoped("s2-shell", current_policy_epoch()).decode_for(entity, &prepared)`.
+Changing the policy epoch separates later decodes from earlier ones.
+The cache holds syntax. Every execution still requires an authorized source
+and a `Permit` compiled for that caller. The [ring guard](../SECURITY.md#query-access-and-discovery)
+can allow a masked projection while denying a predicate on the same column.
 
-static CODEC: OnceLock<Arc<HotCodecCache>> = OnceLock::new();
+## Queries and responses
 
-pub fn my_codec() -> &'static Arc<HotCodecCache> {
-    CODEC.get_or_init(|| {
-        let codec = Codec::builder()
-            .entity::<ProcessRecord>("processes")
-            .entity::<ServiceRecord>("services")
-            .entity_with_aliases::<ServiceDependency>("dependencies", &["deps"])
-            .flag("details", &["--details"])
-            .keyword("as", &["--as", "format"])
-            .keyword("every", &["--every", "interval"])
-            .kv("compression", &["--compression"])
-            .clause_values("compression", &["auto", "lossless", "lossy", "none"])
-            .nested_query("having", &[])
-            .build()
-            .expect("static dialect must never collide with LinqR keywords");
+`s2 processes groupby status aggregate count` summarizes each status.
+To name the count `n`, send this v1 request to `POST /api/v1/s2`.
 
-        Arc::new(HotCodecCache::new(codec, 256))
-    })
+```json
+{
+  "version": 1,
+  "domain": "processes",
+  "wire_query": {
+    "group_by": ["status"],
+    "aggregate": {"n": {"op": "count"}}
+  }
 }
 ```
 
-Once booted:
-- `decode_hot(entity, query, policy_epoch)` compiles text into `(WireQuery, ClauseBag)` once and serves repeat HTTP polls, fleet queries, and watch subscriptions straight from memory.
-- Flipping any ring in `Settings → Policy` bumps `policy_epoch`, invalidating stale cached decodes instantly.
-- `codec.describe()` exports the live grammar manifest; `GET /api/describe/codec` exposes it alongside live cache telemetry (`hits`, `misses`, `entries`, `hit_rate`) and detected display encoders.
+`per_group status orderby working_set_mb desc take 1` instead retains one
+process row per status. The [fleet executor](../crates/s2-engine/src/fleet_exec.rs)
+uses `federated::merge_responses` to combine peer answers and `strip_fields`
+to remove helper fields. A global merge can combine counts, sums, minima and
+maxima. It rejects `avg` and potentially truncated peer groups. See the
+[fleet limits](HOWTO.md#merge-fleet-groups-before-ranking).
 
----
+For a local `page` request, S² maps `WireResponse::Page` to the
+`S2Response` variant tagged `"kind": "query_page"`. Read `rows`, `has_more`
+and `next_cursor` directly from the response. There is one top-level `kind`.
+The response also reports `domain`, `applied_wire_query` and `total_unfiltered`.
+Use [the cursor recipe](HOWTO.md#continue-a-page) to fetch another page.
 
-## First-Class Wire Outputs (`as <format>` & `Accept:`)
+`MachineCard` exposes `caps` and `storage_buses` as `Vec<String>` columns.
+The v1 JSON representation remains an array of strings for each field.
+Clients can project those columns directly.
 
-Every queryable S² domain and watch stream supports zero-dependency wire negotiation via `as <format>` (CLI/Exec), `?as=<format>` (HTTP), or the `Accept:` header:
+## Wire outputs (`as <format>` and `Accept:`)
 
-| Format | Clause / Alias | MIME Type | Notes |
+Choose a format supported by the source through `as <format>` (CLI/Exec), `?as=<format>` / `format` (HTTP), or the `Accept:` header:
+
+| Format | Clause / alias | MIME type | Notes |
 |---|---|---|---|
-| **JSON** | `as json` *(default)* | `application/json` | Human & AI agent default |
-| **NDJSON** | `as ndjson` | `application/x-ndjson` | 1 JSON object per line for `jq`/pipes |
-| **CBOR** | `as cbor` | `application/cbor` | RFC 8949 binary twin of JSON (zero Base64) |
-| **CBOR Sequences** | `as cbor-seq` | `application/cbor-seq` | RFC 8742 streaming binary frames (ESP8266/IoT friendly) |
-| **Protobuf v3** | `as protobuf` / `as pb` | `application/x-protobuf` | Schema-driven 1-based field tags, zero `protoc` |
-| **Proto3 Schema** | `as proto` | `text/x-protobuf` | Live synthesized `syntax = "proto3";` from LinqR `Schema` |
-| **SSE** | `as sse` | `text/event-stream` | Typed `snapshot`/`added`/`changed`/`removed`/`heartbeat`/`done` events |
-| **Multipart Stream** | `as multipart` / `as mjpeg` | `multipart/x-mixed-replace` | Zero-Base64 live screen frames + `X-S2-*` physics headers |
-| **Image** | `as png` / `as jpeg` | `image/png`, `image/jpeg` | Direct display capture image bytes |
+| JSON | `as json` *(default)* | `application/json` | Default for humans and agents |
+| NDJSON | `as ndjson` | `application/x-ndjson` | One JSON object per line for `jq` and pipes |
+| CBOR | `as cbor` | `application/cbor` | RFC 8949 binary counterpart to JSON (no Base64) |
+| CBOR Sequences | `as cbor-seq` | `application/cbor-seq` | RFC 8742 streaming binary frames (ESP8266/IoT friendly) |
+| Protobuf v3 | `as protobuf` / `as pb` | `application/x-protobuf` | Schema-driven 1-based field tags, no `protoc` |
+| Proto3 Schema | `as proto` | `text/x-protobuf` | Synthesized `syntax = "proto3";` from LinqR `Schema` |
+| SSE | `as sse` | `text/event-stream` | Typed `snapshot`, `added`, `changed`, `removed`, `heartbeat`, and `done` events |
+| Multipart Stream | `as multipart` / `as mjpeg` | `multipart/x-mixed-replace` | Raw screen frames with `X-S2-*` physics headers (no Base64) |
+| Image | `as png` / `as jpeg` | `image/png`, `image/jpeg` | Direct display or console capture image bytes |
+| Console Text | `as text/plain` / `as text/x-ansi` | `text/plain`, `text/x-ansi` | Plain UTF-8 or 16-color ANSI SGR virtual console dumps |
+| Audio / Video | `as wav` / `as aac` / `as mp3` / `as mp4` | `audio/wav`, `audio/aac`, `audio/mpeg`, `video/mp4` | Pure-Rust WAV and fMP4 muxing with native OS or `ffmpeg` codecs |
 
-### CLI Examples
+### Wire format consumer contract
+
+- Encode vs decode support: `linqr-codec` implements both encode and decode for CBOR (`decode_cbor_item`, `decode_cbor_value`). Protobuf v3 support is encode-only (`encode_protobuf_row`, `encode_protobuf_rows`, `schema_to_proto3`); generate a client decoder from `GET /api/v1/proto/{entity}` or `s2 describe <entity> as proto`.
+- Positional field-tag stability: `encode_protobuf_row` and `schema_to_proto3` assign proto3 field numbers sequentially as `(idx + 1)` from `schema.columns`. Reordering or inserting fields in a `#[derive(Queryable)]` struct changes field numbers and breaks wire compatibility for pre-generated Protobuf clients.
+- Batch and stream framing: non-streaming `as protobuf` wraps rows in `<Entity>Batch { repeated <Entity> rows = 1; }`, while streaming watch outputs use varint length-delimited frames (`encode_protobuf_delimited`). `as cbor` returns one CBOR array, while `as cbor-seq` emits concatenated self-delimiting CBOR items.
+
+### CLI examples
 
 ```powershell
 # Binary Protobuf v3 & CBOR straight from any LinqR query
@@ -79,48 +103,42 @@ s2 get screen.preview --out preview.png                                # compact
 s2 watch screen.capture width=256 compression=lossy where motion gt 0.01 every 60hz as multipart/x-mixed-replace
 ```
 
-### HTTP Examples
+### HTTP examples
 
 ```bash
-# Live codec manifest + hot cache stats + display encoder ladder (also in Settings -> Daemon & safety)
-curl http://127.0.0.1:7722/api/describe/codec
+# Live codec manifest + hot cache stats + display encoder ladder (also in Settings > Daemon & safety)
+curl http://localhost:7722/api/v1/codec
 
-# Live generated .proto3 contract for any registered S² entity (17 entities)
-curl http://127.0.0.1:7722/api/describe/proto/processes
-curl http://127.0.0.1:7722/api/describe/proto/events
+# Live generated .proto3 contract for any registered S² entity
+curl http://localhost:7722/api/v1/proto/processes
+curl http://localhost:7722/api/v1/proto/events
 
 # Binary Protobuf / CBOR over HTTP (via ?as= or Accept:)
-curl -H "Accept: application/x-protobuf" "http://127.0.0.1:7722/api/this/processes?take=5" --output procs.pb
-curl "http://127.0.0.1:7722/api/this/processes?take=5&as=cbor" --output procs.cbor
+curl -H "Accept: application/x-protobuf" "http://localhost:7722/api/v1/s2?c=processes%20take%205" --output procs.pb
+curl "http://localhost:7722/api/v1/s2?c=processes%20take%205&as=cbor" --output procs.cbor
 
 # Zero-JS live screen stream (works directly in <img src="...">, OBS, VLC, Home Assistant)
-# http://127.0.0.1:7722/api/watch/screen.capture?width=256&compression=lossy&every=60hz&as=multipart/x-mixed-replace
+# http://localhost:7722/api/v1/s2?c=watch%20screen.capture%20width=256%20compression=lossy%20every%2060hz%20as%20multipart/x-mixed-replace
 # Per-monitor stream:
-# http://127.0.0.1:7722/api/watch/screen.capture/mon-1?width=320&compression=lossy&every=30hz&as=multipart/x-mixed-replace
+# http://localhost:7722/api/v1/s2?c=watch%20screen.capture/mon-1%20width=320%20compression=lossy%20every%2030hz%20as%20multipart/x-mixed-replace
 ```
 
----
+## Display compression ladder (`compression=`)
 
-## Hardware-First Display Compression Ladder (`compression=`)
+S² probes host image codecs and falls back to zero-dependency `#![forbid(unsafe_code)]` Rust when native encoders are unavailable:
 
-S² probes host image codecs honestly and falls back cleanly to zero-dependency `#![forbid(unsafe_code)]` Rust:
-
-| Setting | Strategy | Windows (`leo-desktop-01`, `256×144`) | Linux |
+| Setting | Strategy | Windows | Linux |
 |---|---|---|---|
-| `compression=auto` *(default)* | **Lossless by default** (OS PNG → pure-Rust Sub+Deflate PNG) | `windows/wic-png` (~21 KB) | `rust/deflate-png` |
-| `compression=lossless` | Forced lossless PNG | `windows/wic-png` (~21 KB) | `rust/deflate-png` |
-| `compression=lossy` *(or `as jpeg`)* | OS SIMD JPEG → `rust/deflate-png` fallback | `windows/wic-jpeg` (~5–7 KB) | `cjpeg` / `ffmpeg` / `convert` → `rust/deflate-png` |
-| `compression=none` | Uncompressed stored-block PNG (`<0.1 ms` encode) | `rust/raw-png` (~111 KB) | `rust/raw-png` |
+| `compression=auto` *(default)* | Lossless by default (OS PNG, then pure-Rust Sub+Deflate PNG) | `windows/wic-png` | `rust/deflate-png` |
+| `compression=lossless` | Forced lossless PNG | `windows/wic-png` | `rust/deflate-png` |
+| `compression=lossy` *(or `as jpeg`)* | OS SIMD JPEG, falling back to `rust/deflate-png` | `windows/wic-jpeg` | `cjpeg` / `ffmpeg` / `convert`, fallback `rust/deflate-png` |
+| `compression=none` | Uncompressed stored-block PNG | `rust/raw-png` | `rust/raw-png` |
 
-Every stream frame is backed by the demand-activated **`DisplayCaptureHub`** (shared capture+encode across subscribers, **0% idle CPU** when zero viewers are connected) and reports its exact encoder and frame physics via `X-S2-Encoder`, `X-S2-Motion`, `X-S2-Changed-Pct`, `X-S2-Luma`, and `X-S2-Dominant-Color` (multipart/HTTP) or `frame.encoder` (SSE/JSON).
+`DisplayCaptureHub` shares display capture and encoding across subscribers. It stops work when the last viewer disconnects. Each frame reports its encoder and image metrics through `X-S2-Encoder`, `X-S2-Motion`, `X-S2-Changed-Pct`, `X-S2-Luma`, and `X-S2-Dominant-Color` (multipart/HTTP) or `frame.encoder` (SSE/JSON).
 
-### 60 Hz Hardware Pipeline & Verified 4K Benchmarks (`leo-desktop-01`, `3840×2160 → 256×144`)
+### Display cadence
 
-On Windows, S² captures directly from **DXGI Desktop Duplication** and downscales in VRAM with **`ID3D11VideoContext::VideoProcessorBlt`** (147 KB readback instead of 33 MB = **`0.115 ms/iter`** active; **`0.004 ms/iter`** zero-work static frames on `DXGI_ERROR_WAIT_TIMEOUT`; rebuild-only-on-`DXGI_ERROR_ACCESS_LOST`; hot thread-local `IWICImagingFactory`; scoped `timeBeginPeriod(1)`):
-
-| Stream Target | Measured Cadence | Bandwidth | Notes |
-|---|---|---|---|
-| CLI `every 15hz` (`windows/wic-jpeg`) | **`15.3 fps`** | `96.6 KB/s` | Zero-Base64 `multipart/x-mixed-replace` |
-| CLI `every 30hz` (`windows/wic-jpeg`) | **`30.1 fps`** | `195.7 KB/s` | DXGI + GPU `VideoProcessorBlt` |
-| CLI `every 60hz` (`windows/wic-jpeg`) | **`60.2 fps`** | `391.2 KB/s` | Steady-state 60 Hz |
-| Browser `#live` (all **5 streams** simultaneously) | **`60.7 fps`** Screen Preview (**`122.6 fps`** aggregate) | `449.0 KB/s` (`480.0 KB/s` aggregate) | `<canvas>` `createImageBitmap` (`7.0 KB/frame`) |
+On Windows, DXGI Desktop Duplication supplies frames and
+`ID3D11VideoContext::VideoProcessorBlt` scales them before readback.
+Treat `every 60hz` as a requested cadence. Capture, encoding, transport and
+the client's rendering time all affect the rate at which frames appear.

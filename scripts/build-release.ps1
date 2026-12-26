@@ -10,6 +10,7 @@
       - windows : x86_64-pc-windows-msvc     -> dist/s2-windows-x86_64.exe
       - linux   : x86_64-unknown-linux-musl  -> dist/s2-linux-x86_64-musl
       - freebsd : x86_64-unknown-freebsd     -> dist/s2-freebsd-x86_64
+      - linux-i686 (optional) : i686-unknown-linux-musl -> dist/s2-linux-i686-musl
 
     For FreeBSD, the script automatically downloads and caches the minimal official
     FreeBSD base sysroot under `.build/freebsd-sysroot/` (gitignored), materializes
@@ -18,7 +19,8 @@
     cleanly without zlib.
 
 .PARAMETER Targets
-    One or more targets to build: 'windows', 'linux', 'freebsd'. Defaults to all three.
+    Defaults to 'windows', 'linux', 'freebsd'. Select 'linux-i686' explicitly
+    for 32-bit x86 Linux, alone or alongside the other targets.
 
 .PARAMETER Check
     Run strict Clippy (`-D warnings`) across the host workspace and each requested
@@ -35,10 +37,16 @@
 
 .EXAMPLE
     .\scripts\build-release.ps1 -Check -Targets linux,freebsd
+
+.EXAMPLE
+    .\scripts\build-release.ps1 -Check -Targets linux-i686
+
+.EXAMPLE
+    .\scripts\build-release.ps1 -Check -Targets windows,linux,freebsd,linux-i686
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('windows', 'linux', 'freebsd')]
+    [ValidateSet('windows', 'linux', 'freebsd', 'linux-i686')]
     [string[]]$Targets = @('windows', 'linux', 'freebsd'),
 
     [switch]$Check,
@@ -180,6 +188,13 @@ function Ensure-FreeBsdSysroot {
         }
     }
 
+    # On FreeBSD, libpthread.so is a symlink to libthr.so (skipped by non-elevated Windows tar).
+    $libThr = Join-Path $usrLib 'libthr.so'
+    $libPthread = Join-Path $usrLib 'libpthread.so'
+    if ((Test-Path $libThr) -and (-not (Test-Path $libPthread))) {
+        Copy-Item -LiteralPath $libThr -Destination $libPthread
+    }
+
     # Strip ELFCOMPRESS_ZLIB debug sections from FreeBSD CRT objects.
     $stripped = 0
     Get-ChildItem -Path $usrLib -File -Filter '*.o' | ForEach-Object {
@@ -228,23 +243,25 @@ try {
                 $dst = Join-Path $DistDir 's2-windows-x86_64.exe'
                 Copy-Item -LiteralPath $src -Destination $dst -Force
             }
-            'linux' {
-                $triple = 'x86_64-unknown-linux-musl'
+            { $_ -in 'linux', 'linux-i686' } {
+                $arch = if ($target -eq 'linux-i686') { 'i686' } else { 'x86_64' }
+                $triple = "$arch-unknown-linux-musl"
                 Ensure-RustTarget $triple
-                $prevLinker = $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+                $linkerVar = "CARGO_TARGET_$($arch.ToUpperInvariant())_UNKNOWN_LINUX_MUSL_LINKER"
+                $prevLinker = [Environment]::GetEnvironmentVariable($linkerVar)
                 try {
-                    $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = 'rust-lld'
+                    Set-Item -LiteralPath "Env:$linkerVar" -Value 'rust-lld'
                     if ($Check) {
                         Write-Step "Running strict Clippy on $triple"
                         Invoke-Checked 'cargo' @('clippy', '--target', $triple, '-p', 's2-cli', '-p', 's2-adapter-linux', '--no-deps', '--', '-D', 'warnings')
                     }
-                    Write-Step "Building linux ($triple via rust-lld)"
+                    Write-Step "Building $target ($triple via rust-lld)"
                     Invoke-Checked 'cargo' @('build', '--release', '--target', $triple, '-p', 's2-cli')
                 } finally {
-                    $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = $prevLinker
+                    Set-Item -LiteralPath "Env:$linkerVar" -Value $prevLinker
                 }
                 $src = Join-Path $RepoRoot "target\$triple\release\s2"
-                $dst = Join-Path $DistDir 's2-linux-x86_64-musl'
+                $dst = Join-Path $DistDir "s2-linux-$arch-musl"
                 Copy-Item -LiteralPath $src -Destination $dst -Force
             }
             'freebsd' {

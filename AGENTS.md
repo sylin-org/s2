@@ -10,8 +10,8 @@ If a user asked you to **audit S² on their machine, report OS/hardware gaps, or
 
 | Crate | Purpose | Safety & Dependency Rules |
 | :--- | :--- | :--- |
-| `crates/s2-spec` | Platform-agnostic Stage-1 atoms, `PlatformAdapter` trait, capability & policy types, `PackageRecord`/`SystemUpdateStatus`, operator lifecycle contracts, `S2Error` | `#![forbid(unsafe_code)]`, minimal deps |
-| `crates/s2-engine` | `S2Engine`, hot `linqr-codec` instance (`codec.rs`), `#[rules]` doctor audit, `CapabilityPolicy`, `WolCache`, `PowerActionScheduler`, `UpdateJobManager`, `DisplayCaptureHub`, `AudioTapHub`, pure-Rust `Fmp4Muxer`, `MediaPipelineHub` | `#![forbid(unsafe_code)]`, zero external media/protocol deps |
+| `crates/s2-spec` | Platform-agnostic Stage-1 atoms, capability & policy types, `PackageRecord`/`SystemUpdateStatus`, operator lifecycle contracts, `S2Error` | `#![forbid(unsafe_code)]`, minimal deps |
+| `crates/s2-engine` | `S2Engine`, `PlatformAdapter` trait, hot `linqr-codec` instance (`codec.rs`), `#[rules]` doctor audit, `CapabilityPolicy`, `WolCache`, `PowerActionScheduler`, `UpdateJobManager`, `DisplayCaptureHub`, `AudioTapHub`, pure-Rust `Fmp4Muxer`, `MediaPipelineHub` | `#![forbid(unsafe_code)]`, zero external media/protocol deps |
 | `crates/s2-fleet` | Fleet discovery (`_s2._tcp.local.`), strict `KoiVerifiedTransport` (Certmesh CA PEM, zero downgrade), bounded-concurrency fan-out (`fleet/*`, `lan/*`), workload recommender | `#![forbid(unsafe_code)]` |
 | `crates/s2-adapter-linux` | Linux adapter & composable sub-adapters (`/proc`, `/sys`, `systemd`/`OpenRC`/`runit`, PipeWire/PulseAudio, modular `desktop/` GUI sub-adapters `gnome`/`kde`/`cosmic`/`hyprland`/`wlroots`/`x11`/`headless` + pure-Rust D-Bus v1 `desktop/dbus_portal.rs`, `/dev/vcsa*`+`/dev/vcsu*` console, `apt`/`pacman`/`apk`/`xbps`/`rpm-ostree`/`flatpak`/`nix`/`fwupdmgr`, operator lifecycle, `ffmpeg` media ladder) | `#![forbid(unsafe_code)]`, compiles on **both Linux & Windows** (gate Unix-only stdlib calls with `#[cfg(unix)]` so workspace tests run cross-platform) |
 | `crates/s2-adapter-freebsd` | FreeBSD adapter (`sysctl`, ZFS ARC reclaimable memory, ZFS multi-dataset pool dedup + `geom`, `pciconf` + `ifconfig`, `rc.d` + `daemon(8)` child aggregation, `sockstat`, native OSS `/dev/sndstat` + `mixer`, `pkg` + `freebsd-update`, operator lifecycle) | `#![forbid(unsafe_code)]`, zero third-party deps, compiles & unit-tests cross-platform on Windows/Linux/FreeBSD |
@@ -35,6 +35,16 @@ If a user asked you to **audit S² on their machine, report OS/hardware gaps, or
 
 ---
 
+## LinqR-first engineering standard
+
+See [LinqR-native execution](docs/epics/linqr-native-execution.md). Before adding a parser, row loop, diff, cache, rule evaluator or time window, check the sibling LinqR examples and the corresponding crate. Prefer deleting a local implementation. Document a concrete semantic or cost gap if custom logic remains.
+
+- S� owns observation, resource identity, evidence, trust rings, OS invalidations, cancellation and wire framing. LinqR owns generic questions, predicates, projection, grouping, keyed reconciliation and bounded windows. Keep domain judgments explainable. Unknown evidence stays unknown.
+- Enforce source policy before acquisition and before sharing. Compile external input through a permit scoped to the authorized source. Use the same schema and budget for discovery and execution. An unrestricted row permit is appropriate only for an already authorized, fully visible row type. Never count inaccessible rows or share grants between callers.
+- Compile once per subscription where possible. Use declared keys and complete, bounded snapshots for state. Reject duplicates and overflow, rebaseline after lost history. Apply event limits after reconciliation. Filter events after deriving them and preserve separate arrivals even when projections match.
+- Prefer native invalidation followed by a fresh read. Bound fallback polling, buffering and concurrent work. Close sources on cancellation. Avoid per-frame query compilation, temporary row vectors and encoding excluded payloads.
+- Prove changes with synthetic replay, negative authorization cases and a real entry point. Prefer a small upstream LinqR reproducer to a shadow API or permanent shim. No new always-on service to demonstrate an operator.
+
 ## Mandatory Verification Gates
 
 Before finishing any change or opening a PR:
@@ -50,7 +60,7 @@ cargo clippy --workspace --all-targets --no-deps -- -D warnings
 .\scripts\build-release.ps1 -Check
 ```
 
-`scripts/build-release.ps1` cross-compiles all three OS targets locally via `rustup` + `rust-lld` (zero Docker, zero C compiler, automatic cached FreeBSD base sysroot under `.build/freebsd-sysroot/`) and writes `dist/s2-windows-x86_64.exe`, `dist/s2-linux-x86_64-musl`, `dist/s2-freebsd-x86_64`, and `dist/SHA256SUMS.txt`. Deploy only those compiled artifacts to test/fleet hosts.
+`scripts/build-release.ps1` cross-compiles all three OS targets locally via `rustup` + `rust-lld` (zero Docker, zero C compiler, automatic cached FreeBSD base sysroot under `.build/freebsd-sysroot/`) and writes `dist/s2-windows-x86_64.exe`, `dist/s2-linux-x86_64-musl`, `dist/s2-freebsd-x86_64`, and `dist/SHA256SUMS.txt`. For 32-bit x86 Linux, run `.\scripts\build-release.ps1 -Check -Targets linux-i686` to produce `dist/s2-linux-i686-musl`. Deploy only the compiled artifact matching the host OS and architecture to test/fleet hosts.
 
 ---
 

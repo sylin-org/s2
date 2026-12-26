@@ -1,301 +1,284 @@
-# S² — Semantic Substrate
+# S² (Semantic Substrate)
 
-**Daemonless, single-binary semantic command, introspection, and reactive telemetry plane for Windows & Linux — built on Rust + `LinqR`.**
+Single-binary system inspection, control, and streaming tool for Windows, Linux, and FreeBSD, built in Rust on [LinqR](https://github.com/sylin-org/LinqR) (a typed Rust query and policy engine). `s2` runs as a one-shot CLI with no background daemon by default, with an optional local or LAN web console and HTTP API via `s2 serve` or `s2 launch`.
+
+**Explore the namespace** with `s2 capability.inventory`. Try `s2 playback.volume`, `s2 recording.inventory`, `s2 battery.present` and `s2 power select source,battery.charge,external.online`. [Read the resource guide](docs/namespaces/USAGE.md).
 
 [![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.89%2B)-orange.svg)](Cargo.toml)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux-blue.svg)](#workspace-architecture)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20FreeBSD-blue.svg)](#workspace-architecture)
 [![Memory Safety](https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D%20core-brightgreen.svg)](#workspace-architecture)
-[![Ingest Planes](https://img.shields.io/badge/Ingest-CLI%20%7C%20Web%2FSSE%20%7C%202--Tool%20MCP-purple.svg)](#three-agnostic-ingest-planes-on-one-s2engine)
+[![Interfaces](https://img.shields.io/badge/Interfaces-CLI%20%7C%20HTTP%2FSSE%20%7C%202--Tool%20MCP-purple.svg)](#cli-http-and-mcp-interfaces)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-lightgrey.svg)](Cargo.toml)
 
-[![S²-Bench #2: Cold Native Shell vs. S² Across Cloud & Local 24 GB GPU](bench/readme_bench_card.png)](bench/REMEDIATION_RESULTS.md)
+## Quick start
 
-*Live 4-vendor OS diagnosis & safe remediation benchmark on Windows 11 (`leo-desktop-01`, 77 logged runs): see [full scorecard](bench/REMEDIATION_RESULTS.md) and [raw data & command traces](bench/REMEDIATION_RAW_DATA.md).*
+Prerequisites: Rust `1.89+` (Edition 2024) and the sibling [LinqR](https://github.com/sylin-org/LinqR) repository cloned next to `s2`. Supported platforms: Windows (`x86_64`), Linux (`x86_64`/`i686`, static `musl` supported), and FreeBSD (`x86_64`). macOS is planned and not yet supported.
 
----
+```bash
+# Clone s2 and its sibling LinqR workspace into the same parent directory
+git clone https://github.com/sylin-org/LinqR.git
+git clone https://github.com/sylin-org/s2.git
+cd s2
 
-## Why S²? The Dual-Audience Trojan Horse
+# Build and install `s2` into ~/.s2/bin and add it to PATH
+# Windows (PowerShell):
+.\scripts\install.ps1
+# Linux / FreeBSD (POSIX /bin/sh):
+./scripts/install.sh
+```
 
-Modern workstations, homelabs, and autonomous agents drown in **accidental OS dialect friction** — `systemctl` vs. `rc-service` vs. Win32 SCM, `/proc` + `/sys` vs. SetupAPI/DXGI/IP Helper, fragile `awk`/`grep` pipes, and slow PowerShell/CIM subprocesses that hide physical cable bottlenecks and wake CPUs on polling loops.
+Run your first checks right away (zero daemon required):
 
-S² pushes irreducible OS complexity behind compile-time native Rust adapters (`s2-adapter-windows`, `s2-adapter-linux`) and exposes one uniform, zero-quote **Intent & Topology Contract** northbound:
+```bash
+s2 this                                        # single-turn host triage summary
+s2 doctor                                      # compiled health and hardware bottleneck audit
+s2 describe devices                            # cold schema and valid enum variants (no hardware I/O)
+s2 ask "how much gpu vram is free"             # cold natural-language command lookup
+s2 setup --check                               # read-only firewall, privilege, and readiness audit
+s2 service Spooler restart --dry-run           # transitive blast-radius plan without mutating state
+s2 launch                                      # optional: start local web console on localhost:7722
+```
 
-- **For Humans — Next-Gen `sysinfo` + `doctor` + Reactive Bus:** Zero background daemon, zero idle RAM, zero PowerShell/WMIC forks. Get a 1-turn triage card (`s2 this`), instant cross-domain hardware & service anomaly detection (`s2 doctor`), safe `--dry-run` blast-radius planning, and NDJSON/SSE streams for status bars and scripts.
-- **For AI Agents (Frontier & 3B–8B / Flash Models) — Zero-Hallucination Substrate:** Cold, zero-I/O schema & intent discovery (`s2 describe`, `s2 ask`), zero-quote Shell-Native LINQ that survives every shell unescaped, 1-turn self-correcting enum errors, deterministic `--dry-run` safety receipts, and a **2-tool MCP surface in `<250` tokens**.
+> Local host scope (`this`) is implied when omitted: `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` prints the host triage rollup. Use `lan ...`, `lan/<host> ...`, `fleet/...`, or `lan/all ...` for fleet queries.
 
-Every machine where a human installs `s2` for daily triage simultaneously becomes **100% Agent-Ready** out of the box.
+## Query live rows
 
----
+The Windows, Linux and FreeBSD adapters expose the same query grammar.
+Use `groupby` for totals, `per_group` to keep the original rows, and
+`having` to keep parents with a matching child.
 
-## Live Output Showcase
+```sh
+s2 processes groupby status aggregate count
+s2 processes per_group status orderby working_set_mb desc take 1
+s2 processes having sockets where state=listen
+s2 services orderby id take 10 page --json
+s2 watch events window 10m at_least 3
+s2 watch metrics where current_value gt 80 for 10s
+```
 
-Real, unedited output captured on a Windows 11 workstation (`leo-desktop-01`) with a single unprivileged `s2` invocation — zero PowerShell subprocesses, zero daemon:
+A `query_page` response includes `has_more` and a continuation cursor.
+For fleet totals, `s2 fleet/all global processes groupby name aggregate count`
+merges matching groups across responding peers. See the [query recipes](docs/HOWTO.md)
+for paging, join limits and the conditions that stop a global merge.
 
-### 1. Single-Turn Host Triage (`s2 this`)
+Inventory watches share a sampler through LinqR's `Router<T>`. The first
+subscriber starts it and the last disconnect stops it. Each caller gets a
+separate [permit and view of sensitive columns](SECURITY.md#query-access-and-discovery).
+
+## For AI agents (CLI and MCP)
+
+Both `s2 mcp` and `POST /mcp` expose `s2_discover` and `s2_exec`.
+Use `tools/list` in the current session to learn which domains and operations
+are available. Discovery and execution use the same caller ring.
+
+| Mode | When to use it | Safety flags |
+| :--- | :--- | :--- |
+| CLI (`s2 ...`) | Shell-enabled coding agents (Claude Code, Codex, local tool loops) | Add a 1-line hint pointing to `s2 this`, `s2 doctor`, `s2 ask`, and `--dry-run` |
+| Stdio MCP (`s2 mcp --read-only`) | Claude Desktop, Cursor, Windsurf, or sandboxed local agents | `--read-only` blocks live mutations (allows `--dry-run`) and sets `readOnlyHint: true`; `--posture local_only` tightens local rules |
+| Streamable HTTP MCP (`POST /mcp`) | Remote or mesh-attached agents via `s2 serve --read-only` or Koi HTTPS | Enforces `--read-only`, `--locked`, `CapabilityPolicy`, and `Host`/`Origin` validation |
+
+Add S² to Claude Code in read-only mode:
+
+```bash
+claude mcp add s2 -- s2 mcp --read-only
+```
+
+Or add it to Claude Desktop / Cursor (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "s2": {
+      "command": "s2",
+      "args": ["mcp", "--read-only"]
+    }
+  }
+}
+```
+
+See [docs/HOWTO.md Section 5](docs/HOWTO.md#5-wiring-s2-mcp-into-ai-coding-and-ops-agents) for caller-scoped discovery, example `tools/call` responses, error envelopes, and an Ollama/OpenAI Python loop.
+
+## Sample output
+
+Sanitized outputs from unprivileged `s2` invocations (no background daemon, no PowerShell/CIM subprocesses).
+
+### Windows workstation (`s2 this` and `--dry-run` blast radius)
 
 ```text
-HOST TRIAGE: leo-desktop-01 (this)
+HOST TRIAGE: example-host (this)
   os           : Windows 11 Pro 26H2 (build 26300.10251, x86_64)
   cpu          : 12th Gen Intel(R) Core(TM) i7-12700KF (12c/20t) | load: 12.6%
   uptime       : 15h 47m 41s
-  caller       : Leo (standard)
+  caller       : alice (standard)
   dram         : 20.4 GiB / 63.8 GiB (31.9% used, 43.4 GiB free)
-  gpu / vram   : AMD Radeon RX 7900 XTX | 768 MiB / 23.9 GiB (3.1% used, 23.2 GiB free)
+  gpu / vram   : AMD Radeon RX 7900 XTX | 3.8 GiB / 23.9 GiB (15.9% used, 20.1 GiB free)
   storage      : 4 volume(s) | 1.89 TB / 2.75 TB (68.7% used, 880.0 GB free)
   services     : 130/299 up
   processes    : 361 active
   sockets      : 54 listening (30 wildcard)
-  capabilities : dxgi_vram, win32_scm, win32_scm_notify, setupapi_cfgmgr32, iphelper_sockets, ntfs_vss
-  health       : ATTENTION (6 anomalies)
+  capabilities : dxgi_vram, pdh_gpu_memory, win32_scm, win32_scm_notify, setupapi_cfgmgr32, iphelper_sockets, nt_process_info, ntfs_vss
+  health       : ATTENTION (3 anomalies)
     [WARNING] [DEVICE_DRIVER_HEALTHY] devices/bt-10
       summary: Device `Intel(R) Wireless Bluetooth(R)` has degraded driver binding (Win32 problem_code=31: CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device)
       inspect: s2 device bt-10
     [WARNING] [DEVICE_LINK_FULL_SPEED] devices/net-0
       summary: Device `Realtek Gaming 2.5GbE Family Controller` on pcie negotiated 1000 Mbps below rated 2500 Mbps [1000 / 2500 Mbps]
       inspect: s2 devices where bus.bottlenecked
-    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-2
-      summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-      inspect: s2 devices where bus.bottlenecked
-    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-3
-      summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-      inspect: s2 devices where bus.bottlenecked
-    [WARNING] [DEVICE_LINK_FULL_SPEED] devices/audio-9
-      summary: Device `DisplayLink Audio` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-      inspect: s2 devices where bus.bottlenecked
-    ... 1 more; run `s2 doctor` for full audit
+    [WARNING] [SERVICE_NOT_CRASHED] services/MapsBroker
+      summary: Autostart service `MapsBroker` (Downloaded Maps Manager) is down with non-zero exit_code=50 (The request is not supported.)
+      inspect: s2 service MapsBroker
 ```
 
-### 2. Compiled `LinqR` Policy Audit (`s2 doctor`)
-
-Evaluates compiled `#[rules]` policies across every memory pool, storage volume, hardware link, listening socket, and autostart service in one pass:
+Previewing a service stop computes the transitive running-dependent blast radius, privilege check, and equivalent native command:
 
 ```text
-DOCTOR AUDIT: leo-desktop-01
-  health  : ATTENTION (6 anomalies)
-  checked : 495 entities across memory, storage, devices, sockets, services
-
-FINDINGS (6):
-  [WARNING] [DEVICE_DRIVER_HEALTHY] devices/bt-10
-    summary: Device `Intel(R) Wireless Bluetooth(R)` has degraded driver binding (Win32 problem_code=31: CM_PROB_FAILED_ADD: Windows cannot load the drivers required for this device)
-    inspect: s2 device bt-10
-  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/net-0
-    summary: Device `Realtek Gaming 2.5GbE Family Controller` on pcie negotiated 1000 Mbps below rated 2500 Mbps [1000 / 2500 Mbps]
-    inspect: s2 devices where bus.bottlenecked
-  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-2
-    summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-    inspect: s2 devices where bus.bottlenecked
-  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/mon-3
-    summary: Device `USB3.0 UHD HDMI Adapter` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-    inspect: s2 devices where bus.bottlenecked
-  [WARNING] [DEVICE_LINK_FULL_SPEED] devices/audio-9
-    summary: Device `DisplayLink Audio` on usb_a negotiated 480 Mbps below rated 5000 Mbps [USB 2.0 High-Speed (480 / 5000 Mbps)]
-    inspect: s2 devices where bus.bottlenecked
-  [WARNING] [SERVICE_NOT_CRASHED] services/MapsBroker
-    summary: Autostart service `MapsBroker` (Downloaded Maps Manager) is down with non-zero exit_code=50 (The request is not supported.)
-    inspect: s2 service MapsBroker
-```
-
-### 3. Transitive Blast-Radius Dry-Run (`s2 service RpcSs stop --dry-run`)
-
-Before touching system state, S² computes the transitive running-dependent blast radius, elevation requirements, and native escape hatches:
-
-```text
+$ s2 service RpcSs stop --dry-run
 MUTATION RECEIPT: services/RpcSs stop [DRY-RUN]
   outcome       : planned_dry_run (converged: false)
   transition    : up -> up (expected: down)
   backend       : windows/win32-scm | elevation_required: true | elapsed: 0ms
-  blast_radius  : 83 running dependent services [AppXSvc, Appinfo, Audiosrv, BFE, BTAGService, BrokerInfrastructure, BthAvctpSvc, CDPSvc, CodexSandboxService.OpenAI.Codex, CoreMessagingRegistrar, ... (+73 more)]
-  message       : Dry-run plan: would invoke Win32 SCM `stop` on `RpcSs` (requires administrator elevation); blast radius: 83 running dependent(s) [AppXSvc, Appinfo, Audiosrv, BFE, BTAGService, BrokerInfrastructure, BthAvctpSvc, CDPSvc, +75 more]
+  blast_radius  : 83 running dependent services [AppXSvc, Appinfo, Audiosrv, BFE, BTAGService, BrokerInfrastructure, BthAvctpSvc, CDPSvc, CoreMessagingRegistrar, ... (+74 more)]
   native_action : sc.exe stop RpcSs
   inspect       : sc.exe qc RpcSs
 ```
 
----
+### Linux and FreeBSD hosts (`s2 storage`, `s2 doctor`, `s2 service ... --dry-run`)
 
-## Three Agnostic Ingest Planes on One `S2Engine`
+On Linux and FreeBSD, S² deduplicates Btrfs subvolumes and ZFS datasets so capacity is never inflated, traverses LVM/LUKS `dm-*` slaves to expose the physical NVMe/SATA bus, subtracts reclaimable ZFS ARC from FreeBSD wired memory, and calculates service blast radius across `systemd`, `OpenRC`, `runit`, and FreeBSD `rc.d`:
 
-Every query, policy audit, dry-run plan, and reactive watch lowers through the exact same `S2Engine` core — zero duplicated business logic across transports:
+```text
+# Linux (Btrfs 7-subvolume root deduplicated into 1 volume, static musl binary)
+$ s2 storage select id,mount,label,filesystem,bus,available_mb,total_mb
+id    mount  label                       filesystem  bus   available_mb  total_mb
+root  /      SSD 480GB (btrfs: 7 subvols) btrfs      sata  312400        461824
 
-| Plane | Entrypoint | Highlights |
+# Void Linux (runit): unprivileged /proc service tracing + transitive blast radius
+$ s2 service dbus stop --dry-run
+MUTATION RECEIPT: services/dbus stop [DRY-RUN]
+  outcome       : planned_dry_run (converged: false)
+  backend       : linux/runit | elevation_required: true
+  blast_radius  : 2 running dependent services [NetworkManager, lightdm]
+  native_action : sv stop dbus
+
+# FreeBSD 15.2 (ZFS 12-dataset pool deduplicated + reclaimable ARC accounted)
+$ s2 doctor
+DOCTOR AUDIT: example-bsd
+  health  : OK (0 anomalies)
+  checked : 214 entities across memory, storage, devices, sockets, services
+```
+
+## CLI, HTTP, and MCP interfaces
+
+Every query, policy audit, dry-run plan, and reactive watch runs through the same `S2Engine` core.
+
+| Interface | Entrypoint | Surface |
 | :--- | :--- | :--- |
-| **CLI** | `s2 ...` | **Zero-quote Shell-Native LINQ** (`where`, `having`, `orderby`, `skip`, `take`, `select`, `count`, `exists`, `also`, `then`) verified identical across `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe`. Add `--json` / `--compact` for deterministic JSON or 1-line NDJSON `watch` streams. |
-| **Web / HTTP / SSE** | `s2 serve --port 7722` / `s2 launch` | Content-negotiated `GET /` serves the Sylin Night-Garden **Web Console** (`Cards · Live · Workbench · Connect · Ask · Settings · About`, with calm inline SVG glyphs and a 5-panel `#live` showcase) for browsers (`Accept: text/html`) and a self-describing JSON manifest for `curl` & agents. Exposes REST (`/api/this`, `/api/this/doctor`, `/api/this/capabilities`, `/api/this/ns/{*path}`, `/api/policy`, `/api/explain/{target}`, `/api/koi`, `/api/describe/{domain}`, `/api/describe/codec`, `/api/describe/proto/{entity}`, `/api/ask`, `/api/this/{domain}?q=...`), `POST /api/exec` (Shell-Native LINQ **or** `linqr-wire` JSON AST), `POST /api/query/{domain}`, Streamable HTTP MCP (`POST /mcp`), and live SSE / zero-Base64 `multipart/x-mixed-replace` / CBOR / Protobuf streams via `GET /api/watch/{domain}`. |
-| **MCP (stdio & HTTP)** | `s2 mcp` / `POST /mcp` | JSON-RPC 2.0 server over local stdio (`s2 mcp`) **or** Streamable HTTP (`POST /mcp` on `s2 serve` and Koi Mesh HTTPS `https://s2.<machine>.internal/mcp`, respecting `--read-only`) exposing strictly **two tools** (`s2_discover` and `s2_exec`) in **`<250` tokens** (`<1,400` bytes total schema). |
+| CLI | `s2 ...` | Unquoted Shell-Native LINQ (`where`, `having`, `orderby`, `skip`, `take`, `select`, `count`, `exists`, `also`, `then`). Add `--json` or `--compact` for JSON or single-line NDJSON streams, or `as cbor\|protobuf\|proto\|mjpeg\|mp4\|wav` for binary outputs. |
+| HTTP / Web / SSE | `s2 serve` / `s2 launch` (default `localhost:7722`) | Content-negotiated `GET /` serves the embedded zero-CDN Web Console (Cards, Live, Workbench, Connect, Ask, Settings, About) to browsers (`Accept: text/html`) and a JSON discovery manifest to `curl` and agents. Single-flow API: `GET\|POST /api/v1/s2` (queries, mutations, SSE, `multipart/x-mixed-replace`, CBOR, Protobuf, and structured `wire_query`), `GET\|PUT /api/v1/policy`, `GET /api/v1/tile/{target}`, `GET /api/v1/koi`, `GET /api/v1/codec`, `GET /api/v1/proto/{entity}`, and `POST /mcp`. |
+| MCP (stdio and HTTP) | `s2 mcp [--read-only]` / `POST /mcp` | JSON-RPC 2.0 server exposing `s2_discover` and `s2_exec` with `readOnlyHint`/`destructiveHint` annotations. |
 
----
+## OS and desktop controls, live media, and OS events
 
-## Tier-0 OS Capabilities & 4-Ring Privacy Control Plane
+Beyond core telemetry, S² exposes OS and desktop controls via hierarchical dot-and-slash paths (`get`, `set`, `run`, `capabilities`):
 
-Beyond core host introspection, S² exposes native OS desktop and peripheral controls through hierarchical **dot + slash-key addressing** (`get` / `set` / `run` / `capabilities` / `describe`) with short authorized monikers (`audio`, `appearance`, `clock`/`time`, `clipboard`/`clip`, `display`/`screen`, `events`, `power`, `network`/`net`, `notify`):
-
-| Namespace | Monikers | Native Controls & Capabilities |
+| Namespace | Short alias | Native capabilities |
 | :--- | :--- | :--- |
-| `system.audio` | `audio` | Master volume & mute, playback/recording device enumeration (`audio.devices/playback`, `audio.devices/recording`) & default switching (Win32 WASAPI Core Audio / Linux PipeWire & PulseAudio). |
-| `system.appearance` | `appearance` | Dark/Light theme, wallpaper, background/foreground & accent colors (degrades cleanly on headless TTY Linux). |
+| `system.audio` | `audio` | Volume, mute, playback/recording devices (`playback.inventory`, `recording.inventory`), default switching, and 512-point pure-Rust FFT spectrum (`watch playback.spectrum`) via WASAPI, PipeWire/PulseAudio, or FreeBSD OSS (`/dev/sndstat`, `mixer`). |
+| `system.appearance` | `appearance` | Dark/Light theme, wallpaper, and colors across Windows, GNOME, KDE Plasma 6, COSMIC, Hyprland, wlroots/Sway, X11, and TTY fallback. |
 | `system.clock` | `clock`, `time` | System time, timezone, and NTP sync (`s2 run clock.sync --dry-run`). |
-| `system.clipboard` | `clipboard`, `clip` | MIME-agnostic text & binary clipboard (`s2 get clipboard.mime`, `s2 get clipboard image/png --out shot.png`, `s2 set clipboard a.jpg`, plus HTTP `Accept:` / `Content-Type:` negotiation). |
-| `system.display` | `display`, `screen` | Monitor topology (`display.monitors` / `screen.monitors`), compact thumbnails (`screen.preview`, `width=320`), full & per-monitor capture (`screen.capture`, `screen.capture/<id>`, `width=32..=3840`, `mode=rgb\|gray`, `compression=auto\|lossless\|lossy\|none`). |
+| `system.clipboard` | `clipboard`, `clip` | MIME-agnostic text and binary clipboard (`s2 get clipboard.content image/png --out shot.png`, HTTP `Accept:` / `Content-Type:` negotiation). |
+| `system.display` | `display`, `screen` | Monitor topology (`display.monitors`), 320px thumbnails (`screen.preview`), and scaled/per-monitor capture (`screen.capture/<id>`) using DXGI + GPU `VideoProcessorBlt` on Windows (up to 60 Hz) and native Linux sub-adapters (GNOME pure-Rust D-Bus `xdg-desktop-portal`, KDE `kscreen-doctor`/`spectacle`, COSMIC `cosmic-randr`/`cosmic-screenshot`, Hyprland, wlroots/`grim`, X11). |
+| `system.console` | `console` | Live Linux text-mode virtual consoles (`/dev/vcsa*` + `/dev/vcsu*` UTF-32/VGA) as plain text, 16-color ANSI, PNG, or live SSE diffs. |
+| `system.packages` / `system.update` | `packages`, `update` | Cross-OS package inventory and updates (`apt`, `pacman`, `apk`, `xbps`, `rpm-ostree`, `flatpak`, `nix`, `fwupdmgr`, FreeBSD `pkg`/`freebsd-update`, Windows registry/`winget`/Windows Update). |
+| `system.power` / `system.name` | `power`, `hostname` | Reboot/shutdown with delay, Wake-on-LAN (`power.wake`), and RFC-1123 cross-OS host renaming (`set system.name <name> --dry-run`). |
+| `system.events` | `events` | Zero-polling OS push events (`IMMNotificationClient`, `RegNotifyChangeKeyValue`, `pactl subscribe`) filterable with LinqR. |
 
-### 4-Ring Privacy & Exposure Control Plane (`Settings → Policy` & `~/.s2/policy.json`)
+All capture, audio FFT, media pipelines (`as mjpeg`, `as mp4`, `as wav`), and event monitors are demand-activated and return to 0% idle CPU when no subscriber is connected. See [docs/CODEC.md](docs/CODEC.md) for the compression ladder, binary wire formats, and 4K/60 Hz streaming numbers, and [docs/HOWTO.md](docs/HOWTO.md) for recipes.
 
-Every capability namespace is gated by a persistent 4-ring × 4-verb matrix (`off < local < mesh < lan` × `read | stream | write | run`), backed by anti-spoofing caller classification and `--read-only` write/run clamping:
+## Koi mesh integration (optional)
 
-- **Privacy-by-default built-ins:** `system.display.capture` & `system.display.preview` (`read=local`, `stream=local`), `system.audio.devices.recording` (`read=local`, `stream=local`), `system.clipboard` (`read=local`, `stream=off`), and `system.audio.spectrum` (`stream=mesh`).
-- Inspect or tune rings live from **Settings → Policy** in the Web Console or via `GET/PUT /api/policy` — changing any ring bumps `policy_epoch` and invalidates cached codec plans instantaneously.
+**Joined a Koi Certmesh?** With member routing available on both machines and the elevated S² services running, run `s2 lan/all metrics --json` or choose **Live via Koi** on a verified card in the [local console](http://localhost:7722/). [Automatic member routing](docs/findings/automatic-members.md) needs no curl, viewer files or per-target tokens. Check the queried hosts as well as failures and skips. An offline machine can disappear from discovery.
 
----
+Ordinary Koi HTTPS enters S² as `lan`. The authenticated member path earns `mesh` and each receiving machine applies its capability policy. Screen access defaults to `local`. The separate v1 experiments for [one protected target](docs/epics/koi-caller-trust.md#outbound-cli-queries) and [multiple pinned viewers](docs/epics/multi-target-viewers.md) use curl and explicit configuration.
 
-## Real-Time Media, 60 Hz Hardware Screen Capture & Unified OS Push Bus
+[Koi](https://github.com/sylin-org/koi) is an optional local LAN service providing mDNS/DNS discovery and Certmesh HTTPS routing. S² has zero Cargo dependency on Koi and works standalone when Koi is absent. When a local Koi daemon responds at `http://localhost:5641` (override via `S2_KOI_URL`; disable via `S2_NO_KOI=1` or `--no-koi`):
 
-S²'s reactive plane combines hardware-accelerated media hubs with native zero-polling OS event hooks — all **demand-activated** (**0% idle CPU** when zero subscribers are connected) and showcased live in the Web Console's **5-panel `#live` view** (`Audio Output`, `Audio Input / Mic`, `Host Metrics`, `Live OS Events` with auto-refreshing audio/monitor pickers, and `<canvas>` `createImageBitmap` `Screen Preview`):
+- `s2 serve` registers an ordinary HTTPS route and publishes `s2-web` and `s2-mcp` together. It [restores the offers after Koi restarts](docs/findings/verified-fleet-routes.md#automatic-offer-recovery), including when Koi starts after S². The two endpoints report listener readiness separately from `s2.doctor` host health.
+- `s2 lan cards` tags peers as `verified` (matched against Koi's signed Certmesh roster) or `ambient` (unverified mDNS), so `s2 lan cards where trust=verified` filters to verified peers.
+- `s2 explain <target>` joins Koi routing, offers, and readiness with S² listening sockets, owning processes, services, and `doctor` anomalies in one trace.
+- `s2 lan/all suitable inference vram=12GiB ram=16GiB` evaluates verified fleet hosts read-only, enforcing single-device VRAM limits and honest measurement scopes.
 
-- **Audio Spectrum FFT (`watch audio.spectrum`):** Pure-Rust 512-pt precomputed Hann/twiddle FFT (`3|8|16|24|32` log-spaced bins, `mono|stereo|quad|5.1|7.1|native`) backed by a shared `AudioTapHub` — measured at **0.23% CPU** for `32-bin stereo @ 60 fps` and **0.41% CPU** for `5× concurrent mixed @ 30 fps` (**0% idle**), with **self-healing re-attach** on Bluetooth/USB disconnect (`AUDCLNT_E_DEVICE_INVALIDATED`).
-- **60 Hz Hardware-First Screen Capture (`watch screen.capture`):**
-  - **Windows:** Hardware **DXGI Desktop Duplication** + on-GPU **`ID3D11VideoContext::VideoProcessorBlt`** (`3840×2160 → 256×144` in VRAM, 147 KB readback instead of 33 MB = **`0.115 ms/iter`**; **`0.004 ms/iter`** zero-work static frames on `DXGI_ERROR_WAIT_TIMEOUT`; rebuild-only-on-`DXGI_ERROR_ACCESS_LOST`; hot thread-local `IWICImagingFactory`; scoped `timeBeginPeriod(1)`).
-  - **Linux (`#![forbid(unsafe_code)]`):** Headless auto-omission, Wayland (`grim` / `hyprctl` / `wlr-randr`) & X11 (`xrandr` / `import` / `ffmpeg`), and `cjpeg`/`ffmpeg`/`convert` JPEG ladder → pure-Rust Sub-filtered RFC-1951 deflate PNG (`rust/deflate-png`).
-  - **Zero-Base64 `multipart/x-mixed-replace` + Shared `DisplayCaptureHub`:** Streams raw PNG/JPEG frames (`compression=auto` lossless `windows/wic-png` ~21 KB / `rust/deflate-png`, `lossy` `windows/wic-jpeg` ~5–7 KB, `none` `rust/raw-png` ~111 KB) with `X-S2-Encoder`, `X-S2-Motion`, `X-S2-Changed-Pct`, `X-S2-Luma`, and `X-S2-Dominant-Color` headers — directly consumable in `<img src="...">`, OBS, VLC, Home Assistant, or `<canvas>`.
-- **Unified OS Push Event Bus (`watch system.events` / `watch events`):** Single `#[derive(Queryable)]` `SystemEventRecord` (`id`, `ts_ms`, `category`, `event`, `target`, `detail`, `source`) filterable with LinqR and powered by native 0%-polling hooks (Windows `IMMNotificationClient` for Bluetooth/USB audio hot-plug & default-switch + kernel `RegNotifyChangeKeyValue` for Dark/Light theme; Linux `pactl subscribe`), alongside direct Tier-0 collection watches (`watch audio.devices`, `watch display.monitors`, `watch appearance`, `watch clipboard`).
+## Security, footprint, and uninstall
 
-### Verified 4K Live Streaming Benchmarks (`leo-desktop-01`, `3840×2160 → 256×144`)
+Full threat model, trust-ring classification rules, and `policy.json` schema live in [SECURITY.md](SECURITY.md). Summary of defaults:
 
-| Target / Workload | Measured Rate | Bandwidth / Cost | Notes |
-| :--- | :--- | :--- | :--- |
-| CLI `watch screen.capture ... every 15hz` | **`15.3 fps`** | `96.6 KB/s` | `windows/wic-jpeg`, zero-Base64 `multipart/x-mixed-replace` |
-| CLI `watch screen.capture ... every 30hz` | **`30.1 fps`** | `195.7 KB/s` | `windows/wic-jpeg`, DXGI + GPU `VideoProcessorBlt` |
-| CLI `watch screen.capture ... every 60hz` | **`60.2 fps`** | `391.2 KB/s` | Steady-state 60 Hz (`0.115 ms/iter` active, `0.004 ms/iter` static) |
-| Browser `#live` (all **5 streams** simultaneously) | **`60.7 fps`** Screen Preview (**`122.6 fps`** aggregate) | `449.0 KB/s` (`480.0 KB/s` aggregate) | `windows/wic-jpeg` (`7.0 KB/frame`) into `<canvas>` via `createImageBitmap` |
-| Audio FFT `32-bin stereo @ 60 fps` / `5× mixed @ 30 fps` | **`60 fps`** / **`5× 30 fps`** | **`0.23% CPU`** / **`0.41% CPU`** | Shared `AudioTapHub`, **0% idle CPU**, self-healing re-attach |
+- Default bind is loopback only (`localhost:7722`). LAN mDNS advertising (`5353/udp`) is skipped automatically on loopback binds and starts only when you bind a non-loopback address (disable with `--no-mdns`).
+- Default posture is `trusted_mesh` (`read=mesh, stream=mesh, write=local, run=local`), with strict `local`-only defaults for `system.display.capture`, `system.display.preview`, `system.display.virtual`, `system.console`, `system.file.read`, and `system.audio.devices.recording`, and `read=local, stream=off` for `system.clipboard`.
+- Local callers can save `~/.s2/policy.json` with `PUT /api/v1/policy`. A malformed file at startup selects `local_only`. With `S2_POLICY_HOT_RELOAD=1`, a malformed edit keeps the last valid policy. Successful changes advance the codec policy epoch.
+- The `linqr-tracing` query spans and completion events omit row payloads and filter literals. [Stored history has different privacy requirements](SECURITY.md#query-traces-and-stored-observations).
+- HTTP endpoints enforce `Host` validation (DNS-rebinding protection) and `Origin` validation on `PUT`/`POST` routes (browser CSRF protection). Core telemetry reads obey `CapabilityPolicy`, and `--read-only` / `--locked` clamp mutations.
+- The CLI exits after each one-shot query. Run `s2 setup --check` to inspect firewall ports (`7722/tcp`, `5353/udp`) and unprivileged vs elevated boundaries (`tty` group, `CAP_DAC_READ_SEARCH`, `sudo`/`doas`).
+- Uninstall: stop any running `s2 serve` process, delete `~/.s2/bin/s2` (or `s2.exe`) and `~/.s2/policy.json`, and remove the `~/.s2/bin` PATH entry added to your shell profile or Windows User PATH.
 
-```bash
-# Per-monitor portrait still capture & 60 Hz zero-Base64 live screen stream
-s2 get screen.capture/mon-2 width=256 compression=lossy --out portrait.jpg
-s2 watch screen.capture width=256 compression=lossy every 60hz as multipart/x-mixed-replace
+If you enabled history, decide whether to keep the sensitive `~/.s2/history.db` file when removing S².
 
-# Live OS push event bus filtered with LinqR (Bluetooth/USB audio connect & disconnect)
-s2 watch events where category=audio.device and (event=connect or event=disconnect)
-```
+### Optional enhancements
 
----
+Run `s2 packages.suggestions` to see which missing helpers could improve this host. Compare media, acceleration, sensor, storage and power tools with `s2 lan/all packages.suggestions` or narrow the results with `where category=storage`. Use **Packages → Suggested** to preview and install selected items, or [review the command-line workflow](docs/HOWTO.md#optional-package-suggestions). Skipping suggestions leaves readiness unchanged. Use [power and hardware diagnostics](docs/HOWTO.md#read-power-and-hardware-diagnostics) to query the resulting observations with `s2 power.telemetry` and `s2 diagnostics`.
 
-## S² × Koi — Horizontal Mesh Meets Vertical Metal
+## Workspace architecture
 
-S² and Koi follow a **"works alone, lights up together"** contract: S² carries **zero Cargo dependency on Koi** and works 100% standalone when Koi is absent. When a local Koi daemon is reachable over HTTP/JSON (`/v1/*` at `http://127.0.0.1:5641`, configurable via `S2_KOI_URL`, opt-out via `S2_NO_KOI=1` or `s2 serve --no-koi`), S² automatically bridges Koi's horizontal mesh with S²'s vertical OS telemetry:
+S² is an 8-crate Rust 2024 workspace. `#![forbid(unsafe_code)]` is enforced everywhere except isolated Win32 FFI modules in `s2-adapter-windows`.
 
-- **Portless Trusted HTTPS & Mesh Offers (`s2 serve`):** Opportunistically publishes `https://s2.<machine>.<suffix>` (e.g. `https://s2.leo-desktop-01.internal`), registers `s2-web` (`_http._tcp`) and `s2-mcp` (`_mcp._tcp`) offers, and periodically reports `s2.doctor` readiness evidence — cleaning up automatically on shutdown.
-- **Trust Provenance (`MachineCard.trust` & `https_url`):** `s2 lan cards` stamps each peer as `verified` (matched against Koi's signed Certmesh roster) or `ambient` (unverified mDNS) and exposes `https_url`. Filter signed fleet members directly with `s2 lan cards where trust=verified`.
-- **Full-Stack Causal Trace (`s2 explain <target>` / `GET /api/explain/{target}`):** Joins Koi horizontal routing, catalog offers, and readiness (`[HORIZONTAL · KOI]`) with S² vertical listening sockets, owning processes, services, and `doctor` anomalies (`[VERTICAL · S²]`) in a single command (e.g. `s2 explain s2`, `s2 explain 7722`).
-- **Combined Blast Radius:** `s2 service <id> <verb> --dry-run` enriches `MutationReceipt.horizontal_routes` with any Koi HTTPS routes riding on that host/port before you mutate state.
-- **Streamable HTTP MCP (`POST /mcp`):** Alongside stdio `s2 mcp`, `s2 serve` exposes the identical 2-tool JSON-RPC 2.0 MCP surface (`s2_discover`, `s2_exec`) over HTTP and Koi Mesh HTTPS (`https://s2.<machine>.internal/mcp`), respecting `--read-only`.
-- **Koi-Aware Web Console (`GET /api/koi`):** Shows a `koi · <space>.<suffix>` pill in the top ribbon; adds `VERIFIED`/`AMBIENT` badges, `Open HTTPS`, a collapsible list of Koi-verified machines without S², and `Horizontal routes on this metal` with 1-click `Explain` in **Cards**; adds `verified LAN` and `explain s2` presets plus an L-shaped trace renderer in **Workbench**; and surfaces `Koi Mesh & HTTP MCP` in **Connect**.
-
-```bash
-# Filter LAN fleet cards to Certmesh-verified peers
-s2 lan cards where trust=verified
-
-# Trace horizontal Koi routes + vertical sockets/processes/services/doctor in one pass
-s2 explain s2
-s2 explain 7722
-```
-
----
-
-## Workspace Architecture
-
-S² is organized as a clean 7-crate Rust 2024 workspace (verified by **237 S² tests + 23 `linqr-codec` tests**) where `#![forbid(unsafe_code)]` is enforced everywhere outside isolated Win32 FFI modules in `s2-adapter-windows`:
-
-| Crate | Role | Safety & Platform Notes |
+| Crate | Role | Safety and platform notes |
 | :--- | :--- | :--- |
-| [`crates/s2-spec`](crates/s2-spec) | Canonical 4-archetype domain models, Tier-0 capability & `SystemEventRecord` contracts, 4-ring `CapabilityPolicy`, Stage-2 pure synthesis (`from_atom`), compiled `#[rules]` policies, `DomainDescriptor` schemas, and `MutationReceipt` / `S2StreamEvent` contracts. | `#![forbid(unsafe_code)]` · Platform-agnostic |
-| [`crates/s2-engine`](crates/s2-engine) | `PlatformAdapter` trait, load-once `linqr-codec` `HotCodecCache` bootloader (`17 entities · 13 clauses`), Shell-Native LINQ parser, `then`/`also` batch executor, `LinqR` / `linqr-wire` query & `having` execution, demand-activated `AudioTapHub` & `DisplayCaptureHub`, cold `ask` resolver, `doctor` evaluator, and reactive `watch` engine. | `#![forbid(unsafe_code)]` · Platform-agnostic |
-| [`crates/s2-adapter-windows`](crates/s2-adapter-windows) | Native Windows adapter using Win32, DXGI 1.4 Desktop Duplication + `ID3D11VideoContext::VideoProcessorBlt`, WIC, WASAPI (`IMMNotificationClient`), `RegNotifyChangeKeyValue`, SetupAPI/CfgMgr32, IP Helper, Toolhelp32, and SCM (`NotifyServiceStatusChangeW`) via `windows-rs`. Zero PowerShell/WMIC/cmd forks. | Windows · Isolated FFI modules |
-| [`crates/s2-adapter-linux`](crates/s2-adapter-linux) | Native Linux adapter reading `/proc` and `/sys`, passive `systemd`/`OpenRC`, PipeWire/PulseAudio (`pactl subscribe`), Wayland (`grim`/`hyprctl`/`wlr-randr`) & X11 (`xrandr`/`import`/`ffmpeg`) with graceful headless TTY degradation and pure-Rust PNG fallback. | `#![forbid(unsafe_code)]` · Linux |
-| [`crates/s2-fleet`](crates/s2-fleet) | LAN mDNS (`_s2._tcp.local.`) discovery/advertising, peer execution client, and zero-dependency HTTP/JSON Koi Mesh bridge (Certmesh trust provenance, portless HTTPS offers, readiness reporting). | `#![forbid(unsafe_code)]` · Platform-agnostic |
-| [`crates/s2-web`](crates/s2-web) | Axum HTTP/1.1 router, Sylin Night-Garden Web Console (`Cards · Live · Workbench · Connect · Ask · Settings · About`), JSON discovery manifest, REST/WireQuery/Policy/Codec endpoints, Streamable HTTP MCP (`POST /mcp`), and SSE / `multipart/x-mixed-replace` / binary wire streaming. | `#![forbid(unsafe_code)]` · Platform-agnostic |
-| [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` entrypoint (`s2 launch`, `s2 serve`, `s2 mcp`): plain-text, `--json`/`--compact`, and binary `as cbor|protobuf|proto` renderers, NDJSON/multipart `watch` runner, and 2-tool stdio JSON-RPC 2.0 MCP server. | `#![forbid(unsafe_code)]` · Windows & Linux |
+| [`crates/s2-spec`](crates/s2-spec) | Domain models, capability/console/package contracts, 4-ring `CapabilityPolicy`, compiled `#[rules]` policies, `DomainDescriptor` schemas, and receipts. | `#![forbid(unsafe_code)]`, platform-agnostic |
+| [`crates/s2-engine`](crates/s2-engine) | `PlatformAdapter` trait, load-once `linqr-codec` `HotCodecCache`, Shell-Native LINQ parser, `then`/`also` batches, `AudioTapHub`, `DisplayCaptureHub`, `Fmp4Muxer`, `MediaPipelineHub`, `ask`, `doctor`, and `watch`. | `#![forbid(unsafe_code)]`, platform-agnostic |
+| [`crates/s2-adapter-windows`](crates/s2-adapter-windows) | Win32, DXGI 1.4 + GPU `VideoProcessorBlt`, PDH GPU memory, WIC, WASAPI, Media Foundation H.264/AAC, SetupAPI/CfgMgr32, IP Helper, `NtQuerySystemInformation`, and Win32 SCM via `windows-rs`. | Windows, isolated FFI modules |
+| [`crates/s2-adapter-linux`](crates/s2-adapter-linux) | `/proc`, `/sys`, DRM + `0x10de`-gated `nvidia-smi`, `systemd`/`OpenRC`/`runit`, PipeWire/PulseAudio, modular `desktop/` sub-adapters (GNOME D-Bus portal, KDE, COSMIC, Hyprland, wlroots, X11, headless), `/dev/vcsa*`+`/dev/vcsu*`, and `ffmpeg` media ladder. | `#![forbid(unsafe_code)]`, compiles on Linux and Windows |
+| [`crates/s2-adapter-freebsd`](crates/s2-adapter-freebsd) | `sysctl`, reclaimable ZFS ARC, ZFS multi-dataset pool dedup + `geom`, `pciconf` + `ifconfig`, `rc.d` + `daemon(8)` child aggregation, `sockstat`, native OSS `/dev/sndstat` + `mixer`, and `pkg`/`freebsd-update`. | `#![forbid(unsafe_code)]`, zero third-party deps |
+| [`crates/s2-fleet`](crates/s2-fleet) | LAN mDNS (`_s2._tcp.local.`) discovery/advertising, strict `KoiVerifiedTransport` (Certmesh CA PEM, zero downgrade), parallel fan-out, and workload recommender. | `#![forbid(unsafe_code)]`, platform-agnostic |
+| [`crates/s2-web`](crates/s2-web) | Axum HTTP/1.1 router (`/api/v1/s2`, `/api/v1/policy`, `/api/v1/tile/{target}`, `/api/v1/{koi,codec,proto}`, `POST /mcp`), embedded zero-CDN Web Console, and SSE/Multipart/fMP4/binary streaming. | `#![forbid(unsafe_code)]`, platform-agnostic |
+| [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` CLI (`serve`, `launch`, `mcp`, `setup`), text/JSON/binary renderers, and NDJSON/multipart `watch`. | `#![forbid(unsafe_code)]`, Windows, Linux, FreeBSD |
 
-### The Four Canonical Archetypes
+### Engine features
 
-All 9 active domains (`this`, `doctor`, `memory`, `storage`, `devices`, `services`, `processes`, `sockets`, `metrics`) normalize into four structural archetypes inside `s2-spec`:
+`s2-engine` enables `media` and `fleet` by default. For a smaller embedding,
+set `default-features = false` on the engine dependency and add only the
+features you use. Check the resolved features if another dependency also
+pulls in the engine.
 
-| Archetype | Structural Invariant | Domains |
-| :--- | :--- | :--- |
-| **1. Pool & Claims** | Physical capacity (`total_mb`, `used_mb`, `available_mb`) + synthetic `usage_ratio` & `pressure` bands preventing double-counting across DRAM, commit, discrete VRAM, and shared GPU apertures. | `memory`, `storage` |
-| **2. Topology & Bindings** | Physical/bus graph (`parent_id`, `port.connector`, `bus.family`, `bus.bottlenecked`), decoded driver `binding` (`bound \| degraded \| unbound`), `exposure` reachability, and cross-domain `exports`. | `devices`, `sockets` |
-| **3. Lifecycle Entities** | Named state machines (`id`, `status`, `start_mode`, `autostart`, `crashed`, `category`, `dependents_running`) with uniform verbs (`start`, `stop`, `restart`, `enable`, `disable`) and `--dry-run` blast-radius receipts. | `services`, `processes` |
-| **4. Signals & Streams** | Single-turn normalized saturation ratios (`0.0..=1.0`) and `pressure` levels without two-turn raw counter delta math. | `metrics` |
+| Build | What it includes |
+| --- | --- |
+| `cargo check -p s2-engine --no-default-features` | Core queries, policy and inventory watches |
+| `--no-default-features --features media` | Media pipelines and `linqr-fs` file notifications |
+| `--no-default-features --features fleet` | Fleet query execution and global merging |
+| `cargo build -p s2-cli --features history` | Explicit snapshot recording and bounded local SQLite history |
 
-### Powered by `LinqR`
+The default CLI has no SQLite dependency. [History and embedding examples](docs/HOWTO.md#embedding-options-and-history)
+cover storage limits and reads. The [rule proofs](crates/s2-engine/tests/verify_rules.rs)
+use LinqR's `verify` feature only in tests.
 
-S² uses the sibling [`LinqR`](../LinqR) workspace as its unified query, policy, and reactive spine:
-- **`#[derive(Queryable)]`** generates compile-time field schemas that power `s2 describe`, zero-quote literal coercion, and self-correcting enum diagnostics with zero schema drift.
-- **`linqr-wire` (`WireQuery`)** provides the canonical JSON AST shared by Shell-Native LINQ lowering, `POST /api/query/{domain}`, `POST /api/exec`, and `s2 mcp`.
-- **`linqr-codec` (`HotCodecCache`)** boots once per process ([`crates/s2-engine/src/codec.rs`](crates/s2-engine/src/codec.rs)) to parse all **17 S² entities + 13 host clauses** (`as`, `every`, `within`, `width=`, `mode=`, `compression=`, `bins=`, `channels=`, `layout=`, `having`, `details`, `changes_only`, `dry_run`), cache compiled plans by `(entity, query, policy_epoch)`, and encode zero-`protoc` **CBOR**, **CBOR-Seq**, **Protobuf v3**, and live **`.proto3` schemas** directly from LinqR `Schema`s (`GET /api/describe/codec` & `GET /api/describe/proto/{entity}`).
-- **`#[rules]` + `#[must(...)]`** compiles domain health invariants (`MEM_POOL_HEADROOM`, `STORAGE_VOLUME_HEADROOM`, `DEVICE_DRIVER_HEALTHY`, `DEVICE_LINK_FULL_SPEED`, `SERVICE_NOT_CRASHED`, `SENSITIVE_PORT_EXPOSURE`) directly into `s2 doctor`.
-- **`linqr-stream`** underpins reactive watch diffs across CLI NDJSON and Web SSE streams.
+## Agent benchmarks
 
----
+[![S²-Bench #2: Cold Native Shell vs. S² Across Cloud & Local 24 GB GPU](bench/readme_bench_card.png)](bench/REMEDIATION_RESULTS.md)
 
-## Blind Zero-Shot Agent Proof & Multi-Vendor Benchmarks
+S² has been evaluated on a live Windows 11 workstation in isolated empty working directories across two CLI benchmark suites (single-host `n=1` per config; see each report for methodology, caveats, and raw traces):
 
-To validate S²'s zero-hallucination design under real agent constraints, S² has been evaluated across **two empirical benchmark suites** in isolated empty working directories:
+- [S²-Bench #2: 4-vendor OS diagnosis and safe remediation](bench/REMEDIATION_RESULTS.md) (77 runs across Anthropic Claude, OpenAI Codex, Zhipu GLM, and local 24 GB GPU Qwen3 models): Claude Sonnet (`high`) dropped from 288.5s ($0.42, 17 calls) in Cold Native Shell to 54.8s ($0.20, 6-8 calls) using `s2 ask` or `s2 doctor`, with 100% of frontier `s2 doctor` runs verifying blast radius via `--dry-run` (0% in Cold Shell). Local `qwen3:4b-instruct` (2.5 GB, $0.00) rose from 1/3 recall in Cold Shell to 3/3 exact evidence in 9.3s (`s2 doctor`) and 13.8s (`s2 ask`), though local models did not run `--dry-run` on their own. Raw logs: [bench/REMEDIATION_RAW_DATA.md](bench/REMEDIATION_RAW_DATA.md).
+- [S²-Bench v0.1: 3-arm capability discovery](bench/RESULTS.md): compares Cold Native Shell (16 calls, ~3m 50s) against ambient `s2` with zero syntax hints (4 calls, ~30s) and a 25-token seed hint (4 calls, ~28s), plus `linqr-wire` outlining build-size benchmarks (26.0 MB down to 8.2 MB static `x86_64-musl`).
 
-1. **[S²-Bench #2 — 4-Vendor OS Diagnosis & Safe Remediation (`bench/REMEDIATION_RESULTS.md`)](bench/REMEDIATION_RESULTS.md)** *(77 runs across Anthropic Claude `haiku`/`sonnet`/`opus`, OpenAI Codex `gpt-6.3-astra`, Zhipu `glm-5.3-flash`, and local 24 GB GPU `qwen3:4b`/`14b`/`30b-a3b`)*:
-   - **5.3× faster & 51% cheaper on Claude Sonnet (`high`):** `288.5s` (`$0.42`, 17 calls) in Cold Native Shell → **`54.8s` (`$0.20`, 6–8 calls)** on both `s2 ask` and `s2 doctor`, with **73% fewer output tokens**.
-   - **Zero discovery tax:** With directional `s2 ask` + universal `next:` affordances, `sonnet (high)` (`54.84s` vs `54.86s`), `sonnet (low)` (`31.25s` vs `27.84s`), and `opus (low)` (`39.58s` vs `36.29s`) hit `3/3` exact evidence without ever being told `doctor` exists.
-   - **Small local models beat Frontier Cold Shell by 20–31×:** A **2.5 GB local `qwen3:4b-instruct`** on an AMD RX 7900 XTX (`$0.00`) jumped from `1/3` in Cold Shell to **`3/3` exact evidence in `9.3s`** (`s2 doctor`) and **`13.8s`** (`s2 ask` alone) — **31× faster** than Claude Sonnet (`high`) Cold Shell.
-   - **Safer remediation:** **100%** of frontier `s2 doctor` runs proactively verified zero transitive blast radius with `--dry-run` before recommending service fixes (`0%` in Cold Shell).
-   - Full dataset & command traces: [bench/REMEDIATION_RAW_DATA.md](bench/REMEDIATION_RAW_DATA.md) · [bench/data/remediation_bench_raw.json](bench/data/remediation_bench_raw.json).
+## Contributing and documentation
 
-2. **[3-Arm Host Capability Benchmark (`bench/RESULTS.md`)](bench/RESULTS.md) & Blind Zero-Shot Audit:**
-   - **CLI Introspection & Triage:** Used `s2 --help` → `s2 describe` → `s2 this` / `s2 doctor` to pinpoint exact degraded Bluetooth drivers (`CM_PROB_FAILED_ADD`), 2.5GbE link bottlenecks, and crashed autostart services in **4 calls / ~28s** vs. **16 calls / ~3m50s** in Cold Native Shell.
-   - **Web API & SSE Consumption:** Discovered the full REST and SSE surface directly from `GET /`, queried filtered domains via `GET /api/this/{domain}?q=...` and `POST /api/exec`, and consumed live `GET /api/watch/{domain}` streams with **100% accuracy**.
-   - **Deep Operational Safety Audits:** Traced cross-domain hardware-to-driver bindings (`devices` → `driver_service` → `services`), separated direct SCM `having dependencies` from transitive `blast_radius`, and executed safe `--dry-run` service lifecycle plans with **100% accuracy** and zero destructive side effects.
+For namespace design, see the [S² naming standard](docs/namespaces/STANDARD.md) and the [runtime manifest](docs/namespaces/MANIFEST.md). See [reading and querying resources](docs/namespaces/USAGE.md) for CLI, HTTP and MCP examples.
 
----
+Running S² on a different Linux distro, Wayland compositor, FreeBSD desktop, or new OS? Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the [Hardware and OS collaboration playbook](docs/adapters/ADAPTER_PLAYBOOK.md) (with copy-paste prompts for coding agents and golden-fixture rules).
 
-## Quick Start
-
-```bash
-# Install `s2` onto your PATH (~/.s2/bin) — builds release binary and adds PATH automatically
-# Windows (PowerShell):
-.\scripts\install.ps1
-# Linux / macOS:
-./scripts/install.sh
-
-# Start S² (or reuse an already-running daemon) and pop open the Web Console from anywhere
-s2 launch
-
-# 1-turn triage, compiled policy audit, cold discovery, and live .proto3 synthesis
-s2 this
-s2 doctor
-s2 describe
-s2 describe processes as proto
-s2 ask "how much gpu vram is free"
-
-# Tier-0 controls, screen capture, and live OS push events
-s2 get screen.preview --out preview.png
-s2 watch events where category=audio.device
-
-# Or run the Web Console + REST/SSE/Multipart API + Streamable HTTP MCP (`POST /mcp`) in the foreground
-# (auto-publishes https://s2.<machine>.<suffix> when local Koi is running; pass --no-koi to opt out)
-s2 serve --port 7722
-
-# Full-stack horizontal (Koi) + vertical (S²) trace & verified LAN fleet cards
-s2 explain s2
-s2 lan cards where trust=verified
-
-# Or attach any MCP client over stdio (2 tools: s2_discover, s2_exec)
-s2 mcp
-```
-
-> **Implied Local Scope:** Local host scope (`this`) is implied whenever omitted — `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` returns the single-turn host triage rollup (use explicit `lan ...` / `lan/<host> ...` / `lan/all ...` for LAN fleet queries).
-
-## Documentation
-
-- **[Engineering epic — Trustworthy observations and fleet workload recommendations](docs/epics/trustworthy-fleet-queries.md)** — Planned S², Koi and LinqR integration work, acceptance criteria and implementation status.
-- **[5-Minute Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** — Build, first 60 seconds, zero-quote LINQ queries, dry-run service planning, live NDJSON streams, Web Console, Koi `explain`/trust filtering, and stdio + HTTP MCP setup.
-- **[Hot Query Codec & Binary Wire Outputs (`docs/CODEC.md`)](docs/CODEC.md)** — How to build your own load-once `linqr-codec` dialect, zero-`protoc` CBOR / Protobuf v3 / `.proto3` synthesis, hardware-first display compression ladder, and zero-JS `multipart/x-mixed-replace` streaming.
-- **[Practical Recipes & How-To Guide (`docs/HOWTO.md`)](docs/HOWTO.md)** — Real-world recipes for hardware bottleneck triage, service safety audits, zero-polling status bars, HTTP/`WireQuery` automation, MCP integration, S² × Koi Mesh HTTPS & `explain`, and embedding S² as a Rust `sysinfo` library.
-- **[Multi-Vendor Remediation Benchmark (`bench/REMEDIATION_RESULTS.md`)](bench/REMEDIATION_RESULTS.md)** — 77-run evaluation across Claude, Codex, GLM, and local 24 GB GPU models + [raw dataset (`bench/REMEDIATION_RAW_DATA.md`)](bench/REMEDIATION_RAW_DATA.md).
-- **[Per-OS Adapter Lessons & Agent Collaboration Playbook (`docs/adapters/ADAPTER_PLAYBOOK.md`)](docs/adapters/ADAPTER_PLAYBOOK.md)** — Agent-driven workflow (plus root [`AGENTS.md`](AGENTS.md)) to audit S² on any distro, compositor, or OS, contribute sub-adapters with golden-fixture tests, and record hardware quirks in the [Adapter Lessons Ledger](docs/adapters/README.md).
-- **[Architecture & Product RFC (`s2_semantic_substrate_rfc.md`)](s2_semantic_substrate_rfc.md)** — Design principles, red-team audit, and roadmap.
+- [5-minute quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md): installation, first commands, unquoted LINQ, dry-run plans, streams, Web Console, Koi, and MCP.
+- [Practical recipes and how-to guide (`docs/HOWTO.md`)](docs/HOWTO.md): hardware triage, service audits, status bars, `/api/v1/s2` HTTP/WireQuery automation, MCP integration, Koi mesh, Rust embedding, media capture, consoles, and fleet suitability.
+- [Hot query codec and wire outputs (`docs/CODEC.md`)](docs/CODEC.md): `linqr-codec` dialect setup, CBOR/Protobuf v3/`.proto3` wire contracts, display compression ladder, and 4K/60 Hz benchmarks.
+- [Security model and policy reference (`SECURITY.md`)](SECURITY.md): threat model, trust rings, bind/mDNS defaults, authentication boundaries, and `policy.json` schema.
+- [Per-OS adapter lessons ledger (`docs/adapters/README.md`)](docs/adapters/README.md): verified hardware quirks, open contribution gaps, and per-OS ledgers ([Windows](docs/adapters/windows.md), [Linux](docs/adapters/linux.md), [FreeBSD](docs/adapters/freebsd.md)).
+- [Contributing guide (`CONTRIBUTING.md`)](CONTRIBUTING.md) and [Adapter playbook (`docs/adapters/ADAPTER_PLAYBOOK.md`)](docs/adapters/ADAPTER_PLAYBOOK.md): audit checklist, wiring map, and PR verification gates.
+- [Trustworthy observations and fleet workload recommendations (`docs/epics/trustworthy-fleet-queries.md`)](docs/epics/trustworthy-fleet-queries.md): closed S², Koi, and LinqR integration epic.
+- [Architecture and product RFC (`s2_semantic_substrate_rfc.md`)](s2_semantic_substrate_rfc.md): historical design proposal and architectural background.

@@ -1,33 +1,34 @@
-# S² 5-Minute Quickstart
+# S² 5-minute quickstart
 
-Go from source checkout to live host triage, zero-quote queries, safe dry-run service planning, reactive NDJSON streams, Web Console, and MCP in five minutes.
+Build `s2` from source and walk through host triage, unquoted queries, dry-run service planning, NDJSON streams, the Web Console, and MCP in five minutes.
 
----
+## Prerequisites and build
 
-## Prerequisites & Build
-
-- **Rust:** `1.89+` (Edition 2024)
-- **OS:** Windows (`s2-adapter-windows`) or Linux (`s2-adapter-linux`)
-- **Workspace Layout:** Ensure the sibling `../LinqR` workspace is checked out alongside `s2` (referenced by path in `Cargo.toml`).
+- Rust `1.89+` (Edition 2024)
+- Windows (`s2-adapter-windows`), Linux (`s2-adapter-linux`), or FreeBSD (`s2-adapter-freebsd`). macOS is planned and not yet supported.
+- Sibling [LinqR](https://github.com/sylin-org/LinqR) workspace cloned next to `s2` (referenced by relative path in `Cargo.toml`)
 
 ```bash
+# Clone both repositories into the same parent directory
+git clone https://github.com/sylin-org/LinqR.git
+git clone https://github.com/sylin-org/s2.git
+cd s2
+
 # Install `s2` into ~/.s2/bin and add it to your persistent PATH (builds release binary automatically)
 # Windows (PowerShell):
 .\scripts\install.ps1
-# Linux / macOS:
+# Linux / FreeBSD (POSIX /bin/sh):
 ./scripts/install.sh
 
-# Launch S² from anywhere — starts the daemon (or reuses an existing one) and opens the Web Console
+# Optional: start the local web server (127.0.0.1:7722) and open the Web Console
 s2 launch
 ```
 
-*(Prefer building without installing? Run `cargo build --release` and invoke `./target/release/s2` or `.\target\release\s2.exe`, and run `cargo test --workspace` to verify all tests.)*
+To build without installing, run `cargo build --release -p s2-cli` and invoke `./target/release/s2` or `.\target\release\s2.exe`. Run `cargo test --workspace -- --test-threads=1` to verify all tests (`--test-threads=1` avoids Windows AMD AMF concurrency crashes).
 
----
+## Minute 1: your first 60 seconds
 
-## Minute 1: Your First 60 Seconds
-
-Start with **live host triage** and **cold zero-I/O discovery**:
+Start with live host triage and cold schema discovery (zero daemon required):
 
 ```bash
 # 1. Single-turn host triage card (OS, CPU, DRAM, GPU VRAM, storage, services, sockets, top anomalies)
@@ -42,8 +43,11 @@ s2 describe
 # 4. Exact typed schema, enum variants, synthetic fields, sub-collections, and examples for a domain
 s2 describe devices
 
-# 5. Cold natural-language intent resolver (maps goals to exact CLI + Web commands)
+# 5. Cold natural-language intent resolver (maps goals to exact CLI + HTTP commands)
 s2 ask "how much gpu vram is free"
+
+# 6. Read-only firewall, privilege, media, and daemon readiness check
+s2 setup --check
 ```
 
 Example output from `s2 ask "how much gpu vram is free"`:
@@ -54,19 +58,17 @@ ASK: "how much gpu vram is free" (target: this, cold/inert: true)
 #1 [1.00] memory | auth: ok
   intent : Query dedicated GPU VRAM capacity and available video memory
   cli    : s2 memory where medium=vram
-  web    : GET /api/this/memory?q=where%20medium=vram
+  web    : GET /api/v1/s2?c=memory%20where%20medium=vram
   schema : s2 describe memory
 ```
 
-> **Cold Discovery Guarantee:** `s2 --help`, `s2 describe`, `s2 describe <domain>`, and `s2 ask "..."` read compiled-in schema metadata and passive host capabilities with **zero hardware polling or device wakeup**.
+> `s2 --help`, `s2 describe`, `s2 describe <domain>`, and `s2 ask "..."` read compiled-in schema metadata and passive host capabilities without polling hardware or waking devices.
 
-> **Implied Local Scope:** Local host scope (`this`) is implied whenever omitted — `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` returns the single-turn host triage rollup (use explicit `lan ...` / `lan/<host> ...` / `lan/all ...` for LAN peers).
+> Local host scope (`this`) is implied when omitted: `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` prints the host triage rollup. Use `lan ...`, `lan/<host> ...`, `fleet/...`, or `lan/all ...` for LAN peers.
 
----
+## Minute 2: shell-native LINQ without quotes
 
-## Minute 2: Shell-Native LINQ Without Quotes
-
-S²'s query grammar uses word operators (`eq`/`=`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `contains`, `startswith`, `endswith`, `ieq`, `isnull`, `isnotnull`, `and`, `or`, `not`) and bare booleans — **no quotes, pipes, `$`, `>`, or `{}` required**. Every command below executes identically in `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe`:
+The query grammar uses word operators (`eq`/`=`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `contains`, `startswith`, `endswith`, `ieq`, `isnull`, `isnotnull`, `and`, `or`, `not`) and bare booleans, so you do not need quotes, pipes, `$`, `>`, or `{}`. Every command below runs the same way in `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe`:
 
 ```bash
 # Filter with `where` and bare boolean truthiness
@@ -91,7 +93,7 @@ s2 memory also storage also metrics
 s2 memory where medium=vram then sockets where exposure=wildcard take 5
 ```
 
-### Deterministic JSON Output
+### Deterministic JSON output
 
 Pass `--json` (pretty JSON) or `--json --compact` (single-line JSON) anywhere in the command:
 
@@ -100,17 +102,16 @@ s2 doctor --json
 s2 memory where medium=vram --json --compact
 ```
 
-If you ever pass an invalid field or enum value (e.g. `status=running`), S² returns a 1-turn self-correcting error listing the exact valid enum variants (`up | down | starting | stopping | paused`) and schema command.
+If you pass an invalid field or enum value (such as `status=running`), `s2` returns a self-correcting error listing the valid enum variants (`up | down | starting | stopping | paused`) and the schema command.
 
----
+## Minute 3: safe dry-run service planning and blast radius
 
-## Minute 3: Safe Dry-Run Service Planning & Blast Radius
-
-S² supports five lifecycle verbs on `services`: `start`, `stop`, `restart`, `enable`, and `disable`. Always preview with `--dry-run` first — it mutates nothing and returns a structured `MutationReceipt` with elevation requirements, transitive running-dependent blast radius, and native OS commands:
+Services support five lifecycle verbs: `start`, `stop`, `restart`, `enable`, and `disable`. Preview changes with `--dry-run` first. It leaves system state untouched and returns a `MutationReceipt` with elevation requirements, transitive running-dependent blast radius, and equivalent native commands:
 
 ```bash
-# Inspect the transitive blast radius of stopping a core OS service
+# Inspect the transitive blast radius of stopping a core OS service (Windows / Linux / FreeBSD)
 s2 service RpcSs stop --dry-run
+s2 service dbus stop --dry-run
 
 # Preview disabling a service without changing system config
 s2 service Spooler disable --dry-run
@@ -128,11 +129,9 @@ MUTATION RECEIPT: services/Spooler disable [DRY-RUN]
   inspect       : sc.exe qc Spooler
 ```
 
----
+## Minute 4: live streams, OS push events, screen capture, and binary wire outputs (`watch`, `get`, `as`)
 
-## Minute 4: Live Streams, OS Push Events, 60 Hz Capture & Binary Wire Outputs (`watch`, `get`, `as`)
-
-Stream live structural deltas, unified OS push events, real-time audio FFT spectrums, or hardware-accelerated 60 Hz screen frames — and encode any query directly to CBOR or Protobuf v3 with zero `protoc`:
+Stream structural deltas, OS push events, audio FFT spectrums, or hardware-accelerated screen frames, and encode any query directly to CBOR or Protobuf v3 without `protoc`:
 
 ```bash
 # Emit only live process changes (skip initial snapshot), sampling every 250ms, stop after 5 change events
@@ -144,20 +143,20 @@ s2 watch service Spooler within 10s
 # Project only the fields your widget needs
 s2 watch processes --changes-only every 500ms take 5 select id,name,working_set_mb
 
-# Unified 0%-polling OS push event bus (Bluetooth/USB audio hot-plug, theme switches, display changes)
+# Zero-polling OS push event bus (Bluetooth/USB audio hot-plug, theme switches, display changes)
 s2 watch events where category=audio.device and (event=connect or event=disconnect)
 
-# Still screen thumbnail (`width=320`) & per-monitor portrait capture (`compression=lossy`)
+# Still screen thumbnail (`width=320`) & per-monitor capture (`compression=lossy`)
 s2 get screen.preview --out preview.png
 s2 get screen.capture/mon-2 width=256 compression=lossy --out portrait.jpg
 
-# 60 Hz hardware-accelerated zero-Base64 live screen stream (DXGI + GPU VideoProcessorBlt on Windows)
+# Hardware-accelerated raw `multipart/x-mixed-replace` live screen stream
 s2 watch screen.capture width=256 compression=lossy every 60hz as multipart/x-mixed-replace
 
-# Demand-activated 512-pt pure-Rust audio FFT spectrum (0% idle CPU, self-healing on device disconnect)
+# Demand-activated 512-pt pure-Rust audio FFT spectrum (0% idle CPU, re-attaches on disconnect)
 s2 watch audio.spectrum bins=16 layout=stereo every 60hz
 
-# Zero-`protoc` binary Protobuf v3 / CBOR outputs & live `.proto3` schema synthesis
+# Binary Protobuf v3 / CBOR outputs & live `.proto3` schema synthesis (no `protoc`)
 s2 processes orderby working_set_mb desc take 5 as protobuf --out procs.pb
 s2 describe processes as proto
 s2 describe events as proto
@@ -169,63 +168,66 @@ Each NDJSON `watch` line is a self-contained JSON event (`snapshot`, `added`, `c
 {"seq":1,"timestamp_ms":1797789794864,"domain":"processes","event":"changed","key":"5924","changed_fields":["private_mb","working_set_mb"],"row":{"exe_path":"","id":5924,"memory_share":0.0004,"name":"svchost.exe","parent_pid":1856,"private_mb":11,"status":"running","threads":17,"working_set_mb":24}}
 ```
 
-*(Note: Without `--changes-only` / `--no-initial`, initial matching `snapshot` rows are emitted first and count toward `take`.)*
+Without `--changes-only` or `--no-initial`, initial matching `snapshot` rows are emitted first and count toward `take`.
 
----
+## Minute 5: Web Console (`s2 launch`), policy control plane, HTTP/SSE, and MCP
 
-## Minute 5: Web Console (`s2 launch`), Policy Control Plane, REST/SSE & MCP
+### Start the optional HTTP server
 
-### Start the Web Ingest Plane
+`s2 serve` and `s2 launch` bind loopback `127.0.0.1:7722` by default and skip LAN mDNS advertising on loopback binds. Bind a non-loopback address (`--bind 0.0.0.0:7722`) only when you want LAN peers to reach this host.
 
 ```bash
-# Launch (or reuse) S² and open the Web Console directly in your browser
+# Start (or reuse) S² on 127.0.0.1:7722 and open the Web Console in your browser
 s2 launch
 
-# Or run in the foreground on a specific port / address
+# Or run in the foreground with explicit options
 s2 serve --port 7722
-# s2 serve --bind 127.0.0.1:7722
-# Disable opportunistic local Koi integration (or set S2_NO_KOI=1):
-# s2 serve --port 7722 --no-koi
+# Read-only telemetry mode (blocks live mutations, allows --dry-run):
+# s2 serve --port 7722 --read-only
+# Bind to LAN while disabling mDNS or optional Koi integration:
+# s2 serve --bind 0.0.0.0:7722 --no-mdns --no-koi
 ```
 
-- **In a browser:** Open `http://127.0.0.1:7722/` (`Accept: text/html`) — or `https://s2.<machine>.<suffix>` when local Koi is running (`http://127.0.0.1:5641`, override via `S2_KOI_URL`) — to explore the **Sylin Night-Garden Web Console** (`Cards · Live · Workbench · Connect · Ask · Settings · About`):
-  - **`#live` 5-Panel Multi-Stream Showcase:** Streams **Audio Output**, **Audio Input / Mic**, **Host Metrics**, **Live OS Events** (unified `/api/watch/system.events` with live audio/monitor dropdown auto-refresh), and GPU-composited `<canvas>` (`createImageBitmap`) **Screen Preview** up to **60 Hz** simultaneously.
-  - **`Settings → Policy`:** Tune the persistent 4-ring exposure matrix (`off < local < mesh < lan` × `read | stream | write | run`, saved to `~/.s2/policy.json`) — e.g. widen `system.display.capture` from `local` to `mesh` for remote Koi HTTPS peers.
-  - **`Settings → Daemon & safety`:** Inspect the live `linqr-codec` grammar manifest (`17 entities · 13 clauses`), prepared-plan cache hit rate, and detected hardware display encoders (`/api/describe/codec`).
-- **From `curl` or an agent:** `curl http://127.0.0.1:7722/` returns the self-describing JSON discovery manifest listing every domain, grammar rule, and REST/SSE/Multipart/MCP endpoint:
+Open `http://127.0.0.1:7722/` (`Accept: text/html`) in a browser, or `https://s2.<machine>.<suffix>` when local [Koi](https://github.com/sylin-org/koi) is running (`http://127.0.0.1:5641`, overridable via `S2_KOI_URL`), to open the embedded Web Console (Cards, Live, Workbench, Connect, Ask, Settings, About):
+
+- Live streams Audio Output, Audio Input / Mic, Host Metrics, Live OS Events, Screen Preview (`<canvas>` `createImageBitmap`), and Linux Console (`system.console`).
+- Settings > Policy adjusts the persistent 4-ring exposure matrix (`off < local < mesh < lan` across `read`, `stream`, `write`, and `run`, stored in `~/.s2/policy.json`).
+- Settings > Daemon & safety displays the live `linqr-codec` grammar manifest (19 entities, 19 clauses), prepared-plan cache hit rate, and detected hardware display encoders (`/api/v1/codec`).
+
+From `curl` or an agent, `GET http://127.0.0.1:7722/` returns the JSON discovery manifest, and all commands route through `/api/v1/s2`:
 
 ```bash
 curl -s http://127.0.0.1:7722/
-curl -s http://127.0.0.1:7722/api/this
-curl -s http://127.0.0.1:7722/api/explain/s2
-curl -s http://127.0.0.1:7722/api/describe/codec
-curl -s http://127.0.0.1:7722/api/describe/proto/events
-curl -s http://127.0.0.1:7722/api/policy
-curl -s "http://127.0.0.1:7722/api/this/devices?q=where%20bus.bottlenecked"
-curl -s -N "http://127.0.0.1:7722/api/watch/processes?changes_only=true&every=250ms&take=3"
+curl -s "http://127.0.0.1:7722/api/v1/s2?c=this"
+curl -s "http://127.0.0.1:7722/api/v1/s2?c=explain%20s2"
+curl -s http://127.0.0.1:7722/api/v1/codec
+curl -s http://127.0.0.1:7722/api/v1/proto/events
+curl -s http://127.0.0.1:7722/api/v1/policy
+curl -s "http://127.0.0.1:7722/api/v1/s2?c=devices%20where%20bus.bottlenecked"
+curl -s -N "http://127.0.0.1:7722/api/v1/s2?c=watch%20processes%20--changes-only%20every%20250ms%20take%203"
 ```
 
-### Horizontal (Koi) × Vertical (S²) Triage & Trust Filtering
+### Optional Koi mesh triage and trust filtering
 
-When Koi is present (zero Cargo dependency; works 100% standalone without it), `s2` enriches fleet cards with signed Certmesh provenance and joins horizontal Koi routes with vertical OS telemetry:
+When local [Koi](https://github.com/sylin-org/koi) is present (no Cargo dependency; S² runs standalone without it), `s2` adds signed Certmesh provenance to fleet cards and joins Koi routes with local OS telemetry:
 
 ```bash
 # Filter LAN fleet cards to Certmesh-verified machines (vs ambient unverified mDNS)
 s2 lan cards where trust=verified
 
-# Full-stack causal trace: [HORIZONTAL · KOI] routes/offers/readiness + [VERTICAL · S²] sockets/processes/services/doctor
+# Full-stack causal trace: Koi routes/offers/readiness + S² sockets/processes/services/doctor
 s2 explain s2
 s2 explain 7722
 ```
 
-### Connect an MCP Client (Stdio or Streamable HTTP, 2 Tools, `<250` Tokens)
+### Connect an MCP client (stdio or Streamable HTTP, 2 tools, under 250 tokens)
 
 ```bash
-# Local stdio JSON-RPC 2.0 transport
-s2 mcp
+# Local stdio JSON-RPC 2.0 transport (recommended: pass --read-only for safe inspection + dry-runs)
+s2 mcp --read-only
 ```
 
-Or call the exact same 2-tool JSON-RPC 2.0 MCP surface over **Streamable HTTP (`POST /mcp`)** exposed by `s2 serve` (and over Koi Mesh HTTPS at `https://s2.<machine>.internal/mcp`, respecting `--read-only`):
+You can also call the same 2-tool JSON-RPC 2.0 MCP surface over Streamable HTTP (`POST /mcp`) on `s2 serve`, or over Koi Mesh HTTPS at `https://s2.<machine>.internal/mcp` (respecting `--read-only`):
 
 ```bash
 curl -s -X POST http://127.0.0.1:7722/mcp \
@@ -233,12 +235,10 @@ curl -s -X POST http://127.0.0.1:7722/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-Both `s2 mcp` and `POST /mcp` expose strictly two tools:
-1. **`s2_discover`** — cold zero-I/O `help`, `describe` (overview or single domain), and `ask`.
-2. **`s2_exec`** — executes any Shell-Native LINQ `cmd` string or structured `domain` + `wire_query` / `point_key` lookup.
+Both `s2 mcp` and `POST /mcp` expose two tools:
+1. `s2_discover` runs cold, zero-I/O `help`, `describe` (overview or single domain), and `ask`.
+2. `s2_exec` runs any Shell-Native LINQ `cmd` string or structured `domain` plus `wire_query` or `point_key` lookup.
 
----
+## Next steps
 
-## Next Steps
-
-Ready for production recipes? Head to **[docs/HOWTO.md](HOWTO.md)** for hardware bottleneck triage, service safety audits, Tier-0 OS controls & MIME-agnostic clipboard, 60 Hz screen capture & audio FFT streaming, unified OS push events, 4-ring exposure policies, HTTP/`WireQuery` JSON AST examples, MCP client config snippets, and embedding S² as a Rust `sysinfo` crate — or dive into **[docs/CODEC.md](CODEC.md)** for the `linqr-codec` bootloader and zero-`protoc` binary wire formats.
+See [docs/HOWTO.md](HOWTO.md) for recipes covering hardware bottleneck triage, service safety audits, OS controls and clipboard negotiation, 60 Hz screen capture and audio FFT streaming, OS push events, 4-ring exposure policies, `/api/v1/s2` HTTP/`WireQuery` examples, MCP client configs, and embedding S² as a Rust library. See [docs/CODEC.md](CODEC.md) for the `linqr-codec` bootloader and binary wire formats, and [SECURITY.md](../SECURITY.md) for the threat model and trust-ring rules.
