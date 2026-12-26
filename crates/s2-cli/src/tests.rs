@@ -51,6 +51,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_default,
         CliAction::Serve {
+            files: Default::default(),
             addr: "127.0.0.1:7722".parse().unwrap(),
             read_only: false,
             locked: false,
@@ -64,6 +65,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_port,
         CliAction::Serve {
+            files: Default::default(),
             addr: "127.0.0.1:8088".parse().unwrap(),
             read_only: false,
             locked: false,
@@ -86,6 +88,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_bind_override,
         CliAction::Serve {
+            files: Default::default(),
             addr: "0.0.0.0:9001".parse().unwrap(),
             read_only: true,
             locked: false,
@@ -100,6 +103,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_ro_short,
         CliAction::Serve {
+            files: Default::default(),
             addr: "127.0.0.1:7733".parse().unwrap(),
             read_only: true,
             locked: false,
@@ -113,6 +117,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_locked,
         CliAction::Serve {
+            files: Default::default(),
             addr: "127.0.0.1:7722".parse().unwrap(),
             read_only: false,
             locked: true,
@@ -127,6 +132,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_posture,
         CliAction::Serve {
+            files: Default::default(),
             addr: "127.0.0.1:7722".parse().unwrap(),
             read_only: false,
             locked: false,
@@ -141,6 +147,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
     assert_eq!(
         act_posture_eq,
         CliAction::Serve {
+            files: Default::default(),
             addr: "127.0.0.1:7722".parse().unwrap(),
             read_only: false,
             locked: false,
@@ -1467,4 +1474,78 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
     let ev: Value = serde_json::from_str(lines[0]).expect("valid NDJSON event");
     assert_eq!(ev["domain"], "system.update");
     assert_eq!(ev["event"], "snapshot");
+}
+
+#[tokio::test]
+async fn bare_pulse_and_intent_help() {
+    let engine = fixture_engine();
+    for argv in [&[][..], &["-h"], &["--help"], &["help"]] {
+        let (opts, CliAction::Execute { tokens }) = parse_cli_args(&args(argv)).unwrap() else { panic!() };
+        let mut out = vec![];
+        assert_eq!(execute_and_emit(&engine, &tokens, opts, &mut out, &mut vec![]).await, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).unwrap();
+        if argv.is_empty() {
+            assert!(matches!(parse_tokens(&tokens), Ok(S2Command::HostRollup)));
+            assert!(!text.is_empty() && !text.contains("Check Your Fleet"));
+        } else {
+            for group in ["Check This Machine", "Check Your Fleet", "Watch, Diff & History", "Operate & Serve"] {
+                assert!(text.contains(group));
+            }
+            for jargon in ["zero hardware I/O", "1-turn", "archetypes", "having <subcol>"] {
+                assert!(!text.contains(jargon));
+            }
+        }
+    }
+}
+
+#[test]
+fn local_and_fleet_collection_nouns_share_the_typed_query() {
+    for (noun, path, field) in [
+        ("batteries", "system.power.batteries", "id"),
+        ("thermals", "system.power.thermal", "sensor"),
+        ("conditions", "system.conditions", "id"),
+        ("packages", "system.packages", "id"),
+        ("updates", "system.packages.updates", "id"),
+        ("suggestions", "system.packages.suggestions", "id"),
+        ("diagnostics", "system.diagnostics", "category"),
+    ] {
+        for tail in ["".into(), "count".into(), format!("where {field} ne test orderby {field} take 2 select {field}")] {
+            let input = format!("{noun} {tail} --json");
+            let (opts, CliAction::Execute { tokens }) = parse_cli_args(&input.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap() else { panic!() };
+            assert!(opts.json);
+            let S2Command::NamespaceGet { path: actual, query, .. } = parse_tokens(&tokens).unwrap() else { panic!("{input}") };
+            assert_eq!(actual.canonical, path);
+            assert_eq!(query.is_some(), !tail.is_empty());
+            let mut remote = args(&["lan/all"]);
+            remote.extend(tokens);
+            let S2Command::FleetExec { target_host, inner_cmd } = parse_tokens(&remote).unwrap() else { panic!() };
+            assert_eq!(target_host, "all");
+            assert_eq!(inner_cmd, format!("{path} {tail}").trim());
+        }
+    }
+}
+
+#[test]
+fn unattended_options_are_explicit_and_local() {
+    for (argv, ok) in [
+        (&["install", "--read-only", "--user"][..], true),
+        (&["uninstall", "--machine", "--apply"], true),
+        (&["install", "--machine", "--user"], false),
+        (&["logs", "--follow", "--tail", "0", "--log-dir", "logs"], true),
+        (&["logs", "--tail", "-1"], false),
+        (&["history", "--since", "24h", "--db", "archive.db", "--domain", "memory", "--json"], true),
+        (&["history", "--since", "0h"], false),
+        (&["serve", "--no-log-file", "--log-dir", "logs"], false),
+    ] {
+        assert_eq!(parse_cli_args(&args(argv)).is_ok(), ok, "{argv:?}");
+    }
+    let (_, CliAction::Serve { files, .. }) = parse_cli_args(&args(&["serve", "--history", "local.db", "--no-log-file"])).unwrap() else { panic!() };
+    assert!(files.disabled);
+    assert_eq!(files.history.as_deref(), Some(Path::new("local.db")));
+}
+
+#[cfg(not(feature = "history"))]
+#[test]
+fn default_history_explains_build_switch() {
+    assert!(journal::show(Default::default(), false).unwrap_err().to_string().contains("--features history"));
 }

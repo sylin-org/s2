@@ -5,102 +5,43 @@ use super::*;
 // ============================================================================
 
 pub(super) fn render_help(guide: &HelpGuide) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{} -- {}", guide.name, guide.summary);
-    out.push('\n');
+    format!(r#"{} — {}
 
-    let _ = writeln!(out, "DISCOVERY (cold, zero hardware I/O):");
-    let _ = writeln!(out, "  s2 this                        1-turn host triage card (OS, CPU, RAM, VRAM, anomalies)");
-    let _ = writeln!(out, "  s2 card                        Pull-out hardware & capability spec tag (mDNS card)");
-    let _ = writeln!(out, "  s2 doctor                      Cross-domain policy & bottleneck anomaly audit");
-    let _ = writeln!(out, "  s2 describe                    List all domains, archetypes, capabilities & verbs");
-    let _ = writeln!(out, "  s2 describe <domain>           Typed fields, enum variants, verbs & examples");
-    let _ = writeln!(out, "  s2 ask \"<intent>\"              Resolve natural-language goal to CLI & Web commands");
-    out.push('\n');
+Check This Machine
+  s2                       See a quick summary of this machine (s2 this)
+  s2 card                  Show hardware and capabilities
+  s2 doctor                Check for problems
+  s2 explain <target>      Find out why a service or address is failing
+  s2 processes             See what is running
+  s2 services              Check service status
+  s2 memory | s2 storage   Check available space
+  s2 sockets | s2 devices  Inspect connections or hardware
+  s2 batteries | s2 thermals | s2 conditions | s2 diagnostics
+  s2 packages | s2 updates | s2 suggestions
+  s2 describe <domain>     See available fields and examples
+  s2 processes where pid gt 0 orderby pid take 5 select pid,name --json
 
-    let _ = writeln!(out, "QUERY GRAMMAR:");
-    let _ = writeln!(
-        out,
-        "  s2 [this|lan/<host>] <domain> [key] [having <subcol>] [where <field> <op> <val> [and|or ...]]"
-    );
-    let _ = writeln!(
-        out,
-        "          [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists] [details] [as <fmt>]"
-    );
-    let _ = writeln!(out, "  domains   : {}", guide.domains.join(", "));
-    let _ = writeln!(
-        out,
-        "  relations : having exports (devices) | having dependencies (services) | having pools (memory)"
-    );
-    let _ = writeln!(
-        out,
-        "  operators : eq/=  ne  gt  ge  lt  le  in  contains  startswith  endswith  ieq  isnull  isnotnull  and  or  not"
-    );
-    out.push('\n');
+Check Your Fleet
+  s2 lan                   Find nearby machines
+  s2 lan/all doctor        Check every reachable machine
+  s2 lan/<host> <query>    Run a query on one machine
 
-    let _ = writeln!(out, "BATCHING, MUTATIONS, FLEET, DRIFT & WATCH:");
-    let _ = writeln!(
-        out,
-        "  batch     : then (sequential / mutate-then-watch) | also (concurrent scatter-gather)"
-    );
-    let _ = writeln!(
-        out,
-        "  mutate    : s2 service <id> start|stop|restart|enable|disable [--dry-run]"
-    );
-    let _ = writeln!(
-        out,
-        "  fleet     : s2 lan cards | s2 lan/all doctor | s2 lan/<host> <cmd>"
-    );
-    let _ = writeln!(
-        out,
-        "  drift     : s2 snapshot [path] | s2 diff <path>"
-    );
-    let _ = writeln!(
-        out,
-        "  watch     : s2 watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]"
-    );
-    let _ = writeln!(
-        out,
-        "  pipelines : s2 watch <src1> [+ <src2> ...] [take <n>] [within <dur>] as wav|aac|mp3|mp4|mjpeg [--out <file>]"
-    );
-    out.push('\n');
+Watch, Diff & History
+  s2 watch <query>         Follow changes
+  s2 watch audio as wav --out sound.wav
+  s2 watch screen.capture + audio as mp4 --out clip.mp4
+  s2 snapshot <file>       Save a baseline
+  s2 diff <snapshot>       Compare with that baseline
+  s2 history               Review recorded observations
 
-    let _ = writeln!(out, "WEB SERVER & OUTPUT FLAGS:");
-    let _ = writeln!(
-        out,
-        "  web       : s2 serve [--bind 0.0.0.0:7722] [--read-only] [--no-mdns]"
-    );
-    let _ = writeln!(
-        out,
-        "  mcp       : s2 mcp  (2-tool stdio JSON-RPC 2.0 server: s2_discover, s2_exec)"
-    );
-    let _ = writeln!(
-        out,
-        "  flags     : --json (deterministic JSON / NDJSON), --compact (single-line JSON), --in <path>, --out <path>, --raw"
-    );
-    let _ = writeln!(
-        out,
-        "  formats   : as json | ndjson | cbor | cbor-seq | protobuf | proto | multipart/x-mixed-replace (mjpeg) | image/jpeg | image/png | wav | aac | mp3 | mp4"
-    );
-
-    if !guide.examples.is_empty() {
-        out.push('\n');
-        let _ = writeln!(out, "EXAMPLES:");
-        for ex in &guide.examples {
-            let _ = writeln!(out, "  {ex}");
-        }
-        if !guide.examples.iter().any(|e| e.contains(" also ")) {
-            let _ = writeln!(out, "  s2 memory also storage");
-        }
-        if !guide.examples.iter().any(|e| e.contains(" as wav")) {
-            let _ = writeln!(out, "  s2 watch audio as wav --out clip.wav");
-        }
-        if !guide.examples.iter().any(|e| e.contains(" as mp4")) {
-            let _ = writeln!(out, "  s2 watch screen.capture + audio as mp4 --out clip.mp4");
-        }
-    }
-
-    trim_trailing_newline(out)
+Operate & Serve
+  s2 service <id> start|stop|restart [--dry-run]
+  s2 launch                Open the web console
+  s2 serve                 Run the server here
+  s2 install | s2 uninstall   Preview automatic startup changes
+  s2 logs                  Read recent server events
+  s2 setup                 Check local configuration
+  s2 mcp                   Connect an assistant over standard input"#, guide.name, guide.summary)
 }
 
 pub(super) fn render_describe_overview(ov: &SubstrateOverview) -> String {
@@ -1293,49 +1234,18 @@ pub(super) fn render_explain(report: &ExplainReport) -> String {
         "host only"
     };
     let _ = writeln!(out, "EXPLAIN: {} [{axis_label}]", report.target);
-    let _ = writeln!(out, "  verdict : {}", report.verdict);
-
-    let horizontal: Vec<_> = report
-        .steps
-        .iter()
-        .filter(|s| s.axis.eq_ignore_ascii_case("horizontal"))
-        .collect();
-    let vertical: Vec<_> = report
-        .steps
-        .iter()
-        .filter(|s| s.axis.eq_ignore_ascii_case("vertical"))
-        .collect();
-    let other: Vec<_> = report
-        .steps
-        .iter()
-        .filter(|s| {
-            !s.axis.eq_ignore_ascii_case("horizontal") && !s.axis.eq_ignore_ascii_case("vertical")
-        })
-        .collect();
-
-    if !horizontal.is_empty() {
-        out.push_str("\n[NETWORK & ROUTING]\n");
-        for step in horizontal {
-            let status_tag = format!("[{}]", step.status);
-            let _ = writeln!(out, "  {status_tag:<10} {:<18} {}", step.layer, step.detail);
+    let mut previous = "";
+    for step in &report.steps {
+        if !report.koi_connected && step.axis == "horizontal" {
+            continue;
         }
-    }
-
-    if !vertical.is_empty() {
-        out.push_str("\n[HOST & SUBSTRATE]\n");
-        for step in vertical {
-            let status_tag = format!("[{}]", step.status);
-            let _ = writeln!(out, "  {status_tag:<10} {:<18} {}", step.layer, step.detail);
+        if previous != step.axis {
+            previous = &step.axis;
+            out.push_str(if previous == "horizontal" { "\nNetwork and routing\n" } else { "\nThis machine\n" });
         }
+        let _ = writeln!(out, "  [{}] {}  {}", step.status, step.layer, step.detail);
     }
-
-    if !other.is_empty() {
-        out.push_str("\n[OTHER]\n");
-        for step in other {
-            let status_tag = format!("[{}/{}]", step.axis, step.status);
-            let _ = writeln!(out, "  {status_tag:<16} {:<18} {}", step.layer, step.detail);
-        }
-    }
+    let _ = writeln!(out, "\nDiagnosis\n  {}", report.verdict);
 
     let first_inspect = report
         .inspect_cmds

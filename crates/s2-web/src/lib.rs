@@ -129,6 +129,20 @@ pub async fn serve_with_member(
     opts: ServeOptions,
     lookup: Option<MemberLookup>,
 ) -> Result<(), std::io::Error> {
+    serve_observed(engine, listener, proxy, opts, lookup, None).await
+}
+
+/// The observer can receive only a numeric status. Request data never enters the log.
+pub type StatusObserver = Arc<dyn Fn(u16) + Send + Sync>;
+
+pub async fn serve_observed(
+    engine: Arc<S2Engine>,
+    listener: tokio::net::TcpListener,
+    proxy: Option<tokio::net::TcpListener>,
+    opts: ServeOptions,
+    lookup: Option<MemberLookup>,
+    observer: Option<StatusObserver>,
+) -> Result<(), std::io::Error> {
     let bound = listener.local_addr()?;
     let info = engine.adapter_info();
     let mode = if opts.read_only {
@@ -150,6 +164,16 @@ pub async fn serve_with_member(
 
     let reload=auth::follow_policy(engine.clone());
     let app = build_router_with_options(engine, opts);
+    let app = if let Some(observe) = observer {
+        app.layer(axum::middleware::map_response(move |response: Response| {
+            let observe = observe.clone();
+            async move {
+                let code = response.status().as_u16();
+                let _ = tokio::task::spawn_blocking(move || observe(code)).await;
+                response
+            }
+        }))
+    } else { app };
     let mut local = app.clone();
     if proxy.is_some() && lookup.is_some() {
         local = local.route("/api/v1/member/{name}/{resource}", get(member::relay));

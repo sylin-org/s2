@@ -7,6 +7,16 @@ Rust 1.92 or newer. Cargo fetches the pinned LinqR and `koi-wire` revisions.
 The examples assume `s2` is on your path. Quote shell operators or use
 `gt` and `lt` for comparisons. The multiline `curl` examples use POSIX shell syntax.
 
+Run `s2` for a quick host summary and `s2 help` to choose a task. Try
+`s2 batteries`, `s2 thermals`, `s2 conditions` and `s2 diagnostics` for
+hardware checks. For software, use `s2 packages`, `s2 updates` and
+`s2 suggestions`. The same filters work across your fleet.
+
+```sh
+s2 lan/all updates where security=true count
+s2 thermals orderby temperature_c desc take 3 select sensor,temperature_c --json
+```
+
 ## 1. Hardware and bottleneck triage
 
 ### Inspect GPU PCIe link physics, VRAM, and driver binding
@@ -505,9 +515,18 @@ The pure-Rust `koi-wire` client opens a `KOI/2` member connection through local 
 
 In the [local Web Console](http://127.0.0.1:7722/), choose **Live via Koi** on a verified card to use the member path. The receiver enforces its `mesh` policy on each request. Opening the ordinary HTTPS URL directly gives `lan` access. See [caller classification](../SECURITY.md#trust-rings-and-caller-classification).
 
-### Horizontal and vertical causal trace (`s2 explain`) and combined blast radius
+### Trace a failed connection
 
-Trace any service name, route target, or listening port across Koi's mesh (`[HORIZONTAL · KOI]` routing, catalog offers, and readiness) and S²'s OS telemetry (`[VERTICAL · S²]` listening sockets, owning processes, services, and `doctor` anomalies) in one command:
+Give `s2 explain` a name, URL or port. Koi can identify the local upstream
+even if no space is published. If a connection was refused, check for a
+missing listener, a stopped service and its exit code. The trace also shows
+owning processes and active host warnings. A warning alone does not establish
+the cause. The diagnosis suggests what to inspect next. With Koi offline or
+`KOI_DISABLED=1`, the local checks still run.
+
+```sh
+s2 explain https://api.example.test --json
+```
 
 ```bash
 # Trace the S² service/route or a specific listening port end-to-end
@@ -562,7 +581,7 @@ rust-version = "1.92"
 [dependencies]
 s2-spec = { path = "../s2/crates/s2-spec" }
 s2-engine = { path = "../s2/crates/s2-engine" }
-linqr = { git = "https://github.com/sylin-org/LinqR", rev = "63866c2", features = ["policy"] }
+linqr = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0", features = ["policy"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -640,6 +659,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Automatic startup and server logs
+
+Place the executable in its permanent location first. Preview is the default.
+Use a port that is free and review the account, command and destination.
+The server binds to loopback. The startup plan carries `KOI_URL`,
+`KOI_TOKEN_FILE` and `KOI_DISABLED` when set. Ensure the selected account
+can read the token file. The plan never reads its contents.
+
+```sh
+s2 install --user --read-only --posture local_only --port 7722
+s2 install --user --read-only --posture local_only --port 7722 --apply
+s2 logs --tail 30 --follow
+s2 uninstall --user
+s2 uninstall --user --apply
+```
+
+| Platform | User scope (default) | Machine scope |
+| --- | --- | --- |
+| Windows | Scheduled Task at sign-in | SYSTEM task at startup |
+| Linux | `~/.config/systemd/user/s2.service` under the user manager | `/etc/systemd/system/s2.service` |
+| FreeBSD | `~/.local/etc/rc.d/s2` with a user crontab `@reboot` entry | `/usr/local/etc/rc.d/s2` with `s2_enable` |
+
+Use `--machine` with an administrator-owned binary and configuration.
+Applying machine changes requires Administrator or root. Use the same scope
+to uninstall. Remove the existing startup definition before changing options.
+Removing startup leaves the binary, policy, logs and history in place.
+
+`s2 serve` writes startup and HTTP status events to `~/.s2/s2.log` under
+the server account. Each line is JSON. Headers, URLs, query text and bodies
+are excluded. The file rotates at 5 MiB and keeps one previous file,
+`s2.log.1`. On Unix the logs are private to the owner. Pass `--no-log-file`
+to disable file logging. To use another directory, pass `--log-dir DIR` to
+both `s2 serve` and `s2 logs`. The reader shows the last 50 lines by default.
+Use `--tail 0 --follow` for new events only. Press Ctrl+C to stop following.
+
 ### Embedding options and history
 
 The engine enables `media` and `fleet` by default. For a query-only host,
@@ -652,9 +706,20 @@ The optional `history` feature adds a local flight recorder backed by
 
 ```sh
 cargo build -p s2-cli --features history
+# Start a recorder in a private directory
+./target/debug/s2 serve --history ./observations.db
+# In another terminal
+./target/debug/s2 history --db ./observations.db --since 24h --json
+./target/debug/s2 history --db ./observations.db --domain services
 ./target/debug/s2 history record processes
 ./target/debug/s2 history processes orderby id select id,name
 ```
+
+The server records a host snapshot at startup and every five minutes while
+`--history` is active. `s2 history` lists journal entries and snapshot anomaly
+keys. `--domain` selects matching sample sources and anomalies. Omitting
+`--db` selects `~/.s2/history.db`. The default binary explains the build
+switch and includes no SQLite code.
 
 With that binary on `PATH`, `s2 history record processes` records one
 snapshot. It requires a writable local session. Repeat explicitly to sample
@@ -666,7 +731,7 @@ The other telemetry domains are `services`, `storage`, `memory`, `devices`,
 The default `~/.s2/history.db` shares a cap of 10,000 journal rows across
 domains, snapshots, receipts and transitions. A write evicts old rows in
 the same transaction. Opening the store calls `Dataset::verify()` and fails
-on schema drift. No background recorder runs. Embedders can attach a
+on schema drift. Recording stops when the server exits. Embedders can attach a
 store with `S2Engine::with_history` and should keep blocking SQLite calls
 off async workers. Reads apply the live ring permit. History rejects live
 cursors, point keys and `having`. [Protect the database and its backups](../SECURITY.md#query-traces-and-stored-observations).

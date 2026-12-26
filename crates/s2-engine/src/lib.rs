@@ -489,8 +489,8 @@ impl S2Engine {
     pub fn help(&self) -> HelpGuide {
         HelpGuide {
             name: "s2".into(),
-            summary: "System Substrate — query, audit, mutate & watch host resources via Shell-Native LINQ.".into(),
-            grammar: "s2 [this|lan/<host>] <domain> [key] [having <subcol>] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
+            summary: "Check this machine, investigate problems and manage your fleet.".into(),
+            grammar: "s2 [this|lan/<host>] <domain> [key] [where <expr>] [orderby <f> [asc|desc]] [skip <n>] [take <n>] [select <f1,f2>] [count|exists]".into(),
             domains: vec![
                 "this".into(),
                 "card".into(),
@@ -504,6 +504,8 @@ impl S2Engine {
                 "processes".into(),
                 "sockets".into(),
                 "metrics".into(),
+                "batteries".into(), "thermals".into(), "conditions".into(),
+                "packages".into(), "updates".into(), "suggestions".into(), "diagnostics".into(),
             ],
             operators: vec![
                 "=".into(),

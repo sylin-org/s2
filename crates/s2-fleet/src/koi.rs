@@ -1763,6 +1763,29 @@ mod tests {
     }
 
     #[test]
+    fn explain_correlates_without_a_space_or_route_listing() {
+        let server = MockKoiServer::start(|r| {
+            if r.method == "GET" && r.path == "/v1/explain/printing" {
+                (200, r#"{"steps":[{"layer":"proxy","upstream":"127.0.0.1:8080","service":"Spooler","status":"failed","detail":"connection refused"},{"upstream":"192.0.2.1:9090"}]}"#.into())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let fleet = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+            .with_koi_url(Some(server.url.clone()));
+        let engine = s2_engine::S2Engine::with_fleet(Arc::new(s2_engine::FixtureAdapter), Arc::new(fleet));
+        let result = engine.execute_str("explain printing").unwrap();
+        let s2_engine::S2Response::Explain(report) = result else { panic!() };
+        assert!(report.koi_connected);
+        assert!(report.verdict.contains("Spooler") && report.verdict.contains("8080"));
+        assert!(report.verdict.contains("1067") && !report.verdict.contains("9090"));
+        assert_eq!(report.inspect_cmds[0], "s2 service Spooler");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.find("connection refused").unwrap() < json.find("s2.sockets").unwrap());
+        assert!(json.contains("s2.services"));
+    }
+
+    #[test]
     fn koi_bridge_fetch_space_context_and_explain() {
         let server = MockKoiServer::start(|req| {
             match (req.method.as_str(), req.path.as_str()) {

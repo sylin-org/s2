@@ -11,7 +11,12 @@ pub(super) struct CliOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CliAction {
+    Startup(startup::Options),
+    Logs(logs::Options),
+    History(journal::Options),
+    Usage(&'static str),
     Serve {
+        files: logs::Files,
         addr: SocketAddr,
         read_only: bool,
         locked: bool,
@@ -113,7 +118,25 @@ pub(super) fn parse_cli_args(raw_args: &[String]) -> Result<(CliOptions, CliActi
         }
     }
 
+    if tokens.is_empty() {
+        tokens.push("this".into());
+    }
     if let Some(first) = tokens.first() {
+        let rest = &tokens[1..];
+        let help = matches!(rest, [f] if f == "-h" || f == "--help");
+        let action = match first.as_str() {
+            "install" | "uninstall" if help => Some(CliAction::Usage(startup::USAGE)),
+            "install" | "uninstall" => Some(CliAction::Startup(startup::parse(first == "uninstall", rest)?)),
+            "logs" if help => Some(CliAction::Usage(logs::USAGE)),
+            "logs" => Some(CliAction::Logs(logs::parse(rest)?)),
+            "history" if help => Some(CliAction::Usage(journal::USAGE)),
+            "history" if !cfg!(feature="history") || rest.first().is_none_or(|a| a.starts_with('-')) =>
+                Some(CliAction::History(journal::parse(rest)?)),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return Ok((opts, action));
+        }
         if first.eq_ignore_ascii_case("serve") {
             let action = parse_serve_args(&tokens[1..])?;
             return Ok((opts, action));
@@ -179,7 +202,7 @@ fn parse_mcp_args(args: &[String]) -> Result<CliAction, (String, Option<String>)
     Ok(CliAction::Mcp { read_only, posture })
 }
 
-fn parse_posture_arg(raw: &str) -> Result<PolicyPosture, (String, Option<String>)> {
+pub(super) fn parse_posture_arg(raw: &str) -> Result<PolicyPosture, (String, Option<String>)> {
     PolicyPosture::parse_str(raw).ok_or_else(|| {
         (
             format!("invalid value `{raw}` for `--posture`"),
@@ -199,12 +222,20 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
     let mut posture: Option<PolicyPosture> = None;
     let mut no_mdns = false;
     let mut no_koi = false;
-
+    let mut files = logs::Files::default();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "-h" || arg == "--help" {
             return Ok(CliAction::ServeHelp);
+        } else if matches!(arg, "--log-dir" | "--history") {
+            let path = option_value(args.get(i + 1), arg)?;
+            if arg == "--history" { files.history = Some(path.into()); }
+            else { files.dir = Some(path.into()); }
+            i += 2;
+        } else if arg == "--no-log-file" {
+            files.disabled = true;
+            i += 1;
         } else if arg == "--bind" {
             let Some(val) = args.get(i + 1) else {
                 return Err((
@@ -276,7 +307,11 @@ fn parse_serve_args(args: &[String]) -> Result<CliAction, (String, Option<String
         (None, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_SERVE_PORT),
     };
 
+    if files.disabled && files.dir.is_some() {
+        return Err(("Choose --log-dir or --no-log-file".into(), None));
+    }
     Ok(CliAction::Serve {
+        files,
         addr,
         read_only,
         locked,
@@ -402,11 +437,18 @@ fn parse_socket_addr(raw: &str) -> Result<SocketAddr, (String, Option<String>)> 
     })
 }
 
-fn parse_port(raw: &str) -> Result<u16, (String, Option<String>)> {
+pub(super) fn parse_port(raw: &str) -> Result<u16, (String, Option<String>)> {
     raw.parse::<u16>().map_err(|err| {
         (
             format!("invalid `--port` value `{raw}`: {err}"),
             Some("Provide a TCP port number between 0 and 65535.".into()),
         )
     })
+}
+
+pub(super) type ParseResult<T> = Result<T, (String, Option<String>)>;
+
+pub(super) fn option_value<'a>(val: Option<&'a String>, flag: &str) -> ParseResult<&'a str> {
+    val.map(String::as_str).filter(|v| !v.is_empty() && !v.starts_with("--"))
+        .ok_or_else(|| (format!("missing value for {flag}"), None))
 }

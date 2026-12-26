@@ -23,17 +23,12 @@ fn renders_all_cold_discovery_responses_without_ansi() {
     let help = render_response(&engine.execute_str("help").unwrap());
     assert!(help.contains("s2 card"));
     assert!(help.contains("s2 doctor"));
-    assert!(help.contains("s2 lan cards"));
-    assert!(help.contains("s2 lan/all doctor"));
-    assert!(help.contains("s2 snapshot [path]"));
-    assert!(help.contains("s2 diff <path>"));
-    assert!(help.contains("s2 serve [--bind 0.0.0.0:7722] [--read-only] [--no-mdns]"));
+    for command in ["lan/all doctor", "snapshot <file>", "diff <snapshot>", "serve", "launch",
+                    "explain", "install", "logs", "history", "setup", "mcp"] {
+        assert!(help.contains(&format!("s2 {command}")));
+    }
     assert!(help.contains("--json"));
-    assert!(help.contains("--changes-only|--no-initial"));
-    assert!(help.contains("start|stop|restart|enable|disable"));
-    assert!(help.contains("having exports"));
-    assert!(help.contains("having dependencies"));
-    assert!(help.contains("s2 memory also storage"));
+    assert!(help.contains("start|stop|restart"));
 
     let ov = render_response(&engine.execute_str("describe").unwrap());
     assert!(ov.contains("DOMAIN"));
@@ -401,10 +396,11 @@ fn renders_verified_card_https_url_and_grouped_explain_trace() {
     };
     let explain_text = render_response(&S2Response::Explain(report));
     assert!(explain_text.contains("EXPLAIN: s2 [mesh + host]"));
-    assert!(explain_text.contains("[NETWORK & ROUTING]"));
-    assert!(explain_text.contains("[HOST & SUBSTRATE]"));
+    assert!(explain_text.contains("Network and routing"));
+    assert!(explain_text.contains("This machine"));
     assert!(explain_text.contains("koi.dns"));
-    assert!(explain_text.contains("s2.sockets"));
+    assert!(explain_text.find("koi.dns").unwrap() < explain_text.find("s2.sockets").unwrap());
+    assert!(explain_text.find("s2.sockets").unwrap() < explain_text.find("Diagnosis").unwrap());
     assert!(!explain_text.ends_with('\n'));
     assert!(!explain_text.contains('\x1b'));
     assert_eq!(
@@ -927,7 +923,6 @@ fn renders_help_and_watch_summary_for_media_pipelines() {
     let help = render_response(&engine.execute_str("help").unwrap());
     assert!(help.contains("as wav"), "help missing `as wav`:\n{help}");
     assert!(help.contains("as mp4"), "help missing `as mp4`:\n{help}");
-    assert!(help.contains("[+ <src2> ...]"), "help missing multi-track `+`:\n{help}");
     assert!(help.contains("screen.capture + audio as mp4"), "help:\n{help}");
 
     let wav_resp = engine.execute_str("watch audio take 2 within 1s as wav").unwrap();

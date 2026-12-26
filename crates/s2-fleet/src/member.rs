@@ -4,7 +4,9 @@ use super::{KoiBridge, S2Response, http_client};
 use koi_wire::{Coverage, TrustState, member, sanitize_dns_label};
 use s2_spec::FleetFailureKind;
 use std::{io, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Failure = (FleetFailureKind, String);
 
@@ -171,7 +173,7 @@ async fn exchange(
     body: &[u8],
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<http_client::HttpResponse> {
     #[cfg(unix)]
     let stream = tokio::time::timeout(connect_timeout, dial(fqdn, pin)).await??;
     #[cfg(windows)]
@@ -206,23 +208,14 @@ async fn exchange(
 }
 
 async fn request(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     fqdn: &str,
     path: &str,
     body: &[u8],
     read_timeout: Duration,
-) -> io::Result<Vec<u8>> {
-    tokio::time::timeout(read_timeout, async {
-        let head = format!("POST {path} HTTP/1.1\r\nHost: {fqdn}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(body).await?;
-        let mut raw = Vec::new();
-        const LIMIT: u64 = 17 * 1024 * 1024;
-        if stream.take(LIMIT).read_to_end(&mut raw).await? as u64 == LIMIT {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(raw)
-    }).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+) -> io::Result<http_client::HttpResponse> {
+    let request = http_client::make_request("POST", fqdn, path, Some(body), "application/json")?;
+    http_client::exchange(stream, request, read_timeout).await
 }
 
 enum Target<'a> {
@@ -307,7 +300,7 @@ pub(super) fn post(
 ) -> Result<S2Response, Failure> {
     let (fqdn, pin) = resolve(koi, Target::Url(url))?;
     // The synchronous provider may already run inside a Tokio executor.
-    let raw = std::thread::scope(|scope| {
+    let response = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .spawn_scoped(scope, || {
                 tokio::runtime::Builder::new_current_thread()
@@ -324,7 +317,6 @@ pub(super) fn post(
             format!("Koi member transport to {fqdn} failed: {err}"),
         )
     })?;
-    let response = http_client::read_http_response_classified(&mut raw.as_slice(), &fqdn, 443)?;
     http_client::decode_json_response_classified(&fqdn, 443, response)
 }
 

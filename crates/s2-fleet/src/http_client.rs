@@ -3,13 +3,11 @@ use s2_spec::FleetFailureKind;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::ErrorKind;
 use std::time::Duration;
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const READ_BUF_SIZE: usize = 8 * 1024;
 
 /// Parsed endpoint components for a static peer URL (e.g. `http://192.168.1.50:7722`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +31,9 @@ pub fn parse_peer_url(raw: &str) -> Result<ParsedPeerUrl, S2Error> {
         return Err(S2Error::Adapter("peer URL cannot be empty".to_owned()));
     }
 
-    let (rest, default_port) = if let Some(after_scheme) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+    let (rest, default_port) = if let Some(after_scheme) =
+        strip_prefix_ignore_ascii_case(trimmed, "http://")
+    {
         (after_scheme, 80_u16)
     } else if let Some((scheme, _)) = trimmed.split_once("://") {
         return Err(S2Error::Adapter(format!(
@@ -252,6 +252,7 @@ pub fn http_post_json_classified<B: Serialize, T: DeserializeOwned>(
 pub(crate) fn classify_io_error(err: &std::io::Error) -> FleetFailureKind {
     match err.kind() {
         ErrorKind::TimedOut | ErrorKind::WouldBlock => FleetFailureKind::Timeout,
+        ErrorKind::InvalidData => FleetFailureKind::InvalidResponse,
         ErrorKind::ConnectionRefused
         | ErrorKind::HostUnreachable
         | ErrorKind::NetworkUnreachable
@@ -262,13 +263,11 @@ pub(crate) fn classify_io_error(err: &std::io::Error) -> FleetFailureKind {
 
 pub(crate) fn classify_http_error(status: u16, body: &[u8]) -> (FleetFailureKind, String) {
     let detail = extract_error_detail(body);
-    let body_kind = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.get("kind")
-                .and_then(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
-        });
+    let body_kind = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+        v.get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase())
+    });
     let kind = match (status, body_kind.as_deref()) {
         (426, _) | (_, Some("unsupported_version")) => FleetFailureKind::UnsupportedVersion,
         (403, _) | (_, Some("policy_denied" | "read_only")) => FleetFailureKind::PolicyDenied,
@@ -381,368 +380,121 @@ fn send_http_request_classified(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<HttpResponse, (FleetFailureKind, String)> {
-    let mut stream = connect_with_timeout_classified(host, port, connect_timeout)?;
-    stream.set_read_timeout(Some(read_timeout)).map_err(|e| {
-        (
-            classify_io_error(&e),
-            format!("failed to set read timeout for {host}:{port}: {e}"),
-        )
-    })?;
-    stream
-        .set_write_timeout(Some(connect_timeout))
-        .map_err(|e| {
-            (
-                classify_io_error(&e),
-                format!("failed to set write timeout for {host}:{port}: {e}"),
+    // A synchronous fleet call can originate inside a single-threaded executor.
+    let run = || -> std::io::Result<HttpResponse> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = rt.block_on(async {
+            let name = host.trim().trim_matches(['[', ']']);
+            let stream = tokio::time::timeout(
+                connect_timeout,
+                tokio::net::TcpStream::connect((name, port)),
             )
-        })?;
-
-    let host_header = format_host_header(host, port);
-    let normalized_path = if path.starts_with('/') {
-        path.to_owned()
-    } else {
-        format!("/{path}")
-    };
-
-    let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
-    let header_block = match body {
-        Some(payload) => format!(
-            "{method} {normalized_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        ),
-        None => format!(
-            "{method} {normalized_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
-        ),
-    };
-    request.extend_from_slice(header_block.as_bytes());
-    if let Some(payload) = body {
-        request.extend_from_slice(payload);
-    }
-
-    stream.write_all(&request).map_err(|e| {
-        (
-            classify_io_error(&e),
-            format!("failed to write HTTP request to {host}:{port}: {e}"),
-        )
-    })?;
-    stream.flush().map_err(|e| {
-        (
-            classify_io_error(&e),
-            format!("failed to flush HTTP request to {host}:{port}: {e}"),
-        )
-    })?;
-
-    read_http_response_classified(&mut stream, host, port)
-}
-
-fn connect_with_timeout_classified(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-) -> Result<TcpStream, (FleetFailureKind, String)> {
-    let clean_host = host.trim().trim_matches(['[', ']']);
-    let addrs: Vec<SocketAddr> = (clean_host, port)
-        .to_socket_addrs()
-        .map_err(|e| {
-            (
-                FleetFailureKind::Unreachable,
-                format!("failed to resolve peer {host}:{port}: {e}"),
-            )
-        })?
-        .collect();
-
-    if addrs.is_empty() {
-        return Err((
-            FleetFailureKind::Unreachable,
-            format!("peer {host}:{port} resolved to no socket addresses"),
-        ));
-    }
-
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    let (kind, err_msg) = match last_err {
-        Some(e) => {
-            let kind = match e.kind() {
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => FleetFailureKind::Timeout,
-                _ => FleetFailureKind::Unreachable,
-            };
-            (kind, e.to_string())
-        }
-        None => (FleetFailureKind::Unreachable, "unknown error".to_owned()),
-    };
-    Err((
-        kind,
-        format!("failed to connect to peer {host}:{port}: {err_msg}"),
-    ))
-}
-
-struct ParsedHeaders {
-    status: u16,
-    content_length: Option<usize>,
-    chunked: bool,
-}
-
-pub(crate) fn read_http_response_classified(
-    stream: &mut impl Read,
-    host: &str,
-    port: u16,
-) -> Result<HttpResponse, (FleetFailureKind, String)> {
-    let mut raw = Vec::with_capacity(4096);
-    let mut scratch = [0_u8; READ_BUF_SIZE];
-
-    let body_start = loop {
-        if let Some(idx) = find_header_end(&raw) {
-            break idx;
-        }
-        if raw.len() > MAX_HEADER_BYTES {
-            return Err((
-                FleetFailureKind::InvalidResponse,
-                format!("peer {host}:{port} sent HTTP headers exceeding {MAX_HEADER_BYTES} bytes"),
-            ));
-        }
-        let n = stream.read(&mut scratch).map_err(|e| {
-            (
-                classify_io_error(&e),
-                format!("failed reading HTTP headers from {host}:{port}: {e}"),
-            )
-        })?;
-        if n == 0 {
-            return Err((
-                FleetFailureKind::TransportError,
-                format!("peer {host}:{port} closed connection before completing HTTP headers"),
-            ));
-        }
-        raw.extend_from_slice(&scratch[..n]);
-    };
-
-    let headers = parse_headers(&raw[..body_start], host, port)
-        .map_err(|e| (FleetFailureKind::InvalidResponse, e.to_string()))?;
-
-    if headers.status == 204 || headers.status == 304 {
-        return Ok(HttpResponse {
-            status: headers.status,
-            body: Vec::new(),
-        });
-    }
-
-    if headers.chunked {
-        loop {
-            match decode_chunked(&raw[body_start..]) {
-                ChunkedResult::Complete(decoded) => {
-                    return Ok(HttpResponse {
-                        status: headers.status,
-                        body: decoded,
-                    });
-                }
-                ChunkedResult::Incomplete => {
-                    if raw.len() >= MAX_RESPONSE_BYTES {
-                        return Err((
-                            FleetFailureKind::InvalidResponse,
-                            format!(
-                                "chunked response from peer {host}:{port} exceeded {MAX_RESPONSE_BYTES} bytes"
-                            ),
-                        ));
-                    }
-                    let n = stream.read(&mut scratch).map_err(|e| {
-                        (
-                            classify_io_error(&e),
-                            format!("failed reading chunked body from peer {host}:{port}: {e}"),
-                        )
-                    })?;
-                    if n == 0 {
-                        return Err((
-                            FleetFailureKind::TransportError,
-                            format!("peer {host}:{port} closed connection mid-chunk"),
-                        ));
-                    }
-                    raw.extend_from_slice(&scratch[..n]);
-                }
-                ChunkedResult::Invalid(msg) => {
-                    return Err((
-                        FleetFailureKind::InvalidResponse,
-                        format!("malformed chunked HTTP response from peer {host}:{port}: {msg}"),
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some(expected_len) = headers.content_length {
-        if expected_len > MAX_RESPONSE_BYTES {
-            return Err((
-                FleetFailureKind::InvalidResponse,
-                format!(
-                    "peer {host}:{port} declared Content-Length {expected_len} exceeding {MAX_RESPONSE_BYTES} bytes"
-                ),
-            ));
-        }
-        while raw.len().saturating_sub(body_start) < expected_len {
-            let n = stream.read(&mut scratch).map_err(|e| {
-                (
-                    classify_io_error(&e),
-                    format!("failed reading HTTP body from peer {host}:{port}: {e}"),
-                )
+            .await?
+            .map_err(|e| match e.kind() {
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => e,
+                _ => std::io::Error::new(ErrorKind::HostUnreachable, e),
             })?;
-            if n == 0 {
-                return Err((
-                    FleetFailureKind::TransportError,
-                    format!(
-                        "peer {host}:{port} truncated HTTP body (expected {expected_len} bytes, got {})",
-                        raw.len().saturating_sub(body_start)
-                    ),
-                ));
-            }
-            raw.extend_from_slice(&scratch[..n]);
-        }
-        let end = body_start + expected_len;
-        return Ok(HttpResponse {
-            status: headers.status,
-            body: raw[body_start..end].to_vec(),
+            let request =
+                make_request(method, &format_host_header(host, port), path, body, accept)?;
+            exchange(stream, request, read_timeout).await
         });
-    }
-
-    loop {
-        if raw.len() >= MAX_RESPONSE_BYTES {
-            return Err((
-                FleetFailureKind::InvalidResponse,
-                format!("response from peer {host}:{port} exceeded {MAX_RESPONSE_BYTES} bytes"),
-            ));
-        }
-        let n = stream.read(&mut scratch).map_err(|e| {
-            (
-                classify_io_error(&e),
-                format!("failed reading HTTP body to EOF from peer {host}:{port}: {e}"),
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&scratch[..n]);
-    }
-
-    Ok(HttpResponse {
-        status: headers.status,
-        body: raw[body_start..].to_vec(),
+        // A blocking resolver may still be finishing after the connect deadline.
+        rt.shutdown_background();
+        result
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, run)?
+            .join()
+            .map_err(|_| std::io::Error::other("HTTP worker failed"))?
+    })
+    .map_err(|e| {
+        (
+            classify_io_error(&e),
+            format!("HTTP request to {host}:{port} failed: {e}"),
+        )
     })
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-}
+type Request = hyper::Request<http_body_util::Full<hyper::body::Bytes>>;
 
-fn parse_headers(header_bytes: &[u8], host: &str, port: u16) -> Result<ParsedHeaders, S2Error> {
-    let header_str = std::str::from_utf8(header_bytes).map_err(|e| {
-        S2Error::Adapter(format!(
-            "non-UTF-8 HTTP headers from peer {host}:{port}: {e}"
+pub(crate) fn make_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    accept: &str,
+) -> std::io::Result<Request> {
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(format!("/{}", path.strip_prefix('/').unwrap_or(path)))
+        .header("Host", host)
+        .header("Accept", accept)
+        .header("Connection", "close");
+    if body.is_some() {
+        builder = builder.header("Content-Type", "application/json");
+    }
+    builder
+        .body(http_body_util::Full::new(
+            hyper::body::Bytes::copy_from_slice(body.unwrap_or_default()),
         ))
-    })?;
-
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_ascii_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| {
-            S2Error::Adapter(format!(
-                "invalid HTTP status line `{status_line}` from peer {host}:{port}"
-            ))
-        })?;
-
-    let mut content_length = None;
-    let mut chunked = false;
-
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let key = name.trim();
-        let val = value.trim();
-        if key.eq_ignore_ascii_case("transfer-encoding") {
-            if val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-        } else if key.eq_ignore_ascii_case("content-length")
-            && let Ok(parsed) = val.parse::<usize>()
-        {
-            content_length = Some(parsed);
-        }
-    }
-
-    Ok(ParsedHeaders {
-        status,
-        content_length,
-        chunked,
-    })
+        .map_err(std::io::Error::other)
 }
 
-enum ChunkedResult {
-    Complete(Vec<u8>),
-    Incomplete,
-    Invalid(String),
+fn protocol_error(error: hyper::Error) -> std::io::Error {
+    use std::error::Error;
+    let kind = if error.is_parse() {
+        ErrorKind::InvalidData
+    } else if error.is_timeout() {
+        ErrorKind::TimedOut
+    } else if let Some(e) = error
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+    {
+        e.kind()
+    } else {
+        ErrorKind::Other
+    };
+    std::io::Error::new(kind, error)
 }
 
-fn decode_chunked(data: &[u8]) -> ChunkedResult {
-    let mut out = Vec::new();
-    let mut cursor = 0_usize;
-
-    loop {
-        let Some(rel_crlf) = find_crlf(&data[cursor..]) else {
-            return ChunkedResult::Incomplete;
-        };
-        let size_line = &data[cursor..cursor + rel_crlf];
-        let Ok(size_str) = std::str::from_utf8(size_line) else {
-            return ChunkedResult::Invalid("non-UTF-8 chunk size line".to_owned());
-        };
-        let size_hex = size_str
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            return ChunkedResult::Invalid(format!("invalid hex chunk size `{size_hex}`"));
-        };
-        cursor += rel_crlf + 2;
-
-        if chunk_len == 0 {
-            // Optional trailer headers terminated by an empty line (`\r\n`).
-            loop {
-                let Some(trailer_crlf) = find_crlf(&data[cursor..]) else {
-                    return ChunkedResult::Incomplete;
-                };
-                cursor += trailer_crlf + 2;
-                if trailer_crlf == 0 {
-                    return ChunkedResult::Complete(out);
+/// One bounded HTTP/1 exchange over either TCP or a verified member stream.
+pub(crate) async fn exchange(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    request: Request,
+    timeout: Duration,
+) -> std::io::Result<HttpResponse> {
+    use http_body_util::BodyExt;
+    use hyper::body::Body;
+    tokio::time::timeout(timeout, async {
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(MAX_HEADER_BYTES)
+            .handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(protocol_error)?;
+        tokio::spawn(connection);
+        let response = sender.send_request(request).await.map_err(protocol_error)?;
+        let status = response.status().as_u16();
+        let mut incoming = response.into_body();
+        let oversized =
+            || std::io::Error::new(ErrorKind::InvalidData, "HTTP response exceeds 16 MiB");
+        if incoming.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+            return Err(oversized());
+        }
+        let mut body = Vec::new();
+        while let Some(frame) = incoming.frame().await {
+            if let Ok(data) = frame.map_err(protocol_error)?.into_data() {
+                if data.len() > MAX_RESPONSE_BYTES - body.len() {
+                    return Err(oversized());
                 }
+                body.extend_from_slice(&data);
             }
         }
-
-        if data.len().saturating_sub(cursor) < chunk_len + 2 {
-            return ChunkedResult::Incomplete;
-        }
-        out.extend_from_slice(&data[cursor..cursor + chunk_len]);
-        cursor += chunk_len;
-
-        if &data[cursor..cursor + 2] != b"\r\n" {
-            return ChunkedResult::Invalid("missing CRLF after chunk payload".to_owned());
-        }
-        cursor += 2;
-    }
-}
-
-fn find_crlf(slice: &[u8]) -> Option<usize> {
-    slice.windows(2).position(|w| w == b"\r\n")
+        Ok(HttpResponse { status, body })
+    })
+    .await?
 }
 
 fn format_host_header(host: &str, port: u16) -> String {
@@ -781,6 +533,7 @@ mod tests {
     use super::*;
     use s2_engine::S2Response;
     use s2_spec::{CardHealth, CardMode, MachineCard};
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
 
@@ -811,7 +564,9 @@ mod tests {
         }
     }
 
-    fn spawn_single_response_server(raw_http_response: Vec<u8>) -> (u16, thread::JoinHandle<String>) {
+    fn spawn_single_response_server(
+        raw_http_response: Vec<u8>,
+    ) -> (u16, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().expect("local addr").port();
 
@@ -830,7 +585,10 @@ mod tests {
                     Ok(n) => {
                         req_buf.extend_from_slice(&tmp[..n]);
                         if expected_total.is_none()
-                            && let Some(body_start) = find_header_end(&req_buf)
+                            && let Some(body_start) = req_buf
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map(|i| i + 4)
                         {
                             let header_str = String::from_utf8_lossy(&req_buf[..body_start]);
                             let cl = header_str
@@ -1111,5 +869,21 @@ mod tests {
         let _ = err_handle.join();
         assert!(err.to_string().contains("HTTP 503"));
         assert!(err.to_string().contains("no Certmesh web root is active"));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversize_or_malformed_replies_within_a_runtime() {
+        for reply in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n",
+            "not-http\r\n\r\n",
+        ] {
+            let (port, worker) = spawn_single_response_server(reply.as_bytes().to_vec());
+            let limit = Duration::from_secs(2);
+            let (kind, _) = send_http_request_classified(
+                "GET", "127.0.0.1", port, "/", None, "*/*", limit, limit,
+            ).unwrap_err();
+            assert_eq!(kind, FleetFailureKind::InvalidResponse);
+            worker.join().unwrap();
+        }
     }
 }

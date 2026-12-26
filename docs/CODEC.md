@@ -30,8 +30,8 @@ over either transport.
 `s2_codec()` initializes a `HotCodecCache` once with a capacity of 256 entries.
 The builder registers entity schemas, command clauses and per-entity aliases.
 For example, `pid` resolves to `id` for processes. S² opts into four
-`CodecErgonomics` settings in LinqR at the [pinned revision](../Cargo.toml)
-`63866c2`. The [shell helpers](../crates/s2-engine/src/linq_parser/shell_sugar.rs)
+`CodecErgonomics` settings in LinqR at the [pinned release](../Cargo.toml)
+`v0.3.0`. The [shell helpers](../crates/s2-engine/src/linq_parser/shell_sugar.rs)
 handle forms such as PowerShell comparisons and bare Boolean fields.
 [Watch parsing](../crates/s2-engine/src/linq_parser/watch_parse.rs) separates
 timing and output controls from the row query.

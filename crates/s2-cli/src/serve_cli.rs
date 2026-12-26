@@ -7,6 +7,7 @@ pub(super) async fn run_serve(
     no_mdns: bool,
     no_koi: bool,
     opts: CliOptions,
+    files: logs::Files,
 ) -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -19,6 +20,14 @@ pub(super) async fn run_serve(
     let bridge = s2_fleet::KoiBridge::from_env();
     let no_koi = no_koi || !bridge.is_enabled();
     let engine = Arc::new(native_engine_with_koi(!no_koi, posture));
+    let history = match journal::open(files.history.clone(), engine.clone()).await {
+        Ok(task) => task,
+        Err(e) => return report_result(Err(e), &opts),
+    };
+    let log = match logs::Log::start(&files) {
+        Ok(log) => log,
+        Err(e) => return report_result(Err(e), &opts),
+    };
     let card_mode = if serve_opts.read_only {
         CardMode::Ro
     } else {
@@ -58,7 +67,14 @@ pub(super) async fn run_serve(
     };
 
     let lookup = (!no_koi).then(|| Arc::new(move || bridge.local_member()) as s2_web::MemberLookup);
-    let serve_result = s2_web::serve_with_member(engine, listener, proxy, serve_opts, lookup).await;
+    let observer = log.as_ref().map(logs::Log::observer);
+    let serve_result = tokio::select! {
+        result = s2_web::serve_observed(engine, listener, proxy, serve_opts, lookup, observer) => result,
+        () = history => unreachable!("recording is scoped to the server"),
+    };
+    if let Some(log) = log {
+        log.stopped(serve_result.is_ok());
+    }
 
     if let Some((stop_tx, handle)) = koi_handle {
         let _ = stop_tx.send(());
@@ -246,7 +262,7 @@ pub(super) async fn run_launch(
                 }
             });
         }
-        return run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts).await;
+        return run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts, Default::default()).await;
     }
 
     let pid = match spawn_detached_serve(addr, serve_opts, posture, no_mdns, no_koi) {

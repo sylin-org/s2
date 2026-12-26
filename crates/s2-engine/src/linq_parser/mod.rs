@@ -464,6 +464,20 @@ fn parse_concurrent_or_single(tokens: &[String]) -> Result<S2Command, S2Error> {
     parse_single_clause(tokens)
 }
 
+// Expand only the query head. Keep e.g. `get updates` (update status) separate.
+fn collection_noun(head: &str) -> Option<&'static str> {
+    Some(match head.to_ascii_lowercase().as_str() {
+        "batteries" => "system.power.batteries",
+        "thermals" => "system.power.thermal",
+        "conditions" => "system.conditions",
+        "packages" => "system.packages",
+        "updates" => "system.packages.updates",
+        "suggestions" => "system.packages.suggestions",
+        "diagnostics" => "system.diagnostics",
+        _ => return None,
+    })
+}
+
 fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
     if tokens.is_empty() {
         return Ok(S2Command::Help);
@@ -514,6 +528,10 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         }
         let inner_cmd = if tail.is_empty() {
             "this".to_owned()
+        } else if let Some(path) = collection_noun(&tail[0]) {
+            let mut query = tail.to_vec();
+            query[0] = path.into();
+            join_shell_tokens(&query)
         } else {
             join_shell_tokens(tail)
         };
@@ -632,8 +650,9 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
     }
 
     // Bare Tier-0 Capability Namespace: `<ns> [linq_clauses... | mime_hint | describe | watch ...]`
-    if looks_like_namespace_token(&slice[0]) {
-        let path = parse_namespace_path(&slice[0])?;
+    let namespace = collection_noun(&head).unwrap_or(&slice[0]);
+    if looks_like_namespace_token(namespace) {
+        let path = parse_namespace_path(namespace)?;
         if tail.len() == 1
             && matches!(
                 tail[0].to_ascii_lowercase().as_str(),

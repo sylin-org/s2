@@ -3,6 +3,9 @@
 mod args;
 use args::{CliAction, CliOptions, parse_cli_args};
 mod serve_cli;
+mod startup;
+mod logs;
+mod journal;
 use serve_cli::{run_launch, run_serve};
 mod exec;
 use exec::{emit_proto_schema, execute_and_emit_with_tty, media_output_extension};
@@ -122,6 +125,10 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
     };
 
     match action {
+        CliAction::Usage(text) => { println!("{text}"); ExitCode::SUCCESS }
+        CliAction::Startup(plan) => report_result(startup::run(plan), &opts),
+        CliAction::Logs(config) => report_result(logs::show(config).await, &opts),
+        CliAction::History(query) => report_result(journal::show(query, opts.json), &opts),
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
@@ -133,6 +140,9 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
+                   --log-dir <dir>    Write bounded server logs here (default ~/.s2)\n  \
+                   --no-log-file      Disable server log files\n  \
+                   --history <path>   Record snapshots every five minutes (requires --features history)\n  \
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration\n\n\
                  Unified API:\n  \
                    GET  /api/v1/s2?c=card | packages | get%20update | watch%20update\n  \
@@ -141,6 +151,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Serve {
+            files,
             addr,
             read_only,
             locked,
@@ -152,7 +163,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                 read_only,
                 initial_locked: locked,
             };
-            run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts).await
+            run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts, files).await
         }
         CliAction::LaunchHelp => {
             let _ = writeln!(
@@ -253,3 +264,18 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests;
+
+fn report_result(result: io::Result<()>, opts: &CliOptions) -> ExitCode {
+    if let Err(error) = result {
+        eprintln!("{}", render::render_cli_error(&error.to_string(), None, opts.json, opts.compact));
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn state_dir() -> io::Result<std::path::PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|v| !v.is_empty()).map(|v| Path::new(&v).join(".s2"))
+        .ok_or_else(|| io::Error::other("No home directory available"))
+}

@@ -17,7 +17,7 @@ The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://git
 
 S² is currently in [S²:Prelude](VISION.md#prelude) (all releases before `1.0.0`); everyday CLI, HTTP, and MCP workflows are the working baseline, and APIs can evolve cleanly before `1.0.0`.
 
-Install Rust 1.92 or newer. Cargo fetches LinqR (`63866c2`) and `koi-wire` (`df9d75fb`) on the first build.
+Install Rust 1.92 or newer. Cargo fetches LinqR (`v0.3.0`) and `koi-wire` (`015fb887`) on the first build.
 You only need the S² repository.
 
 For [Koi 2.1](#koi-mesh-integration-optional), set `KOI_URL` if the local API uses a custom address and `KOI_TOKEN_FILE` if it requires a token. Set `KOI_DISABLED=1` to run without Koi.
@@ -41,16 +41,25 @@ You can also [build for 32-bit Linux](CONTINUATION.md#release-builds) locally.
 Try these commands after installation.
 
 ```bash
-s2 this                                        # single-turn host triage summary
+s2                                             # see how this machine is doing
+s2 help                                        # choose a task
+s2 batteries
+s2 thermals orderby temperature_c desc take 3
+s2 conditions where severity=warning --json
+s2 packages take 5
+s2 updates count
+s2 suggestions
+s2 diagnostics take 5
+s2 explain 7722                                # find a listener and its owner
 s2 doctor                                      # compiled health and hardware bottleneck audit
-s2 describe devices                            # cold schema and valid enum variants (no hardware I/O)
-s2 ask "how much gpu vram is free"             # cold natural-language command lookup
+s2 describe devices                            # available fields and values
+s2 ask "how much gpu vram is free"             # find a command by describing your goal
 s2 setup --check                               # read-only firewall, privilege, and readiness audit
 s2 service Spooler restart --dry-run           # transitive blast-radius plan without mutating state
 s2 launch                                      # optional: start local web console on localhost:7722
 ```
 
-> Local host scope (`this`) is implied when omitted: `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` prints the host triage rollup. Use `lan ...`, `lan/<host> ...`, `fleet/...`, or `lan/all ...` for fleet queries.
+> Local host scope (`this`) is implied when omitted: `s2 services ...` and `s2 this services ...` are equivalent, and `s2` gives the same summary as `s2 this`. Use `lan ...`, `lan/<host> ...`, `fleet/...`, or `lan/all ...` for fleet queries.
 
 ## Query live rows
 
@@ -226,6 +235,23 @@ S² uses the pure-Rust `koi-wire` client for `KOI/2` member connections. Local K
 
 The ordinary HTTPS route published by `s2 serve` has `lan` permissions. The server also publishes `s2-web` and `s2-mcp` together and [restores them after a Koi restart](docs/findings/verified-fleet-routes.md#automatic-offer-recovery). Use `s2 explain s2` to compare route and readiness information with local sockets and processes.
 
+## Run unattended
+
+Run `s2 install --user --read-only` to preview automatic startup. Check the
+executable, account and port before adding `--apply`. Use `--machine` for a
+system-wide installation. Run `s2 logs --tail 20 --follow` to see server
+events. The [startup guide](docs/HOWTO.md#automatic-startup-and-server-logs)
+covers removal, log rotation and platform differences.
+
+Use `s2 explain <target>` to trace a service, name, URL or port. When Koi
+answers, the trace follows the route to the local listener, service and
+process. Without Koi, local checks still work. Add `--json` for the ordered
+steps and suggested checks.
+
+For recorded anomalies, [build with history](docs/HOWTO.md#embedding-options-and-history),
+run `s2 serve --history ./observations.db` and inspect `s2 history --db ./observations.db --since 24h`.
+Default builds have no SQLite dependency.
+
 ## Security, footprint, and uninstall
 
 Full threat model, trust-ring classification rules, and `policy.json` schema live in [SECURITY.md](SECURITY.md). Summary of defaults:
@@ -236,7 +262,7 @@ Full threat model, trust-ring classification rules, and `policy.json` schema liv
 - The `linqr-tracing` query spans and completion events omit row payloads and filter literals. [Stored history has different privacy requirements](SECURITY.md#query-traces-and-stored-observations).
 - HTTP endpoints enforce `Host` validation (DNS-rebinding protection) and `Origin` validation on `PUT`/`POST` routes (browser CSRF protection). Core telemetry reads obey `CapabilityPolicy`, and `--read-only` / `--locked` clamp mutations.
 - The CLI exits after each one-shot query. Run `s2 setup --check` to inspect firewall ports (`7722/tcp`, `5353/udp`) and unprivileged vs elevated boundaries (`tty` group, `CAP_DAC_READ_SEARCH`, `sudo`/`doas`).
-- Uninstall: stop any running `s2 serve` process, delete `~/.s2/bin/s2` (or `s2.exe`) and `~/.s2/policy.json`, and remove the `~/.s2/bin` PATH entry added to your shell profile or Windows User PATH.
+- To remove automatic startup, preview `s2 uninstall --user` or `s2 uninstall --machine` and repeat with `--apply`. To remove the binary, stop any remaining `s2 serve` process, delete `~/.s2/bin/s2` (or `s2.exe`) and `~/.s2/policy.json`, and remove the `~/.s2/bin` PATH entry added to your shell profile or Windows User PATH.
 
 If you enabled history, decide whether to keep the sensitive `~/.s2/history.db` file when removing S².
 
@@ -257,7 +283,7 @@ S² is an 8-crate Rust 2024 workspace. `#![forbid(unsafe_code)]` is enforced eve
 | [`crates/s2-adapter-freebsd`](crates/s2-adapter-freebsd) | `sysctl`, reclaimable ZFS ARC, ZFS multi-dataset pool dedup + `geom`, `pciconf` + `ifconfig`, `rc.d` + `daemon(8)` child aggregation, `sockstat`, native OSS `/dev/sndstat` + `mixer`, and `pkg`/`freebsd-update`. | `#![forbid(unsafe_code)]`, zero third-party deps |
 | [`crates/s2-fleet`](crates/s2-fleet) | LAN mDNS (`_s2._tcp.local.`) discovery/advertising, verified `KOI/2` member calls through `koi-wire`, parallel fan-out, and workload recommender. | `#![forbid(unsafe_code)]`, platform-agnostic |
 | [`crates/s2-web`](crates/s2-web) | Axum HTTP/1.1 router (`/api/v1/s2`, `/api/v1/policy`, `/api/v1/tile/{target}`, `/api/v1/{koi,codec,proto}`, `POST /mcp`), embedded zero-CDN Web Console, and SSE/Multipart/fMP4/binary streaming. | `#![forbid(unsafe_code)]`, platform-agnostic |
-| [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` CLI (`serve`, `launch`, `mcp`, `setup`), text/JSON/binary renderers, and NDJSON/multipart `watch`. | `#![forbid(unsafe_code)]`, Windows, Linux, FreeBSD |
+| [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` CLI (`serve`, `launch`, `mcp`, `setup`, `install`, `uninstall`, `logs`, `history`), text/JSON/binary renderers, and NDJSON/multipart `watch`. | `#![forbid(unsafe_code)]`, Windows, Linux, FreeBSD |
 
 The [module guide](CONTINUATION.md#where-to-change-query-behavior) maps parsing,
 watch subscriptions, transport handling and CLI output to their source files.

@@ -62,6 +62,11 @@ impl History {
         Self::connect(path.as_ref(), Some(capacity))
     }
 
+    /// Open the owner journal without creating a missing archive or changing retention.
+    pub fn inspect(path: impl AsRef<Path>) -> Result<Self, S2Error> {
+        Self::connect(path.as_ref(), None)
+    }
+
     fn connect(path: &Path, capacity: Option<usize>) -> Result<Self, S2Error> {
         if capacity.is_none() && !path.is_file() {
             return Err(failure("missing history archive"));

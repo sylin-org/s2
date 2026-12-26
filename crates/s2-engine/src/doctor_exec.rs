@@ -18,11 +18,18 @@ impl S2Engine {
     pub(super) fn execute_explain(&self, target: &str) -> Result<S2Response, S2Error> {
         let trimmed = target.trim();
         let target_low = trimmed.to_ascii_lowercase();
-        let target_port = parse_target_port(trimmed);
+        for domain in ["explain", "services", "processes", "sockets", "memory", "storage", "devices"] {
+            self.check_policy(&format!("system.telemetry.{domain}"), s2_spec::PolicyVerb::Read,
+                self.caller_ring, self.caller_read_only)?;
+        }
+        let local = self.caller_ring == s2_spec::TrustRing::Local;
+        let target_port = parse_target_port(trimmed).or_else(|| local_port(trimmed));
         let prefix_candidate = extract_prefix_candidate(trimmed);
 
         let koi_summary = self.koi_space_summary();
-        let koi_connected = koi_summary.connected;
+        // A daemon can answer explain without advertising any mesh space.
+        let koi_raw = self.fleet.koi_explain(trimmed);
+        let koi_connected = koi_summary.connected || koi_raw.is_some();
 
         let mut steps: Vec<ExplainStep> = Vec::new();
         let mut inspect_cmds: Vec<String> = Vec::new();
@@ -48,10 +55,9 @@ impl S2Engine {
                     .into(),
             });
         } else {
-            let koi_raw = self.fleet.koi_explain(trimmed);
 
             for route in &koi_summary.local_routes {
-                let route_port = extract_port_from_upstream(&route.upstream);
+                let route_port = local_port(&route.upstream);
                 let route_matches = route.prefix.eq_ignore_ascii_case(&target_low)
                     || route.fqdn.eq_ignore_ascii_case(&target_low)
                     || (!target_low.is_empty()
@@ -82,7 +88,7 @@ impl S2Engine {
                             "Route `{}` ({}) -> upstream `{}` (source: {}, loopback_only: {})",
                             route.prefix,
                             route_target,
-                            route.upstream,
+                            if self.caller_ring == s2_spec::TrustRing::Lan { "[redacted]" } else { &route.upstream },
                             route.source,
                             route.loopback_only
                         ),
@@ -92,7 +98,18 @@ impl S2Engine {
 
             let mut koi_explain_emitted = false;
             if let Some(val) = koi_raw {
-                collect_ports_from_koi_json(&val, &mut matched_ports);
+                let mut endpoints = BTreeSet::new();
+                collect_upstreams(&val, &mut endpoints, &mut match_terms);
+                for port in endpoints {
+                    matched_ports.insert(port);
+                    steps.push(ExplainStep {
+                        axis: "horizontal".into(),
+                        layer: "koi.upstream".into(),
+                        status: "ok".into(),
+                        detail: format!("Route points to local port {port}"),
+                    });
+                    koi_explain_emitted = true;
+                }
 
                 if let Some(raw_steps) = val.get("steps").and_then(Value::as_array) {
                     for item in raw_steps {
@@ -183,7 +200,7 @@ impl S2Engine {
         for svc in &services {
             if matches_any_term(&svc.id, &match_terms)
                 || matches_any_term(&svc.display_name, &match_terms)
-                || matches_any_term(&svc.binary_path, &match_terms)
+                || (local && matches_any_term(&svc.binary_path, &match_terms))
             {
                 matched_service_ids.insert(svc.id.clone());
                 if let Some(pid) = svc.pid {
@@ -195,7 +212,7 @@ impl S2Engine {
         let mut matched_process_ids: BTreeSet<u64> = BTreeSet::new();
         for proc in &processes {
             if matches_any_term(&proc.name, &match_terms)
-                || matches_any_term(&proc.exe_path, &match_terms)
+                || (local && matches_any_term(&proc.exe_path, &match_terms))
                 || matched_pids.contains(&proc.id)
             {
                 matched_process_ids.insert(proc.id);
@@ -268,7 +285,7 @@ impl S2Engine {
                     detail: format!(
                         "{:?} {}:{} listening (exposure: {:?}, process: {}, pid: {})",
                         sock.protocol,
-                        sock.local_addr,
+                        if self.caller_ring == s2_spec::TrustRing::Lan { "[redacted]" } else { &sock.local_addr },
                         sock.port,
                         sock.exposure,
                         sock.process_name,
@@ -315,10 +332,11 @@ impl S2Engine {
                 layer: "s2.services".into(),
                 status: status.into(),
                 detail: format!(
-                    "Service `{}` ({}) status={:?}, exit_code={}{}, dependents_running={}",
+                    "Service `{}` ({}) status={:?}, startup={:?}, exit_code={}{}, dependents_running={}",
                     svc.id,
                     svc.display_name,
                     svc.status,
+                    svc.start_mode,
                     svc.exit_code,
                     meaning_suffix,
                     svc.dependents_running
@@ -359,6 +377,21 @@ impl S2Engine {
                     facts.hostname
                 ),
             });
+        }
+
+        if self.check_policy("system.conditions", s2_spec::PolicyVerb::Read,
+            self.caller_ring, self.caller_read_only).is_ok() {
+            for condition in crate::conditions::observe(self.adapter.as_ref()) {
+                if matches!(condition.severity.as_str(), "warning" | "critical" | "error") {
+                    steps.push(ExplainStep {
+                        axis: "vertical".into(),
+                        layer: "s2.conditions".into(),
+                        status: "attention".into(),
+                        detail: format!("{} is {} ({})", condition.id, condition.state, condition.evidence),
+                    });
+                    push_unique_cmd(&mut inspect_cmds, "s2 conditions".into());
+                }
+            }
         }
 
         // Correlate doctor findings affecting matched entities or host storage/network bottlenecks
@@ -402,6 +435,11 @@ impl S2Engine {
             .filter(|s| s.axis == "vertical" && s.status == "attention")
             .count();
 
+        if let Some(service) = down_service {
+            let next = format!("s2 service {}", service.id);
+            inspect_cmds.retain(|s| s != &next);
+            inspect_cmds.insert(0, next);
+        }
         let verdict = if !missing_expected_ports.is_empty() {
             let ports_csv = missing_expected_ports
                 .iter()
@@ -410,8 +448,8 @@ impl S2Engine {
                 .join(", ");
             if let Some(svc) = down_service {
                 format!(
-                    "Unreachable: expected port(s) {ports_csv} not listening and service `{}` is {:?} (exit_code={}).",
-                    svc.id, svc.status, svc.exit_code
+                    "Unreachable: no listener on {ports_csv}. Service `{}` {} (exit code {}). Check its logs before restarting it.",
+                    svc.id, if svc.crashed { "crashed" } else { "is stopped" }, svc.exit_code
                 )
             } else {
                 format!(
@@ -424,12 +462,14 @@ impl S2Engine {
                 "Attention: service `{}` is {:?} (exit_code={}) on host `{}`.",
                 svc.id, svc.status, svc.exit_code, facts.hostname
             )
+        } else if horizontal_attention {
+            format!("Network checks failed for `{trimmed}`. Check the route and its upstream.")
         } else if !matched_any_vertical && matched_routes.is_empty() {
             format!(
                 "Not found: no local service, process, listening socket, or published route matched `{trimmed}` on `{}`.",
                 facts.hostname
             )
-        } else if horizontal_attention || vertical_attention_count > 0 {
+        } else if vertical_attention_count > 0 {
             format!(
                 "Attention: `{trimmed}` is active on `{}`, with {vertical_attention_count} host finding(s){} requiring review.",
                 facts.hostname,
@@ -603,21 +643,50 @@ fn extract_port_from_upstream(upstream: &str) -> Option<u64> {
     port_part.trim().parse::<u64>().ok()
 }
 
-fn collect_ports_from_koi_json(val: &Value, ports: &mut BTreeSet<u64>) {
-    if let Some(port) = val.get("port").and_then(Value::as_u64)
-        && port > 0
-        && port <= 65_535
-    {
+// Never turn an arbitrary remote endpoint's port into a missing local listener.
+fn local_port(endpoint: &str) -> Option<u64> {
+    let raw = endpoint.trim();
+    let authority = raw.split_once("://").map_or(raw, |(_, rest)| rest)
+        .split(['/', '?', '#']).next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    if host.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified()) {
+        parse_target_port(port)
+    } else {
+        None
+    }
+}
+
+fn collect_upstreams(value: &Value, ports: &mut BTreeSet<u64>, terms: &mut Vec<String>) {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            collect_upstreams(item, ports, terms);
+        }
+        return;
+    }
+    let endpoint = value.as_str().or_else(|| value.get("upstream")?.as_str());
+    let host = ["host", "address", "addr"].iter().find_map(|k| value.get(k)?.as_str());
+    let port = value.get("port").or_else(|| value.get("upstream_port"))
+        .and_then(|v| parse_target_port(&v.to_string()));
+    let local = match (endpoint, host, port) {
+        (Some(addr), _, _) => local_port(addr),
+        (_, Some(addr), Some(p)) => local_port(&format!("{addr}:{p}")),
+        (_, Some(addr), _) => local_port(addr),
+        _ => port,
+    };
+    if let Some(port) = local {
         ports.insert(port);
     }
-    if let Some(upstream) = val.get("upstream").and_then(Value::as_str)
-        && let Some(port) = extract_port_from_upstream(upstream)
-    {
-        ports.insert(port);
+    if local.is_some() || (endpoint.is_none() && host.is_none()) {
+        for key in ["service", "service_name", "unit", "upstream_service"] {
+            if let Some(name) = value.get(key).and_then(Value::as_str) {
+                push_unique_term(terms, &name.to_ascii_lowercase());
+            }
+        }
     }
-    if let Some(routes) = val.get("routes").and_then(Value::as_array) {
-        for r in routes {
-            collect_ports_from_koi_json(r, ports);
+    for key in ["steps", "routes", "route", "upstreams", "upstream", "details", "data"] {
+        if let Some(child) = value.get(key) {
+            collect_upstreams(child, ports, terms);
         }
     }
 }
@@ -638,6 +707,7 @@ fn infer_status_from_text(text: &str) -> &'static str {
         || low.contains("fail")
         || low.contains("error")
         || low.contains("attention")
+        || low.contains("refused")
         || low.contains("degraded")
     {
         "attention"

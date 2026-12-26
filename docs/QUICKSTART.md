@@ -26,25 +26,26 @@ To build without installing, run `cargo build --release -p s2-cli` and invoke `.
 
 ## Minute 1: your first 60 seconds
 
-Start with live host triage and cold schema discovery (zero daemon required):
+Start here. You can run these checks without a server.
 
 ```bash
-# 1. Single-turn host triage card (OS, CPU, DRAM, GPU VRAM, storage, services, sockets, top anomalies)
-s2 this
-
-# 2. Full compiled LinqR #[rules] anomaly & bottleneck audit across all domains
+s2
+s2 help
 s2 doctor
-
-# 3. Cold zero-I/O overview of every domain, archetype, capability, and mutation verb
+s2 batteries
+s2 thermals orderby temperature_c desc take 5
+s2 conditions where severity=warning
+s2 diagnostics select category,metric take 10
+s2 packages take 5
+s2 updates count
+s2 suggestions --json
 s2 describe
-
-# 4. Exact typed schema, enum variants, synthetic fields, sub-collections, and examples for a domain
 s2 describe devices
 
-# 5. Cold natural-language intent resolver (maps goals to exact CLI + HTTP commands)
+# Find a command by describing what you need
 s2 ask "how much gpu vram is free"
 
-# 6. Read-only firewall, privilege, media, and daemon readiness check
+# Check the firewall, permissions and available services
 s2 setup --check
 ```
 
@@ -62,7 +63,7 @@ ASK: "how much gpu vram is free" (target: this, cold/inert: true)
 
 > `s2 --help`, `s2 describe`, `s2 describe <domain>`, and `s2 ask "..."` read compiled-in schema metadata and passive host capabilities without polling hardware or waking devices.
 
-> Local host scope (`this`) is implied when omitted: `s2 services ...` and `s2 this services ...` are equivalent, while bare `s2 this` prints the host triage rollup. Use `lan ...`, `lan/<host> ...`, `fleet/...`, or `lan/all ...` for LAN peers.
+> Local host scope (`this`) is implied when omitted: `s2 services ...` and `s2 this services ...` are equivalent, and `s2` gives the same summary as `s2 this`. Use `lan ...`, `lan/<host> ...`, `fleet/...`, or `lan/all ...` for LAN peers.
 
 ## Minute 2: shell-native LINQ without quotes
 
@@ -205,6 +206,22 @@ curl -s "http://127.0.0.1:7722/api/v1/s2?c=devices%20where%20bus.bottlenecked"
 curl -s -N "http://127.0.0.1:7722/api/v1/s2?c=watch%20processes%20--changes-only%20every%20250ms%20take%203"
 ```
 
+### Start the server automatically
+
+Close any existing server on the same port before you apply the plan.
+
+```sh
+s2 install --user --read-only
+s2 install --user --read-only --apply
+s2 logs --tail 20
+s2 uninstall --user
+```
+
+Add `--apply` to the last command to remove startup. See [machine scope and log settings](HOWTO.md#automatic-startup-and-server-logs).
+To record anomalies, [enable history](HOWTO.md#embedding-options-and-history)
+and run `s2 serve --history ./observations.db`. In a second terminal, run
+`s2 history --since 24h --db ./observations.db --json`.
+
 ### Optional Koi mesh triage and trust filtering
 
 S² looks for Koi at `KOI_URL` (default `http://127.0.0.1:5641`). Use `KOI_DISABLED=1` to skip it or `KOI_TOKEN_FILE` to supply the path to a private local API token. See [companion settings](HOWTO.md#koi-companion-settings) for PowerShell and shell examples.
@@ -214,7 +231,11 @@ s2 lan cards where trust=verified
 s2 lan/all metrics --json
 s2 explain s2
 s2 explain 7722
+s2 explain https://api.example.test --json
 ```
+
+Read the network steps first, then check the local listener, service exit code,
+process and host conditions. With Koi offline, the trace uses local evidence.
 
 For a verified remote call, run the elevated S² service on each joined machine. The pure-Rust `koi-wire` client opens a `KOI/2` connection through local Koi, which proves both machine identities. In the local console, choose **Live via Koi**. If a verified machine is missing from the results, [check its member route](HOWTO.md#check-a-member-route).
 
