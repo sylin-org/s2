@@ -27,7 +27,7 @@
     cross target before building.
 
 .PARAMETER FreeBsdRelease
-    Official FreeBSD amd64 release used for the minimal sysroot. Default: '15.0-RELEASE'.
+    Official FreeBSD amd64 release used for the minimal sysroot. Default: '15.1-RELEASE'.
 
 .PARAMETER RefreshSysroot
     Force re-downloading and preparing `.build/freebsd-sysroot/`.
@@ -51,7 +51,7 @@ param(
 
     [switch]$Check,
 
-    [string]$FreeBsdRelease = '15.0-RELEASE',
+    [string]$FreeBsdRelease = '15.1-RELEASE',
 
     [switch]$RefreshSysroot
 )
@@ -130,11 +130,26 @@ function Ensure-FreeBsdSysroot {
     Write-Step "Preparing FreeBSD $FreeBsdRelease sysroot in .build/freebsd-sysroot/"
     New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
     $baseTxz = Join-Path $BuildDir "freebsd-$FreeBsdRelease-base.txz"
-    $url = "https://download.freebsd.org/releases/amd64/$FreeBsdRelease/base.txz"
+    $urls = @(
+        "https://download.freebsd.org/releases/amd64/$FreeBsdRelease/base.txz",
+        "https://download.freebsd.org/ftp/releases/amd64/$FreeBsdRelease/base.txz",
+        "https://download.freebsd.org/pub/FreeBSD-Archive/old-releases/amd64/$FreeBsdRelease/base.txz"
+    )
 
     if ($RefreshSysroot -or -not (Test-Path $baseTxz)) {
-        Write-Host "  Downloading $url ..."
-        Invoke-Checked 'curl.exe' @('-fL', '--progress-bar', '-o', $baseTxz, $url)
+        $downloaded = $false
+        foreach ($url in $urls) {
+            Write-Host "  Downloading $url ..."
+            & curl.exe -fL --progress-bar -o $baseTxz $url
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $baseTxz)) {
+                $downloaded = $true
+                break
+            }
+            if (Test-Path $baseTxz) { Remove-Item -Force $baseTxz }
+        }
+        if (-not $downloaded) {
+            throw "Failed to download FreeBSD $FreeBsdRelease base.txz from any configured mirror."
+        }
     }
 
     if (Test-Path $SysrootDir) {
