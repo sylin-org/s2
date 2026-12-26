@@ -1,61 +1,80 @@
 # S² (Semantic Substrate) — Agent Continuation & Handover Guide
 
-Read [AGENTS.md](AGENTS.md) first. The [modernization ledger](docs/epics/s2-linqr-modernization/LEDGER.md)
-tracks the S² and LinqR work packages, verification results and open upstream requests.
+Read [AGENTS.md](AGENTS.md) first. The [release ledger](docs/epics/s2-greenfield-ablation/LEDGER.md)
+records package ownership, verification and outstanding LinqR requests. The
+[modernization ledger](docs/epics/s2-linqr-modernization/LEDGER.md) covers the earlier migrations.
 
-## 1. Where the Project Stands
+## 1. Where the project stands
+
+Start with Rust 1.91 or newer and `cargo build --locked`. Cargo fetches LinqR
+at `147a5e4`. To change both repositories together, follow the
+[local patch instructions](CONTRIBUTING.md#local-linqr-development). Before a
+release check, disable local patches and verify the Git source with `cargo tree -i linqr`.
 
 ### Where to change query behavior
 
-- Start with [engine dispatch](crates/s2-engine/src/lib.rs) and the [HTTP routes](crates/s2-web/src/routes/mod.rs). The engine and web entry points delegate to smaller modules. [Platform adapters](crates/s2-engine/src/adapter/mod.rs) and [media pipelines](crates/s2-engine/src/pipeline/mod.rs) have separate module trees.
-- Check the source grant and [ring permit](crates/s2-engine/src/permits.rs) before sharing data. Keep CLI, HTTP, typed namespaces, resource queries and both MCP transports aligned. Test discovery, masked output and denied predicates together. Query tracing must exclude rows and user input.
-- Use [the codec](docs/CODEC.md) for aliases, enum and string handling, repeated filters and analytics. [Query execution](crates/s2-engine/src/query_exec.rs) handles bounded joins and cursor responses. [Fleet execution](crates/s2-engine/src/fleet_exec.rs) merges associative groups across peers and rejects incomplete inputs.
-- For [watches](crates/s2-engine/src/watch.rs), exercise first and last subscriber teardown, lag recovery and silent changes to hidden fields. Drive `Feed::window` with `TimedInput::arrival` and `TimedInput::tick`. Use `linqr-fs` for image invalidation and opt-in policy reload.
-- [History](crates/s2-engine/src/history.rs) is optional. Keep the default dependency graph free of SQLite. Test schema drift, shared retention, repeated IDs and live versus persisted permit behavior.
-- The [rule proofs](crates/s2-engine/tests/verify_rules.rs) cover readiness, continuity and pre-refresh placement eligibility. `is_disjoint` separates blocked from ready and critical from stable. `implies` checks that the verified GPU tier requires verification. `is_satisfiable().materialize()` produces boundary witnesses. Compare `proposed.except(&current)` and its reverse to inspect gained and lost candidates. Keep `linqr/verify` in dev dependencies and preserve the JSON shape of `DoctorReport` and `WorkloadRecommendationReport`.
+| Task | Start here | What to check |
+| --- | --- | --- |
+| Add a queryable type | [Codec registry](crates/s2-engine/src/codec.rs) and [execution](crates/s2-engine/src/query_exec.rs) | Keep all 41 registered entities covered by `describe_tool_for_entity`. Verify aliases, source grants, masked output and denied predicates. |
+| Change syntax | [Parser](crates/s2-engine/src/linq_parser/mod.rs), [shell syntax](crates/s2-engine/src/linq_parser/shell_sugar.rs) and [watch clauses](crates/s2-engine/src/linq_parser/watch_parse.rs) | Check [LinqR codec behavior](docs/CODEC.md) before adding a rewrite. Keep input literals and row values out of traces. |
+| Change MCP | [Engine dispatcher](crates/s2-engine/src/mcp.rs), [stdio](crates/s2-cli/src/mcp.rs) and [HTTP](crates/s2-web/src/routes/mod.rs) | Keep tool definitions and dispatch in `s2-engine::mcp`. Compare `tools/list`, `s2_discover` and `s2_exec` with the same caller ring and read-only setting. |
+| Change subscriptions | [Watch dispatch](crates/s2-engine/src/watch/mod.rs), [inventories](crates/s2-engine/src/watch/inventory.rs), [events](crates/s2-engine/src/watch/events.rs) and [media](crates/s2-engine/src/watch/media.rs) | Test the first subscription, last disconnect, lag and edits to hidden fields. Use explicit `TimedInput::arrival` and `TimedInput::tick` for window tests. |
+| Change fleet behavior | [Fleet merges](crates/s2-engine/src/fleet_exec.rs) and [workload evaluation](crates/s2-spec/src/workload.rs) | Preserve refusal of incomplete merges. Check installed and available capacity separately. Keep unknown evidence distinct from zero. |
+| Change CLI behavior | [Arguments](crates/s2-cli/src/args.rs), [execution](crates/s2-cli/src/exec.rs), [watch](crates/s2-cli/src/watch_cli.rs), [serve](crates/s2-cli/src/serve_cli.rs), [history](crates/s2-cli/src/history_cli.rs) and [rendering](crates/s2-cli/src/render/mod.rs) | Exercise human-readable output, JSON and streaming formats. Keep the default CLI free of SQLite. |
+
+The [engine entry point](crates/s2-engine/src/lib.rs) delegates platform access to
+[adapters](crates/s2-engine/src/adapter/mod.rs) and media composition to
+[pipelines](crates/s2-engine/src/pipeline/mod.rs). Check the source grant before
+sharing a poll. The typed Tier-0 inventories share `Router<T>` sampling while
+each subscriber retains its own [permit](crates/s2-engine/src/permits.rs).
+For schemas without declared keys, S² supplies an observation identity and
+rejects duplicates. Reconnect after a lost baseline.
+
+[History](crates/s2-engine/src/history.rs) is opt-in. Test schema drift, retention,
+repeated IDs and live versus persisted permit behavior. Keep `linqr/verify` in
+dev dependencies. The [proofs](crates/s2-engine/tests/verify_rules.rs) check
+readiness, continuity, placement and capacity. Preserve the serialized shapes
+of `DoctorReport` and `WorkloadRecommendationReport`.
 
 ### Platform capabilities
-1. **Core Substrate, Hot Codec & Single-Flow Pipeline (`s2-spec`, `s2-engine`, `s2-fleet`, `s2-cli`, `s2-web`):**
-   - Load-once `linqr-codec` instance, Shell-Native LINQ across domains (`host`, `memory`, `storage`, `devices`, `services`, `sockets`, `processes`, `metrics`, `capabilities`) + Tier-0 `system.*` namespaces (`audio`, `appearance`, `clock`, `clipboard`, `display`/`screen`, `console`/`tty`, `name`/`hostname`, `power`, `session`, `substrate`, `packages`, `update`, `events`).
-   - **Single-Flow Web API (`5cbcd52`):** Ablated 22+ duplicate bespoke REST routes (`-2,395` net lines). `s2-web` serves one unified surface: `/`, `/ui/*`, **`GET`/`POST /api/v1/s2`** (`GET` strictly reads/queries/`--dry-run`/blobs/streams with `405` CSRF guard on live mutations; `POST` handles mutations + `VersionedWireQuery`), `/api/v1/policy`, `/api/v1/tile/{target}`, `/api/v1/{koi,codec,proto}`, and `/mcp`. CLI, Web Console, Fleet client, and 2-tool MCP all ride the same canonical execution pipeline.
-   - Zero-`protoc` binary wire formats (`json`, `ndjson`, `cbor`, `cbor-seq`, `protobuf`, `.proto3`) and demand-activated zero-idle streaming (`SSE`, `multipart/x-mixed-replace`, WAV, pure-Rust `fMP4` H.264/AAC hardware-first media pipelines).
-   - Consent-driven OS-aware `s2 setup --check` / `--apply` (never silently mutates declarative OS configs like NixOS).
 
-2. **Closed Epic — Trustworthy Observations & Fleet Workload Recommendations (`docs/epics/trustworthy-fleet-queries.md`):**
-   - **S2-01..S2-05:** 3-state `CardHealth` + `ObservationCoverage`, cycle-safe `ServiceImpactPlan`, strict `KoiVerifiedTransport` (Certmesh CA PEM, zero `-k`, zero silent downgrade to ambient HTTP), comparable GPU memory provenance (`MemoryMeasurementKind`), versioned `VersionedWireQuery` (`v1`), De Morgan capability pruning, bounded fan-out concurrency (`8`), and strictly read-only workload recommender (`s2 fleet/all suitable inference|encoding|build ...`).
+- [Resource names](docs/namespaces/USAGE.md) cover host telemetry, sessions, power, packages, updates, devices and desktop controls. Run `s2 setup --check` to inspect availability before suggesting a change.
+- [HTTP queries](docs/HOWTO.md) use `GET /api/v1/s2` for reads, previews and streams. Live mutations require POST and appropriate grants. `POST /mcp` exposes the same engine through JSON-RPC.
+- [Fleet queries](docs/epics/trustworthy-fleet-queries.md) report coverage, trust and peer failures. Keep the distinction between an unavailable observation and evidence of absence.
+- [Display capture](docs/CODEC.md#display-cadence) uses on-demand encoders. Linux virtual consoles can provide text, ANSI, PNG or changed-line updates. Inspect `system.display.virtual` for passive display readiness.
+- `linqr-fs` supplies file invalidation for watched images and optional policy reload. Keep the last valid policy after a malformed live edit.
 
-3. **Display, Text-Mode Console, Host Rename & Safety Lock:**
-   - **Text-Mode Console (`ca11d0e`):** Pure-Rust Linux `/dev/vcsa*` + `/dev/vcsu*` reader (UTF-32 Unicode + 16-color VGA attributes + cursor), `s2 console`, `as text/plain`, `as text/x-ansi`, pure-Rust 5×7 bitmap `as image/png`, live diff-only `watch console` SSE stream, Web Console Fleet Wall tile fallback & Live ANSI Viewer. Honestly omitted on Windows and `Unsupported` on FreeBSD `vt(4)`.
-   - **DPMS/Lock Diagnostics & `system.display.virtual` (`36f7b86`):** Linux DRM DPMS + `loginctl LockedHint` capture diagnosis; passive 0%-idle virtual display runtime probes.
-   - **Host Naming & Runtime Safety Lock (`54babf5`, `aea4e1e`):** `get/set system.name` with inline Cards pencil drawer; forced startup `--read-only` clamp vs live mode (`s2 serve` / `s2 serve --locked`) with localhost-only `PUT /api/v1/policy` toggle.
+### Release builds
 
-4. **Slice 1 — Operator Lifecycle Surface & Per-Card `Operations` Pane (`5e25a2d`):**
-   - `PolicyPosture::TrustedMeshOps` (`--posture mesh_ops`) enabling trusted-mesh operator actions while preserving strictest-ring privacy for screen/audio/clipboard/files.
-   - `system.power.*` (`reboot`, `shutdown`, `suspend`, `cancel`, `wake`, `reboot_required`, `wol`, `wol.cache`), `system.session.*` (`session.uptime` distinct from `system.uptime`, `session.lock`), `system.substrate.*` (`substrate.uptime`, `substrate.restart`).
-   - Native sub-adapters across Linux (`systemd`/`OpenRC`/`runit`), FreeBSD (`rc.d`), and Windows (SCM/Win32), plus per-card **Operations** sub-lens with 2-step inline confirm drawers, delay selector, pending countdown banner, WoL NIC table, and offline-peer Wake-on-LAN.
+The [CI workflow](.github/workflows/ci.yml) runs on branch pushes and pull
+requests. It tests the workspace, minimal engine, history and rule proofs,
+then runs strict Clippy for the host and the Linux musl and FreeBSD targets.
 
-5. **Slice 2 — Canonical `fleet` Scope + `system.packages.*` + `system.update.*` (`a0c9d9f`, `561a963`, `4d056e9`):**
-   - Canonical `fleet/<target>` scope (`s2 fleet/all ...`, alongside `lan/<target>`).
-   - `PackageRecord` (`#[derive(Queryable)]`), `PackageManagerInfo`, `PackageParadigm::{Imperative, ImageAtomic, Declarative}`, `SystemUpdateStatus`, `UpdateJobSnapshot`, `FirmwareUpdateItem`, `UpdateScope`, single-flight async `UpdateJobManager`, and `s2 watch update` SSE stream.
-   - Native 8-manager coverage: Linux (`apt`, strictly read-only `pacman`, `apk`, `xbps`, `rpm-ostree`, `flatpak`, honest declarative `nix`, `fwupdmgr` UEFI firmware updates, systemd auto-update timers), FreeBSD (`pkg` + `freebsd-update`), Windows (fast Win32 Uninstall registry, `winget`, Windows Update registry + async runner).
-   - Web Console per-card **Packages** lens, live **System Updates & Firmware** panel in **Operations**, and **Fleet Update** drawer on `ALL LAN`.
-   - Verified live across all **9 real-hardware hosts** (Windows 11, Ubuntu 24.04, Pop!_OS, CachyOS, Fedora Bluefin, NixOS, Void Linux, Alpine Linux, FreeBSD 15.2) running native unlocked elevated boot services with `--posture mesh_ops`.
+The [release workflow](.github/workflows/release.yml) runs on `v*` tag pushes.
+It fetches locked dependencies, runs `.\scripts\build-release.ps1 -Check`
+and rejects lockfile drift before publishing a GitHub release.
 
-6. **Local-Only 3-OS Release Build Pipeline (`scripts/build-release.ps1`):**
-   - Builds three x86_64 targets by default on Windows using `rustup` and `rust-lld`, without Docker or a C compiler.
-     - `dist/s2-windows-x86_64.exe` (`x86_64-pc-windows-msvc`)
-     - `dist/s2-linux-x86_64-musl` (`x86_64-unknown-linux-musl`, static single binary)
-     - `dist/s2-freebsd-x86_64` (`x86_64-unknown-freebsd`, linked against official cached FreeBSD base sysroot under `.build/freebsd-sysroot/` with pure-PowerShell CRT debug stripping)
-   - Select `-Targets linux-i686` for 32-bit x86 Linux. This builds `dist/s2-linux-i686-musl` from `i686-unknown-linux-musl`.
-   - `-Check` runs strict Clippy on the host workspace and each selected cross target. `dist/SHA256SUMS.txt` covers all artifacts present in `dist/`.
+| Target | Release asset |
+| --- | --- |
+| Windows MSVC | `s2-windows-x86_64.exe` |
+| Linux musl | `s2-linux-x86_64-musl` |
+| FreeBSD | `s2-freebsd-x86_64` |
 
-### Wave 4 code verification
+Before tagging, check the [release ledger](docs/epics/s2-greenfield-ablation/LEDGER.md)
+for sign-off and run the [verification commands](#5-quick-verification-commands).
+The script uses `rust-lld` for cross-linking and caches the FreeBSD base
+sysroot under `.build/freebsd-sysroot/`. Use `-RefreshSysroot` to rebuild it.
+Verify each binary against `dist/SHA256SUMS.txt`. The script hashes every
+artifact already in `dist/`. The optional `-Targets linux-i686` builds
+`s2-linux-i686-musl` locally. Tagged releases include only the three x86_64
+binaries above and the checksum file.
 
-The [recorded runs](docs/epics/s2-linqr-modernization/LEDGER.md) cover 653
-workspace tests passed, one ignored Windows adapter test and no failures.
-The engine passed 101 tests without defaults and 163 with history enabled.
-The history filter selected eight tests. Four tests cover the rule proofs.
-Strict Clippy and the Windows, Linux musl and FreeBSD release checks passed.
+### Standalone verification
+
+The pinned build passed 663 workspace tests with one Windows adapter test
+ignored. The minimal engine passed 114 tests, the history filter passed
+eight, and five rule proofs passed. Strict Clippy and all three local release
+builds passed. See the ledger for the tested revision and per-package counts.
 
 ## 2. Non-Negotiable Engineering Discipline
 
@@ -70,7 +89,7 @@ Strict Clippy and the Windows, Linux musl and FreeBSD release checks passed.
 6. **Greenfield Cleanliness & Single-Flow Discipline:** Keep `/api/v1/s2` as the single execution pipeline — never add duplicate bespoke REST endpoints for capabilities that flow through `S2Engine::execute`. Keep `s2-spec` as the single source of truth for contracts.
 7. **Zero Secrets / Zero Hardware PII in Git:** Never commit LAN IPs, usernames, SSH keys, tokens, serial numbers, or real desktop/audio captures.
 8. **Zero `innerHTML` & Zero External CDN:** All DOM construction in `crates/s2-web/ui/` uses `el()` / `document.createElement` / `textContent` / CSS classes.
-9. **Local / CI Builds Only — NEVER Compile on `test-*` or `stone-*` Hosts:** Build every OS binary locally via `.\scripts\build-release.ps1` (or in CI) and copy only compiled artifacts to test/fleet machines. Never stage source trees or run `cargo` on test or stone hosts.
+9. **Build locally or in CI.** Check the remote OS and architecture before transferring the matching binary. Keep source trees and Cargo builds off fleet hosts.
 
 ---
 
@@ -78,14 +97,8 @@ Strict Clippy and the Windows, Linux musl and FreeBSD release checks passed.
 
 - **Windows parallel test flake (`amfrt64.dll`):** Running `cargo test -p s2-adapter-windows` with parallel threads can hit an AMD AMF driver crash (`0xc0000005`) when two live Media Foundation H.264 tests run concurrently. Always run `cargo test --workspace -- --test-threads=1`.
 - **Cross-target Clippy locally on Windows:** `.\scripts\build-release.ps1 -Check` runs strict Clippy for `x86_64-unknown-linux-musl` and `x86_64-unknown-freebsd` directly on Windows, catching `#[cfg(unix)]` / Linux / FreeBSD lints before shipping!
-- **Sibling `LinqR` & `koi` checkouts:** `Cargo.toml` currently references sibling `../LinqR` path dependencies; `../koi` is a read-only wire-schema reference.
 - **PowerShell -> SSH script line endings:** Always strip `\r` (or write LF bytes) when piping inline shell scripts from Windows PowerShell to remote Unix hosts (`systemd` / `runit` / `OpenRC` treat trailing `\r` as part of unit names!).
-- **Native boot service restarts on fleet hosts (deploying prebuilt artifacts only):**
-  - **Windows:** Elevated interactive At-Logon Scheduled Task `S2Daemon` (Session 1 so DXGI + WASAPI stay active).
-  - **Linux systemd (`ubuntu`, `popos`, `cachyos`, `bluefin`, `nixos`):** `sudo systemctl restart s2` (on Fedora Bluefin, run `sudo restorecon` after replacing `/usr/local/bin/s2`).
-  - **Void Linux (`runit`):** `sudo sv restart s2`.
-  - **Alpine Linux (`OpenRC`):** `sudo rc-service s2 restart`.
-  - **FreeBSD (`rc.d`):** `sudo service s2 restart`.
+- **Deployment.** Check which service manager owns the installed binary. Use the existing service name and restart only after verifying the artifact. Typical commands for a service named `s2` are `sudo systemctl restart s2` on systemd, `sudo sv restart s2` on runit, `sudo rc-service s2 restart` on OpenRC and `sudo service s2 restart` on FreeBSD. Restore the executable's SELinux context if the platform requires it. Windows desktop capture and audio need an interactive session.
 - **Windows `curl.exe` + private Koi CA:** Windows `curl.exe` uses Schannel, which fails with error 60 against private CAs lacking public CRL/OCSP endpoints. `KoiVerifiedTransport` passes `--ssl-no-revoke` strictly on `#[cfg(windows)]` while keeping full `--cacert` + hostname + expiry verification.
 - **Serde tagged-enum `"kind"` collision trap:** `S2Response` uses `#[serde(tag = "kind")]` — never give a flattened payload struct a serialized field named `"kind"` (use `#[serde(rename = "node_kind")]`, as on `NamespaceReadReport` and `NamespaceDescriptor`).
 
@@ -97,13 +110,11 @@ Work these in order unless the user directs otherwise:
 
 1. **Demand-Activated Virtual Display Lifecycle & PipeWire `ScreenCast` Portal:**
    - Currently `system.display.virtual` is a passive zero-idle readiness/status seam (`36f7b86`). Next step is opt-in demand-activated start/stop lifecycle for headless Linux compositors (`weston --backend=headless` / `cage` / `Xvfb`) with strict teardown on last subscriber disconnect, plus pure-Rust D-Bus PipeWire `ScreenCast` Portal capture on GNOME/KDE/COSMIC Wayland.
-2. **Fleet Rollout Helper & GitHub Actions Release Matrix:**
-   - Add a companion `scripts/deploy-fleet.ps1` (deploy-only: copies `dist/` artifacts and restarts native boot services — never compiles remotely) and a GitHub Actions CI/Release workflow matching `scripts/build-release.ps1` with `SHA256SUMS.txt`.
-   - Pin a compatible `LinqR` revision so `s2` builds cleanly standalone outside a monorepo checkout.
+2. **Fleet rollout helper.** Consider a deploy-only script that checks the host architecture, verifies a release checksum, transfers the matching binary and restarts the native service.
 3. **FreeBSD Cold-Cache `service -e` Timeout Resilience:**
    - Under heavy disk/CPU load on low-power Wyse 5070 hardware, FreeBSD's `service -e` (`rcorder`) can occasionally exceed `5000ms` (honestly surfaced as `INDETERMINATE` by S2-01). Raise timeout modestly (e.g. `10s`) or cache `rcorder` topology with `/etc/rc.conf` + `/etc/rc.d` mtime invalidation.
 4. **Module Decomposition & Next Epic:**
-   - Review remaining Web Console modules and duplicate transport dispatch. Keep the caller ring and read-only flag explicit across both MCP entry points.
+   - Review the remaining Web Console modules. Keep transport-specific code separate from shared MCP authorization.
    - Next epic: **Verified Agent Sessions** built on snapshots, diffs, and attributed mutation receipts.
    - **macOS adapter:** Intentionally parked until Apple Silicon test hardware or a contributor is available.
 
@@ -118,7 +129,7 @@ cargo check -p s2-engine --no-default-features --features media
 cargo check -p s2-engine --no-default-features --features fleet
 cargo test -p s2-engine --no-default-features -- --test-threads=1
 cargo test -p s2-engine --test verify_rules
-cargo test -p s2-engine --features history -- --test-threads=1
+cargo test -p s2-engine --features history history -- --test-threads=1
 cargo tree -p s2-cli -e normal
 
 # Full workspace tests (Windows — single-threaded for AMD AMF safety)

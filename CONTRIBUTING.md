@@ -4,18 +4,37 @@ Contributions are welcome, especially OS/distro audits, sub-adapters for Linux c
 
 ## Prerequisites and workspace setup
 
-S² depends on the sibling [LinqR](https://github.com/sylin-org/LinqR) workspace checked out next to `s2`, and requires Rust `1.89+` (Edition 2024, Cargo `resolver = "3"`):
+Install Rust 1.91 or newer with Cargo and Clippy. From a clean checkout, the
+first build downloads LinqR from Git. The [manifest](Cargo.toml) pins all seven
+direct dependencies to `147a5e4` and [Cargo.lock](Cargo.lock) records the full commit.
 
-```bash
-git clone https://github.com/sylin-org/LinqR.git
+```sh
 git clone https://github.com/sylin-org/s2.git
 cd s2
+cargo build --locked
 ```
 
-Platform-specific setup notes:
-- Linux / NixOS: install Rust `1.89+` via `rustup` (or a Nix dev shell with `rustc >= 1.89`). Static portable builds use `rustup target add x86_64-unknown-linux-musl`.
-- FreeBSD: install Rust `1.89+` (`pkg install rust` or `rustup`) and build natively with `cargo build --release -p s2-cli`. `./scripts/install.sh` uses POSIX `/bin/sh` and does not require `bash`.
-- Windows: install Rust `1.89+` via `rustup` and build with `cargo build --release -p s2-cli` or `.\scripts\install.ps1`.
+Use `cargo build --release -p s2-cli` for a native release binary. On Linux,
+install the static target with `rustup target add x86_64-unknown-linux-musl`.
+On FreeBSD, use `pkg install rust` or rustup. On Windows, use the MSVC toolchain.
+
+### Local LinqR development
+
+Skip this step for S²-only changes. To test edits in a sibling `../LinqR`
+checkout, copy the [patch template](.cargo/config.toml.example) into place
+from the S² root. If you have a local Cargo config, merge its settings first.
+
+```sh
+cp -i .cargo/config.toml.example .cargo/config.toml
+cargo build
+cargo tree -p s2-engine -i linqr
+```
+
+In PowerShell, use `Copy-Item .cargo/config.toml.example .cargo/config.toml -Confirm`.
+Check that the tree shows your local path. The override is ignored by Git,
+but Cargo can rewrite the tracked lockfile. Before submitting, disable the
+patch, review `git diff -- Cargo.lock` and revert only local source changes.
+Run `cargo build --locked` again and confirm the tree shows the pinned Git revision.
 
 ## Engineering invariants
 
@@ -31,17 +50,27 @@ For any change to a public path, moniker, query domain, or stream source, use th
 
 ## Verification gates before opening a PR
 
-Run these checks locally on your OS:
+The [CI workflow](.github/workflows/ci.yml) runs these checks on branch pushes
+and pull requests. Keep the workspace suite serial to avoid concurrent Windows
+media driver calls.
 
-```bash
-# 1. Cross-platform workspace tests (--test-threads=1 is required on Windows for AMD AMF safety)
-cargo test --workspace -- --test-threads=1
-
-# 2. Strict Clippy across all targets
-cargo clippy --workspace --all-targets --no-deps -- -D warnings
+```sh
+cargo test --locked --workspace -- --test-threads=1
+cargo test --locked -p s2-engine --no-default-features -- --test-threads=1
+cargo test --locked -p s2-engine --features history history -- --test-threads=1
+cargo test --locked -p s2-engine --test verify_rules
+cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 ```
 
-If you are developing on Windows with cross-compilation toolchains installed, also run the 3-OS release check (`.\scripts\build-release.ps1 -Check`). Linux and FreeBSD contributors do not need to run `build-release.ps1` locally.
+CI also runs strict Clippy for Linux musl and FreeBSD. On Windows, run
+`.\scripts\build-release.ps1 -Check` to check and build all three targets.
+The [release workflow](.github/workflows/release.yml) uses that script on
+`v*` tag pushes. It checks for lockfile drift before publishing the three
+x86_64 binaries and their SHA-256 checksums.
+
+For changes to [MCP](crates/s2-engine/src/mcp.rs), test discovery and execution
+over both transports with the same caller ring. For [inventory watches](crates/s2-engine/src/watch/inventory.rs),
+verify that two subscribers share one poll and retain separate permits.
 
 ## Adapter and quirk-fix checklist
 

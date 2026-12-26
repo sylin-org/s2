@@ -1,10 +1,12 @@
 # S² (Semantic Substrate)
 
-Single-binary system inspection, control, and streaming tool for Windows, Linux, and FreeBSD, built in Rust on [LinqR](https://github.com/sylin-org/LinqR) (a typed Rust query and policy engine). `s2` runs as a one-shot CLI with no background daemon by default, with an optional local or LAN web console and HTTP API via `s2 serve` or `s2 launch`.
+S² inspects, controls and streams system resources on Windows, Linux and FreeBSD.
+Run `s2` for a single query or start the optional web console with `s2 launch`.
+The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://github.com/sylin-org/LinqR).
 
 **Explore the namespace** with `s2 capability.inventory`. Try `s2 playback.volume`, `s2 recording.inventory`, `s2 battery.present` and `s2 power select source,battery.charge,external.online`. [Read the resource guide](docs/namespaces/USAGE.md).
 
-[![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.89%2B)-orange.svg)](Cargo.toml)
+[![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.91%2B)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20FreeBSD-blue.svg)](#workspace-architecture)
 [![Memory Safety](https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D%20core-brightgreen.svg)](#workspace-architecture)
 [![Interfaces](https://img.shields.io/badge/Interfaces-CLI%20%7C%20HTTP%2FSSE%20%7C%202--Tool%20MCP-purple.svg)](#cli-http-and-mcp-interfaces)
@@ -12,22 +14,26 @@ Single-binary system inspection, control, and streaming tool for Windows, Linux,
 
 ## Quick start
 
-Prerequisites: Rust `1.89+` (Edition 2024) and the sibling [LinqR](https://github.com/sylin-org/LinqR) repository cloned next to `s2`. Supported platforms: Windows (`x86_64`), Linux (`x86_64`/`i686`, static `musl` supported), and FreeBSD (`x86_64`). macOS is planned and not yet supported.
+Install Rust 1.91 or newer. Cargo fetches LinqR at `147a5e4` on the first build.
+You only need the S² repository.
 
-```bash
-# Clone s2 and its sibling LinqR workspace into the same parent directory
-git clone https://github.com/sylin-org/LinqR.git
+```sh
 git clone https://github.com/sylin-org/s2.git
 cd s2
-
-# Build and install `s2` into ~/.s2/bin and add it to PATH
-# Windows (PowerShell):
-.\scripts\install.ps1
-# Linux / FreeBSD (POSIX /bin/sh):
-./scripts/install.sh
+cargo build --locked
+cargo run --locked -p s2-cli -- describe processes
 ```
 
-Run your first checks right away (zero daemon required):
+To install `s2` on your PATH, run `.\scripts\install.ps1` on Windows or
+`./scripts/install.sh` on Linux or FreeBSD. For changes spanning both repositories,
+see [local LinqR development](CONTRIBUTING.md#local-linqr-development).
+
+The [CI workflow](.github/workflows/ci.yml) checks changes on pushes and pull requests.
+A `v*` tag triggers the [release workflow](.github/workflows/release.yml), which publishes
+x86_64 binaries for Windows, Linux musl and FreeBSD with `SHA256SUMS.txt`.
+You can also [build for 32-bit Linux](CONTINUATION.md#release-builds) locally.
+
+Try these commands after installation.
 
 ```bash
 s2 this                                        # single-turn host triage summary
@@ -61,19 +67,21 @@ For fleet totals, `s2 fleet/all global processes groupby name aggregate count`
 merges matching groups across responding peers. See the [query recipes](docs/HOWTO.md)
 for paging, join limits and the conditions that stop a global merge.
 
-Inventory watches share a sampler through LinqR's `Router<T>`. The first
-subscriber starts it and the last disconnect stops it. Each caller gets a
-separate [permit and view of sensitive columns](SECURITY.md#query-access-and-discovery).
+Watches for services, processes, sockets and [typed system inventories](docs/HOWTO.md#watch-a-typed-inventory)
+share a LinqR `Router<T>` when the source and cadence match. The first subscriber
+starts sampling and the last disconnect stops it. Each caller gets a separate
+[permit and view of sensitive columns](SECURITY.md#query-access-and-discovery).
 
 ## For AI agents (CLI and MCP)
 
-Both `s2 mcp` and `POST /mcp` expose `s2_discover` and `s2_exec`.
-Use `tools/list` in the current session to learn which domains and operations
-are available. Discovery and execution use the same caller ring.
+`s2 mcp` and `POST /mcp` both use the [engine's MCP dispatcher](crates/s2-engine/src/mcp.rs).
+Call `tools/list` to see what the current session allows. Use `s2_discover` in
+`describe` mode to get the permitted `wire_tool` schema before calling `s2_exec`.
+The same [discovery rules](docs/CODEC.md#caller-scoped-discovery) cover all 41 registered codec entities.
 
 | Mode | When to use it | Safety flags |
 | :--- | :--- | :--- |
-| CLI (`s2 ...`) | Shell-enabled coding agents (Claude Code, Codex, local tool loops) | Add a 1-line hint pointing to `s2 this`, `s2 doctor`, `s2 ask`, and `--dry-run` |
+| CLI (`s2 ...`) | Agents with shell access | Preview a mutation with `--dry-run`. |
 | Stdio MCP (`s2 mcp --read-only`) | Claude Desktop, Cursor, Windsurf, or sandboxed local agents | `--read-only` blocks live mutations (allows `--dry-run`) and sets `readOnlyHint: true`; `--posture local_only` tightens local rules |
 | Streamable HTTP MCP (`POST /mcp`) | Remote or mesh-attached agents via `s2 serve --read-only` or Koi HTTPS | Enforces `--read-only`, `--locked`, `CapabilityPolicy`, and `Host`/`Origin` validation |
 
@@ -109,7 +117,7 @@ HOST TRIAGE: example-host (this)
   os           : Windows 11 Pro 26H2 (build 26300.10251, x86_64)
   cpu          : 12th Gen Intel(R) Core(TM) i7-12700KF (12c/20t) | load: 12.6%
   uptime       : 15h 47m 41s
-  caller       : alice (standard)
+  caller       : example-user (standard)
   dram         : 20.4 GiB / 63.8 GiB (31.9% used, 43.4 GiB free)
   gpu / vram   : AMD Radeon RX 7900 XTX | 3.8 GiB / 23.9 GiB (15.9% used, 20.1 GiB free)
   storage      : 4 volume(s) | 1.89 TB / 2.75 TB (68.7% used, 880.0 GB free)
@@ -241,6 +249,9 @@ S² is an 8-crate Rust 2024 workspace. `#![forbid(unsafe_code)]` is enforced eve
 | [`crates/s2-web`](crates/s2-web) | Axum HTTP/1.1 router (`/api/v1/s2`, `/api/v1/policy`, `/api/v1/tile/{target}`, `/api/v1/{koi,codec,proto}`, `POST /mcp`), embedded zero-CDN Web Console, and SSE/Multipart/fMP4/binary streaming. | `#![forbid(unsafe_code)]`, platform-agnostic |
 | [`crates/s2-cli`](crates/s2-cli) | Single-binary `s2` CLI (`serve`, `launch`, `mcp`, `setup`), text/JSON/binary renderers, and NDJSON/multipart `watch`. | `#![forbid(unsafe_code)]`, Windows, Linux, FreeBSD |
 
+The [module guide](CONTINUATION.md#where-to-change-query-behavior) maps parsing,
+watch subscriptions, transport handling and CLI output to their source files.
+
 ### Engine features
 
 `s2-engine` enables `media` and `fleet` by default. For a smaller embedding,
@@ -276,7 +287,7 @@ Running S² on a different Linux distro, Wayland compositor, FreeBSD desktop, or
 
 - [5-minute quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md): installation, first commands, unquoted LINQ, dry-run plans, streams, Web Console, Koi, and MCP.
 - [Practical recipes and how-to guide (`docs/HOWTO.md`)](docs/HOWTO.md): hardware triage, service audits, status bars, `/api/v1/s2` HTTP/WireQuery automation, MCP integration, Koi mesh, Rust embedding, media capture, consoles, and fleet suitability.
-- [Hot query codec and wire outputs (`docs/CODEC.md`)](docs/CODEC.md): `linqr-codec` dialect setup, CBOR/Protobuf v3/`.proto3` wire contracts, display compression ladder, and 4K/60 Hz benchmarks.
+- [Hot query codec and wire outputs (`docs/CODEC.md`)](docs/CODEC.md): `linqr-codec` dialect setup, CBOR/Protobuf v3/`.proto3` wire contracts, display compression options and requested frame rates.
 - [Security model and policy reference (`SECURITY.md`)](SECURITY.md): threat model, trust rings, bind/mDNS defaults, authentication boundaries, and `policy.json` schema.
 - [Per-OS adapter lessons ledger (`docs/adapters/README.md`)](docs/adapters/README.md): verified hardware quirks, open contribution gaps, and per-OS ledgers ([Windows](docs/adapters/windows.md), [Linux](docs/adapters/linux.md), [FreeBSD](docs/adapters/freebsd.md)).
 - [Contributing guide (`CONTRIBUTING.md`)](CONTRIBUTING.md) and [Adapter playbook (`docs/adapters/ADAPTER_PLAYBOOK.md`)](docs/adapters/ADAPTER_PLAYBOOK.md): audit checklist, wiring map, and PR verification gates.

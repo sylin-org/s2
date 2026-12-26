@@ -1,8 +1,11 @@
 # S² practical recipes and how-to guide
 
-Task-oriented recipes for human operators, desktop status bars, shell scripts, HTTP/SSE automation, AI agents, and Rust library consumers.
+Start with [the quickstart](QUICKSTART.md) to install `s2`. To work from
+source, run `cargo build --locked` at the root of the S² checkout with
+Rust 1.91 or newer. Cargo fetches the pinned LinqR revision.
 
-Every CLI command below uses unquoted Shell-Native LINQ and runs identically in `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe`.
+The examples assume `s2` is on your path. Quote shell operators or use
+`gt` and `lt` for comparisons. The multiline `curl` examples use POSIX shell syntax.
 
 ## 1. Hardware and bottleneck triage
 
@@ -232,12 +235,31 @@ once on a fresh qualifying sample after ten seconds. A missing key or a
 value at or below 80 resets that key's timer. Use `within` to limit the
 whole watch's lifetime.
 
-Inventory watches at the same source and cadence share a `Router<T>`.
-The first subscription starts sampling. Each subscriber sees changes to
-its own permitted projection. A lagging subscriber gets a fresh baseline.
-The last disconnect stops the sampler, though an outstanding blocking
-read can finish. File-backed image sources use `linqr-fs` notifications
-to trigger a fresh read while watched, with a polling fallback if needed.
+### Watch a typed inventory
+
+Use `take` to limit the number of events and `within` to limit elapsed time.
+For example, inspect one observation and then watch for changes to installed packages.
+
+```sh
+s2 watch system.power.telemetry select source take 1 within 5s
+s2 watch system.packages select name,version every 30s --changes-only within 5m
+```
+
+Services, processes, sockets and typed Tier-0 collections use a shared
+`Router<T>`. The latter include package inventories, updates, suggestions and
+managers, power telemetry, thermal readings, batteries, coverage, inhibitors,
+readiness, history, diagnostics, sessions and Wake-on-LAN interfaces and cache.
+
+Subscriptions in the same engine can share a sampler for the same source,
+point key and interval. Each caller must have read and stream access.
+An edit confined to hidden or unselected fields produces no change event.
+If the consumer falls behind, reconnect to get a fresh baseline. Ambiguous
+duplicate identities cause an error. The last disconnect stops sampling,
+although a blocking read already in progress can finish.
+
+For audio spectrum and display capture, `select` limits scalar fields and
+lets you request `bands`, `channels` or `data_b64` explicitly. File-backed
+images use `linqr-fs` notifications while watched, with a polling fallback.
 
 ## 4. Using `s2` via HTTP (`/api/v1/*`) and `WireQuery` JSON AST
 
@@ -358,10 +380,11 @@ On Windows without `s2.exe` on `PATH`, point `"command"` at your installed path 
 
 ### Discover the caller's schema before execution
 
-Call `tools/list` on the current connection. The domain metadata and
-read-only annotations reflect that session. Use the same sequence over
-stdio or HTTP MCP. In describe mode, `s2_discover` returns `wire_tool`
-from the caller's permitted schema.
+The [shared MCP dispatcher](../crates/s2-engine/src/mcp.rs) handles both
+stdio and `POST /mcp`. Ask `tools/list` for domain metadata and read-only
+annotations on the current connection. Then use `s2_discover` in describe
+mode to retrieve `wire_tool` for a permitted domain. The [codec registry](CODEC.md#caller-scoped-discovery)
+covers 41 entities. A caller may see fewer.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
@@ -521,21 +544,29 @@ Point any Streamable HTTP MCP client at your machine's mesh endpoint:
 
 Rust applications (TUIs, game launchers, local AI runners checking discrete VRAM, build orchestrators) can embed the adapters and `S2Engine` directly without spawning a subprocess.
 
-Implementation notes before you add the dependency:
-- Requires Rust `1.89+` (`edition = "2024"`, `resolver = "3"`) and sibling `../LinqR` next to `../s2`.
-- `PlatformAdapter` lives in `s2-engine`, and all three OS adapters (`s2-adapter-windows`, `s2-adapter-linux`, `s2-adapter-freebsd`) depend on `s2-engine`. Cargo combines the features selected by every dependency on that engine.
-- `PlatformAdapter` methods are synchronous and blocking. Inside an async `tokio` application, wrap calls in `tokio::task::spawn_blocking`.
+This example assumes the application and `s2` are adjacent directories.
+Cargo fetches LinqR from Git. Use the same revision as [S²](../Cargo.toml)
+so both projects share the same Rust types. For changes to LinqR itself,
+see [the local override](../CONTRIBUTING.md#local-linqr-development).
+Cargo reads patches from the consuming workspace.
+
+The three adapters depend on `s2-engine`. Cargo combines the features they
+request. `PlatformAdapter` methods block, so call them through
+`tokio::task::spawn_blocking` in an async application.
 
 ### `Cargo.toml`
 
 ```toml
 [package]
+name = "host-inspector"
+version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 
 [dependencies]
 s2-spec = { path = "../s2/crates/s2-spec" }
 s2-engine = { path = "../s2/crates/s2-engine" }
-linqr = { path = "../LinqR/core/linqr", features = ["policy"] }
+linqr = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4", features = ["policy"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -552,7 +583,7 @@ s2-adapter-freebsd = { path = "../s2/crates/s2-adapter-freebsd" }
 
 ```rust
 use linqr::prelude::*;
-use s2_engine::{FixtureAdapter, PlatformAdapter, S2Engine};
+use s2_engine::{PlatformAdapter, S2Engine};
 use s2_spec::{DeviceRecord, MemoryMedium};
 use std::sync::Arc;
 
@@ -571,8 +602,7 @@ fn native_adapter() -> Arc<dyn PlatformAdapter> {
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
     {
-        // Unsupported OS fallback for tests; replace with compile_error! in production apps.
-        Arc::new(FixtureAdapter)
+        compile_error!("This example requires Windows, Linux or FreeBSD")
     }
 }
 
@@ -597,8 +627,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. Run typed LinqR queries and compiled #[rules] policy audits on hardware devices
     let (devices, _exports) = adapter.devices()?;
-    let bottlenecked = (&devices).query(|d| d.bus.bottlenecked).run()?;
-    let violations = (&devices).audit(&DeviceRecord::policy()).run()?;
+    let bottlenecked = devices.query(|d| d.bus.bottlenecked).all()?;
+    let violations = devices.audit(&DeviceRecord::policy())?;
     println!(
         "bottlenecked links: {}, policy violations: {}",
         bottlenecked.len(),

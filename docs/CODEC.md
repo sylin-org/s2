@@ -1,16 +1,34 @@
 # S² query codec and wire formats
 
-The [shell parser](../crates/s2-engine/src/linq_parser.rs) handles S²
+The [shell parser](../crates/s2-engine/src/linq_parser/mod.rs) handles S²
 commands, resource names and output options. The [shared codec](../crates/s2-engine/src/codec.rs)
 maps query clauses to a LinqR `WireQuery`. A structured HTTP or MCP request
 can supply that query directly. Both paths must pass the caller's permit.
+
+## Caller-scoped discovery
+
+The [registry](../crates/s2-engine/src/codec.rs) contains 41 entities.
+`S2Engine::describe_tool_for_entity` resolves aliases and checks access
+before producing a tool schema. Treat the count as registry coverage.
+Discovery can omit entire sources and columns for the current caller.
+
+The [shared MCP dispatcher](../crates/s2-engine/src/mcp.rs) serves `s2 mcp`
+and `POST /mcp`. Both use the same domain metadata, read-only annotations
+and permitted `wire_tool` schema. A LAN caller may receive a masked
+`exe_path` in process results while a filter on that column is denied.
+[Try the same three requests](HOWTO.md#discover-the-callers-schema-before-execution)
+over either transport.
 
 ## Decoding and cache scope
 
 `s2_codec()` initializes a `HotCodecCache` once with a capacity of 256 entries.
 The builder registers entity schemas, command clauses and per-entity aliases.
 For example, `pid` resolves to `id` for processes. S² opts into four
-`CodecErgonomics` settings in LinqR v0.2.0.
+`CodecErgonomics` settings in LinqR v0.2.0 at the [pinned revision](../Cargo.toml)
+`147a5e4`. The [shell helpers](../crates/s2-engine/src/linq_parser/shell_sugar.rs)
+handle forms such as PowerShell comparisons and bare Boolean fields.
+[Watch parsing](../crates/s2-engine/src/linq_parser/watch_parse.rs) separates
+timing and output controls from the row query.
 
 | Setting | Effect in the shell |
 | --- | --- |
@@ -78,6 +96,14 @@ Choose a format supported by the source through `as <format>` (CLI/Exec), `?as=<
 | Audio / Video | `as wav` / `as aac` / `as mp3` / `as mp4` | `audio/wav`, `audio/aac`, `audio/mpeg`, `video/mp4` | Pure-Rust WAV and fMP4 muxing with native OS or `ffmpeg` codecs |
 
 ### Wire format consumer contract
+
+The [HTTP query handler](../crates/s2-web/src/routes/query.rs) uses
+`WireFormat::write` for page and scalar answers and for query SSE.
+For row results, the engine preserves the v1 framing. NDJSON sends one row
+per line, CBOR sends one array, and CBOR sequences send one item per row.
+[Inventory watches](../crates/s2-engine/src/watch/inventory.rs) apply each
+subscriber's permit before emitting a projected change. The event key can
+still identify a row when `select` omits the key column.
 
 - Encode vs decode support: `linqr-codec` implements both encode and decode for CBOR (`decode_cbor_item`, `decode_cbor_value`). Protobuf v3 support is encode-only (`encode_protobuf_row`, `encode_protobuf_rows`, `schema_to_proto3`); generate a client decoder from `GET /api/v1/proto/{entity}` or `s2 describe <entity> as proto`.
 - Positional field-tag stability: `encode_protobuf_row` and `schema_to_proto3` assign proto3 field numbers sequentially as `(idx + 1)` from `schema.columns`. Reordering or inserting fields in a `#[derive(Queryable)]` struct changes field numbers and breaks wire compatibility for pre-generated Protobuf clients.

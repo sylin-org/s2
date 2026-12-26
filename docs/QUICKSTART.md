@@ -4,13 +4,11 @@ Build `s2` from source and walk through host triage, unquoted queries, dry-run s
 
 ## Prerequisites and build
 
-- Rust `1.89+` (Edition 2024)
-- Windows (`s2-adapter-windows`), Linux (`s2-adapter-linux`), or FreeBSD (`s2-adapter-freebsd`). macOS is planned and not yet supported.
-- Sibling [LinqR](https://github.com/sylin-org/LinqR) workspace cloned next to `s2` (referenced by relative path in `Cargo.toml`)
+Use Rust 1.91 or newer on Windows, Linux or FreeBSD. Cargo fetches the
+pinned LinqR revision automatically. A sibling checkout is only useful for
+[local LinqR development](../CONTRIBUTING.md#local-linqr-development).
 
 ```bash
-# Clone both repositories into the same parent directory
-git clone https://github.com/sylin-org/LinqR.git
 git clone https://github.com/sylin-org/s2.git
 cd s2
 
@@ -192,7 +190,7 @@ Open `http://127.0.0.1:7722/` (`Accept: text/html`) in a browser, or `https://s2
 
 - Live streams Audio Output, Audio Input / Mic, Host Metrics, Live OS Events, Screen Preview (`<canvas>` `createImageBitmap`), and Linux Console (`system.console`).
 - Settings > Policy adjusts the persistent 4-ring exposure matrix (`off < local < mesh < lan` across `read`, `stream`, `write`, and `run`, stored in `~/.s2/policy.json`).
-- Settings > Daemon & safety displays the live `linqr-codec` grammar manifest (19 entities, 19 clauses), prepared-plan cache hit rate, and detected hardware display encoders (`/api/v1/codec`).
+- Settings > Daemon & safety displays the live `linqr-codec` grammar manifest (41 registered entities, filtered by caller permissions), prepared-plan cache hit rate, and detected hardware display encoders (`/api/v1/codec`).
 
 From `curl` or an agent, `GET http://127.0.0.1:7722/` returns the JSON discovery manifest, and all commands route through `/api/v1/s2`:
 
