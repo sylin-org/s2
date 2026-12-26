@@ -28,6 +28,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$env:GITHUB_REF_NAME" --verify-tag --generate-notes `
+          $tag = $env:GITHUB_REF_NAME
+          $title = if ($tag -like 'v0.*') { "S²:Prelude $tag" } else { "S² $tag" }
+          gh release create "$tag" --title "$title" --verify-tag --generate-notes `
             dist/s2-windows-x86_64.exe dist/s2-linux-x86_64-musl `
             dist/s2-freebsd-x86_64 dist/SHA256SUMS.txt

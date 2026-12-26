@@ -148,3 +148,5 @@ secure-erasure guarantee. See [recording and reading history](docs/HOWTO.md#embe
 ## Reporting security issues
 
 Do not open public issues with exploitable details or private host data. Report security vulnerabilities privately to the repository maintainers via GitHub Security Advisories on `https://github.com/sylin-org/s2/security/advisories`.
+
+During [S²:Prelude](VISION.md#prelude) (all releases before `1.0.0`), only the latest release receives security fixes.

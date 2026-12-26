@@ -6,6 +6,7 @@ The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://git
 
 **Explore the namespace** with `s2 capability.inventory`. Try `s2 playback.volume`, `s2 recording.inventory`, `s2 battery.present` and `s2 power select source,battery.charge,external.online`. [Read the resource guide](docs/namespaces/USAGE.md).
 
+[![S²:Prelude](https://img.shields.io/badge/Release-S%C2%B2%3APrelude%20(pre--1.0)-indigo.svg)](VISION.md#prelude)
 [![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024%20(1.91%2B)-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20FreeBSD-blue.svg)](#workspace-architecture)
 [![Memory Safety](https://img.shields.io/badge/Safety-%23!%5Bforbid(unsafe__code)%5D%20core-brightgreen.svg)](#workspace-architecture)
@@ -13,6 +14,8 @@ The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://git
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-lightgrey.svg)](Cargo.toml)
 
 ## Quick start
+
+S² is currently in [S²:Prelude](VISION.md#prelude) (all releases before `1.0.0`); everyday CLI, HTTP, and MCP workflows are the working baseline, and APIs can evolve cleanly before `1.0.0`.
 
 Install Rust 1.91 or newer. Cargo fetches LinqR at `147a5e4` on the first build.
 You only need the S² repository.
@@ -285,6 +288,7 @@ For namespace design, see the [S² naming standard](docs/namespaces/STANDARD.md)
 
 Running S² on a different Linux distro, Wayland compositor, FreeBSD desktop, or new OS? Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the [Hardware and OS collaboration playbook](docs/adapters/ADAPTER_PLAYBOOK.md) (with copy-paste prompts for coding agents and golden-fixture rules).
 
+- [Vision and Prelude policy (`VISION.md`)](VISION.md): design thesis, [S²:Prelude](VISION.md#prelude) pre-1.0 stability policy, and graduation criteria for `1.0.0`.
 - [5-minute quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md): installation, first commands, unquoted LINQ, dry-run plans, streams, Web Console, Koi, and MCP.
 - [Practical recipes and how-to guide (`docs/HOWTO.md`)](docs/HOWTO.md): hardware triage, service audits, status bars, `/api/v1/s2` HTTP/WireQuery automation, MCP integration, Koi mesh, Rust embedding, media capture, consoles, and fleet suitability.
 - [Hot query codec and wire outputs (`docs/CODEC.md`)](docs/CODEC.md): `linqr-codec` dialect setup, CBOR/Protobuf v3/`.proto3` wire contracts, display compression options and requested frame rates.
