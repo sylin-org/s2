@@ -581,7 +581,7 @@ rust-version = "1.92"
 [dependencies]
 s2-spec = { path = "../s2/crates/s2-spec" }
 s2-engine = { path = "../s2/crates/s2-engine" }
-linqr = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0", features = ["policy"] }
+linqr = { version = "0.3.0", features = ["policy"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]

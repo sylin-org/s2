@@ -12,13 +12,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-koi-wire = { git = "https://github.com/sylin-org/koi", rev = "015fb887" }
+koi-wire = "2.2.0"
 s2-spec = { path = "crates/s2-spec" }
 s2-adapter-windows = { path = "crates/s2-adapter-windows" }
 s2-adapter-linux = { path = "crates/s2-adapter-linux" }
@@ -27,14 +27,14 @@ s2-engine = { path = "crates/s2-engine" }
 s2-fleet = { path = "crates/s2-fleet" }
 s2-web = { path = "crates/s2-web" }
 
-# For local LinqR development, see .cargo/config.toml.example.
-linqr = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0", features = ["policy", "guard", "router"] }
-linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
-linqr-wire = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0", features = ["router"] }
-linqr-fs = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
-linqr-stream = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
-linqr-codec = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
-linqr-tracing = { git = "https://github.com/sylin-org/LinqR", tag = "v0.3.0" }
+# For local LinqR/Koi development, see .cargo/config.toml.example.
+linqr = { version = "0.3.0", features = ["policy", "guard", "router"] }
+linqr-sqlite = "0.3.0"
+linqr-wire = { version = "0.3.0", features = ["router"] }
+linqr-fs = "0.3.0"
+linqr-stream = "0.3.0"
+linqr-codec = "0.3.0"
+linqr-tracing = "0.3.0"
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }

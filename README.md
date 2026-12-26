@@ -17,7 +17,7 @@ The CLI, HTTP API and MCP tools share a Rust engine built on [LinqR](https://git
 
 S² is currently in [S²:Prelude](VISION.md#prelude) (all releases before `1.0.0`); everyday CLI, HTTP, and MCP workflows are the working baseline, and APIs can evolve cleanly before `1.0.0`.
 
-Install Rust 1.92 or newer. Cargo fetches LinqR (`v0.3.0`) and `koi-wire` (`015fb887`) on the first build.
+Install Rust 1.92 or newer. Cargo fetches `linqr` (`0.3.0`) and `koi-wire` (`2.2.0`) from crates.io on the first build.
 You only need the S² repository.
 
 For [Koi 2.1](#koi-mesh-integration-optional), set `KOI_URL` if the local API uses a custom address and `KOI_TOKEN_FILE` if it requires a token. Set `KOI_DISABLED=1` to run without Koi.
