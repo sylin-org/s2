@@ -2,6 +2,6 @@
 /isos/
 /.build/
 /dist/
-Cargo.lock
+/.cargo/config.toml
 __pycache__/
 *.pyc

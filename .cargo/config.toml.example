@@ -1,0 +1,11 @@
+# Copy to .cargo/config.toml to work against a sibling LinqR checkout.
+# Cargo resolves these paths from the workspace root. Local builds update
+# Cargo.lock. Restore the pinned lockfile before submitting changes.
+[patch."https://github.com/sylin-org/LinqR"]
+linqr = { path = "../LinqR/core/linqr" }
+linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
+linqr-wire = { path = "../LinqR/adapters/linqr-wire" }
+linqr-fs = { path = "../LinqR/adapters/linqr-fs" }
+linqr-stream = { path = "../LinqR/adapters/linqr-stream" }
+linqr-codec = { path = "../LinqR/adapters/linqr-codec" }
+linqr-tracing = { path = "../LinqR/adapters/linqr-tracing" }

@@ -14,7 +14,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -26,14 +26,14 @@ s2-engine = { path = "crates/s2-engine" }
 s2-fleet = { path = "crates/s2-fleet" }
 s2-web = { path = "crates/s2-web" }
 
-# Sibling LinqR query, policy, wire AST, codec, and reactive stream spine
-linqr = { path = "../LinqR/core/linqr", features = ["policy", "guard", "router"] }
-linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
-linqr-wire = { path = "../LinqR/adapters/linqr-wire", features = ["router"] }
-linqr-fs = { path = "../LinqR/adapters/linqr-fs" }
-linqr-stream = { path = "../LinqR/adapters/linqr-stream" }
-linqr-codec = { path = "../LinqR/adapters/linqr-codec" }
-linqr-tracing = { path = "../LinqR/adapters/linqr-tracing" }
+# For local LinqR development, see .cargo/config.toml.example.
+linqr = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4", features = ["policy", "guard", "router"] }
+linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4" }
+linqr-wire = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4", features = ["router"] }
+linqr-fs = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4" }
+linqr-stream = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4" }
+linqr-codec = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4" }
+linqr-tracing = { git = "https://github.com/sylin-org/LinqR", rev = "147a5e4" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
