@@ -492,6 +492,7 @@ pub(super) fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<Nam
             | "system.audio.inventory"
             | "system.audio.playback.inventory"
             | "system.audio.recording.inventory"
+            | "system.media.pipeline.inventory"
             | "system.display.inventory"
             | "system.console.inventory"
             | "system.appearance"

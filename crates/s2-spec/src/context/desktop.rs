@@ -13,6 +13,8 @@ use crate::catalog::{Access, ContextModule, Shape, moniker, node};
 pub const MODULE: ContextModule = ContextModule {
     name: "desktop",
     nodes: &[
+        node("system.media.pipeline", Shape::Root, "object", Access::Private, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Active pipelines in this engine permitted for the caller."),
+        node("system.media.pipeline.inventory", Shape::Inventory, "MediaPipelineRecord", Access::Private, Some(crate::catalog::bind::<MediaPipelineRecord>()), "Live pipeline statistics. No input names, media content or paths."),
         node("system.audio", Shape::Root, "object", Access::Private, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Summary by direction. Restrict each child independently."),
         node("system.audio.inventory", Shape::Inventory, "AudioDeviceRecord", Access::Private, Some(crate::catalog::bind::<crate::AudioDeviceRecord>()), "Union of authorized directional inventories. Qualify IDs by direction. Report partial coverage where allowed."),
         node("system.audio.playback", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<Endpoint>()), "Default output summary, inventory and coverage."),

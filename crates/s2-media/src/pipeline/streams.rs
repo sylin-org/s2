@@ -10,6 +10,11 @@ pub(super) struct ImageSignals(linqr_fs::PathSignals);
 pub(super) static IMAGE_WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl ImageSignals {
+    pub(super) fn changed(&mut self) -> bool {
+        use futures_util::{FutureExt, StreamExt};
+        self.0.next().now_or_never().flatten().is_some()
+    }
+
     pub(super) fn attach(path: &str) -> Option<Self> {
         let signals = linqr_fs::fs.file_signals(path).ok()?;
         #[cfg(test)]

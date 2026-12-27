@@ -3,13 +3,12 @@
 //! shared [`MediaPipelineHub`] fan-out).
 
 use crate::adapter::{
-    HardwareAccel, MediaFileOpenOptions, MediaFilePacket, MediaFileProbe, MediaFileReaderSession,
-    MediaAdapter, S2Error, VideoEncodeOptions,
+    HardwareAccel, MediaAdapter, MediaFileOpenOptions, MediaFilePacket, MediaFileProbe,
+    MediaFileReaderSession, S2Error, VideoEncodeOptions,
 };
-use s2_spec::{S2OutputFormat, WireFormat};
 use crate::display::{
     DisplayCaptureSession, DisplayStreamPacket, RawDisplayImage, ScreenPhysicsTracker,
-    encode_display_with_ladder, resize_rgb_aspect, rgb_to_gray,
+    encode_display_with_ladder,
 };
 use crate::dsp::{AudioTapHub, AudioTapSubscription, RawAudioChunk};
 use crate::fmp4::{
@@ -18,10 +17,10 @@ use crate::fmp4::{
 };
 use futures_core::Stream;
 use futures_util::stream;
-use linqr_wire::AuthorizedRule;
+use s2_spec::{S2OutputFormat, WireFormat};
+
 use s2_spec::{
-    AudioChannelLayout, AudioDirection, DisplayCaptureOptions, DisplayColorMode,
-    DisplayCompression,
+    AudioChannelLayout, AudioDirection, DisplayCaptureOptions, DisplayColorMode, DisplayCompression,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -45,14 +44,20 @@ mod wav;
 pub use wav::*;
 mod streams;
 pub use streams::*;
-mod audio;
-use audio::*;
-mod image_worker;
-use image_worker::*;
-mod file_mp4;
-use file_mp4::*;
-mod video_mp4;
-use video_mp4::*;
+mod inventory;
+mod sink;
+mod source;
+mod worker;
+use crate::graph::{
+    AudioPacket, MediaGraph, MediaGraphRuntime, Node, NodeId, Packet, PassNode, PortKind, SinkNode,
+    SourceNode, VideoPacket,
+    passes::{MediaPass, ScalePass, align},
+};
+use inventory::Stats;
+use sink::Output;
+use source::Inputs;
+pub use worker::ControlReader;
+use worker::{Controls, start_worker};
 
 /// Polling interval used to detect on-disk modifications for reactive `FileImage` sources.
 pub const FILE_IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -94,135 +99,6 @@ fn ensure_even_rgb(img: RawDisplayImage) -> RawDisplayImage {
         native_height: img.native_height,
         rgb,
     }
-}
-
-fn prepare_image_rgb(
-    img: &RawDisplayImage,
-    width: Option<u32>,
-    mode: DisplayColorMode,
-    require_even: bool,
-) -> RawDisplayImage {
-    let mut prepared = if let Some(target_w) = width
-        && img.width > target_w
-    {
-        let (rw, rh, buf) = resize_rgb_aspect(&img.rgb, img.width, img.height, target_w);
-        RawDisplayImage {
-            monitor_id: img.monitor_id.clone(),
-            width: rw,
-            height: rh,
-            native_width: img.native_width,
-            native_height: img.native_height,
-            rgb: buf,
-        }
-    } else {
-        img.clone()
-    };
-
-    if require_even {
-        prepared = ensure_even_rgb(prepared);
-    }
-
-    if mode == DisplayColorMode::Gray {
-        let gray = rgb_to_gray(&prepared.rgb);
-        let mut rgb_gray = Vec::with_capacity(gray.len() * 3);
-        for g in gray {
-            rgb_gray.push(g);
-            rgb_gray.push(g);
-            rgb_gray.push(g);
-        }
-        prepared.rgb = rgb_gray;
-    }
-
-    prepared
-}
-
-fn convert_interleaved_channels(samples: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f32> {
-    let src_ch = src_ch.max(1);
-    let dst_ch = dst_ch.max(1);
-    if src_ch == dst_ch {
-        return samples.to_vec();
-    }
-    let frames = samples.len() / src_ch;
-    let mut out = Vec::with_capacity(frames * dst_ch);
-    for frame in samples.chunks_exact(src_ch) {
-        if dst_ch == 1 {
-            let sum: f32 = frame.iter().copied().sum();
-            out.push(sum / (src_ch as f32));
-        } else if dst_ch == 2 {
-            match src_ch {
-                1 => {
-                    out.push(frame[0]);
-                    out.push(frame[0]);
-                }
-                4 => {
-                    let l = (frame[0] + 0.707 * frame[2]) / 1.707;
-                    let r = (frame[1] + 0.707 * frame[3]) / 1.707;
-                    out.push(l);
-                    out.push(r);
-                }
-                6 => {
-                    let l = (frame[0] + 0.707 * frame[2] + 0.707 * frame[4]) / 2.414;
-                    let r = (frame[1] + 0.707 * frame[2] + 0.707 * frame[5]) / 2.414;
-                    out.push(l);
-                    out.push(r);
-                }
-                8 => {
-                    let l =
-                        (frame[0] + 0.707 * frame[2] + 0.5 * frame[4] + 0.5 * frame[6]) / 2.707;
-                    let r =
-                        (frame[1] + 0.707 * frame[2] + 0.5 * frame[5] + 0.5 * frame[7]) / 2.707;
-                    out.push(l);
-                    out.push(r);
-                }
-                _ => {
-                    out.push(frame[0]);
-                    out.push(frame[1]);
-                }
-            }
-        } else {
-            for ch in 0..dst_ch {
-                let s = if ch < src_ch {
-                    frame[ch]
-                } else if src_ch == 1 {
-                    frame[0]
-                } else {
-                    0.0
-                };
-                out.push(s);
-            }
-        }
-    }
-    out
-}
-
-fn resample_interleaved_linear(
-    samples: &[f32],
-    channels: usize,
-    src_rate: u32,
-    dst_rate: u32,
-) -> Vec<f32> {
-    let ch = channels.max(1);
-    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 || samples.len() < ch {
-        return samples.to_vec();
-    }
-    let src_frames = samples.len() / ch;
-    let dst_frames = ((src_frames as u64) * u64::from(dst_rate))
-        .div_ceil(u64::from(src_rate))
-        .max(1) as usize;
-    let ratio = (src_rate as f64) / (dst_rate as f64);
-    let mut out = Vec::with_capacity(dst_frames * ch);
-    for df in 0..dst_frames {
-        let src_pos = (df as f64) * ratio;
-        let i0 = (src_pos.floor() as usize).min(src_frames - 1);
-        let i1 = (i0 + 1).min(src_frames - 1);
-        let frac = (src_pos - (i0 as f64)) as f32;
-        for c in 0..ch {
-            let a = samples[i0 * ch + c];
-            let b = samples[i1 * ch + c];
-            out.push(a + (b - a) * frac);
-        }
-    }
-    out
 }
 
 fn ensure_adts_frame(raw_aac: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
@@ -273,149 +149,12 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
 }
 
-fn matches_motion_filter(
-    packet: &DisplayStreamPacket,
-    filter: Option<&AuthorizedRule<s2_spec::DisplayPreviewScalar>>,
-) -> Result<bool,S2Error> {
-    crate::filter::matches_frame(filter, ||packet.frame.to_scalar())
-}
-
-// ============================================================================
-// Multi-Track Audio PCM Mixer
-// ============================================================================
-
-struct AudioTrackInput {
-    sub: AudioTapSubscription,
-    gain: f32,
-    fifo: VecDeque<f32>,
-}
-
-struct MultiTrackAudioMixer {
-    primary: AudioTrackInput,
-    secondaries: Vec<AudioTrackInput>,
-    sample_rate_hz: u32,
-    target_channels: u16,
-}
-
-impl MultiTrackAudioMixer {
-    fn open(
-        audio_hub: &AudioTapHub,
-        adapter: &Arc<dyn MediaAdapter>,
-        sources: &[(Option<String>, AudioDirection, f32, Option<AudioChannelLayout>)],
-    ) -> Result<Self, S2Error> {
-        if sources.is_empty() {
-            return Err(S2Error::Parse {
-                message: "audio mixer requires at least one audio source".into(),
-                hint: "Provide `audio`, `audio/playback`, or `audio/mic`.".into(),
-            });
-        }
-
-        let mut inputs = Vec::with_capacity(sources.len());
-        let mut explicit_channels: Option<usize> = None;
-
-        for (device_key, direction, gain, ch_layout) in sources {
-            let sub = audio_hub.subscribe(adapter, device_key.as_deref(), *direction)?;
-            if explicit_channels.is_none() {
-                explicit_channels = ch_layout.and_then(AudioChannelLayout::channel_count);
-            }
-            inputs.push(AudioTrackInput {
-                sub,
-                gain: *gain,
-                fifo: VecDeque::new(),
-            });
-        }
-
-        let sample_rate_hz = inputs[0].sub.info.sample_rate_hz.max(8_000);
-        let native_ch = usize::from(inputs[0].sub.info.native_channels.max(1));
-        let target_channels = explicit_channels.unwrap_or(native_ch).clamp(1, 8) as u16;
-
-        let mut iter = inputs.into_iter();
-        let primary = iter.next().expect("checked non-empty");
-        let secondaries = iter.collect();
-
-        Ok(Self {
-            primary,
-            secondaries,
-            sample_rate_hz,
-            target_channels,
-        })
-    }
-
-    fn mix_primary_chunk(&mut self, chunk: &RawAudioChunk) -> (Vec<f32>, f32) {
-        let dst_ch = usize::from(self.target_channels);
-        let mut primary_pcm = convert_interleaved_channels(
-            &chunk.samples,
-            usize::from(chunk.native_channels.max(1)),
-            dst_ch,
-        );
-        if chunk.sample_rate_hz != self.sample_rate_hz {
-            primary_pcm = resample_interleaved_linear(
-                &primary_pcm,
-                dst_ch,
-                chunk.sample_rate_hz,
-                self.sample_rate_hz,
-            );
-        }
-
-        if self.secondaries.is_empty() {
-            return (primary_pcm, self.primary.gain);
-        }
-
-        let max_fifo = (self.sample_rate_hz as usize) * dst_ch / 2;
-        for sample in &mut primary_pcm {
-            *sample *= self.primary.gain;
-        }
-
-        for sec in &mut self.secondaries {
-            loop {
-                match sec.sub.rx.try_recv() {
-                    Ok(sec_chunk) => {
-                        let mut converted = convert_interleaved_channels(
-                            &sec_chunk.samples,
-                            usize::from(sec_chunk.native_channels.max(1)),
-                            dst_ch,
-                        );
-                        if sec_chunk.sample_rate_hz != self.sample_rate_hz {
-                            converted = resample_interleaved_linear(
-                                &converted,
-                                dst_ch,
-                                sec_chunk.sample_rate_hz,
-                                self.sample_rate_hz,
-                            );
-                        }
-                        sec.fifo.extend(converted);
-                        if sec.fifo.len() > max_fifo {
-                            let excess = sec.fifo.len() - max_fifo;
-                            sec.fifo.drain(..excess);
-                        }
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                }
-            }
-
-            for out_s in &mut primary_pcm {
-                if let Some(sec_s) = sec.fifo.pop_front() {
-                    *out_s += sec_s * sec.gain;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        for sample in &mut primary_pcm {
-            *sample = sample.clamp(-1.0, 1.0);
-        }
-
-        (primary_pcm, 1.0)
-    }
-}
-
 // ============================================================================
 // Demand-Activated Shared Media Pipeline Hub (`MediaPipelineHub`)
 // ============================================================================
 
-/// Canonical deduplication key for a shared media pipeline worker in [`MediaPipelineHub`].
+/// Flat specification identity for callers inspecting `PipelineSpec` values.
+/// The hub keys workers by the full graph, including pass settings and edges.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     pub sources: Vec<CanonicalPipelineSource>,
@@ -603,17 +342,21 @@ impl Drop for PipelineTx {
 }
 
 struct ActiveMediaPipeline {
+    stats: Arc<Stats>,
     init_segment: Arc<Vec<u8>>,
     mime: &'static str,
     encoder: String,
     tx: SharedPipelineTx,
     force_keyframe: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    _join: Mutex<Option<JoinHandle<()>>>,
+    join: Option<JoinHandle<()>>,
+    controls: Controls,
 }
 
 impl ActiveMediaPipeline {
-    fn subscribe_rx(&self) -> Option<broadcast::Receiver<Arc<Result<MediaPipelineChunk, S2Error>>>> {
+    fn subscribe_rx(
+        &self,
+    ) -> Option<broadcast::Receiver<Arc<Result<MediaPipelineChunk, S2Error>>>> {
         let guard = self
             .tx
             .lock()
@@ -625,6 +368,10 @@ impl ActiveMediaPipeline {
 impl Drop for ActiveMediaPipeline {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.join.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
     }
 }
 
@@ -648,13 +395,26 @@ impl MediaPipelineSubscription {
         Arc::strong_count(&self._pipeline)
     }
 
+    /// Update a host-supplied control. Such subscriptions are never shared.
+    pub fn set_control(&self, source: NodeId, level: f32) -> Result<(), S2Error> {
+        self._pipeline.controls.set(source, level)
+    }
+
+    /// Account for skipped output deliveries, including slow consumers.
+    pub fn report_lag(&self, skipped: u64) {
+        self._pipeline.stats.lagged(skipped);
+    }
+
     /// Requests an immediate IDR keyframe from the shared video encoder (no-op for audio-only).
     pub fn request_keyframe(&self) {
         self._pipeline.force_keyframe.store(true, Ordering::Release);
+        if let Some(worker) = &self._pipeline.join {
+            worker.thread().unpark()
+        }
     }
 }
 
-/// Live count of active demand-activated media/capture taps across an single engine.
+/// Live count of active demand-activated media/capture taps across a single engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveTapSummary {
     pub audio_taps: usize,
@@ -664,10 +424,10 @@ pub struct ActiveTapSummary {
 }
 
 /// Demand-activated shared media pipeline hub multiplexing one live encoder/muxer worker per
-/// canonical [`PipelineKey`] across all concurrent subscribers.
+/// identical graph across concurrent subscribers. Finite and externally driven graphs are private.
 #[derive(Default)]
 pub struct MediaPipelineHub {
-    pipelines: Mutex<HashMap<PipelineKey, Weak<ActiveMediaPipeline>>>,
+    pipelines: Mutex<HashMap<String, Weak<ActiveMediaPipeline>>>,
     finite_pipelines: Mutex<Vec<Weak<ActiveMediaPipeline>>>,
 }
 
@@ -704,85 +464,86 @@ impl MediaPipelineHub {
         audio_hub: &Arc<AudioTapHub>,
         spec: &PipelineSpec,
     ) -> Result<MediaPipelineSubscription, S2Error> {
-        validate_pipeline_slots(spec)?;
-        let is_finite = spec.is_finite();
-        let key = PipelineKey::from_spec(spec);
+        self.subscribe_graph(adapter, audio_hub, &spec.to_graph()?)
+    }
 
-        if !is_finite {
-            let mut guard = self
-                .pipelines
+    /// Acquire the graph once. Hosts must authorize every policy target before
+    /// calling this adapter-level entry point, including for shared workers.
+    pub fn subscribe_graph(
+        &self,
+        adapter: &Arc<dyn MediaAdapter>,
+        audio_hub: &Arc<AudioTapHub>,
+        graph: &MediaGraph,
+    ) -> Result<MediaPipelineSubscription, S2Error> {
+        self.subscribe_observed(adapter, audio_hub, graph, None)
+    }
+
+    /// Bind an authorized, subscription-local OS signal reader. Hosts can
+    /// instead set external controls manually with `set_control`.
+    pub fn subscribe_observed(
+        &self,
+        adapter: &Arc<dyn MediaAdapter>,
+        audio_hub: &Arc<AudioTapHub>,
+        graph: &MediaGraph,
+        reader: Option<ControlReader>,
+    ) -> Result<MediaPipelineSubscription, S2Error> {
+        let runtime = MediaGraphRuntime::new(graph.clone())?;
+        let finite = graph.is_finite();
+        let private = finite
+            || graph.take.is_some()
+            || graph.within.is_some()
+            || graph
+                .nodes
+                .iter()
+                .any(|n| matches!(n, Node::Source(SourceNode::ExternalControl { .. })));
+        // Include pass settings, topology and exact input identities in the key.
+        // Hold admission through creation to avoid simultaneous first starts.
+        let key = serde_json::to_string(graph).map_err(|e| S2Error::Adapter(e.to_string()))?;
+        let mut admission = (!private).then(|| {
+            self.pipelines
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(guard) = &mut admission {
             guard.retain(|_, weak| weak.strong_count() > 0);
-
             if let Some(existing) = guard.get(&key).and_then(Weak::upgrade)
                 && let Some(rx) = existing.subscribe_rx()
             {
-                existing.force_keyframe.store(true, Ordering::Release);
-                return Ok(MediaPipelineSubscription {
-                    init_segment: Arc::clone(&existing.init_segment),
+                let sub = MediaPipelineSubscription {
+                    init_segment: existing.init_segment.clone(),
                     mime: existing.mime,
                     encoder: existing.encoder.clone(),
                     _pipeline: existing,
                     rx,
-                });
+                };
+                sub.request_keyframe();
+                return Ok(sub);
             }
         }
-
-        let (tx, rx) =
-            broadcast::channel::<Arc<Result<MediaPipelineChunk, S2Error>>>(PIPELINE_CHANNEL_CAPACITY);
+        let (tx, rx) = broadcast::channel::<Arc<Result<MediaPipelineChunk, S2Error>>>(
+            PIPELINE_CHANNEL_CAPACITY,
+        );
         let shared_tx: SharedPipelineTx = Arc::new(Mutex::new(Some(tx.clone())));
-        let worker_tx = PipelineTx::new(tx, Arc::clone(&shared_tx), is_finite);
+        let worker_tx = PipelineTx::new(tx, Arc::clone(&shared_tx), finite);
         let force_keyframe = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let (init_segment, mime, encoder, join_handle) = match spec.output {
-            S2OutputFormat::AudioWav => start_audio_wav_worker(
-                adapter,
-                audio_hub,
-                spec,
-                worker_tx,
-                Arc::clone(&stop),
-            )?,
-            S2OutputFormat::AudioAac => start_audio_encoded_worker(
-                adapter,
-                audio_hub,
-                spec,
-                false,
-                worker_tx,
-                Arc::clone(&stop),
-            )?,
-            S2OutputFormat::AudioMp3 => start_audio_encoded_worker(
-                adapter,
-                audio_hub,
-                spec,
-                true,
-                worker_tx,
-                Arc::clone(&stop),
-            )?,
-            S2OutputFormat::VideoMp4 => start_video_mp4_worker(
-                adapter,
-                audio_hub,
-                spec,
-                worker_tx,
-                Arc::clone(&force_keyframe),
-                Arc::clone(&stop),
-            )?,
-            S2OutputFormat::ImagePng
-            | S2OutputFormat::ImageJpeg
-            | S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) => start_image_pipeline_worker(
-                adapter,
-                spec,
-                worker_tx,
-                Arc::clone(&stop),
-            )?,
-            S2OutputFormat::Wire(_) | S2OutputFormat::TextPlain | S2OutputFormat::TextAnsi => {
-                return Err(S2Error::Parse {
-                    message: format!("unsupported media pipeline output `{}`", spec.output.as_mime()),
-                    hint: "Use `as wav`, `as aac`, `as mp3`, `as mp4`, `as mjpeg`, `as png`, or `as jpeg`.".into(),
-                });
-            }
+        let stats = Arc::new(Stats::new(&runtime));
+        let controls = Controls::new(graph, reader.is_some());
+        let observations = worker::Observations {
+            controls: controls.clone(),
+            reader,
+            stats: stats.clone(),
         };
+        let (init_segment, mime, encoder, join_handle) = start_worker(
+            adapter.clone(),
+            audio_hub,
+            runtime,
+            worker_tx,
+            force_keyframe.clone(),
+            stop.clone(),
+            observations,
+        )?;
 
         let init_arc = Arc::new(init_segment);
         let pipeline = Arc::new(ActiveMediaPipeline {
@@ -792,23 +553,20 @@ impl MediaPipelineHub {
             tx: shared_tx,
             force_keyframe,
             stop,
-            _join: Mutex::new(Some(join_handle)),
+            join: Some(join_handle),
+            stats,
+            controls,
         });
 
-        if is_finite {
+        if let Some(guard) = &mut admission {
+            guard.insert(key, Arc::downgrade(&pipeline));
+        } else {
             let mut finite = self
                 .finite_pipelines
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             finite.retain(|weak| weak.strong_count() > 0);
             finite.push(Arc::downgrade(&pipeline));
-        } else {
-            let mut guard = self
-                .pipelines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|_, weak| weak.strong_count() > 0);
-            guard.insert(key, Arc::downgrade(&pipeline));
         }
 
         Ok(MediaPipelineSubscription {
@@ -826,390 +584,6 @@ impl MediaPipelineHub {
 // ============================================================================
 
 type WorkerLaunchResult = Result<(Vec<u8>, &'static str, String, JoinHandle<()>), S2Error>;
-
-type LiveAudioSourceSpec = (Option<String>, AudioDirection, f32, Option<AudioChannelLayout>);
-
-struct FileAudioSourceSpec {
-    path: String,
-    gain: f32,
-    channels: Option<AudioChannelLayout>,
-    loop_media: bool,
-}
-
-fn extract_audio_sources(spec: &PipelineSpec) -> Vec<LiveAudioSourceSpec> {
-    spec.sources
-        .iter()
-        .filter_map(|src| match src {
-            PipelineSource::Audio {
-                device_key,
-                direction,
-                gain,
-                channels,
-            } => Some((device_key.clone(), *direction, *gain, *channels)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn extract_file_audio_sources(spec: &PipelineSpec) -> Vec<FileAudioSourceSpec> {
-    spec.sources
-        .iter()
-        .filter_map(|src| match src {
-            PipelineSource::FileMedia {
-                path,
-                audio_enabled,
-                gain,
-                channels,
-                loop_media,
-                signals,
-                ..
-            } if *audio_enabled && signals.has_audio() => Some(FileAudioSourceSpec {
-                path: normalize_file_path(path),
-                gain: *gain,
-                channels: *channels,
-                loop_media: *loop_media,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-struct SecondaryFileAudioTrack {
-    reader: Box<dyn MediaFileReaderSession>,
-    gain: f32,
-    fifo: VecDeque<f32>,
-    eof: bool,
-}
-
-/// Mixes a primary decoded PCM chunk (from a `FileMedia` reader) with any secondary
-/// `FileMedia` audio readers and/or live `AudioTapHub` subscriptions.
-struct AuxAudioMixer {
-    secondary_files: Vec<SecondaryFileAudioTrack>,
-    live_taps: Vec<AudioTrackInput>,
-    sample_rate_hz: u32,
-    target_channels: u16,
-}
-
-impl AuxAudioMixer {
-    fn open(
-        adapter: &Arc<dyn MediaAdapter>,
-        audio_hub: &Arc<AudioTapHub>,
-        secondary_file_specs: &[FileAudioSourceSpec],
-        live_specs: &[LiveAudioSourceSpec],
-        sample_rate_hz: u32,
-        target_channels: u16,
-    ) -> Result<Self, S2Error> {
-        let mut secondary_files = Vec::with_capacity(secondary_file_specs.len());
-        for spec in secondary_file_specs {
-            let reader = adapter.open_media_file(MediaFileOpenOptions {
-                path: spec.path.clone(),
-                want_video: false,
-                want_audio: true,
-                target_width: None,
-                color_mode: DisplayColorMode::Rgb,
-                loop_media: spec.loop_media,
-            })?;
-            secondary_files.push(SecondaryFileAudioTrack {
-                reader,
-                gain: spec.gain,
-                fifo: VecDeque::new(),
-                eof: false,
-            });
-        }
-
-        let mut live_taps = Vec::with_capacity(live_specs.len());
-        for (device_key, direction, gain, _) in live_specs {
-            let sub = audio_hub.subscribe(adapter, device_key.as_deref(), *direction)?;
-            live_taps.push(AudioTrackInput {
-                sub,
-                gain: *gain,
-                fifo: VecDeque::new(),
-            });
-        }
-
-        Ok(Self {
-            secondary_files,
-            live_taps,
-            sample_rate_hz: sample_rate_hz.max(8_000),
-            target_channels: target_channels.clamp(1, 8),
-        })
-    }
-
-    fn has_live_taps(&self) -> bool {
-        !self.live_taps.is_empty()
-    }
-
-    fn mix_primary(&mut self, chunk: &RawAudioChunk, primary_gain: f32) -> Vec<f32> {
-        let dst_ch = usize::from(self.target_channels);
-        let mut pcm = convert_interleaved_channels(
-            &chunk.samples,
-            usize::from(chunk.native_channels.max(1)),
-            dst_ch,
-        );
-        if chunk.sample_rate_hz != self.sample_rate_hz {
-            pcm = resample_interleaved_linear(
-                &pcm,
-                dst_ch,
-                chunk.sample_rate_hz,
-                self.sample_rate_hz,
-            );
-        }
-        for s in &mut pcm {
-            *s *= primary_gain;
-        }
-
-        for sec in &mut self.secondary_files {
-            while !sec.eof && sec.fifo.len() < pcm.len() {
-                match sec.reader.next_packet() {
-                    Ok(MediaFilePacket::AudioChunk(c)) => {
-                        let mut conv = convert_interleaved_channels(
-                            &c.samples,
-                            usize::from(c.native_channels.max(1)),
-                            dst_ch,
-                        );
-                        if c.sample_rate_hz != self.sample_rate_hz {
-                            conv = resample_interleaved_linear(
-                                &conv,
-                                dst_ch,
-                                c.sample_rate_hz,
-                                self.sample_rate_hz,
-                            );
-                        }
-                        sec.fifo.extend(conv);
-                    }
-                    Ok(MediaFilePacket::VideoFrame { .. }) => {}
-                    Ok(MediaFilePacket::EndOfStream) | Err(_) => {
-                        sec.eof = true;
-                        break;
-                    }
-                }
-            }
-            for out_s in &mut pcm {
-                if let Some(sec_s) = sec.fifo.pop_front() {
-                    *out_s += sec_s * sec.gain;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        let max_fifo = (self.sample_rate_hz as usize) * dst_ch / 2;
-        for live in &mut self.live_taps {
-            loop {
-                match live.sub.rx.try_recv() {
-                    Ok(lc) => {
-                        let mut conv = convert_interleaved_channels(
-                            &lc.samples,
-                            usize::from(lc.native_channels.max(1)),
-                            dst_ch,
-                        );
-                        if lc.sample_rate_hz != self.sample_rate_hz {
-                            conv = resample_interleaved_linear(
-                                &conv,
-                                dst_ch,
-                                lc.sample_rate_hz,
-                                self.sample_rate_hz,
-                            );
-                        }
-                        live.fifo.extend(conv);
-                        if live.fifo.len() > max_fifo {
-                            let excess = live.fifo.len() - max_fifo;
-                            live.fifo.drain(..excess);
-                        }
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                }
-            }
-            for out_s in &mut pcm {
-                if let Some(ls) = live.fifo.pop_front() {
-                    *out_s += ls * live.gain;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        for s in &mut pcm {
-            *s = s.clamp(-1.0, 1.0);
-        }
-        pcm
-    }
-
-    /// Non-blocking drain of live taps (and secondary file audio) when there is no primary
-    /// file audio stream (e.g. `clip.mkv audio=off + audio/playback as mp4`).
-    fn drain_live_or_secondary_chunk(&mut self) -> Option<Vec<f32>> {
-        let dst_ch = usize::from(self.target_channels);
-        if let Some(first_live) = self.live_taps.first_mut() {
-            loop {
-                match first_live.sub.rx.try_recv() {
-                    Ok(lc) => {
-                        let mut conv = convert_interleaved_channels(
-                            &lc.samples,
-                            usize::from(lc.native_channels.max(1)),
-                            dst_ch,
-                        );
-                        if lc.sample_rate_hz != self.sample_rate_hz {
-                            conv = resample_interleaved_linear(
-                                &conv,
-                                dst_ch,
-                                lc.sample_rate_hz,
-                                self.sample_rate_hz,
-                            );
-                        }
-                        let gain = first_live.gain;
-                        for s in &mut conv {
-                            *s *= gain;
-                        }
-                        // Mix any additional live taps
-                        let max_fifo = (self.sample_rate_hz as usize) * dst_ch / 2;
-                        for other in self.live_taps.iter_mut().skip(1) {
-                            loop {
-                                match other.sub.rx.try_recv() {
-                                    Ok(oc) => {
-                                        let mut oconv = convert_interleaved_channels(
-                                            &oc.samples,
-                                            usize::from(oc.native_channels.max(1)),
-                                            dst_ch,
-                                        );
-                                        if oc.sample_rate_hz != self.sample_rate_hz {
-                                            oconv = resample_interleaved_linear(
-                                                &oconv,
-                                                dst_ch,
-                                                oc.sample_rate_hz,
-                                                self.sample_rate_hz,
-                                            );
-                                        }
-                                        other.fifo.extend(oconv);
-                                        if other.fifo.len() > max_fifo {
-                                            let excess = other.fifo.len() - max_fifo;
-                                            other.fifo.drain(..excess);
-                                        }
-                                    }
-                                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                                    Err(_) => break,
-                                }
-                            }
-                            for out_s in &mut conv {
-                                if let Some(os) = other.fifo.pop_front() {
-                                    *out_s += os * other.gain;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        for s in &mut conv {
-                            *s = s.clamp(-1.0, 1.0);
-                        }
-                        return Some(conv);
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
-                }
-            }
-        }
-        None
-    }
-
-    fn into_live_mixer(self) -> Option<MultiTrackAudioMixer> {
-        let mut iter = self.live_taps.into_iter();
-        let primary = iter.next()?;
-        let secondaries = iter.collect();
-        Some(MultiTrackAudioMixer {
-            primary,
-            secondaries,
-            sample_rate_hz: self.sample_rate_hz,
-            target_channels: self.target_channels,
-        })
-    }
-}
-
-#[allow(clippy::large_enum_variant)]
-enum VideoSourceRuntime {
-    Screen {
-        monitor_key: Option<String>,
-        width: Option<u32>,
-        mode: DisplayColorMode,
-        interval: Duration,
-        motion_filter: Option<AuthorizedRule<s2_spec::DisplayPreviewScalar>>,
-        initial_raw: RawDisplayImage,
-    },
-    File {
-        path: String,
-        width: Option<u32>,
-        mode: DisplayColorMode,
-        initial_raw: RawDisplayImage,
-        initial_sig: Option<(Option<SystemTime>, u64)>,
-    },
-}
-
-fn emit_fmp4_video_chunk(
-    muxer: &mut Fmp4Muxer,
-    chunk: EncodedVideoChunk,
-    seq: &mut u64,
-    mime: &'static str,
-    enc_label: &str,
-    tx: &PipelineTx,
-    stop: &AtomicBool,
-) -> Result<bool, S2Error> {
-    let sample = Fmp4Sample {
-        data: chunk.avcc,
-        duration: chunk.duration_90k.max(1),
-        is_sync: chunk.is_keyframe,
-    };
-    let frag = muxer
-        .video_fragment(&[sample])
-        .map_err(S2Error::Adapter)?;
-    *seq += 1;
-    Ok(tx.send_chunk(
-        MediaPipelineChunk {
-            bytes: Arc::new(frag),
-            is_keyframe: chunk.is_keyframe,
-            seq: *seq,
-            mime,
-            encoder: enc_label.to_owned(),
-        },
-        stop,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_fmp4_audio_frames(
-    muxer: &mut Fmp4Muxer,
-    frames: Vec<EncodedAudioChunk>,
-    audio_is_keyframe: bool,
-    seq: &mut u64,
-    mime: &'static str,
-    enc_label: &str,
-    tx: &PipelineTx,
-    stop: &AtomicBool,
-) -> Result<bool, S2Error> {
-    if frames.is_empty() {
-        return Ok(true);
-    }
-    let samples: Vec<Fmp4Sample> = frames
-        .into_iter()
-        .map(|f| Fmp4Sample {
-            data: f.data,
-            duration: f.sample_count.max(1),
-            is_sync: true,
-        })
-        .collect();
-    let frag = muxer
-        .audio_fragment(&samples)
-        .map_err(S2Error::Adapter)?;
-    *seq += 1;
-    Ok(tx.send_chunk(
-        MediaPipelineChunk {
-            bytes: Arc::new(frag),
-            is_keyframe: audio_is_keyframe,
-            seq: *seq,
-            mime,
-            encoder: enc_label.to_owned(),
-        },
-        stop,
-    ))
-}
 
 #[cfg(test)]
 mod tests;

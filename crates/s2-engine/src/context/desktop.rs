@@ -14,6 +14,9 @@ impl S2Engine {
         } = read;
         let name = node.path;
         match name {
+            "system.media.pipeline.inventory" => rows(
+                self.caller_ring, path, &self.media_inventory(), q, details,
+            ),
             "system.audio.inventory" => {
                 let mut d = self.adapter.namespace_audio_devices()?;
                 for item in &mut d {
@@ -102,6 +105,15 @@ impl S2Engine {
                 .map_err(|e| self.enrich_capability_unavailable(e)),
         }
     }
+    pub(crate) fn media_inventory(&self) -> Vec<s2_spec::context::desktop::MediaPipelineRecord> {
+        #[cfg(feature = "media")]
+        {
+            self.media_pipeline_hub.inventory(|target| self.authorize_media_target(target).is_ok())
+        }
+        #[cfg(not(feature = "media"))]
+        Vec::new()
+    }
+
     pub(crate) fn audio_inventory(
         &self,
         path: &str,
@@ -128,6 +140,9 @@ impl S2Engine {
         q: Option<WireQuery>,
         details: bool,
     ) -> Result<S2Response, S2Error> {
+        if path.canonical == "system.audio.recording.active" && path.item_key.is_none() {
+            return value(path, json!(self.adapter.recording_active()));
+        }
         let dir = if root == PLAY {
             AudioDirection::Playback
         } else {

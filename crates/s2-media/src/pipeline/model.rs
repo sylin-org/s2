@@ -242,24 +242,7 @@ impl PipelineSource {
     /// The display and audio grants apply to the selected instance. File inputs
     /// require `system.file.read`. Sample access is independent of spectrum access.
     pub fn policy_target(&self) -> String {
-        match self {
-            Self::ScreenCapture { monitor_key, .. } => match monitor_key {
-                Some(id) => format!("system.display/{id}.capture"),
-                None => "system.display.capture".to_owned(),
-            },
-            Self::FileImage { .. } | Self::FileMedia { .. } => "system.file.read".to_owned(),
-            Self::Audio {
-                device_key,
-                direction,
-                ..
-            } => {
-                let role=direction.as_str();
-                match device_key {
-                    Some(id)=>format!("system.audio.{role}[{id}].samples"),
-                    None=>format!("system.audio.{role}.samples"),
-                }
-            }
-        }
+        self.source_node().policy_target()
     }
 }
 
@@ -267,6 +250,9 @@ impl PipelineSource {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PipelineSpec {
     pub sources: Vec<PipelineSource>,
+    /// Ordered transforms on the selected tracks, before terminal framing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<crate::graph::PipelinePass>,
     pub output: S2OutputFormat,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub take: Option<usize>,
@@ -282,51 +268,33 @@ impl PipelineSpec {
     /// Returns EVERY participating source's policy namespace (deduplicated, preserving order)
     /// so callers enforce `min(ring(source_i))` across all composed tracks.
     pub fn policy_targets(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.sources.len());
-        for src in &self.sources {
-            let target = src.policy_target();
-            if !out.contains(&target) {
-                out.push(target);
+        // Invalid specifications are rejected before acquisition. Still report
+        // every declared target to inspection callers on the error path.
+        self.to_graph().map(|graph| graph.policy_targets()).unwrap_or_else(|_| {
+            let mut targets = Vec::new();
+            for source in &self.sources {
+                let key = source.policy_target();
+                if !targets.contains(&key) { targets.push(key); }
             }
-        }
-        out
+            targets
+        })
     }
 
     /// Validates track signal sets against output sink slots.
     pub fn validate(&self) -> Result<(), S2Error> {
-        validate_pipeline_slots(self)
+        self.to_graph().map(drop)
     }
 
     /// Returns `true` when this pipeline is driven exclusively by finite (non-looping) file media
     /// (optionally paired with a static `FileImage`) and has no infinite live capture sources.
     pub fn is_finite(&self) -> bool {
-        let has_finite_file_media = self.sources.iter().any(|s| {
-            matches!(
-                s,
-                PipelineSource::FileMedia {
-                    loop_media: false,
-                    ..
-                }
-            )
-        });
-        let has_infinite_source = self.sources.iter().any(|s| {
-            matches!(
-                s,
-                PipelineSource::ScreenCapture { .. }
-                    | PipelineSource::Audio { .. }
-                    | PipelineSource::FileMedia {
-                        loop_media: true,
-                        ..
-                    }
-            )
-        });
-        has_finite_file_media && !has_infinite_source
+        self.to_graph().is_ok_and(|graph| graph.is_finite())
     }
 
     /// Returns `Some((path, width, mode))` when this pipeline is a single reactive `FileImage`
     /// targeting an image/MJPEG output sink.
     pub fn single_file_image(&self) -> Option<(&str, Option<u32>, DisplayColorMode)> {
-        if self.sources.len() != 1 {
+        if self.sources.len() != 1 || !self.passes.is_empty() {
             return None;
         }
         match (&self.sources[0], self.output) {
@@ -345,7 +313,7 @@ impl PipelineSpec {
     pub fn single_file_media_visual(
         &self,
     ) -> Option<(&str, Option<u32>, DisplayColorMode, bool)> {
-        if self.sources.len() != 1 {
+        if self.sources.len() != 1 || !self.passes.is_empty() {
             return None;
         }
         match (&self.sources[0], self.output) {

@@ -5795,3 +5795,19 @@ fn console_presets_use_operator_grammar() {
         s2_engine::parse_command_str(cmd).unwrap_or_else(|err| panic!("{cmd}: {err}"));
     }
 }
+
+#[tokio::test]
+async fn media_pass_http_multipart_gate_cannot_fall_back_to_raw_capture() {
+    let srv = spawn_fixture_server().await;
+    for (locked, parts) in [(false, 1), (true, 0)] {
+        let cmd = format!("watch display.capture width=160 gate by session.locked={locked} take 1 within 1s as mjpeg");
+        let res = http_request(srv.addr, "GET", &s2_get_url(&cmd), &[], None).await;
+        assert_eq!(res.status, 200, "{}", res.body);
+        assert_eq!(res.headers["content-type"], "multipart/x-mixed-replace; boundary=s2-frame");
+        assert_eq!(parse_multipart_parts(&res.body_bytes, "s2-frame").len(), parts);
+    }
+    let cmd = "watch playback.samples duck by recording.active=true floor -12db take 2 within 2s as wav";
+    let res = http_request(srv.addr, "GET", &s2_get_url(cmd), &[], None).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert!(res.body_bytes.starts_with(b"RIFF") && res.body_bytes.len() > 44);
+}

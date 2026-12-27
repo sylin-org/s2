@@ -328,8 +328,9 @@ pub fn check_pipeline_policy(
     caller_ring: TrustRing,
     read_only: bool,
 ) -> Result<(), S2Error> {
-    for target in pipeline.policy_targets() {
-        engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)?;
+    let scoped = engine.for_caller(caller_ring, read_only);
+    for target in pipeline.to_graph()?.policy_targets() {
+        scoped.authorize_media_target(&target)?;
     }
     Ok(())
 }

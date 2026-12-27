@@ -25,6 +25,17 @@ impl DesktopAdapter for LinuxAdapter {
         )
     }
 
+    fn recording_active(&self) -> Option<bool> {
+        use crate::command::{PROBE_TIMEOUT, run_cmd_capture_bounded};
+        let result = run_cmd_capture_bounded(
+            "pactl", &["list", "short", "sources"], PROBE_TIMEOUT, 64 * 1024,
+        ).ok()?;
+        if !result.success || result.stdout.len() >= 64 * 1024 {
+            return None;
+        }
+        crate::audio::recording_active(std::str::from_utf8(&result.stdout).ok()?)
+    }
+
     fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
         let host = self.host_label();
         crate::audio::namespace_audio_devices(&self.ns_cache, &host)

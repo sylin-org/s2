@@ -218,6 +218,10 @@ impl DesktopAdapter for WindowsAdapter {
         namespace_get(path, mime_hint)
     }
 
+    fn recording_active(&self) -> Option<bool> {
+        audio::recording_active()
+    }
+
     fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
         audio::collect_audio_devices()
     }

@@ -415,3 +415,26 @@ fn published_manifest_matches_the_catalog() {
         assert_eq!(actual, &node);
     }
 }
+
+#[test]
+fn media_inventory_is_private_typed_and_dormant_with_or_without_media() {
+    let name = "system.media.pipeline.inventory";
+    let node = Catalog::lookup(name).unwrap();
+    assert_eq!(Catalog::owner(node).name, "desktop");
+    assert_eq!(node.shape, Shape::Inventory);
+    assert_eq!(node.default_policy.read, Some(TrustRing::Local));
+    assert_eq!(node.default_policy.stream, Some(TrustRing::Local));
+    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    engine.set_policy(CapabilityPolicy::default());
+    let desc = engine.describe_namespace(&NamespacePath::parse(name).unwrap()).unwrap();
+    assert_eq!(desc.availability.implemented, cfg!(feature = "media"));
+    let query = "media.pipeline.inventory select id,sink_format,node_count,dropped_frames,duck_gain_db,subscriber_count";
+    let S2Response::QueryResult { rows, .. } = engine.execute_str(query).unwrap() else {
+        panic!("expected typed inventory")
+    };
+    assert!(rows.is_empty());
+    assert!(matches!(
+        engine.for_caller(TrustRing::Mesh, true).execute_str(query),
+        Err(S2Error::PolicyDenied(_))
+    ));
+}

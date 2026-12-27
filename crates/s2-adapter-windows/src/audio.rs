@@ -376,6 +376,29 @@ fn enumerate_flow(
     Ok(raw_entries)
 }
 
+/// Query WASAPI session state without opening a capture client or reading PCM.
+pub(crate) fn recording_active() -> Option<bool> {
+    use windows::Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionManager2};
+    let _com = ComGuard::init().ok()?;
+    let enumerator = create_enumerator().ok()?;
+    // SAFETY: All COM interfaces live on this initialized thread. Both
+    // enumerators supply their own bounds, and no interface escapes the guard.
+    unsafe {
+        let devices = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE).ok()?;
+        for i in 0..devices.GetCount().ok()? {
+            let device = devices.Item(i).ok()?;
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+            let sessions = manager.GetSessionEnumerator().ok()?;
+            for j in 0..sessions.GetCount().ok()? {
+                if sessions.GetSession(j).ok()?.GetState().ok()? == AudioSessionStateActive {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
 pub fn collect_audio_devices() -> Result<Vec<AudioDeviceRecord>, S2Error> {
     let _com = ComGuard::init()?;
     let enumerator = create_enumerator()?;

@@ -1,6 +1,6 @@
 # Resource manifest
 
-This is the address book for S² 0.3.0. The [Catalog](../../crates/s2-spec/src/catalog.rs) composes the ten [context modules](../../crates/s2-spec/src/context/). The [boundary tests](../../crates/s2-engine/tests/architecture_boundaries.rs) compare each row below with its declaration, including the context, shape, value type and default ceilings.
+This is the address book for the current S² development build. The [Catalog](../../crates/s2-spec/src/catalog.rs) composes the ten [context modules](../../crates/s2-spec/src/context/). The [boundary tests](../../crates/s2-engine/tests/architecture_boundaries.rs) compare each row below with its declaration, including the context, shape, value type and default ceilings.
 
 Use `s2 describe <path>` for the local backend and `s2 capability.inventory` for availability under your current policy. A declaration alone says nothing about a particular host's hardware or your permission to use it.
 
@@ -68,7 +68,7 @@ Nested monikers include `cpu` → `system.compute.cpu`, `gpu` → `system.comput
 | `system.session` | Root | `object` | mesh / mesh / off / off |
 | `system.session.inventory` | Inventory | `SessionEntry` | mesh / mesh / off / off |
 | `system.session.uptime` | Read | `seconds` | mesh / mesh / off / off |
-| `system.session.locked` | Read | `bool` | mesh / mesh / off / off |
+| `system.session.locked` | Read | `bool` | local / local / off / off |
 | `system.session.lock` | Action | `receipt` | off / off / off / local |
 | `system.substrate` | Root | `object` | mesh / mesh / off / off |
 | `system.substrate.uptime` | Read | `seconds` | mesh / mesh / off / off |
@@ -159,10 +159,14 @@ Nested monikers include `battery` → `system.power.battery`.
 
 ## Desktop
 
+The [pipeline inventory](USAGE.md#active-media-pipelines) belongs to the serving engine. [Audio ducking](../HOWTO.md#mix-and-duck-audio) and [motion pre-roll](../HOWTO.md#keep-the-seconds-before-motion) require permission for every data and control input.
+
 Nested monikers include `playback` → `system.audio.playback`, `recording` → `system.audio.recording`.
 
 | Canonical path | Shape | Value | Read / stream / write / run |
 | --- | --- | --- | --- |
+| `system.media.pipeline` | Root | `object` | local / local / off / off |
+| `system.media.pipeline.inventory` | Inventory | `MediaPipelineRecord` | local / local / off / off |
 | `system.audio` | Root | `object` | local / local / off / off |
 | `system.audio.inventory` | Inventory | `AudioDeviceRecord` | local / local / off / off |
 | `system.audio.playback` | Root | `object` | mesh / mesh / off / off |

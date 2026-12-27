@@ -1,5 +1,7 @@
 use super::*;
 use crate::WireFormat;
+#[path = "media_pass.rs"]
+mod media_pass;
 
 fn parse_audio_pipeline_source_token(tok: &str) -> Option<(Option<String>, AudioDirection)> {
     if let Ok(path) = NamespacePath::parse(tok)
@@ -110,7 +112,8 @@ pub(super) fn should_parse_as_media_pipeline(tail: &[String]) -> bool {
     if explicit_fmt.is_some_and(S2OutputFormat::is_media_stream) {
         return true;
     }
-    if parse_screen_pipeline_source_token(first).is_some() && has_pipeline_encode_clause(tail) {
+    if parse_screen_pipeline_source_token(first).is_some() && (has_pipeline_encode_clause(tail)
+        || tail.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "gate" | "preroll" | "duck"))) {
         return true;
     }
     parse_audio_pipeline_source_token(first).is_some()
@@ -524,6 +527,8 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
 
     let mut depth = 0usize;
     let mut in_where = false;
+    let mut passes = Vec::new();
+    let mut mode = None;
     let mut seen_as = false;
     let mut i = 0usize;
 
@@ -544,6 +549,24 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
 
         if depth == 0 {
             let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "duck" | "gate" | "preroll") {
+                if current_track.is_empty() || passes.len() >= 8 {
+                    return Err(media_pass::error("expected a source followed by up to eight passes"));
+                }
+                passes.push(media_pass::parse(tokens, &mut i)?);
+                continue;
+            }
+            if matches!(low.as_str(), "mix" | "override") {
+                if mode.is_some() || !passes.is_empty() {
+                    return Err(media_pass::error("choose mix or override once before other passes"));
+                }
+                mode = Some(low);
+                i += 1;
+                continue;
+            }
+            if !passes.is_empty() && (tok == "+" || low == "and") {
+                return Err(media_pass::error("place all source tracks before the passes"));
+            }
             if tok == "+" {
                 if current_track.is_empty() {
                     return Err(S2Error::Parse {
@@ -735,6 +758,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
         sources.push(parse_single_pipeline_track(group)?);
     }
 
+    media_pass::tracks(&mut sources, mode.as_deref())?;
     if let Some(every_dur) = pipeline_every {
         for src in &mut sources {
             if let PipelineSource::ScreenCapture { interval, .. } = src {
@@ -754,6 +778,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
     });
 
     let pipeline = PipelineSpec {
+        passes,
         sources,
         output: resolved_output,
         take,
@@ -761,7 +786,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
         hw,
         bitrate_kbps,
     };
-    validate_pipeline_slots(&pipeline)?;
+    pipeline.validate()?;
     Ok(WatchSpec::for_pipeline(pipeline))
 }
 
@@ -1115,6 +1140,6 @@ pub fn parse_pipeline_query_str(src_expr: &str, query_str: &str) -> Result<Watch
         }
     }
 
-    validate_pipeline_slots(pipeline)?;
+    pipeline.validate()?;
     Ok(base_spec)
 }

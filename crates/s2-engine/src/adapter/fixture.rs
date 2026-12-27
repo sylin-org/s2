@@ -976,6 +976,10 @@ impl DesktopAdapter for FixtureAdapter {
         ])
     }
 
+    fn recording_active(&self) -> Option<bool> {
+        Some(true)
+    }
+
     fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
         Ok(vec![
             AudioDeviceRecord {

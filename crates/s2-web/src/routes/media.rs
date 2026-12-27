@@ -190,7 +190,7 @@ async fn stream_media_pipeline_response(
                     }
                     Err(_) => return None,
                 },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => st.sub.report_lag(n),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -229,7 +229,7 @@ pub(super) async fn dispatch_media_pipeline_response(
         state.is_effective_read_only(),
     )?;
 
-    if pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
+    if pipeline.passes.is_empty() && pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
         if pipeline.single_file_image().is_some() || pipeline.single_file_media_visual().is_some() {
             return build_multipart_display_response(
                 Arc::clone(&state.engine),
@@ -265,5 +265,6 @@ pub(super) async fn dispatch_media_pipeline_response(
         }
     }
 
-    stream_media_pipeline_response(Arc::clone(&state.engine), pipeline).await
+    let scoped = state.engine.for_caller(caller_ring, state.is_effective_read_only());
+    stream_media_pipeline_response(Arc::new(scoped), pipeline).await
 }

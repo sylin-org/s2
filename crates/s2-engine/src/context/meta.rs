@@ -282,7 +282,12 @@ pub(crate) fn descriptors(providers: &[NamespaceDescriptor]) -> Vec<NamespaceDes
                 n.path,
                 p.map_or("s2/observation", |d| &d.backend),
             );
-            if let Some(p) = p {
+            if matches!(n.path, "system.media.pipeline" | "system.media.pipeline.inventory") {
+                d.backend = "s2/media".into();
+                d.availability.implemented = cfg!(feature = "media");
+                d.availability.unavailable_reason = (!cfg!(feature = "media"))
+                    .then(|| "Built without the media feature".into());
+            } else if let Some(p) = p {
                 d.availability = p.availability.clone();
                 d.elevation_required = p.elevation_required;
                 if p.namespace == n.path {

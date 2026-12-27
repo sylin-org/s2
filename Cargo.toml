@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -30,13 +30,13 @@ s2-fleet = { path = "crates/s2-fleet" }
 s2-web = { path = "crates/s2-web" }
 
 # For local LinqR/Koi development, see .cargo/config.toml.example.
-linqr = { version = "0.3.0", features = ["policy", "guard", "router"] }
-linqr-sqlite = "0.3.0"
-linqr-wire = { version = "0.3.0", features = ["router"] }
-linqr-fs = "0.3.0"
-linqr-stream = "0.3.0"
-linqr-codec = "0.3.0"
-linqr-tracing = "0.3.0"
+linqr = { version = "0.3.1", features = ["policy", "guard", "router"] }
+linqr-sqlite = "0.3.1"
+linqr-wire = { version = "0.3.1", features = ["router"] }
+linqr-fs = "0.3.1"
+linqr-stream = "0.3.1"
+linqr-codec = "0.3.1"
+linqr-tracing = "0.3.1"
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }

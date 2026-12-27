@@ -1,4 +1,4 @@
-# First session with S² 0.3.0
+# First session with S² 0.4.0
 
 Build on a development machine with Rust 1.92 or newer. Use the MSVC toolchain on Windows. The [workspace](../Cargo.toml) uses crates.io and local workspace members.
 

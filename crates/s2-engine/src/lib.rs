@@ -4,7 +4,9 @@ pub mod adapter;
 pub mod ask;
 pub mod codec;
 #[cfg(feature = "media")]
-pub use s2_media::{display, dsp, fmp4, pipeline, HardwareAccel, MediaAdapter};
+pub use s2_media::{display, dsp, fmp4, graph, pipeline, HardwareAccel, MediaAdapter};
+#[cfg(feature = "media")]
+mod media_controls;
 #[cfg(feature = "history")]
 pub mod history;
 pub mod linq_parser;
@@ -407,8 +409,22 @@ impl S2Engine {
         &self,
         spec: PipelineSpec,
     ) -> Result<MediaPipelineSubscription, S2Error> {
+        self.subscribe_media_graph(&spec.to_graph()?)
+    }
+
+    /// Authorize all data and control inputs before opening or sharing a worker.
+    #[cfg(feature = "media")]
+    pub fn subscribe_media_graph(
+        &self,
+        graph: &s2_media::graph::MediaGraph,
+    ) -> Result<MediaPipelineSubscription, S2Error> {
+        graph.validate()?;
+        for target in graph.policy_targets() {
+            self.authorize_media_target(&target)?;
+        }
+        let reader = self.media_controls(graph)?;
         self.media_pipeline_hub
-            .subscribe(&self.media_adapter(), &self.audio_tap_hub, &spec)
+            .subscribe_observed(&self.media_adapter(), &self.audio_tap_hub, graph, reader)
     }
 
     /// Advertises audio/video media codecs and muxers available on this host adapter.

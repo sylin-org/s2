@@ -225,6 +225,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
 
     // 1. `audio as png` -> rejected with hints
     let err = validate_pipeline_slots(&PipelineSpec {
+        passes: Vec::new(),
         sources: vec![audio_src.clone()],
         output: S2OutputFormat::ImagePng,
         take: None,
@@ -244,6 +245,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
 
     // 2. 2 images into `mp4` -> rejected with slot conflict
     let err = validate_pipeline_slots(&PipelineSpec {
+        passes: Vec::new(),
         sources: vec![img_src.clone(), screen_src.clone()],
         output: S2OutputFormat::VideoMp4,
         take: None,
@@ -263,6 +265,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
     // 3. 2 audios into `wav` and `mp4` -> ACCEPTED for auto-mix!
     assert!(
         validate_pipeline_slots(&PipelineSpec {
+            passes: Vec::new(),
             sources: vec![audio_src.clone(), mic_src.clone()],
             output: S2OutputFormat::AudioWav,
             take: None,
@@ -274,6 +277,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
     );
     assert!(
         validate_pipeline_slots(&PipelineSpec {
+            passes: Vec::new(),
             sources: vec![audio_src.clone(), mic_src.clone()],
             output: S2OutputFormat::VideoMp4,
             take: None,
@@ -287,6 +291,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
     // 4. Image + 2 audios into `mp4` -> ACCEPTED!
     assert!(
         validate_pipeline_slots(&PipelineSpec {
+            passes: Vec::new(),
             sources: vec![screen_src.clone(), audio_src.clone(), mic_src.clone()],
             output: S2OutputFormat::VideoMp4,
             take: None,
@@ -300,6 +305,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
     // 5. Image into `wav` -> REJECTED!
     assert!(
         validate_pipeline_slots(&PipelineSpec {
+            passes: Vec::new(),
             sources: vec![screen_src],
             output: S2OutputFormat::AudioWav,
             take: None,
@@ -312,6 +318,7 @@ fn slot_compatibility_validator_enforces_all_sink_rules() {
 
     // 6. Image + audio into `mjpeg` -> REJECTED with `as mp4` hint!
     let err = validate_pipeline_slots(&PipelineSpec {
+        passes: Vec::new(),
         sources: vec![img_src, audio_src],
         output: S2OutputFormat::Wire(WireFormat::MultipartMixedReplace),
         take: None,
@@ -334,6 +341,7 @@ async fn media_pipeline_hub_shares_single_wav_encoder_and_cleans_up() {
     assert_eq!(hub.active_pipeline_count(), 0);
 
     let spec = PipelineSpec {
+        passes: Vec::new(),
         sources: vec![PipelineSource::Audio {
             device_key: None,
             direction: AudioDirection::Playback,
@@ -403,6 +411,7 @@ async fn reactive_file_ppm_plus_audio_mp4_emits_fmp4_reacts_to_disk_edit_and_for
     let taps = Arc::new(AudioTapHub::new());
 
     let spec = PipelineSpec {
+        passes: Vec::new(),
         sources: vec![
             PipelineSource::FileImage {
                 path: ppm_path.to_string_lossy().into_owned(),
@@ -752,6 +761,7 @@ async fn media_pipeline_hub_file_wav_to_wav_and_ppm_plus_wav_to_mp4_finish_clean
         let hub = MediaPipelineHub::new();
         let taps = Arc::new(AudioTapHub::new());
         let spec = PipelineSpec {
+            passes: Vec::new(),
             sources: vec![audio_file.clone()],
             output: S2OutputFormat::AudioWav,
             take: None,
@@ -803,6 +813,7 @@ async fn media_pipeline_hub_file_wav_to_wav_and_ppm_plus_wav_to_mp4_finish_clean
         let taps = Arc::new(AudioTapHub::new());
 
         let spec = PipelineSpec {
+            passes: Vec::new(),
             sources: vec![
                 PipelineSource::FileImage {
                     path: ppm_str,
@@ -872,4 +883,52 @@ async fn media_pipeline_hub_file_wav_to_wav_and_ppm_plus_wav_to_mp4_finish_clean
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn subscribed_finite_graph_delivers_bounded_preroll_gain_and_eos() {
+    use crate::graph::PacketRule;
+    let path = std::env::temp_dir().join(format!("s2-trigger-{}-{}.wav", std::process::id(), now_epoch_ms()));
+    let mut samples = vec![0i16; 8 * 960];
+    samples[4 * 960..5 * 960].fill(10_000);
+    fs::write(&path, make_pcm16_wav(48_000, 1, &samples)).unwrap();
+    let mut g = MediaGraph::default();
+    let file = g.add(Node::Source(SourceNode::FileMedia {
+        path: path.to_string_lossy().into_owned(),
+        signals: SignalSet::AUDIO,
+        channels: None,
+        loop_media: false,
+    }));
+    let gate = g.add(Node::Pass(PassNode::PreRoll {
+        kind: PortKind::Audio,
+        pre_roll: Duration::from_secs(1),
+        post_roll: Duration::from_millis(25),
+        max_buffered: 2,
+        rule: Some(PacketRule::Speaking),
+    }));
+    let gain = g.add(Node::Pass(PassNode::Gain { linear: 0.5 }));
+    let sink = g.add(Node::Sink(SinkNode::Wav));
+    for (from, to) in [(file, gate), (gate, gain), (gain, sink)] {
+        g.connect(from, to, PortKind::Audio);
+    }
+    let adapter: Arc<dyn MediaAdapter> = Arc::new(FixtureAdapter);
+    let hub = MediaPipelineHub::new();
+    let taps = Arc::new(AudioTapHub::new());
+    let mut sub = hub.subscribe_graph(&adapter, &taps, &g).unwrap();
+    let mut levels = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), sub.rx.recv()).await.unwrap() {
+            Ok(row) => {
+                let bytes = &row.as_ref().as_ref().unwrap().bytes;
+                assert_eq!(bytes.len(), 2 * 960);
+                levels.push(i16::from_le_bytes([bytes[0], bytes[1]]));
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    drop(sub);
+    fs::remove_file(path).unwrap();
+    assert_eq!(hub.active_pipeline_count(), 0);
+    assert!(matches!(levels.as_slice(), [0, 0, 4999..=5000, 0]), "{levels:?}");
 }

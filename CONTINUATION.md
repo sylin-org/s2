@@ -1,6 +1,6 @@
-# Maintaining S² 0.3.0
+# Maintaining S² 0.4.0
 
-Start with [the resource standard](docs/namespaces/STANDARD.md) and [the manifest](docs/namespaces/MANIFEST.md). Ten context modules own their contracts. Nine Rust crates share the workspace. Cargo uses the locked crates.io releases of LinqR 0.3.0 and koi-wire 2.2.0.
+Start with [the resource standard](docs/namespaces/STANDARD.md) and [the manifest](docs/namespaces/MANIFEST.md). Ten context modules own their contracts. Nine Rust crates share the workspace. Cargo uses the locked crates.io releases of LinqR 0.3.1 and koi-wire 2.2.0.
 
 ## Where to change query behavior
 

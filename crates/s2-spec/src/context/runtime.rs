@@ -23,7 +23,7 @@ pub const MODULE: ContextModule = ContextModule {
         node("system.session", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Interactive sessions, primary user, lock state, active count and start time."),
         node("system.session.inventory", Shape::Inventory, "SessionEntry", Access::Shared, Some(crate::catalog::bind::<crate::SessionEntry>()), "Key by session ID. Preserve seat, type and remote status."),
         node("system.session.uptime", Shape::Read, "seconds", Access::Shared, None, "Primary session duration. Additional fields move to the summary."),
-        node("system.session.locked", Shape::Read, "bool", Access::Shared, None, "Primary session lock state."),
+        node("system.session.locked", Shape::Read, "bool", Access::Private, None, "Primary session lock state."),
         node("system.session.lock", Shape::Action, "receipt", Access::Shared, None, "Active graphical session only. No inferred ability to lock arbitrary sessions."),
         node("system.substrate", Shape::Root, "object", Access::Shared, None, "Daemon version, process, start time, supervisor, elevation and restart capability. Protect user and path fields."),
         node("system.substrate.uptime", Shape::Read, "seconds", Access::Shared, None, "Current daemon lifetime. Other fields remain on the parent."),

@@ -22,7 +22,7 @@ use crate::codec::{DecodedQuery, S2OutputFormat, codec_err_to_s2, s2_codec};
 #[cfg(feature = "media")]
 use crate::pipeline::{
     PipelineSource, PipelineSpec, SignalSet, default_pipeline_audio_gain,
-    default_pipeline_video_interval, validate_pipeline_slots,
+    default_pipeline_video_interval,
 };
 use crate::watch::{
     ConsoleWatchTarget, DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,

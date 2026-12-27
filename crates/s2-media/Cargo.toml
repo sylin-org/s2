@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 s2-spec.workspace = true
 linqr.workspace = true
+linqr-stream.workspace = true
 linqr-wire.workspace = true
 linqr-fs.workspace = true
 tokio.workspace = true

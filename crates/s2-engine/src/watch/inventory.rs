@@ -191,6 +191,11 @@ fn prepare_inventory(
                     .mime
                     .clone())
             }
+            // Source grants are per caller, even for the same inventory query.
+            "system.media.pipeline.inventory" => {
+                let scoped = engine.for_caller(ring, read_only);
+                inventory!(s2_spec::context::desktop::MediaPipelineRecord, scoped.media_inventory(), |r| matches(&r.id))
+            }
             "system.display.inventory" => {
                 shared_inventory_reader!(monitors, adapter.namespace_display_monitors()?, |r| r
                     .id

@@ -332,6 +332,7 @@ pub(super) async fn dispatch_watch_spec_response(
                 spec.interval
             };
             let pipeline = PipelineSpec {
+                passes: Vec::new(),
                 sources: vec![PipelineSource::ScreenCapture {
                     monitor_key: disp.monitor_key,
                     width: disp.options.width,

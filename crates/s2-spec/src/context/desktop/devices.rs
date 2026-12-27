@@ -460,3 +460,15 @@ impl DisplayPreviewFrame {
         }
     }
 }
+
+/// One active worker. Subscriber fan-out does not duplicate a pipeline.
+#[derive(Queryable, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MediaPipelineRecord {
+    #[linqr(key)]
+    pub id: String,
+    pub sink_format: String,
+    pub node_count: u64,
+    pub dropped_frames: u64,
+    pub duck_gain_db: Option<f64>,
+    pub subscriber_count: u64,
+}

@@ -53,6 +53,18 @@ s2 watch playback.inventory take 3 within 30s
 
 A change to an inventory is distinct from a media sample. For PCM output request `playback.samples` explicitly. Recording and display capture have separate permissions. [Watch recipes](../HOWTO.md#watch-a-typed-inventory) explain event limits and time windows.
 
+## Active media pipelines
+
+```sh
+s2 describe media.pipeline.inventory
+s2 media.pipeline.inventory where subscriber_count gt 0 select id,sink_format,node_count,dropped_frames,duck_gain_db,subscriber_count
+s2 watch media.pipeline.inventory take 3 within 30s
+```
+
+Each row describes one active worker in the current engine. A fresh CLI process normally has no rows. To see a recording made over HTTP, [query that server](../HOWTO.md#inspect-a-running-stream). The worker ID stays the same while subscribers share it. `node_count` includes sources, passes and the sink. `dropped_frames` counts skipped input blocks and output deliveries reported by consumers. A closed gate or an idle motion trigger contributes no drops. `duck_gain_db` is the current attenuation in dB and is null for a graph without ducking.
+
+The inventory defaults to Local. A caller with inventory access sees only pipelines whose inputs it can use, including [microphone and session controls](../HOWTO.md#mix-and-duck-audio). An engine built without `media` reports the capability as unavailable and returns an empty inventory.
+
 ## Querying peers
 
 ```sh

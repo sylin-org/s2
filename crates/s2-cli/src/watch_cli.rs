@@ -44,10 +44,11 @@ pub(super) async fn stream_watch<W: Write, E: Write>(
     stdout_is_tty: bool,
 ) -> ExitCode {
     if let Some(pipeline_output) = spec.pipeline.as_ref().map(|p| p.output) {
-        if pipeline_output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
+        let has_passes = spec.pipeline.as_ref().is_some_and(|p| !p.passes.is_empty());
+        if !has_passes && pipeline_output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
             return stream_watch_multipart(engine, spec, opts, stdout, stderr).await;
         }
-        if pipeline_output.is_media_stream() {
+        if has_passes || pipeline_output.is_media_stream() {
             let fallback_take = spec.take;
             let fallback_within = spec.within;
             let mut pipeline = spec.pipeline.expect("checked is_some");
@@ -279,7 +280,7 @@ async fn stream_watch_media_pipeline<W: Write, E: Write>(
                         return ExitCode::FAILURE;
                     }
                 },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => sub.report_lag(n),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

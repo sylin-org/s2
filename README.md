@@ -2,11 +2,11 @@
 
 S² is a single executable for inspecting and operating Windows, Linux and FreeBSD machines. Run it once for a host summary, keep a query open to watch changes, or ask the same question across a fleet. The CLI, Web Console and MCP tools use the same [resource catalog](docs/namespaces/MANIFEST.md).
 
-**[Prelude](VISION.md#prelude) · 0.3.0** · Rust 1.92+ · MIT or Apache-2.0
+**[Prelude](VISION.md#prelude) · 0.4.0** · Rust 1.92+ · MIT or Apache-2.0
 
 ## Quick start
 
-Build from the repository root. Cargo fetches LinqR 0.3.0 and koi-wire 2.2.0 from crates.io. The [locked dependencies](Cargo.lock) are sufficient for a standalone checkout.
+Build from the repository root. Cargo fetches LinqR 0.3.1 and koi-wire 2.2.0 from crates.io. The [locked dependencies](Cargo.lock) are sufficient for a standalone checkout.
 
 ```sh
 cargo build --release --locked -p s2-cli
@@ -40,6 +40,14 @@ Bare `s2` shows a snapshot of this host. `doctor` reports findings and coverage 
 `service` is a summary. `service.inventory` lists rows. `service[Spooler]` addresses one row. Use `s2 describe` to explore the tree and `s2 ask "gpu vram"` to search by intent. A short name such as `battery.inventory` resolves to `system.power.battery.inventory`. Structured requests carry the full address.
 
 [Resource guide](docs/namespaces/USAGE.md) · [Addressing rules](docs/namespaces/STANDARD.md) · [Query and watch recipes](docs/HOWTO.md)
+
+## Lower playback while you speak
+
+```sh
+s2 watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db within 30s as wav --out playback.wav
+```
+
+The microphone controls the volume. Only playback goes into the WAV. To include your voice, use `playback.samples + recording.samples mix` instead. Both commands need permission to stream both sources. See [mixing, motion replay and session gates](docs/HOWTO.md#mix-and-duck-audio) for more examples.
 
 ## Preview a change
 

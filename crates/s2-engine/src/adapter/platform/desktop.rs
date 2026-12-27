@@ -26,6 +26,11 @@ pub trait DesktopAdapter: HostAdapter {
         })
     }
 
+    /// OS-observed recording sessions. Device presence alone is insufficient.
+    fn recording_active(&self) -> Option<bool> {
+        None
+    }
+
     /// Lists audio playback and recording endpoints backing `system.audio.inventory*`.
     fn namespace_audio_devices(&self) -> Result<Vec<AudioDeviceRecord>, S2Error> {
         Err(S2Error::CapabilityUnavailable {

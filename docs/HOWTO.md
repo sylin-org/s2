@@ -1,6 +1,6 @@
 # S² operator recipes
 
-Use these recipes with [S² 0.3.0](QUICKSTART.md). Pick real IDs from your inventory. Quote bracketed IDs when a shell treats them as patterns. Commands that can change a machine include a preview unless the text explicitly describes applying a change.
+Start with the [quickstart](QUICKSTART.md). The media passes and pipeline inventory below require the [development build](../README.md#quick-start). Pick real IDs from your inventory. Quote bracketed IDs when a shell treats them as patterns. Commands that can change a machine include a preview unless the text explicitly describes applying a change.
 
 [Hardware](#hardware-and-power) · [Services](#services-and-processes) · [Watches](#watch-a-typed-inventory) · [Media](#desktop-and-media) · [Fleet](#fleet-queries) · [HTTP](#http-requests) · [MCP](#assistant-tools) · [Startup](#automatic-startup-and-server-logs) · [History](#embedding-options-and-history)
 
@@ -129,6 +129,49 @@ s2 watch display.capture + playback.samples within 5s as mp4 --out clip.mp4
 Use `s2 get clipboard.content --out clipboard.bin` only after checking its MIME type. To preview setting an image, use `s2 set clipboard.content --in preview.png --dry-run`. Clipboard streaming defaults to off.
 
 On a Linux virtual terminal, `s2 console.screen` reads the active VT and `s2 watch console.screen take 3 within 10s` follows changes. Permissions on the virtual console devices matter. A Windows session listing or a FreeBSD TTY listing does not establish that screen cells can be read.
+
+### Mix and duck audio
+
+Use `mix` to hear both tracks. To replace the soundtrack of a local video, add playback to the clip. Specify `override` to replace it with a microphone instead. These commands open live devices. Use a private output directory.
+
+```sh
+s2 watch playback.samples + recording.samples mix within 15s as wav --out conversation.wav
+s2 watch clip.mkv + playback.samples within 15s as mp4 --out replacement.mp4
+s2 watch clip.mkv + recording.samples override within 15s as mp4 --out narration.mp4
+```
+
+Adding a microphone to a clip without `override` keeps the original sound and mixes in the voiceover. To keep a clip's soundtrack alongside playback, add `mix` after `playback.samples`. Use `audio=off` on the clip to discard its audio explicitly.
+
+For a cleaner playback recording, use the microphone as a volume control. The first command lowers playback by 14 dB once the microphone stays above −28 dBFS for 80 ms. It never adds the microphone samples to the WAV. The second responds to an active recording session even during silence.
+
+```sh
+s2 watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db within 30s as wav --out ducked.wav
+s2 watch playback.samples duck by recording.active=true floor -12db within 30s as wav --out activity.wav
+```
+
+The sample trigger defaults to −28 dBFS for 80 ms. The default floor is −12 dB. Use `attack 10ms release 250ms` to set the two smoothing times explicitly. The OS trigger checks Windows capture sessions or Linux `pactl` sources every 250 ms without opening a microphone. If the host cannot report activity, including on FreeBSD, the command reports an unavailable observation.
+
+### Keep the seconds before motion
+
+```sh
+s2 watch display.capture width=640 every 10hz preroll 5s when motion gt 0.15 postroll 3s within 60s as mp4 --out motion.mp4
+s2 watch display.capture width=640 every 5hz gate by session.locked=false within 30s as mjpeg --out unlocked.mjpeg
+```
+
+The first command watches for one minute. When the normalized frame difference exceeds 0.15 it emits up to five seconds of earlier frames, the trigger and three seconds afterward. Further triggers extend the end. The default post-roll is two seconds. The buffer holds at most 180 frames and 128 MiB of RGB data. Higher resolutions or frame rates can shorten the retained interval. Without a trigger, a file can contain just the MP4 header.
+
+The second command passes frames only while the OS reports an unlocked session. Unknown lock state stops the stream. Put the session gate before `preroll` to keep closed frames out of history. Every input, including a control, must allow the caller. The session lock signal and recording controls are Local by default.
+
+### Inspect a running stream
+
+Run `s2 serve --read-only` locally. In one terminal start a stream. From another, query the **same server** while it runs. A new CLI process has its own empty inventory.
+
+```sh
+curl -G http://127.0.0.1:7722/api/v1/s2 --data-urlencode "c=watch playback.samples duck by recording.active=true floor -12db within 30s as wav" -o playback.wav
+curl -G http://127.0.0.1:7722/api/v1/s2 --data-urlencode "c=media.pipeline.inventory select id,sink_format,duck_gain_db,dropped_frames,subscriber_count"
+```
+
+Use `--data-urlencode` so the `+` in a mix reaches the server intact. See [pipeline inventory fields](namespaces/USAGE.md#active-media-pipelines) for the counters and access rules.
 
 ## Host setup and software
 

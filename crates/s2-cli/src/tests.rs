@@ -1557,3 +1557,81 @@ fn unattended_options_are_explicit_and_local() {
 fn default_history_explains_build_switch() {
     assert!(journal::show(Default::default(), false).unwrap_err().to_string().contains("--features history"));
 }
+
+#[tokio::test]
+async fn media_pass_cli_accepts_negative_operands_and_frames_gated_video() {
+    let engine = fixture_engine();
+    for (cmd, prefix) in [
+        ("watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db attack 5ms release 200ms take 2 as wav --raw", b"RIFF".as_slice()),
+        ("watch playback.samples + recording.samples mix take 2 as wav --raw", b"RIFF"),
+        ("watch display.capture width=160 gate by session.locked=false take 1 within 2s as mjpeg --raw", b"--s2-frame\r\n"),
+    ] {
+        let tokens = cmd.split_whitespace().collect::<Vec<_>>();
+        let (opts, action) = parse_cli_args(&args(&tokens)).unwrap();
+        let CliAction::Execute { tokens } = action else { panic!() };
+        let (mut out, mut err) = (Vec::new(),Vec::new());
+        let code = execute_and_emit(&engine, &tokens, opts, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS, "{cmd}: {}", String::from_utf8_lossy(&err));
+        assert!(out.starts_with(prefix) && out.len() > 44);
+    }
+}
+
+// Parse documentation without executing actions, opening devices or writing output.
+#[test]
+fn public_guide_commands_parse_including_media_recipes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut checked = 0;
+    for file in [
+        "README.md",
+        "VISION.md",
+        "CONTINUATION.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "docs/QUICKSTART.md",
+        "docs/HOWTO.md",
+        "docs/CODEC.md",
+        "docs/namespaces/MANIFEST.md",
+        "docs/namespaces/README.md",
+        "docs/namespaces/STANDARD.md",
+        "docs/namespaces/USAGE.md",
+        "docs/adapters/ADAPTER_PLAYBOOK.md",
+        "docs/adapters/freebsd.md",
+        "docs/adapters/linux.md",
+        "docs/adapters/README.md",
+        "docs/adapters/windows.md",
+    ] {
+        let guide = std::fs::read_to_string(root.join(file)).unwrap();
+        let mut fenced = false;
+        for (i, line) in guide.lines().enumerate() {
+            if line.starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if !fenced {
+                continue;
+            }
+            let context = || format!("{file}:{} {line}", i + 1);
+            if let Some(command) = line.strip_prefix("s2 ").or_else(|| (line == "s2").then_some("")) {
+                let argv = s2_engine::tokenize_command_str(command).unwrap();
+                // History subcommands have a feature-specific dispatcher. Validate
+                // the resource expression in both configurations, without a DB.
+                let argv = match argv.as_slice() {
+                    [head, record, rest @ ..] if head == "history" && record == "record" => rest,
+                    [head, rest @ ..] if head == "history" => rest,
+                    other => other,
+                };
+                let (_, action) = parse_cli_args(argv).unwrap_or_else(|e| panic!("{} {e:?}", context()));
+                if let CliAction::Execute { tokens } = action {
+                    parse_tokens(&tokens).unwrap_or_else(|e| panic!("{} {e}", context()));
+                }
+                checked += 1;
+            } else if let Some((_, tail)) = line.split_once("--data-urlencode \"c=") {
+                let (command, _) = tail.split_once('"').unwrap();
+                s2_engine::parse_command_str(command).unwrap_or_else(|e| panic!("{} {e}", context()));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+    println!("Parsed {checked} guide commands");
+}

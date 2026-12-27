@@ -519,7 +519,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing schema on {}", node.path))();
             }
         }
-        assert_eq!(paths.len(), 164);
+        assert_eq!(paths.len(), 166);
     }
 
     #[test]

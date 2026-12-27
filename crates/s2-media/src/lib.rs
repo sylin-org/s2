@@ -6,6 +6,7 @@ pub mod dsp;
 pub mod filter;
 pub mod fixture;
 pub mod fmp4;
+pub mod graph;
 pub mod pipeline;
 
 pub use adapter::*;

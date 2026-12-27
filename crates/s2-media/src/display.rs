@@ -1647,6 +1647,52 @@ impl ScreenPhysicsTracker {
         }
     }
 
+    pub(crate) fn observe_rgb(&mut self, image: &RawDisplayImage) -> (f32, f32) {
+        let gray = rgb_to_gray(&image.rgb);
+        let (luma, motion, _) = self.measure(image.width, image.height, &gray);
+        self.prev_gray = Some((image.width, image.height, gray));
+        (luma as f32, motion as f32)
+    }
+
+    fn measure(&self, width: u32, height: u32, gray: &[u8]) -> (f64, f64, f64) {
+        // Average scene luma (0.0..=1.0, rounded to 3 decimals)
+        let luma = if gray.is_empty() {
+            0.0
+        } else {
+            let sum: u64 = gray.iter().map(|&v| u64::from(v)).sum();
+            let mean = (sum as f64) / ((gray.len() as f64) * 255.0);
+            (mean * 1000.0).round() / 1000.0
+        };
+
+        // Frame-to-frame motion & changed pixel percentage (|delta| >= 12)
+        let (motion, changed_pct) = match &self.prev_gray {
+            Some((pw, ph, prev))
+                if *pw == width
+                    && *ph == height
+                    && prev.len() == gray.len()
+                    && !gray.is_empty() =>
+            {
+                let mut diff_sum: u64 = 0;
+                let mut changed_count: u64 = 0;
+                for (&a, &b) in prev.iter().zip(gray.iter()) {
+                    let d = a.abs_diff(b);
+                    diff_sum += u64::from(d);
+                    if d >= 12 {
+                        changed_count += 1;
+                    }
+                }
+                let raw_motion = (diff_sum as f64) / ((gray.len() as f64) * 255.0);
+                let motion = (raw_motion * 10_000.0).round() / 10_000.0;
+                let raw_pct = (changed_count as f64) * 100.0 / (gray.len() as f64);
+                let changed_pct = (raw_pct * 100.0).round() / 100.0;
+                (motion, changed_pct)
+            }
+            _ => (0.0, 0.0),
+        };
+
+        (luma, motion, changed_pct)
+    }
+
     fn compute_physics(
         &self,
         img: &RawDisplayImage,
@@ -1669,15 +1715,6 @@ impl ScreenPhysicsTracker {
         };
 
         let gray = rgb_to_gray(&sized.rgb);
-
-        // Average scene luma (0.0..=1.0, rounded to 3 decimals)
-        let luma = if gray.is_empty() {
-            0.0
-        } else {
-            let sum: u64 = gray.iter().map(|&v| u64::from(v)).sum();
-            let mean = (sum as f64) / ((gray.len() as f64) * 255.0);
-            (mean * 1000.0).round() / 1000.0
-        };
 
         // Dominant average RGB color (#rrggbb)
         let dominant_color = {
@@ -1702,32 +1739,7 @@ impl ScreenPhysicsTracker {
             }
         };
 
-        // Frame-to-frame motion & changed pixel percentage (|delta| >= 12)
-        let (motion, changed_pct) = match &self.prev_gray {
-            Some((pw, ph, prev))
-                if *pw == sized.width
-                    && *ph == sized.height
-                    && prev.len() == gray.len()
-                    && !gray.is_empty() =>
-            {
-                let mut diff_sum: u64 = 0;
-                let mut changed_count: u64 = 0;
-                for (&a, &b) in prev.iter().zip(gray.iter()) {
-                    let d = a.abs_diff(b);
-                    diff_sum += u64::from(d);
-                    if d >= 12 {
-                        changed_count += 1;
-                    }
-                }
-                let raw_motion = (diff_sum as f64) / ((gray.len() as f64) * 255.0);
-                let motion = (raw_motion * 10_000.0).round() / 10_000.0;
-                let raw_pct = (changed_count as f64) * 100.0 / (gray.len() as f64);
-                let changed_pct = (raw_pct * 100.0).round() / 100.0;
-                (motion, changed_pct)
-            }
-            _ => (0.0, 0.0),
-        };
-
+        let (luma, motion, changed_pct) = self.measure(sized.width, sized.height, &gray);
         (sized, gray, luma, dominant_color, motion, changed_pct)
     }
 }

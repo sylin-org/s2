@@ -18,6 +18,23 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
+// Playback monitors also run during loopback playback, so exclude them.
+pub(crate) fn recording_active(sources: &str) -> Option<bool> {
+    for line in sources.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let name = fields.nth(1)?;
+        if name.ends_with(".monitor") {
+            continue;
+        }
+        match fields.next_back()? {
+            "RUNNING" => return Some(true),
+            "IDLE" | "SUSPENDED" => {}
+            _ => return None,
+        }
+    }
+    Some(false)
+}
+
 pub fn namespace_audio_devices(
     cache: &Mutex<Option<CachedProbe>>,
     host: &str,
