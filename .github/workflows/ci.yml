@@ -22,6 +22,12 @@ jobs:
           rustup default stable
       - name: Install cross targets
         run: rustup target add x86_64-unknown-linux-musl x86_64-unknown-freebsd
+      - name: Isolate the cached fixture host used by wake-by-name integration tests
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 's2-wol-fixture.json'
+          '[{"hostname":"node-zero","mac":"aa:bb:cc:dd:ee:01","last_seen_ms":1}]' |
+            Set-Content -LiteralPath $cache -Encoding utf8NoBOM
+          "S2_WOL_CACHE_PATH=$cache" >> $env:GITHUB_ENV
       - name: Workspace tests
         run: cargo test --locked --workspace -- --test-threads=1
       - name: Check release automation and npm launcher
