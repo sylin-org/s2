@@ -931,7 +931,7 @@ pub(crate) use meta::hide_projection_only;
 mod tests {
     use super::*;
     fn engine() -> S2Engine {
-        S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider))
+        S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider))
     }
 
     #[test]

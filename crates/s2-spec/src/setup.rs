@@ -136,6 +136,7 @@ pub struct SetupReport {
 
 impl SetupReport {
     /// Constructs a [`SetupReport`] and automatically computes all readiness counts and flags.
+    // The public report constructor accepts independent host, caller and check data.
     #[allow(clippy::too_many_arguments)]
     pub fn from_items(
         host: String,

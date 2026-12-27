@@ -45,6 +45,11 @@ pub struct WolCache {
 }
 
 impl WolCache {
+    /// Empty, private cache. Never resolves the home directory or persists entries.
+    pub fn in_memory() -> Self {
+        Self::load_from_path(None)
+    }
+
     /// Loads the persistent WoL cache from disk (if present and readable).
     pub fn load_default() -> Self {
         Self::load_from_path(default_wol_cache_path())
@@ -528,8 +533,7 @@ mod tests {
 
     #[test]
     fn wol_cache_persists_and_resolves_hostnames() {
-        let tmp = std::env::temp_dir().join(format!("s2-wol-cache-test-{}.json", std::process::id()));
-        let _ = fs::remove_file(&tmp);
+        let tmp = crate::test_support::unique_path("wol-cache-test.json");
 
         let cache = WolCache::load_from_path(Some(tmp.clone()));
         cache.record_host_nics(

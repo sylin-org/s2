@@ -71,7 +71,7 @@ mod tests {
     use std::sync::Arc;
 
     fn fixture_engine() -> S2Engine {
-        S2Engine::new(Arc::new(FixtureAdapter))
+        S2Engine::isolated(Arc::new(FixtureAdapter))
     }
 
     fn call_tool(engine: &S2Engine, id: i64, name: &str, arguments: Value) -> Value {
@@ -442,7 +442,7 @@ mod tests {
             peer_d_queries: Arc::clone(&peer_d_queries),
             mutation_attempts: Arc::clone(&mutation_attempts),
         });
-        let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), fleet);
+        let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), fleet);
 
         let cmd = "fleet/all suitable inference vram=12GiB ram=16GiB";
 

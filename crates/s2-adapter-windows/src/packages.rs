@@ -1988,7 +1988,7 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             .expect("adapter.system_update_status");
         assert!(upd.supports_run);
 
-        let engine = s2_engine::S2Engine::new(std::sync::Arc::new(crate::WindowsAdapter::new()));
+        let engine = s2_engine::S2Engine::isolated(std::sync::Arc::new(crate::WindowsAdapter::new()));
         assert!(matches!(
             engine.execute_str("get package.manager.inventory").expect("get package.manager.inventory"),
             s2_engine::S2Response::QueryResult{..}

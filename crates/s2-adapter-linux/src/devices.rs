@@ -987,11 +987,7 @@ mod tests {
 
     #[test]
     fn scans_sysfs_fixture_with_gpu_usb_and_block_exports() {
-        let root = std::env::temp_dir().join(format!(
-            "s2-linux-sysfs-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::test_support::unique_path("linux-sysfs-test");
 
         // PCI GPU with DRM card0 and 16 GiB VRAM (use Windows-safe dir name in temp fixture)
         let gpu_dir = root.join("bus/pci/devices/0000_03_00.0");
@@ -1076,11 +1072,7 @@ mod tests {
 
     #[test]
     fn enriches_nvidia_gpu_flags_width_bottleneck_and_skips_companion_hdmi_audio() {
-        let root = std::env::temp_dir().join(format!(
-            "s2-linux-nvidia-sysfs-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::test_support::unique_path("linux-nvidia-sysfs-test");
 
         // NVIDIA RTX 3050 at slot 01:00.0: proprietary driver has no mem_info_vram_total,
         // and runs at Gen1 x8 on a Gen4 x16 card (genuine x8 vs x16 lane-width bottleneck).

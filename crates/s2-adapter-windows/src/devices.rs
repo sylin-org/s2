@@ -699,6 +699,7 @@ fn read_interface_detail_and_devinfo(
     (!path.trim().is_empty()).then_some((path, dev_data))
 }
 
+// Join the precomputed device indexes in a single enumeration pass.
 #[allow(clippy::too_many_arguments)]
 fn enumerate_pnp_devices(
     gpu_atoms: &mut [RawDeviceAtom],

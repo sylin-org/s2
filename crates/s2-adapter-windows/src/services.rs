@@ -1531,6 +1531,7 @@ fn wait_for_service_state(svc: SC_HANDLE, target: ServiceStatus, timeout: Durati
     query_status_only(svc) == Some(target)
 }
 
+// Combine SCM state with separately sampled process and dependency evidence.
 #[allow(clippy::too_many_arguments)]
 fn build_service_record(
     id: String,

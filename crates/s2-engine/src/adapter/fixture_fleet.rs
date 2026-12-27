@@ -417,7 +417,7 @@ impl FleetProvider for FixtureFleetProvider {
         if cmd.trim().eq_ignore_ascii_case("card") || cmd.trim().eq_ignore_ascii_case("this card") {
             return Ok(S2Response::Card(peer.clone()));
         }
-        let peer_engine = crate::S2Engine::new(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
+        let peer_engine = crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
         peer_engine.execute_str(cmd)
     }
 
@@ -430,7 +430,7 @@ impl FleetProvider for FixtureFleetProvider {
         peer: &MachineCard,
         req: &ResourceWireQuery,
     ) -> Result<S2Response, (FleetFailureKind, String)> {
-        let peer_engine = crate::S2Engine::new(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
+        let peer_engine = crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
         peer_engine
             .for_caller(s2_spec::TrustRing::Mesh,true).execute_wire_query_with_details(
                 req.resource,

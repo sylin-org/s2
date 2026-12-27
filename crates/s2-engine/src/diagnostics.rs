@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn telemetry_uses_typed_linq_and_preserves_unknowns() {
         use crate::{FixtureAdapter, S2Engine, S2Response};
-        let engine = S2Engine::new(std::sync::Arc::new(FixtureAdapter));
+        let engine = S2Engine::isolated(std::sync::Arc::new(FixtureAdapter));
         assert!(engine.execute_str("power select plan").is_ok());
         for (query, key, value) in [
             (

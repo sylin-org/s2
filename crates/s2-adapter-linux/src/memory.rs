@@ -707,12 +707,8 @@ Cached:          3145728 kB
 
     #[test]
     fn scans_drm_vram_fixture_and_synthesizes_gpu_pools() {
-        let base = std::env::temp_dir().join(format!(
-            "s2-linux-drm-test-{}",
-            std::process::id()
-        ));
+        let base = crate::test_support::unique_path("linux-drm-test");
         let card0_dev = base.join("card0").join("device");
-        let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&card0_dev).expect("mkdir");
         // Connector entry should be ignored
         fs::create_dir_all(base.join("card0-DP-1")).expect("mkdir connector");
@@ -986,11 +982,7 @@ NVIDIA GeForce RTX 4090, 24564, 18000, 6000, 00000000:02:00.0
 
     #[test]
     fn gates_nvidia_smi_on_pci_vendor_10de() {
-        let base = std::env::temp_dir().join(format!(
-            "s2-linux-nvidia-gate-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base = crate::test_support::unique_path("linux-nvidia-gate-test");
 
         // Intel-only host (like stone-obsidian-summit / stone-topaz-butte) -> false
         let intel_dev = base.join("bus/pci/devices/0000_00_02.0");

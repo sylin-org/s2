@@ -1,6 +1,12 @@
 use super::*;
 mod desktop;
 
+// Endpoint enumeration, capture and Media Foundation initialization share live drivers.
+pub(crate) fn live_audio_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 use s2_spec::{DeviceClass, MemoryMedium, ReceiptOutcome};
 use std::net::Ipv4Addr;
 

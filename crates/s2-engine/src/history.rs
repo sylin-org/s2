@@ -482,7 +482,7 @@ mod tests {
 
     fn fixture(capacity: usize) -> (S2Engine, Arc<History>) {
         let history = Arc::new(History::open(":memory:", capacity).unwrap());
-        let engine = S2Engine::new(Arc::new(FixtureAdapter)).with_history(history.clone());
+        let engine = S2Engine::isolated(Arc::new(FixtureAdapter)).with_history(history.clone());
         engine.set_policy(CapabilityPolicy::for_posture(PolicyPosture::OpenLanRead));
         (engine, history)
     }
@@ -585,14 +585,8 @@ mod tests {
 
     #[test]
     fn sqlite_history_reopens_and_rejects_schema_drift() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!(
-            "history-{}-{}.db",
-            std::process::id(),
-            crate::adapter::now_epoch_ms()
-        ));
-        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+        let path = crate::test_support::unique_path("history.db");
+        let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
         let store = History::open(&path, 4).unwrap();
         store.capture(&engine, PROCESSES).unwrap();
         store.capture(&engine, PROCESSES).unwrap();

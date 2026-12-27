@@ -12,7 +12,7 @@ mod tests {
     use std::sync::Arc;
 
     fn engine() -> S2Engine {
-        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
         engine.set_policy(CapabilityPolicy::for_posture(PolicyPosture::OpenLanRead));
         engine
     }

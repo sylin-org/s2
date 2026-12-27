@@ -590,11 +590,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
     #[test]
     fn resolves_lvm_dm_slaves_to_physical_nvme_and_sata_devices() {
-        let root = std::env::temp_dir().join(format!(
-            "s2-linux-lvm-slave-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::test_support::unique_path("linux-lvm-slave-test");
 
         // Single-hop LVM: dm-0 -> slaves/nvme0n1p3 -> nvme0n1 (CT500P5PSSD8)
         fs::create_dir_all(root.join("dm-0/slaves/nvme0n1p3")).expect("mkdir dm-0");

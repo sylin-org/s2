@@ -152,6 +152,9 @@ struct PolicyResponse {
 }
 
 fn policy_path_string() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     CapabilityPolicy::default_policy_path().map(|p| p.to_string_lossy().into_owned())
 }
 

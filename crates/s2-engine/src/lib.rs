@@ -279,6 +279,28 @@ impl S2Engine {
         fleet: Arc<dyn FleetProvider>,
         policy: CapabilityPolicy,
     ) -> Self {
+        Self::from_parts(adapter, fleet, policy, WolCache::load_default())
+    }
+
+    /// Use default policy and a private, empty Wake-on-LAN cache without disk access.
+    pub fn isolated(adapter: Arc<dyn SystemAdapter>) -> Self {
+        Self::isolated_with_fleet(adapter, Arc::new(NoopFleetProvider))
+    }
+
+    /// Like [`Self::isolated`], with an explicit fleet provider.
+    pub fn isolated_with_fleet(
+        adapter: Arc<dyn SystemAdapter>,
+        fleet: Arc<dyn FleetProvider>,
+    ) -> Self {
+        Self::from_parts(adapter, fleet, CapabilityPolicy::default(), WolCache::in_memory())
+    }
+
+    fn from_parts(
+        adapter: Arc<dyn SystemAdapter>,
+        fleet: Arc<dyn FleetProvider>,
+        policy: CapabilityPolicy,
+        wol_cache: WolCache,
+    ) -> Self {
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -298,7 +320,7 @@ impl S2Engine {
             display_capture_hub: Arc::new(DisplayCaptureHub::new()),
             #[cfg(feature = "media")]
             media_pipeline_hub: Arc::new(MediaPipelineHub::new()),
-            wol_cache: Arc::new(WolCache::load_default()),
+            wol_cache: Arc::new(wol_cache),
             observations: Default::default(),
             transition_samples: Default::default(),
             started_at: std::time::Instant::now(),
@@ -311,7 +333,7 @@ impl S2Engine {
         Self { caller_ring: ring, caller_read_only: read_only, ..self.clone() }
     }
 
-    /// Returns the shared persistent Wake-on-LAN host cache (`~/.s2/wol-cache.json`).
+    /// Returns the Wake-on-LAN cache shared by clones of this engine.
     pub fn wol_cache(&self) -> &Arc<WolCache> {
         &self.wol_cache
     }
@@ -783,3 +805,11 @@ impl S2Engine {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../isolated_test.rs"]
+mod isolated_test;
+
+#[cfg(test)]
+#[path = "../../test_support.rs"]
+mod test_support;

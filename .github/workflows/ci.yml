@@ -22,22 +22,16 @@ jobs:
           rustup default stable
       - name: Install cross targets
         run: rustup target add x86_64-unknown-linux-musl x86_64-unknown-freebsd
-      - name: Isolate the cached fixture host used by wake-by-name integration tests
-        run: |
-          $cache = Join-Path $env:RUNNER_TEMP 's2-wol-fixture.json'
-          '[{"hostname":"node-zero","mac":"aa:bb:cc:dd:ee:01","last_seen_ms":1}]' |
-            Set-Content -LiteralPath $cache -Encoding utf8NoBOM
-          "S2_WOL_CACHE_PATH=$cache" >> $env:GITHUB_ENV
       - name: Workspace tests
-        run: cargo test --locked --workspace -- --test-threads=1
+        run: cargo test --locked --workspace
       - name: Check release automation and npm launcher
         run: |
           python -B packaging/test_publish.py
           node --test packaging/npm/test/launcher.test.js
       - name: Minimal engine
-        run: cargo test --locked -p s2-engine --no-default-features -- --test-threads=1
+        run: cargo test --locked -p s2-engine --no-default-features
       - name: History
-        run: cargo test --locked -p s2-engine --features history history -- --test-threads=1
+        run: cargo test --locked -p s2-engine --features history history
       - name: Rule proofs
         run: cargo test --locked -p s2-engine --test verify_rules
       - name: Workspace Clippy

@@ -110,8 +110,7 @@ pub fn http_get_bytes(
         path,
         None,
         "application/x-x509-ca-cert, text/plain, */*",
-        connect_timeout,
-        read_timeout,
+        RequestTimeouts { connect_timeout, read_timeout },
     )?;
     if !(200..300).contains(&resp.status) {
         let detail = extract_error_detail(&resp.body);
@@ -138,8 +137,7 @@ pub fn http_get_json<T: DeserializeOwned>(
         path,
         None,
         "application/json",
-        connect_timeout,
-        read_timeout,
+        RequestTimeouts { connect_timeout, read_timeout },
     )?;
     decode_json_response(host, port, resp)
 }
@@ -162,8 +160,7 @@ pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
         path,
         Some(&payload),
         "application/json",
-        connect_timeout,
-        read_timeout,
+        RequestTimeouts { connect_timeout, read_timeout },
     )?;
     decode_json_response(host, port, resp)
 }
@@ -186,8 +183,7 @@ pub fn http_put_json<Req: Serialize, Resp: DeserializeOwned>(
         path,
         Some(&payload),
         "application/json",
-        connect_timeout,
-        read_timeout,
+        RequestTimeouts { connect_timeout, read_timeout },
     )?;
     decode_json_response(host, port, resp)
 }
@@ -207,8 +203,7 @@ pub fn http_delete(
         path,
         None,
         "application/json",
-        connect_timeout,
-        read_timeout,
+        RequestTimeouts { connect_timeout, read_timeout },
     )?;
     if !(200..300).contains(&resp.status) {
         let detail = extract_error_detail(&resp.body);
@@ -243,8 +238,7 @@ pub fn http_post_json_classified<B: Serialize, T: DeserializeOwned>(
         path,
         Some(&payload),
         "application/json",
-        connect_timeout,
-        read_timeout,
+        RequestTimeouts { connect_timeout, read_timeout },
     )?;
     decode_json_response_classified(host, port, resp)
 }
@@ -345,7 +339,11 @@ pub(crate) fn extract_error_detail(body: &[u8]) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RequestTimeouts {
+    connect_timeout: Duration,
+    read_timeout: Duration,
+}
+
 fn send_http_request(
     method: &str,
     host: &str,
@@ -353,8 +351,7 @@ fn send_http_request(
     path: &str,
     body: Option<&[u8]>,
     accept: &str,
-    connect_timeout: Duration,
-    read_timeout: Duration,
+    timeouts: RequestTimeouts,
 ) -> Result<HttpResponse, S2Error> {
     send_http_request_classified(
         method,
@@ -363,13 +360,11 @@ fn send_http_request(
         path,
         body,
         accept,
-        connect_timeout,
-        read_timeout,
+        timeouts,
     )
     .map_err(|(_, msg)| S2Error::Adapter(msg))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn send_http_request_classified(
     method: &str,
     host: &str,
@@ -377,8 +372,7 @@ fn send_http_request_classified(
     path: &str,
     body: Option<&[u8]>,
     accept: &str,
-    connect_timeout: Duration,
-    read_timeout: Duration,
+    timeouts: RequestTimeouts,
 ) -> Result<HttpResponse, (FleetFailureKind, String)> {
     // A synchronous fleet call can originate inside a single-threaded executor.
     let run = || -> std::io::Result<HttpResponse> {
@@ -388,7 +382,7 @@ fn send_http_request_classified(
         let result = rt.block_on(async {
             let name = host.trim().trim_matches(['[', ']']);
             let stream = tokio::time::timeout(
-                connect_timeout,
+                timeouts.connect_timeout,
                 tokio::net::TcpStream::connect((name, port)),
             )
             .await?
@@ -398,7 +392,7 @@ fn send_http_request_classified(
             })?;
             let request =
                 make_request(method, &format_host_header(host, port), path, body, accept)?;
-            exchange(stream, request, read_timeout).await
+            exchange(stream, request, timeouts.read_timeout).await
         });
         // A blocking resolver may still be finishing after the connect deadline.
         rt.shutdown_background();
@@ -886,8 +880,7 @@ mod tests {
                 "/",
                 None,
                 "*/*",
-                limit,
-                limit,
+                RequestTimeouts { connect_timeout: limit, read_timeout: limit },
             )
             .unwrap_err();
             assert_eq!(kind, FleetFailureKind::InvalidResponse);

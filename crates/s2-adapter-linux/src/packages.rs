@@ -2245,6 +2245,7 @@ pub fn build_update_tracks(managers: &[PackageManagerInfo], has_fwupd: bool) -> 
 }
 
 /// Pure assembler for [`SystemUpdateStatus`] (enables cross-platform unit testing across all distros).
+// Pass independent observations to the pure assembler without probing the host.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_system_update_status(
     managers: &[PackageManagerInfo],
@@ -2756,6 +2757,7 @@ pub fn plan_system_update_steps(
 
 /// Pure/injectable implementation of `system.update.apply` supporting dry-run plans, NixOS
 /// declarative boundaries, upfront elevation checks, and single-flight async execution.
+// Inject detected managers separately so tests can exercise the live execution plan.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_system_update_run_with_managers(
     init: InitSystem,
@@ -2975,6 +2977,7 @@ pub fn execute_system_update_run_with_managers(
 }
 
 /// Live entrypoint for `system.update.apply`.
+// Keep the scheduler and job manager separate from the public update options.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_system_update_run(
     init: InitSystem,

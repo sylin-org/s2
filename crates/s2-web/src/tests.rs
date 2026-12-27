@@ -44,12 +44,12 @@ async fn spawn_router(app: axum::Router) -> TestServer {
 }
 
 async fn spawn_fixture_server() -> TestServer {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     spawn_server(engine, ServeOptions::default()).await
 }
 
 async fn spawn_fleet_server(opts: ServeOptions) -> TestServer {
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));
@@ -994,7 +994,7 @@ fn mcp_payload(result: &Value, is_error: bool) -> Value {
 
 #[tokio::test]
 async fn lan_mcp_discovery_reflects_permitted_domains_and_fields() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     let srv = spawn_server(
         engine.clone(),
         ServeOptions {
@@ -1046,7 +1046,7 @@ async fn lan_mcp_discovery_reflects_permitted_domains_and_fields() {
 
 #[tokio::test]
 async fn lan_mcp_structured_exec_veils_paths_and_denies_predicates() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     engine.set_policy(s2_spec::CapabilityPolicy::for_posture(
         s2_spec::PolicyPosture::OpenLanRead,
     ));
@@ -1236,7 +1236,7 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
 async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     let srv_rw = spawn_fixture_server().await;
     let srv_ro = spawn_server(
-        Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+        Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter))),
         ServeOptions {
             read_only: true,
             ..ServeOptions::default()
@@ -1450,7 +1450,7 @@ async fn raw_proxy_and_local_listener_keep_separate_authority() {
     let local_addr = direct.local_addr().unwrap();
     let raw_addr = proxy.local_addr().unwrap();
     let handle = tokio::spawn(serve_listeners(
-        Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+        Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter))),
         direct,
         Some(proxy),
         ServeOptions::default(),
@@ -1832,7 +1832,7 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     // 5. In `--read-only` mode, Local caller can still adjust policy posture/overrides,
     //    while live Write/Run remains clamped to 403!
     let srv_ro = spawn_server(
-        Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+        Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter))),
         ServeOptions {
             read_only: true,
             ..ServeOptions::default()
@@ -3216,10 +3216,7 @@ async fn watch_pipeline_file_source_strictly_blocks_remote_callers() {
     assert_eq!(den_v["caller_ring"], "lan");
 
     // 2. Local caller can stream a reactive `.ppm` image via `multipart/x-mixed-replace`
-    let tmp_path = std::env::temp_dir().join(format!(
-        "s2-web-pipeline-file-{}.ppm",
-        std::process::id()
-    ));
+    let tmp_path = crate::test_support::unique_path("web-pipeline-file.ppm");
     let mut ppm = b"P6\n4 4\n255\n".to_vec();
     for _ in 0..16 {
         ppm.extend_from_slice(&[0x22, 0x88, 0xEE]);
@@ -3565,7 +3562,7 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
 
     }
 
-    let engine = Arc::new(S2Engine::new(Arc::new(DegradedServicesAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(DegradedServicesAdapter)));
     let srv = spawn_server(engine, ServeOptions::default()).await;
 
     // 1. GET /api/v1/s2?c=doctor -> indeterminate + partial coverage + gap reason
@@ -3608,7 +3605,7 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
 
 #[tokio::test]
 async fn remote_mutations_require_verified_identity_and_explicit_authorization() {
-    let engine=Arc::new(S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider)));
+    let engine=Arc::new(S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider)));
     engine.set_policy(s2_spec::CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead));
     let srv=spawn_server(engine,ServeOptions::default()).await;
     let lan_headers = [
@@ -3675,7 +3672,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
 
 #[tokio::test]
 async fn s2_04_versioned_wire_query_protocol_and_capability_caller_ring_reconciliation() {
-    let engine=Arc::new(S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider)));
+    let engine=Arc::new(S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider)));
     engine.set_policy(s2_spec::CapabilityPolicy::for_posture(s2_spec::PolicyPosture::OpenLanRead));
     let srv=spawn_server(engine,ServeOptions::default()).await;
 
@@ -3847,7 +3844,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
             )?])
         }
         fn remote_exec(&self, _peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
-            S2Engine::new(Arc::new(s2_engine::FixtureAdapter)).execute_str(cmd)
+            S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter)).execute_str(cmd)
         }
         fn supports_wire_query(&self) -> bool {
             true
@@ -3858,7 +3855,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
             req: &ResourceWireQuery,
         ) -> Result<S2Response, (FleetFailureKind, String)> {
             let domain = req.resource;
-            S2Engine::new(Arc::new(s2_engine::FixtureAdapter))
+            S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter))
                 .execute_wire_query_with_details(
                     domain,
                     req.wire_query.clone(),
@@ -3869,7 +3866,7 @@ async fn s2_04_cross_surface_query_parity_local_http_mcp_watch_and_fleet() {
         }
     }
 
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(s2_engine::FixtureAdapter),
         Arc::new(SinglePeerFixtureFleet),
     ));
@@ -4175,7 +4172,7 @@ async fn s2_05_workload_recommendation_http_exec_and_mcp_parity_under_read_only(
     }
 
     let unverified_queries = Arc::new(AtomicUsize::new(0));
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(DemoWorkloadFleet {
             unverified_queries: Arc::clone(&unverified_queries),
@@ -4617,7 +4614,7 @@ async fn fleet_wall_tile_endpoint_returns_pixel_console_telemetry_and_enforces_l
         }
     }
 
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(WallTestFleet),
     ));
@@ -4954,7 +4951,7 @@ async fn runtime_safety_lock_toggles_localhost_only_and_never_overrides_forced_r
 async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
     // 1. Read-only operator namespaces return structured Subtree payloads
     let srv = spawn_server(
-        Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+        Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter))),
         ServeOptions {
             read_only: false,
             initial_locked: true,
@@ -5062,7 +5059,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
 
     // 5. Forced --read-only allows dry_run but blocks live reboot
     let ro_srv = spawn_server(
-        Arc::new(S2Engine::new(Arc::new(FixtureAdapter))),
+        Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter))),
         ServeOptions {
             read_only: true,
             initial_locked: false,
@@ -5151,10 +5148,17 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
     let provider = MockWolAndMeshFleetProvider {
         koi: KoiSpaceSummary::default(),
     };
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(provider),
     ));
+    // Reading the cache is passive. Only the peer below is learned from fleet traffic.
+    assert!(engine.wol_cache().list().is_empty());
+    engine.wol_cache().record_host_nics(
+        "node-zero",
+        None,
+        &engine.adapter().wol_nics().unwrap(),
+    );
     let srv = spawn_server(
         engine,
         ServeOptions {
@@ -5164,7 +5168,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
     )
     .await;
 
-    // 1. GET /api/v1/s2?c=get%20power.wol.cache opportunistically seeds this host's own NIC (`node-zero`)
+    // 1. The local cache exposes the seeded fixture NIC.
     let wol_res = http_request(
         srv.addr,
         "GET",
@@ -5296,7 +5300,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         verified_machines: vec!["10.42.0.50".into()],
         ..KoiSpaceSummary::default()
     };
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(MockWolAndMeshFleetProvider { koi }),
     ));

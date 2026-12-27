@@ -175,8 +175,7 @@ mod tests {
 
     #[test]
     fn detects_init_system_from_paths_for_systemd_openrc_runit_and_unknown() {
-        let base = std::env::temp_dir().join(format!("s2-init-detect-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        let base = crate::test_support::unique_path("init-detect");
         fs::create_dir_all(&base).expect("temp dir");
 
         let missing = base.join("missing");

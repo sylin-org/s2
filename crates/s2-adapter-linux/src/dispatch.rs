@@ -88,6 +88,7 @@ pub fn namespace_get(
     ))
 }
 
+// Keep the adapter state and per-request mutation controls explicit.
 #[allow(clippy::too_many_arguments)]
 pub fn namespace_set(
     cache: &Mutex<Option<CachedProbe>>,

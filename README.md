@@ -2,7 +2,7 @@
 
 S² is a single executable for inspecting and operating Windows, Linux and FreeBSD machines. Run it once for a host summary, keep a query open to watch changes, or ask the same question across a fleet. The CLI, Web Console and MCP tools use the same [resource catalog](docs/namespaces/MANIFEST.md).
 
-**[Prelude](VISION.md#prelude) · 0.4.0** · Rust 1.92+ · MIT or Apache-2.0
+**[Prelude](VISION.md#prelude) · 0.4.1** · Rust 1.92+ · MIT or Apache-2.0
 
 ## Quick start
 

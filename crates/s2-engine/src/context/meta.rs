@@ -403,7 +403,7 @@ mod discovery_tests {
     use std::sync::Arc;
     #[test]
     fn describe_tool_for_entity_covers_typed_namespaces_and_respects_caller_ring() {
-        let engine = S2Engine::new(Arc::new(crate::FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(crate::FixtureAdapter));
         engine.set_policy(CapabilityPolicy::for_posture(
             s2_spec::PolicyPosture::OpenLanRead,
         ));
@@ -462,7 +462,7 @@ mod discovery_tests {
 
     #[test]
     fn schema_examples_use_v1_s2_routes_exclusively() {
-        let adapter = S2Engine::new(Arc::new(crate::FixtureAdapter)).adapter_info();
+        let adapter = S2Engine::isolated(Arc::new(crate::FixtureAdapter)).adapter_info();
         for domain in ResourcePath::all() {
             for example in s2_spec::describe_domain(domain, &adapter).examples {
                 let command = example.cli.strip_prefix("s2 ").unwrap();
@@ -481,7 +481,7 @@ mod discovery_tests {
 
     #[test]
     fn caller_permit_applies_to_batch_describe() {
-        let engine = S2Engine::new(Arc::new(crate::FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(crate::FixtureAdapter));
         engine.set_policy(CapabilityPolicy::for_posture(
             s2_spec::PolicyPosture::OpenLanRead,
         ));
@@ -504,7 +504,7 @@ mod discovery_tests {
 
     #[test]
     fn describe_omits_denied_fields_for_lan_ring() {
-        let engine = S2Engine::new(Arc::new(crate::FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(crate::FixtureAdapter));
         engine.set_policy(CapabilityPolicy::for_posture(
             s2_spec::PolicyPosture::OpenLanRead,
         ));
@@ -580,6 +580,13 @@ mod tracing_tests {
 
     #[test]
     fn tracing_monitor_records_timing_and_never_logs_row_payloads() {
+        // Tracing caches callsite interest globally, including across thread-local dispatches.
+        if !crate::isolated_test::in_child(
+            module_path!(),
+            "tracing_monitor_records_timing_and_never_logs_row_payloads",
+        ) {
+            return;
+        }
         const SECRET: &str = "SENTINEL_SECRET_9941";
         let mut rows = FixtureAdapter.services(None).unwrap();
         rows[0].binary_path = SECRET.into();
@@ -625,7 +632,7 @@ mod analytics_tests {
     use std::sync::Arc;
 
     fn fixture() -> S2Engine {
-        S2Engine::new(Arc::new(FixtureAdapter))
+        S2Engine::isolated(Arc::new(FixtureAdapter))
     }
 
     fn process_ids(cmd: &str) -> Vec<Value> {

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn fixture_engine() -> Arc<S2Engine> {
-    Arc::new(S2Engine::new(Arc::new(FixtureAdapter)))
+    Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)))
 }
 
 #[test]
@@ -580,7 +580,7 @@ impl crate::adapter::MediaAdapter for FlappingServiceAdapter {
 
 #[tokio::test]
 async fn watch_stream_detects_changed_fields_and_mutate_then_watch_converges() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FlappingServiceAdapter {
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FlappingServiceAdapter {
         polls: AtomicUsize::new(0),
     })));
 
@@ -917,7 +917,7 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
 #[cfg(feature = "fleet")]
 #[test]
 fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));
@@ -1046,7 +1046,7 @@ fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
 
 #[tokio::test]
 async fn watch_lan_cards_streams_discovered_peers() {
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));
@@ -1073,10 +1073,7 @@ async fn watch_lan_cards_streams_discovered_peers() {
 #[test]
 fn host_snapshot_and_diff_end_to_end() {
     let engine = fixture_engine();
-    let tmp_path = std::env::temp_dir().join(format!(
-        "s2_test_snapshot_{}.json",
-        std::process::id()
-    ));
+    let tmp_path = crate::test_support::unique_path("test-snapshot.json");
     let path_str = tmp_path.to_string_lossy().into_owned();
 
     // Capture & write snapshot
@@ -1338,7 +1335,7 @@ fn roster_self_query_never_opens_a_member_tunnel() {
             panic!("unexpected self execution")
         }
     }
-    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(SelfProvider));
+    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(SelfProvider));
     for cmd in ["fleet/all system.metric.inventory select id,current_value", "fleet/garden card"] {
         let S2Response::FleetResult { results, failures, .. } = engine.execute_str(cmd).unwrap() else {
             panic!("expected a fleet response");
@@ -1532,7 +1529,7 @@ impl crate::adapter::MediaAdapter for SocketServiceAdapter {
 
 #[test]
 fn lan_cards_filter_by_card_trust_and_ask_intents() {
-    let engine = S2Engine::with_fleet(
+    let engine = S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     );
@@ -1668,7 +1665,7 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
         })),
     });
 
-    let engine = S2Engine::with_fleet(Arc::new(SocketServiceAdapter), mock_fleet);
+    let engine = S2Engine::isolated_with_fleet(Arc::new(SocketServiceAdapter), mock_fleet);
 
     // 1. Local card enriched to Verified + s2_https_url
     match engine.execute_str("card").unwrap() {
@@ -2026,7 +2023,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
 #[cfg(feature = "fleet")]
 #[test]
 fn capability_unavailable_enriches_siblings_and_fleet_routes_namespaces() {
-    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
 
     for target in ["audio.equalizer","power.unregistered","notify.toast"]{
         assert!(matches!(engine.execute_str(&format!("get {target}")),Err(S2Error::Parse{message,hint}) if message.contains(target)&&hint.contains("describe")));
@@ -2380,7 +2377,7 @@ async fn watch_audio_spectrum_end_to_end_and_policy_exposure() {
     use futures_util::StreamExt;
     use s2_spec::AudioChannelLayout;
 
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
 
     // Verify `s2 capability.inventory` populates live policy exposure & includes system.audio.playback.spectrum
     match engine.execute_str("system.capability.inventory").unwrap() {
@@ -2483,7 +2480,7 @@ async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
     use futures_util::StreamExt;
     use s2_spec::DisplayColorMode;
 
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
 
     // 1. Subtree `display` (and `screen` moniker)
     for cmd in ["get display", "get system.display"] {
@@ -2667,7 +2664,7 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
     use futures_util::StreamExt;
     use s2_spec::DisplayCompression;
 
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
 
     // 1. `as <format>` on DomainQuery
     match parse_command_str("system.process.inventory take 5 as protobuf").unwrap() {
@@ -2957,7 +2954,7 @@ fn parse_watch_command_supports_tier0_namespaces_and_aliases() {
 async fn stream_watch_tier0_namespaces_with_fixture_adapter() {
     use futures_util::StreamExt;
 
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
 
     // 1. `system.audio.inventory` with `where`, `select` (excluding `id`!), and `take`
     let audio_spec = match parse_command_str(
@@ -3224,7 +3221,7 @@ async fn stream_watch_namespace_os_pushed_deltas_via_wait_namespace_event() {
         appearance_polls: AtomicUsize::new(0),
         waited_namespaces: Mutex::new(Vec::new()),
     });
-    let engine = Arc::new(S2Engine::new(Arc::clone(&mock) as Arc<dyn SystemAdapter>));
+    let engine = Arc::new(S2Engine::isolated(Arc::clone(&mock) as Arc<dyn SystemAdapter>));
 
     // Audio devices `changes_only` detects `changed` (volume), `added` (usb-dac), `removed` (bt-headset)
     let audio_spec = match parse_command_str(
@@ -3561,7 +3558,7 @@ fn system_events_parse_watch_and_proto_schema() {
         ])
     );
 
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     let proto = engine.proto_schema("events").expect("proto schema for events");
     assert!(proto.contains("syntax = \"proto3\";"));
     assert!(proto.contains("message SystemEventRecord"));
@@ -3668,7 +3665,7 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
 
     let (tx, _) = tokio::sync::broadcast::channel(32);
     let adapter = Arc::new(MockOsEventsAdapter { tx: tx.clone() });
-    let engine = Arc::new(S2Engine::new(adapter));
+    let engine = Arc::new(S2Engine::isolated(adapter));
 
     let spec = match parse_command_str(
         "watch system.events where category=audio.inventory and (event=connect or event=disconnect) select ts_ms,category,event,target,detail take 2 within 2s",
@@ -3681,39 +3678,59 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
 
     let mut stream = stream_watch(Arc::clone(&engine), spec);
 
-    // Push connect, volume (must be filtered out), and disconnect events over OS broadcast channel.
+    // Both selections share one pump. Wait for its initial inventory before timing
+    // delivery so thread-pool startup and timer scheduling are outside the budget.
+    // Verify unfiltered `watch events take 1` emits only the single lightweight `ready` event
+    // (no initial snapshot flood of fixture services/devices/sockets).
+    let ready_spec = match parse_command_str("watch events take 1 within 1s").unwrap() {
+        S2Command::Watch(s) => s,
+        other => panic!("expected Watch, got {other:?}"),
+    };
+    let mut ready_stream = stream_watch(Arc::clone(&engine), ready_spec);
+    let ready_ev = ready_stream
+        .next()
+        .await
+        .expect("ready event")
+        .expect("ready event ok");
+    assert_eq!(ready_ev.event, StreamEventKind::snapshot);
+    assert_eq!(ready_ev.row["category"], "system");
+    assert_eq!(ready_ev.row["event"], "ready");
+    assert_eq!(ready_ev.row["target"], "system.events");
+    assert!(ready_stream.next().await.is_none());
+    assert_eq!(tx.receiver_count(), 1);
+
+    // Push connect, volume (filtered out), and disconnect directly into the live channel.
     let started = Instant::now();
-    let tx_bg = tx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let _ = tx_bg.send(SystemEventRecord {
-            id: "aud-1".into(),
-            ts_ms: 1_700_000_000_001,
-            category: "audio.inventory".into(),
-            event: "connect".into(),
-            target: "bt-headset".into(),
-            detail: "Sony WH-1000XM5 connected".into(),
-            source: "win32/mmdevice".into(),
-        });
-        let _ = tx_bg.send(SystemEventRecord {
-            id: "aud-2".into(),
-            ts_ms: 1_700_000_000_002,
-            category: "audio.inventory".into(),
-            event: "volume".into(),
-            target: "bt-headset".into(),
-            detail: "volume=0.80".into(),
-            source: "win32/mmdevice".into(),
-        });
-        let _ = tx_bg.send(SystemEventRecord {
-            id: "aud-3".into(),
-            ts_ms: 1_700_000_000_003,
-            category: "audio.inventory".into(),
-            event: "disconnect".into(),
-            target: "bt-headset".into(),
-            detail: "Sony WH-1000XM5 disconnected".into(),
-            source: "win32/mmdevice".into(),
-        });
-    });
+    tx.send(SystemEventRecord {
+        id: "aud-1".into(),
+        ts_ms: 1_700_000_000_001,
+        category: "audio.inventory".into(),
+        event: "connect".into(),
+        target: "bt-headset".into(),
+        detail: "Sony WH-1000XM5 connected".into(),
+        source: "win32/mmdevice".into(),
+    })
+    .expect("live OS event subscriber");
+    tx.send(SystemEventRecord {
+        id: "aud-2".into(),
+        ts_ms: 1_700_000_000_002,
+        category: "audio.inventory".into(),
+        event: "volume".into(),
+        target: "bt-headset".into(),
+        detail: "volume=0.80".into(),
+        source: "win32/mmdevice".into(),
+    })
+    .expect("live OS event subscriber");
+    tx.send(SystemEventRecord {
+        id: "aud-3".into(),
+        ts_ms: 1_700_000_000_003,
+        category: "audio.inventory".into(),
+        event: "disconnect".into(),
+        target: "bt-headset".into(),
+        detail: "Sony WH-1000XM5 disconnected".into(),
+        source: "win32/mmdevice".into(),
+    })
+    .expect("live OS event subscriber");
 
     let mut collected = Vec::new();
     while let Some(item) = stream.next().await {
@@ -3741,24 +3758,6 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
     assert_eq!(collected[1].row["category"], "audio.inventory");
     assert_eq!(collected[1].row["event"], "disconnect");
     assert_eq!(collected[1].row["target"], "bt-headset");
-
-    // Verify unfiltered `watch events take 1` emits only the single lightweight `ready` event
-    // (no initial snapshot flood of fixture services/devices/sockets).
-    let ready_spec = match parse_command_str("watch events take 1 within 1s").unwrap() {
-        S2Command::Watch(s) => s,
-        other => panic!("expected Watch, got {other:?}"),
-    };
-    let mut ready_stream = stream_watch(Arc::clone(&engine), ready_spec);
-    let ready_ev = ready_stream
-        .next()
-        .await
-        .expect("ready event")
-        .expect("ready event ok");
-    assert_eq!(ready_ev.event, StreamEventKind::snapshot);
-    assert_eq!(ready_ev.row["category"], "system");
-    assert_eq!(ready_ev.row["event"], "ready");
-    assert_eq!(ready_ev.row["target"], "system.events");
-    assert!(ready_stream.next().await.is_none());
 }
 
 #[tokio::test]
@@ -3873,7 +3872,7 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
     }
 
     let flipped = Arc::new(AtomicBool::new(false));
-    let engine = Arc::new(S2Engine::new(Arc::new(MutatingReconcileAdapter {
+    let engine = Arc::new(S2Engine::isolated(Arc::new(MutatingReconcileAdapter {
         flipped: Arc::clone(&flipped),
     })));
 
@@ -3974,7 +3973,7 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
     }
 
     let (lag_tx, _) = tokio::sync::broadcast::channel(2);
-    let lag_engine = Arc::new(S2Engine::new(Arc::new(LaggingEventsAdapter {
+    let lag_engine = Arc::new(S2Engine::isolated(Arc::new(LaggingEventsAdapter {
         tx: lag_tx.clone(),
     })));
     let lag_spec = match parse_command_str(
@@ -4178,7 +4177,7 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
     let adapter = Arc::new(ReconcileFixtureAdapter {
         setup_calls: AtomicUsize::new(0),
     });
-    let engine = S2Engine::new(Arc::clone(&adapter) as Arc<dyn SystemAdapter>);
+    let engine = S2Engine::isolated(Arc::clone(&adapter) as Arc<dyn SystemAdapter>);
 
     // 1. Reconciled capabilities list (`s2 capability.inventory`)
     let caps_resp = engine.execute_str("system.capability.inventory").unwrap();
@@ -4399,7 +4398,7 @@ fn s2_04_mixed_boolean_vram_pruning_and_coverage_safety() {
             mk_card("stale-coverage", 0, "none", CoverageState::Stale),
         ],
     });
-    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), fleet);
+    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), fleet);
 
     // Queries that MUST NOT prune ANY peer (even cpu-only-confirmed!)
     for non_pruning_cmd in [
@@ -4544,7 +4543,7 @@ fn s2_04_bounded_fleet_fanout_respects_max_concurrency_and_order() {
         inflight: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
     });
-    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::clone(&fleet) as Arc<dyn FleetProvider>);
+    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::clone(&fleet) as Arc<dyn FleetProvider>);
 
     let resp = engine.execute_str("fleet/all system.compute.memory.inventory count").unwrap();
     match resp {
@@ -4674,7 +4673,7 @@ fn s2_04_per_host_vs_global_ordering_limits_aggregation_and_rejections() {
         }
     }
 
-    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(OrderingFleet));
+    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(OrderingFleet));
 
     // 1. Default PerHost scope: each peer applies `take 1`, no global aggregation
     match engine
@@ -4869,7 +4868,7 @@ fn s2_05_workload_command_parser_ask_and_local_evaluation() {
     }
 
     // 2. Local standalone evaluation (`target="this"`) does not require Koi
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     let mut spec = WorkloadSpec::for_profile(WorkloadProfile::Inference);
     spec.min_vram_mb = Some(8 * 1024);
     spec.min_ram_mb = Some(8 * 1024);
@@ -4902,7 +4901,7 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
 
     // 1. Bare moniker `console`, `tty`, and slash-keyed `console/tty1` / `console/tty2`
     for cmd in ["console.screen", "console.screen", "console/tty1.screen"] {
@@ -5195,7 +5194,7 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
 
     }
 
-    let changing_engine = Arc::new(S2Engine::new(Arc::new(ChangingConsoleAdapter {
+    let changing_engine = Arc::new(S2Engine::isolated(Arc::new(ChangingConsoleAdapter {
         polls: AtomicUsize::new(0),
     })));
     let mut change_spec = WatchSpec::for_console(ConsoleWatchTarget {
@@ -5221,7 +5220,7 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
 
 #[test]
 fn system_name_get_set_moniker_noop_validation_and_ask() {
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
 
     // 1. Capabilities include `system.host.name` with moniker `hostname` and elevation_required = true
     let caps = engine.adapter.namespace_capabilities();
@@ -5339,10 +5338,18 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
 }
 
 #[test]
+fn isolated_engines_share_wake_targets_only_with_their_own_clones() {
+    let first = S2Engine::isolated(Arc::new(FixtureAdapter));
+    first.wol_cache().record_host_nics("peer", None, &first.adapter().wol_nics().unwrap());
+    assert!(first.clone().wol_cache().lookup_hostname("peer").is_some());
+    let second = S2Engine::isolated(Arc::new(FixtureAdapter));
+    assert!(second.wol_cache().list().is_empty());
+}
+
+#[test]
 fn slice1_power_session_substrate_and_wol_end_to_end() {
-    let mut engine = S2Engine::new(Arc::new(FixtureAdapter));
-    // A clean release runner has no cached hostname for the dry-run wake below.
-    engine.wol_cache = Arc::new(WolCache::load_from_path(None));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
+    assert!(engine.wol_cache().list().is_empty());
     engine.wol_cache().record_host_nics(
         "node-zero",
         None,
@@ -5430,7 +5437,7 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
 #[cfg(feature = "fleet")]
 #[test]
 fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
 
     // 1. `fleet/<target>` canonical prefix parses identically to `fleet/<target>`
     assert_eq!(

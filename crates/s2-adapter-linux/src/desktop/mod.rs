@@ -2337,13 +2337,7 @@ mod tests {
 
     #[test]
     fn probe_drm_display_power_classifies_sleeping_awake_and_disconnected_outputs() {
-        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "s2-drm-dpms-test-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::tests::unique_temp_dir("drm-dpms");
         let drm = root.join("class").join("drm");
 
         // Bare card0 / renderD128 must be skipped cleanly.

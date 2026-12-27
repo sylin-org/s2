@@ -666,7 +666,7 @@ mod tests {
     }
 
     fn fixture_engine() -> S2Engine {
-        S2Engine::new(Arc::new(FixtureAdapter))
+        S2Engine::isolated(Arc::new(FixtureAdapter))
     }
 
     #[test]

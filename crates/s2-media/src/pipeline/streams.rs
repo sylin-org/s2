@@ -4,10 +4,22 @@ use super::*;
 // Reactive File Image Stream (`watch '.\pic.jpg' as mjpeg`)
 // ============================================================================
 
-pub(super) struct ImageSignals(linqr_fs::PathSignals);
+pub(super) struct ImageSignals(linqr_fs::PathSignals, #[cfg(test)] String);
+
+// Multiple independent pipelines may attach and detach during the same test.
+#[cfg(test)]
+static IMAGE_WATCHERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
-pub(super) static IMAGE_WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) fn watcher_count(path: &Path) -> usize {
+    let path = normalize_file_path(&path.to_string_lossy());
+    IMAGE_WATCHERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| **p == path)
+        .count()
+}
 
 impl ImageSignals {
     pub(super) fn changed(&mut self) -> bool {
@@ -18,15 +30,21 @@ impl ImageSignals {
     pub(super) fn attach(path: &str) -> Option<Self> {
         let signals = linqr_fs::fs.file_signals(path).ok()?;
         #[cfg(test)]
-        IMAGE_WATCHERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(Self(signals))
+        IMAGE_WATCHERS.lock().unwrap().push(path.to_owned());
+        Some(Self(
+            signals,
+            #[cfg(test)]
+            path.to_owned(),
+        ))
     }
 }
 
 #[cfg(test)]
 impl Drop for ImageSignals {
     fn drop(&mut self) {
-        IMAGE_WATCHERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut watchers = IMAGE_WATCHERS.lock().unwrap();
+        let index = watchers.iter().position(|p| p == &self.1).unwrap();
+        watchers.swap_remove(index);
     }
 }
 
@@ -183,6 +201,7 @@ struct FileMediaRawStreamState {
 
 /// Streams a [`DisplayStreamPacket`] feed (MJPEG / PNG / JPEG) extracted from a local
 /// multi-track video file (`FileMedia` with `want_video = true, want_audio = false`).
+// Keep the public stream controls independent of the CLI pipeline model.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_file_media_raw(
     adapter: Arc<dyn MediaAdapter>,

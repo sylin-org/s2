@@ -45,6 +45,7 @@ fn live_wave1_namespace_capabilities_and_secret_sensitivity() {
 
 #[test]
 fn live_wave1_audio_reads_and_dry_run_plans() {
+    let _guard = crate::tests::live_audio_lock();
     let adapter = WindowsAdapter::new();
     let devices = adapter
         .namespace_audio_devices()
@@ -367,7 +368,8 @@ fn live_wave1_clipboard_reads_and_dry_run_plans() {
 
 #[test]
 fn live_wave1_probe_diagnostic_and_engine_integration() {
-    let engine = s2_engine::S2Engine::new(std::sync::Arc::new(WindowsAdapter::new()));
+    let _guard = crate::tests::live_audio_lock();
+    let engine = s2_engine::S2Engine::isolated(std::sync::Arc::new(WindowsAdapter::new()));
     let adapter = WindowsAdapter::new();
 
     let devices = adapter.namespace_audio_devices().expect("audio devices");
@@ -481,6 +483,7 @@ fn live_wave1_probe_diagnostic_and_engine_integration() {
 
 #[test]
 fn live_wasapi_loopback_tap_opens_and_stops_cleanly() {
+    let _guard = crate::tests::live_audio_lock();
     use futures_util::StreamExt;
     use std::sync::atomic::Ordering;
 
@@ -515,6 +518,24 @@ fn live_wasapi_loopback_tap_opens_and_stops_cleanly() {
         .start_audio_capture(None, AudioDirection::Playback, tx, Arc::clone(&stop))
         .expect("start_audio_capture(None, Playback)");
 
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let chunk = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), rx.recv()).await });
+
+    // Shared-mode and Bluetooth endpoints can take several device periods to release.
+    // Signal before checking the received data so even a timeout requests teardown.
+    stop.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !join_handle.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "WASAPI worker still running after 3s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    join_handle.join().expect("s2-wasapi-tap thread should exit cleanly");
+
     println!(
         "=== LIVE WASAPI LOOPBACK TAP ===\ndefault_device: {:?}\ncapture_info: {:?}",
         default_pb, info
@@ -526,13 +547,7 @@ fn live_wasapi_loopback_tap_opens_and_stops_cleanly() {
     assert!(info.native_channels >= 1);
     assert!(info.sample_rate_hz >= 8_000);
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
-    let chunk = rt
-        .block_on(async { tokio::time::timeout(Duration::from_millis(500), rx.recv()).await })
+    let chunk = chunk
         .expect("timed out waiting for first RawAudioChunk")
         .expect("broadcast recv failed");
     assert_eq!(chunk.device_id, info.device_id);
@@ -542,19 +557,8 @@ fn live_wasapi_loopback_tap_opens_and_stops_cleanly() {
     assert_eq!(chunk.samples.len() % usize::from(info.native_channels), 0);
     assert!(chunk.samples.iter().all(|s| s.is_finite()));
 
-    let t_stop = std::time::Instant::now();
-    stop.store(true, Ordering::SeqCst);
-    join_handle
-        .join()
-        .expect("s2-wasapi-tap thread should exit cleanly");
-    assert!(
-        t_stop.elapsed() < Duration::from_millis(500),
-        "expected WASAPI loopback tap to stop within 500ms, took {:?}",
-        t_stop.elapsed()
-    );
-
     // 2. End-to-end S2Engine `watch playback.spectrum bins=8 take 2 every 30ms within 2s`.
-    let engine = Arc::new(s2_engine::S2Engine::new(Arc::new(WindowsAdapter::new())));
+    let engine = Arc::new(s2_engine::S2Engine::isolated(Arc::new(WindowsAdapter::new())));
     let spec = match engine
         .execute_str("watch playback.spectrum bins=8 take 2 every 30ms within 2s")
         .expect("parse watch playback.spectrum")
@@ -676,7 +680,7 @@ fn live_display_capabilities_monitors_and_gdi_preview_capture() {
     );
 
     // 5. End-to-end S2Engine integration (`display`, `display.inventory`, `get display.preview`).
-    let engine = s2_engine::S2Engine::new(Arc::new(WindowsAdapter::new()));
+    let engine = s2_engine::S2Engine::isolated(Arc::new(WindowsAdapter::new()));
     let disp_resp = engine.execute_str("display").expect("s2 display");
     assert!(matches!(disp_resp, s2_engine::S2Response::NamespaceRead(_)));
 

@@ -306,6 +306,7 @@ pub(crate) struct CommandParams {
     mime: Option<String>,
 }
 
+// The two HTTP verbs supply separate stream and blob permissions alongside content negotiation.
 #[allow(clippy::too_many_arguments)]
 async fn execute_parsed_command_response(
     state: &AppState,
@@ -608,7 +609,7 @@ mod page_tests {
 
     #[tokio::test]
     async fn scalar_count_and_exists_use_unified_wire_format_write() {
-        let engine = S2Engine::new(Arc::new(s2_engine::FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter));
         for (result, answer) in [
             (
                 S2Response::ScalarCount {
@@ -646,7 +647,7 @@ mod page_tests {
 
     #[tokio::test]
     async fn page_formats_preserve_continuation_and_v1_json_envelope() {
-        let engine = S2Engine::new(Arc::new(s2_engine::FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter));
         let page = engine
             .execute_str("system.service.inventory orderby id take 1 page")
             .unwrap();

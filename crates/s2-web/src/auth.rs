@@ -309,7 +309,7 @@ impl PolicyWatch {
 }
 
 pub(super) async fn follow_policy(engine: Arc<S2Engine>) {
-    if std::env::var("S2_POLICY_HOT_RELOAD").as_deref() == Ok("1") {
+    if !cfg!(test) && std::env::var("S2_POLICY_HOT_RELOAD").as_deref() == Ok("1") {
         if let Some(mut watch) =
             s2_spec::CapabilityPolicy::default_policy_path().and_then(PolicyWatch::open)
         {
@@ -329,16 +329,11 @@ mod policy_watch_tests {
     use std::{fs, time::Duration};
 
     async fn edit_policy(valid: bool) {
-        let engine = S2Engine::new(Arc::new(FixtureAdapter));
+        let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
         let original = CapabilityPolicy::for_posture(PolicyPosture::TrustedMesh);
         let replacement = CapabilityPolicy::for_posture(PolicyPosture::OpenLanRead);
         engine.set_policy(original.clone());
-        let dir = std::env::temp_dir().join(format!(
-            "s2-policy-{}-{}-{}",
-            std::process::id(),
-            valid,
-            current_policy_epoch()
-        ));
+        let dir = crate::test_support::unique_path("policy");
         fs::create_dir(&dir).unwrap();
         let path = dir.join("policy.json");
         fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
@@ -368,11 +363,17 @@ mod policy_watch_tests {
 
     #[tokio::test]
     async fn policy_file_edit_hot_reloads_and_bumps_policy_epoch() {
-        edit_policy(true).await
+        // Only this engine may advance the global codec epoch during the assertion.
+        if crate::isolated_test::in_child(module_path!(), "policy_file_edit_hot_reloads_and_bumps_policy_epoch") {
+            edit_policy(true).await;
+        }
     }
 
     #[tokio::test]
     async fn malformed_policy_file_edit_preserves_last_good_policy() {
-        edit_policy(false).await
+        // Only this engine may advance the global codec epoch during the assertion.
+        if crate::isolated_test::in_child(module_path!(), "malformed_policy_file_edit_preserves_last_good_policy") {
+            edit_policy(false).await;
+        }
     }
 }

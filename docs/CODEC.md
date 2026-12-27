@@ -99,7 +99,7 @@ curl -G http://127.0.0.1:7722/api/v1/s2 --data-urlencode "c=process.inventory ta
 
 ## Display compression ladder (`compression=`)
 
-The [media crate](../crates/s2-media/src/display.rs) can encode PNG in Rust when a native encoder is unavailable. Inspect the returned MIME type and encoder before choosing a decoder.
+The [media crate](../crates/s2-media/src/display/png.rs) can encode PNG in Rust when a native encoder is unavailable. Inspect the returned MIME type and encoder before choosing a decoder.
 
 | Setting | Strategy | Windows | Linux |
 |---|---|---|---|

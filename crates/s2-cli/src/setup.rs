@@ -919,7 +919,7 @@ mod tests {
                 &["sudo apt install -y ffmpeg"],
             ),
         ]));
-        let engine = S2Engine::new(Arc::new(MockSetupAdapter {
+        let engine = S2Engine::isolated(Arc::new(MockSetupAdapter {
             items: Arc::clone(&items),
         }));
 
@@ -972,7 +972,7 @@ mod tests {
             true,
             &["sudo ufw allow 7722/tcp"],
         )]));
-        let engine = S2Engine::new(Arc::new(MockSetupAdapter { items }));
+        let engine = S2Engine::isolated(Arc::new(MockSetupAdapter { items }));
 
         // 1. `--json` exits 0 without prompting or executing
         let mut executed = Vec::new();
@@ -1053,7 +1053,7 @@ mod tests {
                 &["sudo apt install -y ffmpeg"],
             ),
         ]));
-        let engine = S2Engine::new(Arc::new(MockSetupAdapter {
+        let engine = S2Engine::isolated(Arc::new(MockSetupAdapter {
             items: Arc::clone(&items),
         }));
 

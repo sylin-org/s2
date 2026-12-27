@@ -3,7 +3,7 @@ use s2_engine::{FixtureAdapter, S2Engine};
 use std::sync::Arc;
 
 fn fixture_engine() -> Arc<S2Engine> {
-    Arc::new(S2Engine::new(Arc::new(FixtureAdapter)))
+    Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)))
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn renders_host_rollup_and_doctor_cards() {
 
 #[test]
 fn renders_aggregate_columns_and_page_cursor() {
-    let engine = S2Engine::new(std::sync::Arc::new(s2_engine::FixtureAdapter));
+    let engine = S2Engine::isolated(std::sync::Arc::new(s2_engine::FixtureAdapter));
     let groups = engine.execute_str(r#"system.service.inventory group_by status aggregate '{"service_total":{"op":"count"}}'"#).unwrap();
     assert!(render_response(&groups).to_lowercase().contains("service_total"));
     let page = engine.execute_str("system.service.inventory orderby id take 1 page").unwrap();
@@ -295,7 +295,7 @@ fn mutation_receipt_renders_unavailable_and_structured_service_impact_plans() {
 fn renders_machine_card_and_lan_summary_table() {
     use s2_engine::FixtureFleetProvider;
 
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));
@@ -504,7 +504,7 @@ fn renders_snapshot_diff_and_fleet_result() {
 
 #[test]
 fn render_ask_clearly_marks_cold_catalog_and_avoids_ambiguous_ok() {
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     let ask = engine.ask("audit os issues");
     let first_domain = ask.matches[0].domain.clone();
     let text = render_response(&S2Response::Ask(ask));
@@ -533,7 +533,7 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     use s2_spec::ServiceDelta;
     use std::collections::BTreeMap;
 
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));

@@ -142,7 +142,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-windows/src/identity.r
 - Capability handle: `dxgi_capture_60hz` *(`system.display.capture`)*
 - Code and test anchor:
   - `crates/s2-adapter-windows/src/display.rs`: `DxgiCaptureSession`, `encode_wic_jpeg`, `encode_wic_png`, `DisplayCaptureSession`
-  - `crates/s2-media/src/display.rs`: `DisplayCaptureHub`, `encode_png_deflate_sub`
+  - [Display capture hub](../../crates/s2-media/src/display/capture.rs) and [PNG encoders](../../crates/s2-media/src/display/png.rs)
 
 ### 11. Zero-install live H.264/AAC fMP4 streaming via inbox Windows Media Foundation MFTs
 

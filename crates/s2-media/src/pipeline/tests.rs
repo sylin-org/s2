@@ -396,7 +396,7 @@ async fn media_pipeline_hub_shares_single_wav_encoder_and_cleans_up() {
 
 #[tokio::test]
 async fn reactive_file_ppm_plus_audio_mp4_emits_fmp4_reacts_to_disk_edit_and_forces_keyframe() {
-    let tmp_dir = std::env::temp_dir().join(format!("s2-pipeline-test-{}", now_epoch_ms()));
+    let tmp_dir = crate::test_support::unique_path("pipeline-test");
     fs::create_dir_all(&tmp_dir).unwrap();
     let ppm_path = tmp_dir.join("cover.ppm");
     fs::write(&ppm_path, make_ppm_p6(8, 8, 0x10, 0x20, 0x30)).unwrap();
@@ -522,16 +522,10 @@ async fn reactive_file_ppm_plus_audio_mp4_emits_fmp4_reacts_to_disk_edit_and_for
 
 #[tokio::test]
 async fn file_image_stream_reacts_to_file_write_and_stops_on_drop() {
-    use std::sync::atomic::Ordering;
-    let dir = std::env::temp_dir().join(format!(
-        "s2-native-image-{}-{}",
-        std::process::id(),
-        now_epoch_ms()
-    ));
+    let dir = crate::test_support::unique_path("native-image");
     fs::create_dir(&dir).unwrap();
     let path = dir.join("frame.ppm");
     fs::write(&path, make_ppm_p6(8, 8, 0, 0, 0)).unwrap();
-    let initial = IMAGE_WATCHERS.load(Ordering::SeqCst);
     let mut frames = stream_file_image_raw(
         Arc::new(FixtureAdapter),
         path.to_string_lossy().into_owned(),
@@ -541,9 +535,9 @@ async fn file_image_stream_reacts_to_file_write_and_stops_on_drop() {
         None,
         Some(Duration::from_secs(4)),
     );
-    assert_eq!(IMAGE_WATCHERS.load(Ordering::SeqCst), initial);
+    assert_eq!(watcher_count(&path), 0);
     assert_eq!(frames.next().await.unwrap().unwrap().frame.width, 8);
-    assert_eq!(IMAGE_WATCHERS.load(Ordering::SeqCst), initial + 1);
+    assert_eq!(watcher_count(&path), 1);
     fs::write(&path, make_ppm_p6(12, 8, 255, 255, 255)).unwrap();
     assert_eq!(frames.next().await.unwrap().unwrap().frame.width, 12);
     let temp = dir.join("next.ppm");
@@ -551,7 +545,7 @@ async fn file_image_stream_reacts_to_file_write_and_stops_on_drop() {
     fs::rename(temp, &path).unwrap();
     assert_eq!(frames.next().await.unwrap().unwrap().frame.width, 16);
     drop(frames);
-    assert_eq!(IMAGE_WATCHERS.load(Ordering::SeqCst), initial);
+    assert_eq!(watcher_count(&path), 0);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
@@ -600,7 +594,7 @@ fn make_extensible_float32_wav(sample_rate: u32, channels: u16, samples_f32: &[f
 
 #[test]
 fn pure_rust_wav_reader_round_trip_finite_loop_and_extensible() {
-    let tmp_dir = std::env::temp_dir().join(format!("s2-wav-reader-test-{}", now_epoch_ms()));
+    let tmp_dir = crate::test_support::unique_path("wav-reader-test");
     fs::create_dir_all(&tmp_dir).unwrap();
 
     // 1. 48 kHz stereo PCM16 WAV (2400 frames = 50ms -> 3 chunks of ~20ms: 960, 960, 480)
@@ -728,7 +722,7 @@ fn pure_rust_wav_reader_round_trip_finite_loop_and_extensible() {
 
 #[tokio::test]
 async fn media_pipeline_hub_file_wav_to_wav_and_ppm_plus_wav_to_mp4_finish_cleanly() {
-    let tmp_dir = std::env::temp_dir().join(format!("s2-file-media-hub-test-{}", now_epoch_ms()));
+    let tmp_dir = crate::test_support::unique_path("file-media-hub-test");
     fs::create_dir_all(&tmp_dir).unwrap();
 
     let wav_path = tmp_dir.join("song.wav");
@@ -888,7 +882,7 @@ async fn media_pipeline_hub_file_wav_to_wav_and_ppm_plus_wav_to_mp4_finish_clean
 #[tokio::test]
 async fn subscribed_finite_graph_delivers_bounded_preroll_gain_and_eos() {
     use crate::graph::PacketRule;
-    let path = std::env::temp_dir().join(format!("s2-trigger-{}-{}.wav", std::process::id(), now_epoch_ms()));
+    let path = crate::test_support::unique_path("trigger.wav");
     let mut samples = vec![0i16; 8 * 960];
     samples[4 * 960..5 * 960].fill(10_000);
     fs::write(&path, make_pcm16_wav(48_000, 1, &samples)).unwrap();

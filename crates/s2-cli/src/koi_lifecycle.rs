@@ -199,7 +199,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let bridge = KoiBridge::new(Some(url));
         let registrar = KoiRegistrar::pending(bridge.clone(), 7722, 17722).unwrap();
-        let engine = Arc::new(S2Engine::new(Arc::new(s2_engine::FixtureAdapter)));
+        let engine = Arc::new(S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter)));
         let (tx, rx) = oneshot::channel();
         let mut stop = Some(tx);
         let task = tokio::spawn(run(engine, CardMode::Ro, 7722, registrar, bridge, rx));

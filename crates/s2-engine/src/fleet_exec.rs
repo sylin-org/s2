@@ -493,7 +493,7 @@ mod tests {
     use std::sync::Arc;
 
     fn fleet() -> S2Engine {
-        S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider))
+        S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider))
     }
 
     fn global(command: &str) -> FleetAggregation {

@@ -590,21 +590,6 @@ pub(crate) fn attach_host(err: S2Error, host_name: &str) -> S2Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn make_temp_root(tag: &str) -> PathBuf {
-        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "s2-linux-console-test-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test root");
-        dir
-    }
-
     fn build_synthetic_buffers(
         rows: u8,
         cols: u8,
@@ -787,7 +772,7 @@ mod tests {
 
     #[test]
     fn list_vts_and_read_screen_from_simulated_dev_and_sys_roots() {
-        let root = make_temp_root("sim");
+        let root = crate::tests::unique_temp_dir("console");
         let dev_root = root.join("dev");
         let sys_root = root.join("sys");
         fs::create_dir_all(&dev_root).unwrap();

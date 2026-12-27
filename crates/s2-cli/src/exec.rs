@@ -463,6 +463,7 @@ fn write_raw_bytes<W: Write, E: Write>(
     ExitCode::SUCCESS
 }
 
+// The receipt uses the original payload metadata and independently captured output streams.
 #[allow(clippy::too_many_arguments)]
 fn write_wire_file_receipt<W: Write, E: Write>(
     dest: &str,
@@ -506,6 +507,7 @@ fn write_wire_file_receipt<W: Write, E: Write>(
     ExitCode::SUCCESS
 }
 
+// The encoder needs typed rows and the original envelope for paged results.
 #[allow(clippy::too_many_arguments)]
 fn emit_query_wire_format<W: Write, E: Write>(
     engine: &S2Engine,

@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn typed_filter_and_install_plan_use_live_ids() {
-        let engine = S2Engine::new(std::sync::Arc::new(FixtureAdapter));
+        let engine = S2Engine::isolated(std::sync::Arc::new(FixtureAdapter));
         let S2Response::QueryResult { rows, .. } = engine
             .execute_str("package.suggestion.inventory where benefit=accelerate select id,name")
             .unwrap()
@@ -147,7 +147,7 @@ mod tests {
     #[cfg(feature = "fleet")]
     #[test]
     fn fleet_filters_suggestions_on_each_host() {
-        let engine = S2Engine::with_fleet(
+        let engine = S2Engine::isolated_with_fleet(
             std::sync::Arc::new(FixtureAdapter),
             std::sync::Arc::new(crate::FixtureFleetProvider),
         );

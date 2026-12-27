@@ -334,7 +334,7 @@ mod tests {
     use crate::{FixtureAdapter, S2Engine, S2Response};
     #[test]
     fn condition_queries_share_the_readiness_evidence() {
-        let engine = S2Engine::new(std::sync::Arc::new(FixtureAdapter));
+        let engine = S2Engine::isolated(std::sync::Arc::new(FixtureAdapter));
         let rows = |cmd| match engine.execute_str(cmd).unwrap() {
             S2Response::QueryResult { rows, .. } => rows,
             _ => panic!(),

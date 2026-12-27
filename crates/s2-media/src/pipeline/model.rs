@@ -141,6 +141,7 @@ impl SignalSet {
 }
 
 /// Typed source track participating in a composed [`PipelineSpec`].
+// Boxing a source would change how callers construct this public enum.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

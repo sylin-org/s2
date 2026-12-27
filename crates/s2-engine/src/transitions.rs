@@ -643,7 +643,7 @@ mod tests {
     #[tokio::test]
     async fn transition_subscription_filters_after_diff_and_shares_work() {
         let adapter = Arc::new(SwitchingPower(AtomicU64::new(0)));
-        let engine = Arc::new(S2Engine::new(adapter.clone()));
+        let engine = Arc::new(S2Engine::isolated(adapter.clone()));
         let mut a = engine.watch(watch("watch capability.transitions take 1 within 5s"));
         let mut b=engine.watch(watch("watch system.capability.transitions where namespace=system.power.battery.present select event,previous,current every 2s take 1 within 8s --changes-only"));
         assert_eq!(adapter.0.load(Ordering::Relaxed), 0);
@@ -665,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_permissions_are_scoped_and_rechecked() {
-        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+        let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
         let spec = watch("watch capability.transitions within 2s");
         let local = observe(&engine, TrustRing::Local, false, 0);
         let mesh = observe(&engine, TrustRing::Mesh, true, 0);
@@ -723,7 +723,7 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_stream_expires_without_synthetic_changes() {
-        let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+        let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
         let mut feed = engine.watch(watch(
             "watch capability.transitions within 150ms --changes-only",
         ));

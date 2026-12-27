@@ -698,7 +698,7 @@ mod tests {
         let (sup, _) = adapter.substrate_supervisor();
         assert!(!sup.is_empty());
 
-        let engine = s2_engine::S2Engine::new(std::sync::Arc::new(crate::WindowsAdapter::new()));
+        let engine = s2_engine::S2Engine::isolated(std::sync::Arc::new(crate::WindowsAdapter::new()));
         assert!(matches!(
             engine.execute_str("get power").expect("get power"),
             s2_engine::S2Response::NamespaceRead(_)

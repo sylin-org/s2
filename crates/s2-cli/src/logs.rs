@@ -210,7 +210,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn tail_and_signals_drain_across_rotation_without_secrets() {
-        let dir = std::env::temp_dir().join(format!("s2-logs-{}", std::process::id()));
+        let dir = crate::test_support::unique_path("logs");
         fs::create_dir(&dir).unwrap();
         let log = Log::start(&Files {
             dir: Some(dir.clone()),

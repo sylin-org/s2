@@ -195,7 +195,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-linux/src/identity.rs`
   2. Add `/run/openrc/started/ntpd` plus `/etc/conf.d/ntpd` and `/etc/ntp.conf` parsers under `ClockBackend::PosixClock`. Verified live on `node-alpine`: bare-SSH `s2 get display.preview` (`62.0 KiB` PNG), 2-frame `mjpeg` (`124.3 KiB`), and `s2 clock` (`ntp.synced: true`, `ntp.server: pool.ntp.org`) all succeed without `ffmpeg`.
 - Capability handle: `linux_media_pipeline`, `linux_display_subadapters`
 - Code and test anchor:
-  - `crates/s2-media/src/display.rs`: `decode_png_rgb24`
+  - [Portable PNG decoder](../../crates/s2-media/src/display/png.rs) (`decode_png_rgb24`)
   - `crates/s2-adapter-linux/src/media.rs`: `try_decode_png_in_process`, `decode_image_file_with_probe`
   - `crates/s2-adapter-linux/src/clock.rs`: `parse_alpine_confd_ntpd_server`, `parse_ntp_conf_server`, `read_host_ntp_status`
   - Unit tests: `decode_png_rgb24_decodes_real_libz_dynamic_huffman_rgba_png`, `decode_png_works_in_process_without_ffmpeg_or_convert`, `alpine_busybox_openrc_ntpd_parsers_and_posix_clock_status`

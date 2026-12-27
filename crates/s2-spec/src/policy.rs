@@ -549,6 +549,7 @@ impl CapabilityPolicy {
     }
 
     /// Authorizes `caller` to invoke `verb` on `namespace` under this policy.
+    // Keep the full structured denial in the public policy result.
     #[allow(clippy::result_large_err)]
     pub fn check(
         &self,

@@ -28,3 +28,7 @@ pub const S2_MDNS_SERVICE_TYPE: &str = "_s2._tcp.local.";
 
 /// Default mDNS browse window in milliseconds when `S2_MDNS_TIMEOUT_MS` is unset.
 pub const DEFAULT_MDNS_TIMEOUT_MS: u64 = 500;
+
+#[cfg(test)]
+#[path = "../../test_support.rs"]
+mod test_support;

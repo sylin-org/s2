@@ -19,7 +19,7 @@ fn args(slice: &[&str]) -> Vec<String> {
 }
 
 fn fixture_engine() -> Arc<S2Engine> {
-    Arc::new(S2Engine::new(Arc::new(FixtureAdapter)))
+    Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)))
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn parses_launch_subcommand_flags() {
     assert!(parse_cli_args(&args(&["launch", "--posture", "unknown"])).is_err());
     assert!(parse_cli_args(&args(&["launch", "--bogus"])).is_err());
 
-    let override_pol = build_policy_with_posture_override(Some(PolicyPosture::TrustedMeshOps));
+    let override_pol = apply_posture(CapabilityPolicy::default(), Some(PolicyPosture::TrustedMeshOps));
     assert_eq!(override_pol.posture, PolicyPosture::TrustedMeshOps);
     assert_eq!(override_pol.defaults.run, Some(s2_spec::TrustRing::Mesh));
     assert_eq!(override_pol.defaults.write, Some(s2_spec::TrustRing::Mesh));
@@ -422,8 +422,8 @@ fn infers_mime_from_file_extensions() {
 #[tokio::test]
 async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let engine = fixture_engine();
-    let tmp_dir = std::env::temp_dir().join(format!("s2_cli_blob_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_dir = crate::test_support::unique_path("cli-blob-test");
+    std::fs::create_dir(&tmp_dir).unwrap();
 
     // 1. `s2 get clipboard.content --out <temp_file>` writes default fixture bytes cleanly
     let out_txt = tmp_dir.join("clip_out.txt");
@@ -749,9 +749,8 @@ fn count_protobuf_delimited_frames(bytes: &[u8]) -> Result<usize, String> {
 #[tokio::test]
 async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     let engine = fixture_engine();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("s2_cli_wire_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_dir = crate::test_support::unique_path("cli-wire-test");
+    std::fs::create_dir(&tmp_dir).unwrap();
 
     let expected_proc_rows = engine.adapter().processes().unwrap().len().min(2);
     assert!(expected_proc_rows >= 1);
@@ -926,9 +925,8 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
 #[tokio::test]
 async fn execute_and_emit_display_compression_jpeg_and_encoder_receipt() {
     let engine = fixture_engine();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("s2_cli_display_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_dir = crate::test_support::unique_path("cli-display-test");
+    std::fs::create_dir(&tmp_dir).unwrap();
 
     // 1. `s2 get display.preview compression=lossy --out <path>` writes encoded bytes cleanly
     let out_lossy = tmp_dir.join("preview_lossy.jpg");
@@ -1099,9 +1097,8 @@ async fn execute_and_emit_streams_multipart_cbor_seq_and_protobuf_watches() {
 #[tokio::test]
 async fn cli_watch_audio_as_wav_writes_valid_patched_wav_file() {
     let engine = fixture_engine();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("s2_cli_wav_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_dir = crate::test_support::unique_path("cli-wav-test");
+    std::fs::create_dir(&tmp_dir).unwrap();
     let out_wav = tmp_dir.join("clip.wav");
     let out_wav_str = out_wav.to_string_lossy().into_owned();
 
@@ -1219,9 +1216,8 @@ async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
 #[tokio::test]
 async fn cli_watch_reactive_ppm_file_as_multipart() {
     let engine = fixture_engine();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("s2_cli_ppm_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    let tmp_dir = crate::test_support::unique_path("cli-ppm-test");
+    std::fs::create_dir(&tmp_dir).unwrap();
     let ppm_path = tmp_dir.join("frame.ppm");
 
     // Write a tiny valid 4x4 P6 RGB PPM image
@@ -1345,7 +1341,7 @@ async fn cli_console_render_png_and_watch_stream() {
 async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
     use s2_engine::FixtureFleetProvider;
 
-    let engine = Arc::new(S2Engine::with_fleet(
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));

@@ -334,7 +334,7 @@ fn headless_s2_engine_returns_sibling_hint_and_reads_clock_and_tty_appearance() 
         InitSystem::Systemd,
         LinuxNamespaceProbe::headless_stone(),
     ));
-    let engine = S2Engine::new(headless);
+    let engine = S2Engine::isolated(headless);
 
     // `s2 set appearance.background.image foo.jpg` -> CapabilityUnavailable + sibling hint
     let err = engine
@@ -420,9 +420,7 @@ fn passive_proc_desktop_inference_prevents_gsettings_shadowing_kde_plasma() {
 
 #[test]
 fn get_console_namespace_from_handles_screen_mime_hints_and_vts_collection() {
-    let root =
-        std::env::temp_dir().join(format!("s2-linux-ns-console-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = crate::test_support::unique_path("linux-ns-console-test");
     let dev_root = root.join("dev");
     let sys_root = root.join("sys");
     fs::create_dir_all(&dev_root).unwrap();
@@ -518,8 +516,7 @@ fn get_console_namespace_from_handles_screen_mime_hints_and_vts_collection() {
 
 #[test]
 fn virtual_display_namespace_report_and_capabilities_are_zero_idle_and_read_only() {
-    let root = std::env::temp_dir().join(format!("s2-linux-ns-vd-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = crate::test_support::unique_path("linux-ns-vd-test");
     let hdmi = root.join("class/drm/card0-HDMI-A-2");
     fs::create_dir_all(&hdmi).unwrap();
     fs::write(hdmi.join("status"), "connected\n").unwrap();

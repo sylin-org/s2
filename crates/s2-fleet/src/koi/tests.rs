@@ -229,11 +229,7 @@ fn canonical_env_precedence_and_disablement() {
 fn bearer_is_local_private_and_reloaded() {
     use std::fs;
     let server = MockKoiServer::start(|_| (200, "{}".into()));
-    let path = std::env::temp_dir().join(format!(
-        "s2-token-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
+    let path = crate::test_support::unique_path("token");
     let mut options = fs::File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -414,7 +410,7 @@ fn explain_correlates_without_a_space_or_route_listing() {
     let fleet = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
         .with_koi_url(Some(server.url.clone()));
     let engine =
-        s2_engine::S2Engine::with_fleet(Arc::new(s2_engine::FixtureAdapter), Arc::new(fleet));
+        s2_engine::S2Engine::isolated_with_fleet(Arc::new(s2_engine::FixtureAdapter), Arc::new(fleet));
     let result = engine.execute_str("explain printing").unwrap();
     let s2_engine::S2Response::Explain(report) = result else {
         panic!()

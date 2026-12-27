@@ -78,7 +78,7 @@ async fn shared_router_fans_out_single_poll_to_multiple_subscribers() {
 
 #[tokio::test]
 async fn dropping_last_subscriber_stops_backing_sampler() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     let mut spec = WatchSpec::new(ResourcePath::PROCESS_INVENTORY);
     spec.interval = Duration::from_secs(3600);
     let mut a = engine.watch(spec.clone());
@@ -274,7 +274,7 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
 
     }
     let adapter = Arc::new(Counter(AtomicUsize::new(0)));
-    let engine = Arc::new(S2Engine::new(adapter.clone()));
+    let engine = Arc::new(S2Engine::isolated(adapter.clone()));
     let S2Command::Watch(mut spec) =
         crate::parse_command_str("watch system.power select source every 60s").unwrap()
     else {
@@ -315,7 +315,7 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
 
 #[tokio::test]
 async fn typed_namespace_inventory_commands_compile_before_sampling() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     for name in [
         "system.package.inventory",
         "system.package.updates",
@@ -347,7 +347,7 @@ async fn typed_namespace_inventory_commands_compile_before_sampling() {
 #[cfg(feature = "media")]
 #[tokio::test]
 async fn frame_select_merges_only_requested_payloads() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     for (command, fields) in [
         (
             "watch audio.playback.spectrum select peak,bands take 1 within 5s",

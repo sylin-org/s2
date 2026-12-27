@@ -3044,6 +3044,7 @@ mod tests {
 
     #[test]
     fn live_mf_h264_and_aac_mux_playable_fmp4() {
+        let _guard = crate::tests::live_audio_lock();
         let w = 256u32;
         let h = 144u32;
         let fps = 30u32;
@@ -3194,6 +3195,7 @@ mod tests {
 
     #[test]
     fn live_mf_encoders_work_across_worker_threads_and_adapter_hooks() {
+        let _guard = crate::tests::live_audio_lock();
         use crate::WindowsAdapter;
         use s2_engine::MediaAdapter;
 
@@ -3313,6 +3315,7 @@ mod tests {
 
     #[test]
     fn live_open_h264_encoder_with_options_auto_and_off() {
+        let _guard = crate::tests::live_audio_lock();
         use crate::WindowsAdapter;
         use s2_engine::MediaAdapter;
 
@@ -3436,6 +3439,7 @@ mod tests {
 
     #[test]
     fn live_mf_source_reader_roundtrip_mp4_video_and_audio() {
+        let _guard = crate::tests::live_audio_lock();
         use crate::WindowsAdapter;
         use s2_engine::MediaAdapter;
 

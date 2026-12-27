@@ -179,8 +179,8 @@ pub async fn open(
 #[cfg(all(test, feature = "history"))]
 #[test]
 fn record_and_filter_a_snapshot() {
-    let path = std::env::temp_dir().join(format!("s2-journal-{}.db", std::process::id()));
-    let engine = S2Engine::new(Arc::new(s2_engine::FixtureAdapter));
+    let path = crate::test_support::unique_path("journal.db");
+    let engine = S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter));
     let db = History::open(&path, 4).unwrap();
     capture(&db, &engine).unwrap();
     drop(db);

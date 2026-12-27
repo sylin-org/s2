@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn typed_readiness_supports_linq_filter_and_projection() {
         use crate::{FixtureAdapter, S2Engine, S2Response};
-        let engine = S2Engine::new(std::sync::Arc::new(FixtureAdapter));
+        let engine = S2Engine::isolated(std::sync::Arc::new(FixtureAdapter));
         let S2Response::QueryResult{rows,..}=engine.execute_str("power.readiness where wake=configured select sleep,wake,workload,unclean_recent,reboot_required").unwrap() else {panic!()};
         assert_eq!(
             rows,

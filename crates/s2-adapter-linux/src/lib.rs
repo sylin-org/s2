@@ -206,18 +206,16 @@ impl NetworkAdapter for LinuxAdapter {
 }
 
 #[cfg(test)]
+#[path = "../../test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("s2-linux-op-{label}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
+        let dir = crate::test_support::unique_path(label);
+        fs::create_dir(&dir).expect("create temp test dir");
         dir
     }
 

@@ -15,3 +15,7 @@ pub use dsp::{AudioCaptureInfo, RawAudioChunk};
 pub use pipeline::{
     AudioEncoderSession, EncodedAudioChunk, EncodedVideoChunk, VideoEncoderSession,
 };
+
+#[cfg(test)]
+#[path = "../../test_support.rs"]
+mod test_support;

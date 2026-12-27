@@ -3,7 +3,6 @@ use crate::*;
 use futures_util::StreamExt;
 use s2_spec::{AudioChannelLayout,AudioDirection,CapabilityPolicy,DisplayColorMode,PolicyPosture,PolicyVerb,TrustRing};
 use std::{fs,sync::Arc,time::Duration};
-use crate::adapter::now_epoch_ms;
 
 fn make_ppm_p6(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -159,15 +158,12 @@ fn multi_track_pipeline_parser_and_policy_targets() {
 
 #[tokio::test]
 async fn reactive_file_image_mjpeg_stream_emits_on_start_and_disk_change() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "s2-file-mjpeg-test-{}",
-        now_epoch_ms()
-    ));
+    let tmp_dir = crate::test_support::unique_path("file-mjpeg-test");
     fs::create_dir_all(&tmp_dir).unwrap();
     let ppm_path = tmp_dir.join("poster.ppm");
     fs::write(&ppm_path, make_ppm_p6(8, 8, 0x00, 0x00, 0x00)).unwrap();
 
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     let spec = WatchSpec::for_pipeline(PipelineSpec {
         passes: Vec::new(),
         sources: vec![PipelineSource::FileImage {
@@ -348,7 +344,7 @@ fn bundled_file_media_parser_slot_checker_hw_bitrate_and_policy() {
 async fn graph_sidechain_authorization_precedes_acquisition_and_sharing() {
     use graph::{MediaGraph, Node, PassNode, PortKind, SinkNode, SourceNode};
 
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     let mut policy = CapabilityPolicy::default();
     let playback = "system.audio.playback.samples";
     let mic = "system.audio.recording.samples";
@@ -454,7 +450,7 @@ fn media_pass_shell_grammar_and_http_lower_to_the_same_graph() {
 
 #[tokio::test]
 async fn media_pass_authorizes_sidechains_and_scopes_inventory_before_counts() {
-    let engine = Arc::new(S2Engine::new(Arc::new(FixtureAdapter)));
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
     let mut policy = CapabilityPolicy::default();
     for key in ["system.display.capture", "system.audio.playback.samples"] {
         policy.overrides.entry(key.into()).or_default().stream = Some(TrustRing::Mesh);
@@ -500,7 +496,7 @@ async fn media_pass_authorizes_sidechains_and_scopes_inventory_before_counts() {
 
 #[tokio::test]
 async fn media_pass_session_gate_suppresses_frames_even_after_keyframe_request() {
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     let pipeline = parsed_pipeline("watch display.capture width=160 gate by session.locked=true within 120ms as mjpeg");
     let mut sub = engine.subscribe_media_pipeline(pipeline).unwrap();
     sub.request_keyframe();

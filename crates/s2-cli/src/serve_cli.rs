@@ -228,6 +228,7 @@ async fn wait_for_console_ready(addr: SocketAddr, timeout: Duration) -> Option<S
     }
 }
 
+// Forward independent CLI launch options to the foreground and background paths.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_launch(
     addr: SocketAddr,

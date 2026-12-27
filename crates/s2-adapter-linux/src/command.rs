@@ -15,6 +15,10 @@ pub(crate) struct CmdOutput {
 }
 
 pub(crate) fn non_empty_env(key: &str) -> Option<String> {
+    // Desktop and service fixtures must never probe the operator's configuration.
+    if cfg!(test) && matches!(key, "HOME" | "XDG_CONFIG_HOME") {
+        return None;
+    }
     std::env::var(key)
         .ok()
         .map(|v| v.trim().to_owned())

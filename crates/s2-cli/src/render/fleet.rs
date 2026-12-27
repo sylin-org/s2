@@ -119,6 +119,7 @@ pub(super) fn render_diff(diff: &HostDiff) -> String {
     out
 }
 
+// Borrow the response fields directly to avoid copying peer results for rendering.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_fleet_result(
     target: &str,

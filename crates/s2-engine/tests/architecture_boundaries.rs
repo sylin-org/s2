@@ -85,7 +85,13 @@ fn contexts_own_unique_typed_paths_and_policy_keys() {
 
 #[test]
 fn fixture_describes_and_dispatches_every_resource() {
-    let engine = S2Engine::with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    assert!(engine.wol_cache().list().is_empty());
+    engine.wol_cache().record_host_nics(
+        "node-zero",
+        None,
+        &engine.adapter().wol_nics().unwrap(),
+    );
     engine.set_policy(CapabilityPolicy::default());
     let mut failures = Vec::new();
     for node in Catalog::nodes() {
@@ -424,7 +430,7 @@ fn media_inventory_is_private_typed_and_dormant_with_or_without_media() {
     assert_eq!(node.shape, Shape::Inventory);
     assert_eq!(node.default_policy.read, Some(TrustRing::Local));
     assert_eq!(node.default_policy.stream, Some(TrustRing::Local));
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     engine.set_policy(CapabilityPolicy::default());
     let desc = engine.describe_namespace(&NamespacePath::parse(name).unwrap()).unwrap();
     assert_eq!(desc.availability.implemented, cfg!(feature = "media"));

@@ -76,7 +76,10 @@ fn native_adapter() -> Arc<dyn SystemAdapter> {
 }
 
 fn build_policy_with_posture_override(posture: Option<PolicyPosture>) -> CapabilityPolicy {
-    let mut policy = CapabilityPolicy::load_or_default();
+    apply_posture(CapabilityPolicy::load_or_default(), posture)
+}
+
+fn apply_posture(mut policy: CapabilityPolicy, posture: Option<PolicyPosture>) -> CapabilityPolicy {
     if let Some(p) = posture {
         let preset = CapabilityPolicy::for_posture(p);
         policy.posture = preset.posture;
@@ -283,3 +286,7 @@ fn state_dir() -> io::Result<std::path::PathBuf> {
         .filter(|v| !v.is_empty()).map(|v| Path::new(&v).join(".s2"))
         .ok_or_else(|| io::Error::other("No home directory available"))
 }
+
+#[cfg(test)]
+#[path = "../../test_support.rs"]
+mod test_support;

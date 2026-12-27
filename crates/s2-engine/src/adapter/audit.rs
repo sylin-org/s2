@@ -419,6 +419,7 @@ fn audit_services_domain(
 
 /// Compute `DoctorReport` using compiled `LinqR` `#[rules]` policies with explicit source
 /// provenance and observation timestamp.
+// Borrow each inventory directly alongside the provenance of this observation.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_doctor_with_provenance(
     hostname: &str,

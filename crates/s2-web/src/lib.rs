@@ -432,3 +432,11 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../isolated_test.rs"]
+mod isolated_test;
+
+#[cfg(test)]
+#[path = "../../test_support.rs"]
+mod test_support;

@@ -14,7 +14,7 @@ cargo build --locked -p s2-cli
 
 ### Local LinqR development
 
-The [workspace](Cargo.toml) consumes LinqR 0.3.0 and koi-wire 2.2.0 from crates.io. A normal build needs no sibling checkout. Reproduce a suspected upstream issue in isolation with the locked version. Keep local experiments and path overrides out of submissions. Review lockfile changes for accidental source or feature changes.
+The [workspace](Cargo.toml) consumes LinqR 0.3.1 and koi-wire 2.2.0 from crates.io. A normal build needs no sibling checkout. Reproduce a suspected upstream issue in isolation with the locked version. Keep local experiments and path overrides out of submissions. Review lockfile changes for accidental source or feature changes.
 
 ## Choose the owner
 
@@ -26,10 +26,10 @@ The [workspace](Cargo.toml) consumes LinqR 0.3.0 and koi-wire 2.2.0 from crates.
 
 ## Verification
 
-Run the following from the repository root. On Windows, keep native media tests single-threaded.
+Run the following from the repository root. Use the default parallel test runner. Live Windows audio and encoder tests coordinate access to shared devices.
 
 ```powershell
-$env:RUST_TEST_THREADS = "1"
+Remove-Item Env:RUST_TEST_THREADS -ErrorAction SilentlyContinue
 cargo test -p s2-engine --test architecture_boundaries --locked
 cargo test --workspace --locked
 cargo test -p s2-cli --features history --locked
