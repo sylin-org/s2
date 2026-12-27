@@ -1,0 +1,36 @@
+{
+  "name": "@sylin-org/s2",
+  "version": "0.4.0",
+  "description": "Semantic Substrate CLI for Windows, Linux and FreeBSD",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sylin-org/s2.git",
+    "directory": "packaging/npm"
+  },
+  "bin": {
+    "s2": "bin/s2.js"
+  },
+  "files": [
+    "bin/",
+    "checksums.json"
+  ],
+  "scripts": {
+    "postinstall": "node bin/install.js",
+    "test": "node --test test/launcher.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "freebsd"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -5340,7 +5340,14 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
 
 #[test]
 fn slice1_power_session_substrate_and_wol_end_to_end() {
-    let engine = S2Engine::new(Arc::new(FixtureAdapter));
+    let mut engine = S2Engine::new(Arc::new(FixtureAdapter));
+    // A clean release runner has no cached hostname for the dry-run wake below.
+    engine.wol_cache = Arc::new(WolCache::load_from_path(None));
+    engine.wol_cache().record_host_nics(
+        "node-zero",
+        None,
+        &engine.adapter().wol_nics().unwrap(),
+    );
 
     // 1. Power status, reboot_required, and WoL NICs
     match engine.execute_str("get power").unwrap() {
