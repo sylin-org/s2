@@ -1,0 +1,9 @@
+{
+  "version": "0.4.0",
+  "algorithm": "sha256",
+  "archives": {
+    "s2-freebsd-x86_64": "de179d6d93c37dc76c6bdf8ee9529ae89a1df09f1e12e42d6ecdd143d21be8a3",
+    "s2-linux-x86_64-musl": "c4770a7a047aafcee4ca35e446f1b3910bc45569919e7c4e75f29437a506cd20",
+    "s2-windows-x86_64.exe": "bd1b45385d848d8f85a43ef135c47a2751229de3f38e437a61e81fecd9f2afb7"
+  }
+}

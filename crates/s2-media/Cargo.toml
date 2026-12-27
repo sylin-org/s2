@@ -1,10 +1,16 @@
 [package]
 name = "s2-media"
-description = "Demand-driven audio, display, encoding and media pipelines for S²."
+description = "Demand-driven audio, display, encoding, and composable LinqR media pipelines for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "media", "audio", "video", "linqr"]
+categories = ["multimedia", "multimedia::audio"]
 
 [dependencies]
 s2-spec.workspace = true

@@ -6,6 +6,10 @@ S² is a single executable for inspecting and operating Windows, Linux and FreeB
 
 ## Quick start
 
+Download a [native release](https://github.com/sylin-org/s2/releases) or use the
+[registry installation instructions](packaging/README.md#first-publication-and-installation)
+for `@sylin-org/s2` on npm and `sylin-s2` on crates.io. Both install the `s2` command.
+
 Build from the repository root. Cargo fetches LinqR 0.3.1 and koi-wire 2.2.0 from crates.io. The [locked dependencies](Cargo.lock) are sufficient for a standalone checkout.
 
 ```sh

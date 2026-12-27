@@ -1,10 +1,16 @@
 [package]
 name = "s2-fleet"
-description = "mDNS (_s2._tcp.local.) MachineCard discovery/advertising and Gear-2 HTTP WireQuery fan-out for S²."
+description = "Fleet discovery, Koi verified member IPC, trust gating, and federated query fan-out for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "fleet", "koi", "mdns", "federation"]
+categories = ["network-programming", "os"]
 
 [dependencies]
 koi-wire.workspace = true

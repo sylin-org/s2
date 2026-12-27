@@ -109,6 +109,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli(raw_args: &[String]) -> ExitCode {
+    if matches!(raw_args, [arg] if arg == "--version" || arg == "-V") {
+        println!("s2 {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if let Err(msg) = ensure_supported_os() {
         let formatted = render::render_cli_error(&msg, None, false, false);
         let _ = writeln!(io::stderr(), "{formatted}");

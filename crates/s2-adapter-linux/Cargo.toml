@@ -1,10 +1,16 @@
 [package]
 name = "s2-adapter-linux"
-description = "Native Linux procfs, sysfs (PCIe/USB/DRM/net), systemd, and OpenRC adapter for S²."
+description = "Native Linux procfs, sysfs (PCIe/USB/DRM/net), systemd, OpenRC, and runit adapter for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "linux", "procfs", "sysfs", "systemd"]
+categories = ["os::linux-apis", "os"]
 
 [dependencies]
 s2-spec.workspace = true

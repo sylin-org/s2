@@ -1,0 +1,57 @@
+{
+  "name": "@sylin-org/s2",
+  "version": "0.4.0",
+  "description": "Single-binary Semantic Substrate CLI, Web Console, and MCP server for inspecting and operating Windows, Linux, and FreeBSD machines",
+  "author": "sylin-org",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://sylin.org/s2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sylin-org/s2.git",
+    "directory": "packaging/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/sylin-org/s2/issues"
+  },
+  "keywords": [
+    "s2",
+    "semantic-substrate",
+    "cli",
+    "observability",
+    "diagnostics",
+    "fleet",
+    "homelab",
+    "mcp",
+    "linqr",
+    "koi",
+    "sylin"
+  ],
+  "bin": {
+    "s2": "bin/s2.js"
+  },
+  "files": [
+    "bin/",
+    "checksums.json",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "scripts": {
+    "postinstall": "node bin/install.js",
+    "test": "node --test test/launcher.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "freebsd"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

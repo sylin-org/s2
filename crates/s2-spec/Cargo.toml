@@ -1,10 +1,16 @@
 [package]
 name = "s2-spec"
-description = "Canonical domain archetypes, Stage-2 domain physics synthesis, LinqR policies, and semantic descriptors for S²."
+description = "Canonical resource catalog, bounded contexts, LinqR policies, and typed records for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "linqr", "system", "schema", "policy"]
+categories = ["os", "config"]
 
 [dependencies]
 linqr.workspace = true

@@ -2,34 +2,197 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: windows-latest
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  verify:
+    needs: checks
+    if: github.repository == 'sylin-org/s2'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      revision: ${{ steps.plan.outputs.revision }}
+      native: ${{ steps.plan.outputs.native }}
+      active: ${{ steps.plan.outputs.active }}
+      channel: ${{ steps.plan.outputs.channel }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Plan version and verify any existing release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B packaging/publish.py plan
+
+  release:
+    needs: verify
+    if: needs.verify.outputs.active == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Set up Rust
+        if: needs.verify.outputs.native == 'true'
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked
       - name: Check and build all three x86_64 binaries
-        run: .\scripts\build-release.ps1 -Check
-      - name: Reject lockfile drift
-        run: git diff --exit-code -- Cargo.lock
-      - name: Publish binaries and checksums
+        if: needs.verify.outputs.native == 'true'
+        run: |
+          cargo fetch --locked
+          .\scripts\build-release.ps1 -Check
+          git diff --exit-code -- Cargo.lock
+      - name: Publish new binaries and checksums at the verified commit
+        if: needs.verify.outputs.native == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $title = if ($tag -like 'v0.*') { "S²:Prelude $tag" } else { "S² $tag" }
-          gh release create "$tag" --title "$title" --verify-tag --generate-notes `
+          $flags = if ($env:TAG -match '-rc\.') { @('--prerelease') } else { @() }
+          $title = if ($env:TAG -like 'v0.*') { "S²:Prelude $($env:TAG)" } else { "S² $($env:TAG)" }
+          gh release create $env:TAG --title "$title" --target $env:GITHUB_SHA --generate-notes @flags `
             dist/s2-windows-x86_64.exe dist/s2-linux-x86_64-musl `
             dist/s2-freebsd-x86_64 dist/SHA256SUMS.txt
+      - name: Verify the public release before opening either registry job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: python -B packaging/publish.py check
+
+  npm:
+    needs: [verify, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      CHANNEL: ${{ needs.verify.outputs.channel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify GitHub asset digests and generate versioned launcher pins
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: python3 -B packaging/publish.py npm
+      - name: Test and install the exact tarball to be published
+        if: steps.package.outputs.pending == 'true'
+        working-directory: packaging/npm
+        run: |
+          npm test
+          npm pack --ignore-scripts
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/smoke" ./*.tgz
+          bin="$RUNNER_TEMP/smoke/node_modules/.bin/s2"
+          "$bin" help > /dev/null
+          "$bin" --version | grep -Fx "s2 $VERSION"
+      - name: Publish scoped package
+        if: steps.package.outputs.pending == 'true'
+        working-directory: packaging/npm
+        run: npm publish ./*.tgz --access public --tag "$CHANNEL" --ignore-scripts
+      - name: Confirm registry version
+        timeout-minutes: 16
+        run: |
+          # npm accepts the upload before the exact version is available to installers.
+          for attempt in {1..60}; do
+            if [[ "$(npm view "@sylin-org/s2@$VERSION" version --prefer-online --fetch-retries=0)" == "$VERSION" ]]; then exit 0; fi
+            sleep 15
+          done
+          exit 1
+      - name: Confirm registry integrity and install from npm
+        if: steps.package.outputs.pending == 'true'
+        working-directory: packaging/npm
+        run: |
+          package="@sylin-org/s2@$VERSION"
+          integrity="sha512-$(node -p 'require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64")' ./*.tgz)"
+          test "$(npm view "$package" dist.integrity --prefer-online)" = "$integrity"
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/installed" "$package"
+          "$RUNNER_TEMP/installed/node_modules/.bin/s2" --version | grep -Fx "s2 $VERSION"
+
+  cargo:
+    needs: [verify, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify unpublished crates in dependency order
+        id: crates
+        run: python3 -B packaging/publish.py cargo
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.crates.outputs.pending != ''
+      - name: Verify complete package set before the first upload
+        if: steps.crates.outputs.pending != ''
+        env:
+          REVISION: ${{ needs.verify.outputs.revision }}
+          PENDING: ${{ steps.crates.outputs.pending }}
+        run: |
+          python3 -B packaging/stage_cargo.py "$REVISION" "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          args=()
+          for crate in $PENDING; do args+=(-p "$crate"); done
+          cargo publish --locked --dry-run "${args[@]}"
+      - name: Select crates.io authentication
+        id: credentials
+        if: steps.crates.outputs.pending != ''
+        env:
+          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: echo "bootstrap=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        id: auth
+        if: steps.credentials.outputs.bootstrap == 'false'
+      - name: Publish verified crates in dependency order
+        if: steps.crates.outputs.pending != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          PENDING: ${{ steps.crates.outputs.pending }}
+          NEW: ${{ steps.crates.outputs.new }}
+        run: |
+          cd "$RUNNER_TEMP/source"
+          first=0
+          for crate in $PENDING; do
+            if [[ " $NEW " == *" $crate "* ]]; then
+              first=$((first+1))
+              if ((first > 5)); then sleep 610; fi
+            fi
+            cargo publish --locked -p "$crate" --no-verify
+            python3 -B "$GITHUB_WORKSPACE/packaging/publish.py" wait-cargo "$crate"
+          done
+      - name: Confirm registry versions
+        if: steps.crates.outputs.pending != ''
+        id: confirm
+        run: python3 -B packaging/publish.py cargo
+      - name: Reject incomplete publication
+        if: steps.confirm.outputs.pending != ''
+        run: exit 1

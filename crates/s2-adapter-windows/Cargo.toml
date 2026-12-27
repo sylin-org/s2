@@ -1,10 +1,16 @@
 [package]
 name = "s2-adapter-windows"
-description = "Native Win32, DXGI GPU VRAM, SetupAPI/CfgMgr32, IP Helper, and Service Control Manager adapter for S²."
+description = "Native Win32, DXGI GPU VRAM, SetupAPI/CfgMgr32, IP Helper, WASAPI, and Service Control Manager adapter for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "windows", "win32", "dxgi", "system"]
+categories = ["os::windows-apis", "os"]
 
 [dependencies]
 s2-spec.workspace = true
