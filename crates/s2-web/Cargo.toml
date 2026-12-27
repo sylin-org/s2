@@ -1,10 +1,16 @@
 [package]
 name = "s2-web"
-description = "HTTP REST, Server-Sent Events (SSE) reactive streams, and self-describing web console ingest adapter for S²."
+description = "HTTP REST API, Server-Sent Events streams, HTTP MCP transport, and embedded Web Console for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "http", "sse", "mcp", "web-console"]
+categories = ["web-programming::http-server", "network-programming"]
 
 [dependencies]
 koi-wire.workspace = true

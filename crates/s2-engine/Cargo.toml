@@ -1,10 +1,16 @@
 [package]
 name = "s2-engine"
-description = "Ingest-agnostic execution engine, Shell-Native LINQ to LinqR compiler, cold discovery (help/describe/ask), and reactive stream coordinator."
+description = "Ingest-agnostic execution engine, query parser, cold discovery, watches, and shared MCP dispatcher for S²."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "linqr", "engine", "mcp", "observability"]
+categories = ["os", "development-tools"]
 
 [features]
 default = ["media", "fleet"]

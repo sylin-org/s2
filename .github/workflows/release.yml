@@ -66,7 +66,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $flags = if ($env:TAG -match '-rc\.') { @('--prerelease') } else { @() }
-          gh release create $env:TAG --title "S² $env:TAG" --target $env:GITHUB_SHA --generate-notes @flags `
+          $title = if ($env:TAG -like 'v0.*') { "S²:Prelude $($env:TAG)" } else { "S² $($env:TAG)" }
+          gh release create $env:TAG --title "$title" --target $env:GITHUB_SHA --generate-notes @flags `
             dist/s2-windows-x86_64.exe dist/s2-linux-x86_64-musl `
             dist/s2-freebsd-x86_64 dist/SHA256SUMS.txt
       - name: Verify the public release before opening either registry job
@@ -186,6 +187,7 @@ jobs:
               if ((first > 5)); then sleep 610; fi
             fi
             cargo publish --locked -p "$crate" --no-verify
+            python3 -B "$GITHUB_WORKSPACE/packaging/publish.py" wait-cargo "$crate"
           done
       - name: Confirm registry versions
         if: steps.crates.outputs.pending != ''

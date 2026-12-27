@@ -12,7 +12,11 @@ def stage(revision, destination):
     destination.mkdir(parents=True)
     with tempfile.TemporaryFile() as archive:
         subprocess.run(
-            ["git", "archive", "--format=tar", revision, "Cargo.toml", "Cargo.lock", "crates"],
+            [
+                "git", "archive", "--format=tar", revision,
+                "Cargo.toml", "Cargo.lock", "README.md",
+                "LICENSE-MIT", "LICENSE-APACHE", "crates",
+            ],
             stdout=archive, check=True,
         )
         archive.seek(0)
@@ -27,7 +31,8 @@ def stage(revision, destination):
     for member in workspace["members"]:
         path = destination / member / "Cargo.toml"
         package = path.read_text(encoding="utf8")
-        name = tomllib.loads(package)["package"]["name"]
+        parsed = tomllib.loads(package)["package"]
+        name = parsed["name"]
         if name == "s2-cli":
             # The local package name is already owned by another project on crates.io.
             package = package.replace('name = "s2-cli"', 'name = "sylin-s2"', 1)
@@ -39,9 +44,10 @@ def stage(revision, destination):
                 f'{name} = {{ path = "{member}" }}',
                 f'{name} = {{ path = "{member}", version = "={version}" }}',
             )
-        package = package.replace(
-            "[package]\n", '[package]\nrepository = "https://github.com/sylin-org/s2"\n', 1,
-        )
+        if "repository" not in parsed:
+            package = package.replace(
+                "[package]\n", '[package]\nrepository = "https://github.com/sylin-org/s2"\n', 1,
+            )
         path.write_text(package, encoding="utf8")
     root.write_text(manifest, encoding="utf8")
     lock = destination / "Cargo.lock"

@@ -12,7 +12,6 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 REPO = "sylin-org/s2"
-BOOTSTRAP = ("v0.4.0", "f93e49cb59b96e1de4783595fa5bca8de228aa11")
 SUMS = "SHA256SUMS.txt"
 FILES = ("s2-freebsd-x86_64", "s2-linux-x86_64-musl", "s2-windows-x86_64.exe")
 CRATES = ("s2-spec", "s2-media", "s2-engine", "s2-adapter-windows", "s2-adapter-linux",
@@ -57,13 +56,7 @@ def plan():
     native = TAG not in tags
     revision = head if native else command("git", "rev-list", "-n", "1", TAG)
     subprocess.run(["git", "merge-base", "--is-ancestor", revision, head], check=True)
-    # Older releases predate automated registry publication. Only backfill known sources.
-    bootstrap = (TAG, revision) == BOOTSTRAP
-    if bootstrap and revision != head:
-        # Revisit old assets only when the publication machinery is introduced or fixed.
-        bootstrap = bool(command("git", "diff", "--name-only", "HEAD^1", "HEAD",
-                                 "--", "packaging", ".github/workflows/release.yml"))
-    active = revision == head or bootstrap
+    active = revision == head
     if not native and active:
         check_release(revision)
     output(tag=TAG, version=VERSION, revision=revision, native=str(native).lower(),
@@ -96,15 +89,20 @@ def verified_pins(sums, assets):
     return {name: entries[name] for name in sorted(FILES)}
 
 
-def registry(url):
+def fetch_text(url):
     request = Request(url, headers={"User-Agent": f"release-check (https://github.com/{REPO})"})
     try:
         with urlopen(request, timeout=30) as response:
-            return json.load(response)
+            return response.read().decode("utf8")
     except HTTPError as e:
         if e.code != 404:
             raise
         return None
+
+
+def registry(url):
+    text = fetch_text(url)
+    return None if text is None else json.loads(text)
 
 
 def npm():
@@ -115,8 +113,6 @@ def npm():
     pins = check_release()
     manifest = {"version": VERSION, "algorithm": "sha256", "archives": pins}
     pin_path = NPM / "checksums.json"
-    if TAG == BOOTSTRAP[0] and json.loads(pin_path.read_text(encoding="utf8")) != manifest:
-        raise ValueError("Previously reviewed release pins changed")
     pkg["version"] = VERSION
     for path, obj in [(pkg_path, pkg), (pin_path, manifest)]:
         path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
@@ -124,6 +120,13 @@ def npm():
     if info is not None and info["repository"]["url"] != pkg["repository"]["url"]:
         raise ValueError("Registry package points at a different repository")
     published = info is not None and VERSION in info["versions"]
+    channel = "next" if "-" in VERSION else "latest"
+    if not published and info is not None:
+        current = info.get("dist-tags", {}).get(channel)
+        if current and version_key(f"v{current}") > version_key(TAG):
+            raise ValueError(
+                f"Refusing to move npm {channel!r} tag backward from {current} to {VERSION}"
+            )
     output(pending=str(not published).lower())
 
 
@@ -147,5 +150,43 @@ def cargo():
     output(pending=" ".join(pending), new=" ".join(new))
 
 
+def sparse_index_url(name):
+    lower = name.lower()
+    if len(lower) == 1:
+        prefix = "1"
+    elif len(lower) == 2:
+        prefix = "2"
+    elif len(lower) == 3:
+        prefix = f"3/{lower[0]}"
+    else:
+        prefix = f"{lower[:2]}/{lower[2:4]}"
+    return f"https://index.crates.io/{prefix}/{lower}"
+
+
+def wait_cargo(name=None, attempts=24, delay=5):
+    name = name or sys.argv[2]
+    url = sparse_index_url(name)
+    for attempt in range(attempts):
+        text = fetch_text(url)
+        if text is not None:
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if entry.get("vers") == VERSION:
+                    if entry.get("yanked"):
+                        raise ValueError(f"{name} {VERSION} is yanked in crates.io index")
+                    return
+        if attempt + 1 < attempts:
+            time.sleep(delay)
+    raise TimeoutError(f"Timed out waiting for {name} {VERSION} in crates.io sparse index")
+
+
 if __name__ == "__main__":
-    {"plan": plan, "check": check_release, "npm": npm, "cargo": cargo}[sys.argv[1]]()
+    {
+        "plan": plan,
+        "check": check_release,
+        "npm": npm,
+        "cargo": cargo,
+        "wait-cargo": wait_cargo,
+    }[sys.argv[1]]()

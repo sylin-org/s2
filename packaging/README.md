@@ -46,15 +46,17 @@ publishes in dependency order and checks the registry again.
 
 ### First publication and installation
 
-The automation recognizes the existing `v0.4.0` commit and its reviewed pins
-when the release scripts land. It can fill missing registry entries without
-rebuilding that release. The [Cargo staging script](stage_cargo.py) exports only
-tracked source from the release commit into a fresh directory. It adds exact
-sibling dependency requirements, repository metadata and the public Cargo name
-`sylin-s2`. The local package stays `s2-cli`, a name owned by another project on
-crates.io. Both produce the `s2` executable. Initial creation of nine crates
-includes four 610-second waits for the [registry rate limit](https://crates.io/docs/rate-limits).
-Allow at least an hour of token lifetime after the dry run.
+When a new workspace version merges to `main`, the workflow builds native
+binaries, publishes the GitHub Release (`S²:Prelude v0.x.y` for `0.*` releases),
+and publishes both `@sylin-org/s2` on npm and all nine crates on crates.io. The
+[Cargo staging script](stage_cargo.py) exports only tracked source, READMEs, and
+license files from the release commit into a fresh directory. It adds exact
+sibling dependency requirements and the public Cargo name `sylin-s2`. The local
+package stays `s2-cli`, a name owned by another project on crates.io. Both
+produce the `s2` executable. Initial creation of nine crates includes four
+610-second waits for the [registry rate limit](https://crates.io/docs/rate-limits)
+and sparse-index confirmation between chained sibling crates. Allow at least an
+hour of token lifetime after the dry run.
 
 After publication choose one installation method.
 

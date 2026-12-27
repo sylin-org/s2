@@ -13,22 +13,36 @@ from stage_cargo import stage
 
 
 class PublicationTests(unittest.TestCase):
-    def test_cargo_staging_uses_public_names_and_exact_pins(self):
+    def test_cargo_staging_uses_public_names_metadata_and_exact_pins(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "stage"
             stage("HEAD", root)
+            self.assertTrue((root / "README.md").is_file())
+            self.assertTrue((root / "LICENSE-MIT").is_file())
+            self.assertTrue((root / "LICENSE-APACHE").is_file())
             workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))["workspace"]
+            ws_pkg = workspace["package"]
+            self.assertEqual(ws_pkg["repository"], "https://github.com/" + p.REPO)
+            self.assertEqual(ws_pkg["homepage"], "https://sylin.org/s2")
+            self.assertTrue(ws_pkg["authors"])
             names = set()
             for member in workspace["members"]:
-                crate = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf8"))
-                name = crate["package"]["name"]
+                crate_dir = root / member
+                crate = tomllib.loads((crate_dir / "Cargo.toml").read_text(encoding="utf8"))
+                pkg = crate["package"]
+                name = pkg["name"]
                 names.add(name)
-                self.assertEqual(crate["package"]["repository"], "https://github.com/" + p.REPO)
+                self.assertTrue(pkg["description"])
+                self.assertTrue(pkg["keywords"])
+                self.assertLessEqual(len(pkg["keywords"]), 5)
+                self.assertTrue(pkg["categories"])
+                readme_path = (crate_dir / pkg["readme"]).resolve()
+                self.assertTrue(readme_path.is_file(), f"Missing readme for {name}: {readme_path}")
                 if name == "sylin-s2":
                     self.assertEqual(crate["bin"][0]["name"], "s2")
                 else:
                     dep = workspace["dependencies"][name]
-                    self.assertEqual(dep["version"], "=" + workspace["package"]["version"])
+                    self.assertEqual(dep["version"], "=" + ws_pkg["version"])
             self.assertEqual(names, set(p.CRATES))
             lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf8"))
             locked = {pkg["name"] for pkg in lock["package"] if "source" not in pkg}
@@ -45,9 +59,9 @@ class PublicationTests(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_REF="refs/heads/dev"), self.assertRaises(ValueError):
             p.plan()
 
-    def simulate(self, tags, revision="head", changed=""):
+    def simulate(self, tags, revision="head"):
         def git(*args):
-            return {"rev-parse": "head", "tag": tags, "rev-list": revision, "diff": changed}[args[1]]
+            return {"rev-parse": "head", "tag": tags, "rev-list": revision}[args[1]]
 
         with (patch.dict(os.environ, GITHUB_REF="refs/heads/main",
                          GITHUB_REPOSITORY=p.REPO, GITHUB_SHA="head"),
@@ -65,19 +79,6 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual((old["active"], checked), ("false", False))
         with self.assertRaises(ValueError):
             self.simulate("v999999.0.0")
-
-    def test_initial_rollout_only_backfills_reviewed_assets(self):
-        tag, revision = p.BOOTSTRAP
-        with patch.object(p, "TAG", tag):
-            result, checked = self.simulate(tag, revision, "packaging/publish.py")
-            self.assertEqual((result["native"], result["active"], checked), ("false", "true", True))
-            self.assertEqual(result["revision"], revision)
-            result, checked = self.simulate(tag, revision)
-            self.assertEqual((result["active"], checked), ("false", False))
-            result, checked = self.simulate(tag, "different", "packaging/publish.py")
-            self.assertEqual((result["active"], checked), ("false", False))
-        with patch.object(p, "command", return_value="different"), self.assertRaises(ValueError):
-            p.check_release(revision)
 
     def test_missing_duplicate_or_changed_digest(self):
         digest = hashlib.sha256(b"sample").hexdigest()
@@ -104,6 +105,29 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(pins["version"], "7.8.9")
             self.assertEqual(pins["archives"], {"file": "a"*64})
 
+    def test_npm_rejects_channel_rollback_on_stale_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "package.json"
+            pkg.write_bytes((p.NPM / pkg.name).read_bytes())
+            existing = {
+                "repository": {"url": f"git+https://github.com/{p.REPO}.git"},
+                "versions": {"0.5.0": {}},
+                "dist-tags": {"latest": "0.5.0"},
+            }
+            with (patch.object(p, "NPM", root), patch.object(p, "VERSION", "0.4.1"),
+                  patch.object(p, "TAG", "v0.4.1"), patch.object(p, "registry", return_value=existing),
+                  patch.object(p, "check_release", return_value={"file": "a"*64})):
+                with self.assertRaises(ValueError):
+                    p.npm()
+            existing["versions"]["0.4.1"] = {}
+            with (patch.object(p, "NPM", root), patch.object(p, "VERSION", "0.4.1"),
+                  patch.object(p, "TAG", "v0.4.1"), patch.object(p, "registry", return_value=existing),
+                  patch.object(p, "check_release", return_value={"file": "a"*64}),
+                  patch.object(p, "output") as output):
+                p.npm()
+                output.assert_called_once_with(pending="false")
+
     def test_partial_cargo_retry_and_name_collision(self):
         published = {"crate": {"repository": "https://github.com/" + p.REPO},
                      "versions": [{"num": p.VERSION, "yanked": False}]}
@@ -115,6 +139,26 @@ class PublicationTests(unittest.TestCase):
         with (patch.object(p.time, "sleep"), patch.object(p, "registry", return_value=published),
               self.assertRaises(ValueError)):
             p.cargo()
+
+    def test_sparse_index_url_and_wait_cargo(self):
+        self.assertEqual(
+            p.sparse_index_url("s2-spec"),
+            "https://index.crates.io/s2/-s/s2-spec",
+        )
+        self.assertEqual(
+            p.sparse_index_url("sylin-s2"),
+            "https://index.crates.io/sy/li/sylin-s2",
+        )
+        with (patch.object(p, "VERSION", "0.4.1"), patch.object(p.time, "sleep"),
+              patch.object(p, "fetch_text", side_effect=[
+                  None,
+                  '{"vers":"0.4.1","yanked":false}\n',
+              ])):
+            p.wait_cargo("s2-spec", attempts=3, delay=0)
+        with (patch.object(p, "VERSION", "0.4.1"), patch.object(p.time, "sleep"),
+              patch.object(p, "fetch_text", return_value=None)):
+            with self.assertRaises(TimeoutError):
+                p.wait_cargo("s2-spec", attempts=2, delay=0)
 
 
 if __name__ == "__main__":

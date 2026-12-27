@@ -4,7 +4,13 @@ description = "Native FreeBSD sysctl, ZFS, GEOM, pciconf, rc.d, sockstat, and OS
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["s2", "freebsd", "sysctl", "zfs", "rc"]
+categories = ["os::unix-apis", "os"]
 
 [dependencies]
 s2-spec.workspace = true
