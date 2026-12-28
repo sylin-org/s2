@@ -200,7 +200,8 @@ mod tests {
     fn replacing_a_running_image_changes_inode_without_truncation() {
         let d = std::env::temp_dir().join(format!("s2-atomic-{}", std::process::id()));
         fs::create_dir(&d).unwrap();
-        let exe = d.join("running");
+        // Keep the basename `sleep` so multicall coreutils/busybox dispatches it.
+        let exe = d.join("sleep");
         fs::copy("/bin/sleep", &exe).unwrap();
         let original = exe.metadata().unwrap().ino();
         let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
