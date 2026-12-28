@@ -51,7 +51,7 @@ impl MdnsFleetProvider {
             if let S2Response::Card(mut card) = resp {
                 card.address = parsed.host;
                 card.port = u64::from(parsed.port);
-                let key = card.id.to_ascii_lowercase();
+                let key = crate::koi::label(&card.id);
                 seen_endpoints.insert(endpoint_key);
                 cards.entry(key).or_insert(card);
             }
@@ -89,7 +89,7 @@ fn browse_mdns_cards(
         match receiver.recv_timeout(remaining) {
             Ok(ServiceEvent::ServiceResolved(info)) => {
                 if let Some(card) = service_info_to_card(&info) {
-                    let key = card.id.to_ascii_lowercase();
+                    let key = crate::koi::label(&card.id);
                     if let Ok(port_u16) = u16::try_from(card.port) {
                         seen_endpoints.insert((card.address.to_ascii_lowercase(), port_u16));
                     }

@@ -14,9 +14,9 @@ impl S2Engine {
         } = read;
         let name = node.path;
         match name {
-            "system.media.pipeline.inventory" => rows(
-                self.caller_ring, path, &self.media_inventory(), q, details,
-            ),
+            "system.media.pipeline.inventory" => {
+                rows(self.caller_ring, path, &self.media_inventory(), q, details)
+            }
             "system.audio.inventory" => {
                 let mut d = self.adapter.namespace_audio_devices()?;
                 for item in &mut d {
@@ -32,7 +32,7 @@ impl S2Engine {
                     let mut primary = d.iter().filter(|v| v.primary);
                     primary.next().filter(|_| primary.next().is_none())
                 };
-                value(
+                self.value(
                     path,
                     match name {
                         "system.display.primary" => json!(m.map(|m| &m.id)),
@@ -48,7 +48,7 @@ impl S2Engine {
                     let r = self.adapter.namespace_get(&child, None)?;
                     fields[k] = json!(r.value)["value"].clone();
                 }
-                value(path, fields)
+                self.value(path, fields)
             }
 
             _ if name.starts_with(PLAY) || name.starts_with(REC) => self.audio_read(
@@ -67,15 +67,14 @@ impl S2Engine {
             "system.console.screen" => {
                 self.execute_console_read(path, path.item_key.as_deref(), mime, out)
             }
-            "system.clipboard" if mime.is_none() => value(
+            "system.clipboard" if mime.is_none() => self.value(
                 path,
                 json!({"formats":self.adapter.namespace_clipboard_mimes()?}),
             ),
             "system.clipboard.content" => self
                 .adapter
                 .namespace_get(&provider("system.clipboard")?, mime)
-                .map(S2Response::NamespaceRead)
-                .map(|r| retag(r, path)),
+                .and_then(|r| self.read_report(path, r.value)),
             "system.clipboard.formats" => rows(
                 self.caller_ring,
                 path,
@@ -101,14 +100,15 @@ impl S2Engine {
             _ => self
                 .adapter
                 .namespace_get(path, mime)
-                .map(S2Response::NamespaceRead)
+                .and_then(|r| self.read_report(path, r.value))
                 .map_err(|e| self.enrich_capability_unavailable(e)),
         }
     }
     pub(crate) fn media_inventory(&self) -> Vec<s2_spec::context::desktop::MediaPipelineRecord> {
         #[cfg(feature = "media")]
         {
-            self.media_pipeline_hub.inventory(|target| self.authorize_media_target(target).is_ok())
+            self.media_pipeline_hub
+                .inventory(|target| self.authorize_media_target(target).is_ok())
         }
         #[cfg(not(feature = "media"))]
         Vec::new()
@@ -141,7 +141,7 @@ impl S2Engine {
         details: bool,
     ) -> Result<S2Response, S2Error> {
         if path.canonical == "system.audio.recording.active" && path.item_key.is_none() {
-            return value(path, json!(self.adapter.recording_active()));
+            return self.value(path, json!(self.adapter.recording_active()));
         }
         let dir = if root == PLAY {
             AudioDirection::Playback
@@ -162,7 +162,7 @@ impl S2Engine {
                 .ok_or_else(|| missing(path))?;
             let mut v = json!(item);
             v["active"] = Value::Null;
-            return leaf(path, root, v);
+            return self.leaf(path, root, v);
         }
         if path.canonical.ends_with(".inventory") {
             return rows(self.caller_ring, path, &devices, q, details);
@@ -174,7 +174,7 @@ impl S2Engine {
         let mut v = json!(summary);
         v["inventory"] = json!(devices);
         v["complete"] = json!(true);
-        leaf(path, root, v)
+        self.leaf(path, root, v)
     }
     pub(crate) fn execute_console_read(
         &self,
@@ -187,14 +187,6 @@ impl S2Engine {
             .adapter
             .namespace_console_screen(vt_key)
             .map_err(|e| self.enrich_capability_unavailable(e))?;
-
-        let backend = self
-            .adapter
-            .namespace_capabilities()
-            .into_iter()
-            .find(|d| d.namespace == "system.console.screen")
-            .map(|d| d.backend)
-            .unwrap_or_else(|| self.adapter.info().adapter_id);
 
         let norm_hint =
             mime_hint.map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase());
@@ -254,14 +246,7 @@ impl S2Engine {
             NamespaceValue::ConsoleScreen(screen)
         };
 
-        Ok(S2Response::NamespaceRead(NamespaceReadReport {
-            namespace: path.canonical.clone(),
-            kind: NamespaceKind::Property,
-            access: NamespaceAccess::Ro,
-            sensitivity: NamespaceSensitivity::Secret,
-            backend,
-            value,
-        }))
+        self.read_report(path, value)
     }
 
     #[cfg(not(feature = "media"))]
@@ -341,21 +326,10 @@ impl S2Engine {
 
         let len = encoded.bytes.len();
         let mode = opts.mode.as_str();
-        let backend = self
-            .adapter
-            .namespace_capabilities()
-            .into_iter()
-            .find(|d| d.namespace == "system.display.capture")
-            .map(|d| d.backend)
-            .unwrap_or_else(|| self.adapter.info().adapter_id);
 
-        Ok(S2Response::NamespaceRead(NamespaceReadReport {
-            namespace: path.canonical.clone(),
-            kind: NamespaceKind::Property,
-            access: NamespaceAccess::Ro,
-            sensitivity: NamespaceSensitivity::Secret,
-            backend,
-            value: NamespaceValue::Blob {
+        self.read_report(
+            path,
+            NamespaceValue::Blob {
                 mime: encoded.mime.clone(),
                 bytes: len as u64,
                 text: None,
@@ -365,7 +339,7 @@ impl S2Engine {
                 ),
                 raw_bytes: encoded.bytes,
             },
-        }))
+        )
     }
     pub(crate) fn write_control(
         &self,

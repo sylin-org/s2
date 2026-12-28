@@ -147,7 +147,7 @@ impl S2Engine {
             else {
                 return Err(missing(path));
             };
-            return value(
+            return self.value(
                 path,
                 json!({"revision":s2_spec::RESOURCE_QUERY_PROTOCOL_VERSION,"count":rows.len(),"inventory":rows}),
             );
@@ -163,7 +163,7 @@ impl S2Engine {
         else {
             return Err(missing(path));
         };
-        leaf(path, "system.capability", select_item(path, &rows)?)
+        self.leaf(path, "system.capability", select_item(path, &rows)?)
     }
 
     pub(super) fn catalog_for_caller(
@@ -245,67 +245,60 @@ impl S2Engine {
     }
 }
 
+/// Bind a single declaration to live evidence without probing setup on a read.
+fn descriptor(n: &ResourceNode, providers: &[NamespaceDescriptor]) -> NamespaceDescriptor {
+    let contract = n.provider;
+    let provider = providers
+        .iter()
+        .find(|p| p.namespace == n.path)
+        .or_else(|| {
+            let source = contract.inherits_from?;
+            providers.iter().find(|p| p.namespace == source)
+        });
+    let mut d = s2_spec::context::meta::resource_descriptor(
+        n.path,
+        provider.map_or_else(
+            || {
+                if contract.required_feature == Some("media") {
+                    "s2/media"
+                } else {
+                    "s2/observation"
+                }
+            },
+            |p| p.backend.as_str(),
+        ),
+    );
+    if let Some(p) = provider {
+        d.availability = p.availability.clone();
+        if p.namespace == n.path {
+            d.item_properties = p.item_properties.clone();
+        }
+    } else if contract.require_explicit_provider {
+        d.availability.implemented = false;
+        d.availability.unavailable_reason = Some(format!("No provider for {}", n.path));
+    }
+    d
+}
 pub(crate) fn descriptors(providers: &[NamespaceDescriptor]) -> Vec<NamespaceDescriptor> {
-    Catalog::nodes()
-        .map(|n| {
-            // Derived resources inherit availability from the native observation
-            // they consume. Never advertise a missing backend as implemented.
-            let native = match n.path {
-                "system.console" => "system.console.screen",
-                "system.display.primary" | "system.display.width" | "system.display.height" => {
-                    "system.display.inventory"
-                }
-                "system.clipboard.content" => "system.clipboard",
-                "system.clock.ntp" => "system.clock",
-                "system.session.locked" | "system.session.inventory" | "system.host.uptime" => {
-                    "system.session"
-                }
-                "system.thermal" | "system.thermal.pressure" => "system.thermal.readings",
-                "system.power.wake_on_lan" => "system.power.wake_on_lan.inventory",
-                "system.condition" => "system.condition.inventory",
-                "system.package" => "system.package.inventory",
-                "system.package.manager" => "system.package.manager.inventory",
-                "system.package.suggestion" => "system.package.suggestion.inventory",
-                name if name.starts_with(BAT) => "system.power.battery.inventory",
-                name if name.starts_with(PLAY) => "system.audio.playback.inventory",
-                name if name.starts_with(REC) => "system.audio.recording.inventory",
-                name if name.starts_with("system.power.") && n.shape == Shape::Read => {
-                    "system.power.source"
-                }
-                name => name,
-            };
-            let p = providers
-                .iter()
-                .find(|p| p.namespace == n.path)
-                .or_else(|| providers.iter().find(|p| p.namespace == native));
-            let mut d = s2_spec::context::meta::resource_descriptor(
-                n.path,
-                p.map_or("s2/observation", |d| &d.backend),
-            );
-            if matches!(n.path, "system.media.pipeline" | "system.media.pipeline.inventory") {
-                d.backend = "s2/media".into();
-                d.availability.implemented = cfg!(feature = "media");
-                d.availability.unavailable_reason = (!cfg!(feature = "media"))
-                    .then(|| "Built without the media feature".into());
-            } else if let Some(p) = p {
-                d.availability = p.availability.clone();
-                d.elevation_required = p.elevation_required;
-                if p.namespace == n.path {
-                    d.params = p.params.clone();
-                    d.item_properties = p.item_properties.clone();
-                }
-            } else if (matches!(Catalog::owner(n).name, "desktop" | "packages" | "power")
-                || native.starts_with("system.session")
-                || native.starts_with("system.substrate")
-                || matches!(native, "system.events" | "system.host.name"))
-                && n.path != "system.power.wake_on_lan.cache"
-            {
-                d.availability.implemented = false;
-                d.availability.unavailable_reason = Some(format!("No provider for {}", n.path));
-            }
-            d
-        })
-        .collect()
+    Catalog::nodes().map(|n| descriptor(n, providers)).collect()
+}
+impl S2Engine {
+    pub(super) fn read_report(
+        &self,
+        path: &NamespacePath,
+        value: NamespaceValue,
+    ) -> Result<S2Response, S2Error> {
+        let n = Catalog::resolve(path).ok_or_else(|| err(path, "Unknown resource"))?;
+        let d = descriptor(n, &self.adapter.namespace_capabilities());
+        Ok(S2Response::NamespaceRead(NamespaceReadReport {
+            namespace: path.canonical.clone(),
+            kind: d.kind,
+            access: d.access,
+            sensitivity: d.sensitivity,
+            backend: d.backend,
+            value,
+        }))
+    }
 }
 
 pub(crate) fn hide_projection_only(schema: &mut Value, hidden: &[String]) {
@@ -367,6 +360,7 @@ impl S2Engine {
         tool: Option<&Value>,
     ) -> s2_spec::DomainDescriptor {
         let mut desc = s2_spec::describe_domain(domain, &self.adapter_info());
+        desc.backend = descriptor(domain.node(), &self.adapter.namespace_capabilities()).backend;
         if tool.is_none() && domain.node().schema.is_some() {
             desc.fields.clear();
             desc.sub_collections.clear();

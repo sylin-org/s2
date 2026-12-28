@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 REPO = "sylin-org/s2"
 SUMS = "SHA256SUMS.txt"
-FILES = ("s2-freebsd-x86_64", "s2-linux-x86_64-musl", "s2-windows-x86_64.exe")
+FILES = ("s2-freebsd-x86_64", "s2-linux-x86_64-musl", "s2-linux-i686-musl", "s2-windows-x86_64.exe")
 CRATES = ("s2-spec", "s2-media", "s2-engine", "s2-adapter-windows", "s2-adapter-linux",
           "s2-adapter-freebsd", "s2-fleet", "s2-web", "sylin-s2")
 VERSION = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf8"))["workspace"]["package"]["version"]

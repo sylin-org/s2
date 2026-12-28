@@ -157,7 +157,7 @@ pub fn namespace_capabilities(
     ));
     caps.extend(s2_spec::session_namespace_descriptors(
         crate::session::session_backend_for(init),
-        probe.graphical && init == InitSystem::Systemd,
+        probe.graphical && crate::session::has_logind(init),
     ));
     let (_, restart_supported) = crate::substrate::detect_substrate_supervisor(init);
     caps.extend(s2_spec::substrate_namespace_descriptors(

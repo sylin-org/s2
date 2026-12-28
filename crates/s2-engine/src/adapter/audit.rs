@@ -6,14 +6,21 @@ use s2_spec::ResourcePath as Resource;
 pub(crate) fn inspect_item(resource: Resource, id: &str) -> String {
     let name = resource.name();
     let root = name.strip_suffix(".inventory").unwrap_or(name);
-    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)) {
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    {
         format!("s2 {}[{id}]", root.trim_start_matches("system."))
     } else {
         format!("s2 {name}")
     }
 }
 
-fn map_rule_severity(severity: linqr::policy::RuleSeverity, elevated_warn: bool) -> AnomalySeverity {
+fn map_rule_severity(
+    severity: linqr::policy::RuleSeverity,
+    elevated_warn: bool,
+) -> AnomalySeverity {
     match severity {
         linqr::policy::RuleSeverity::Must => AnomalySeverity::warning,
         linqr::policy::RuleSeverity::Warn if elevated_warn => AnomalySeverity::warning,
@@ -467,7 +474,9 @@ pub fn evaluate_doctor(
 /// Collects all five required host domains independently, preserving usable findings and reporting
 /// any acquisition or rule-evaluation failure as an explicit coverage gap rather than fabricating
 /// empty healthy results.
-pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(adapter: &T) -> Result<HostAuditBundle, S2Error> {
+pub fn collect_host_audit<T: telemetry::AuditSource + ?Sized>(
+    adapter: &T,
+) -> Result<HostAuditBundle, S2Error> {
     let info = adapter.info();
     let facts = adapter.host_facts()?;
     let source = info.adapter_id.as_str();

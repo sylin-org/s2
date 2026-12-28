@@ -10,6 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  linux-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --workspace
   verify:
     runs-on: windows-latest
     steps:
@@ -21,7 +28,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       - name: Install cross targets
-        run: rustup target add x86_64-unknown-linux-musl x86_64-unknown-freebsd
+        run: rustup target add x86_64-unknown-linux-musl i686-unknown-linux-musl x86_64-unknown-freebsd
       - name: Workspace tests
         run: cargo test --locked --workspace
       - name: Check release automation and npm launcher
@@ -38,5 +45,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
       - name: Linux musl Clippy
         run: cargo clippy --locked --target x86_64-unknown-linux-musl -p s2-cli -p s2-adapter-linux --no-deps -- -D warnings
+      - name: Linux i686 musl Clippy
+        run: cargo clippy --locked --target i686-unknown-linux-musl -p s2-cli -p s2-adapter-linux --no-deps -- -D warnings
       - name: FreeBSD Clippy
         run: cargo clippy --locked --target x86_64-unknown-freebsd -p s2-cli -p s2-adapter-freebsd --no-deps -- -D warnings

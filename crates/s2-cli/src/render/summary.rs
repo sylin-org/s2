@@ -52,6 +52,7 @@ Watch, Diff & History
   s2 history               Review recorded observations
 
 Operate & Serve
+{}
   s2 run service[Spooler].restart --dry-run
   s2 launch                Open the web console
   s2 serve                 Run the server here
@@ -59,7 +60,11 @@ Operate & Serve
   s2 logs                  Read recent server events
   s2 setup                 Check local configuration
   s2 mcp                   Connect an assistant over standard input"#,
-        guide.name, guide.summary
+        guide.name, guide.summary, s2_spec::Catalog::nodes().filter(|n|!n.presentation.next_cmds.is_empty()).map(|n|{
+let name=n.path.trim_start_matches("system.");
+let summary=n.ops.iter().find(|op|op.verb==s2_spec::PolicyVerb::Read).map_or(n.summary,|op|op.summary);
+format!("  s2 {name:<21} {summary}\n  s2 set {name} {}   Preview changes, add --apply to commit",n.presentation.next_cmds.join(" | "))
+}).collect::<Vec<_>>().join("\n")
     )
 }
 
@@ -146,6 +151,7 @@ pub(super) fn render_describe_domain(desc: &DomainDescriptor) -> String {
         yes_no(desc.supports_watch)
     );
 
+    render_operations(&mut out, &desc.ops);
     if !desc.fields.is_empty() {
         out.push('\n');
         let _ = writeln!(out, "FIELDS ({}):", desc.fields.len());
@@ -235,7 +241,7 @@ pub(super) fn render_describe_domain(desc: &DomainDescriptor) -> String {
             };
             format_next(&[self_cmd, "s2 doctor", "s2 snapshot"])
         }
-        domain if !ResourcePath::resolve(domain).is_some_and(|r| r.node().keyed_watch) => {
+        domain if !ResourcePath::resolve(domain).is_some_and(|r| r.node().keyed_watch()) => {
             format_next(&[&format!("s2 {domain}"), "s2 capability.inventory"])
         }
         domain => {
@@ -349,6 +355,7 @@ pub(super) fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
     let _ = writeln!(out, "  summary   : {}", desc.summary);
     let _ = writeln!(out, "  example   : {}", desc.example);
 
+    render_operations(&mut out, &desc.ops);
     if !desc.params.is_empty() {
         out.push('\n');
         let _ = writeln!(out, "PARAMETERS ({}):", desc.params.len());
@@ -618,4 +625,18 @@ pub(super) fn render_watch_summary(spec: &WatchSpec) -> String {
         }
     };
     format!("WATCH: {target} ({})", parts.join(", "))
+}
+
+fn render_operations(out: &mut String, ops: &[s2_spec::catalog::OperationDescriptor]) {
+    for op in ops {
+        let _ = writeln!(
+            out,
+            "  {} ({}, {:?}, {:?})  {}",
+            op.name,
+            op.verb.as_str(),
+            op.commit_mode,
+            op.elevation,
+            op.summary
+        );
+    }
 }

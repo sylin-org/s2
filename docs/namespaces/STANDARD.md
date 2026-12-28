@@ -21,7 +21,7 @@ In commands, omit `system.` or replace a listed nested prefix with its moniker. 
 
 The two scopes are `this` and `fleet/<target>`. Omitting the scope addresses this host. `fleet/all` fans out to peers. Scope names, command verbs, first-level heads and the ten monikers are disjoint. An unknown name fails before dispatch. Corrective suggestions never execute.
 
-## Shape determines the operation
+## Shapes and supported operations
 
 | Shape | Contract | Example |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ The two scopes are `this` and `fleet/<target>`. Omitting the scope addresses thi
 | Action | Invoke an operation | `run session.lock --dry-run` |
 | Stream | Subscribe to a source | `watch events take 2 within 5s` |
 
-Check `describe` for the actual fields, parameters and supported watch behavior. A typed summary may support projection, but a row filter never implicitly selects a summary's inventory.
+The catalog declares verbs independently of shape. A watch contract supplies the source, keying and cadence. A multi-operation control publishes its operations, parameters, elevation hints and commit modes. Check `describe` for the actual fields, parameters and supported watch behavior. A typed summary may support projection, but a row filter never implicitly selects a summary's inventory.
 
 ## Keys and projections
 
@@ -49,7 +49,7 @@ A descriptor identifies the provider and the caller's availability. Distinguish 
 
 ## Adding a resource
 
-1. Declare the node in the owning context. Supply a summary, shape, value type, sensitivity and defaults. Bind the typed schema and permitted tool together for queryable rows.
+1. Declare the node in the owning context. Supply a summary, shape, explicit verbs, value type, sensitivity and defaults. Declare the provider dependency, feature, setup links and presentation hints alongside the node. Use a watch contract for subscriptions and an operation slice for modes that need distinct parameters or commit rules. Bind the typed schema and permitted tool together for queryable rows.
 2. Implement the [engine handler](../../crates/s2-engine/src/context/) and focused [adapter contract](../../crates/s2-engine/src/adapter/platform/). Supply a fixture and an honest unavailable path for unsupported systems.
 3. Update the manifest and examples. Test the public parser, allowed and denied callers, and a real entry point. For a watch, prove cancellation and last-subscriber teardown.
 4. Run the [architecture suite](../../crates/s2-engine/tests/architecture_boundaries.rs) and [verification gates](../../CONTRIBUTING.md#verification).

@@ -50,7 +50,10 @@ impl<'a> SocketCollector<'a> {
             (Some(pid as u64), format!("pid:{pid}"))
         };
 
-        if !self.seen.insert((proto_tag, local_addr.clone(), port_u64, pid_opt)) {
+        if !self
+            .seen
+            .insert((proto_tag, local_addr.clone(), port_u64, pid_opt))
+        {
             return;
         }
 
@@ -89,9 +92,8 @@ pub(crate) fn decode_win32_ipv4(raw: u32) -> Ipv4Addr {
 
 fn fetch_tcp_table_buf(af: u32) -> Option<Vec<u8>> {
     let mut size: u32 = 0;
-    let _ = unsafe {
-        GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0)
-    };
+    let _ =
+        unsafe { GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
     if size == 0 {
         return None;
     }
@@ -157,10 +159,8 @@ fn collect_tcp_v4(collector: &mut SocketCollector<'_>) {
     let table = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
     let count = unsafe { (*table).dwNumEntries as usize };
     let header_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    let max_fit = buf
-        .len()
-        .saturating_sub(header_off)
-        / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_fit =
+        buf.len().saturating_sub(header_off) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
 
     let rows_ptr = unsafe { std::ptr::addr_of!((*table).table).cast::<MIB_TCPROW_OWNER_PID>() };
@@ -189,10 +189,8 @@ fn collect_tcp_v6(collector: &mut SocketCollector<'_>) {
     let table = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
     let count = unsafe { (*table).dwNumEntries as usize };
     let header_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
-    let max_fit = buf
-        .len()
-        .saturating_sub(header_off)
-        / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    let max_fit =
+        buf.len().saturating_sub(header_off) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
 
     let rows_ptr = unsafe { std::ptr::addr_of!((*table).table).cast::<MIB_TCP6ROW_OWNER_PID>() };
@@ -221,10 +219,8 @@ fn collect_udp_v4(collector: &mut SocketCollector<'_>) {
     let table = buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
     let count = unsafe { (*table).dwNumEntries as usize };
     let header_off = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
-    let max_fit = buf
-        .len()
-        .saturating_sub(header_off)
-        / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+    let max_fit =
+        buf.len().saturating_sub(header_off) / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
 
     let rows_ptr = unsafe { std::ptr::addr_of!((*table).table).cast::<MIB_UDPROW_OWNER_PID>() };
@@ -253,10 +249,8 @@ fn collect_udp_v6(collector: &mut SocketCollector<'_>) {
     let table = buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>();
     let count = unsafe { (*table).dwNumEntries as usize };
     let header_off = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
-    let max_fit = buf
-        .len()
-        .saturating_sub(header_off)
-        / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+    let max_fit =
+        buf.len().saturating_sub(header_off) / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
     let safe_count = count.min(max_fit);
 
     let rows_ptr = unsafe { std::ptr::addr_of!((*table).table).cast::<MIB_UDP6ROW_OWNER_PID>() };

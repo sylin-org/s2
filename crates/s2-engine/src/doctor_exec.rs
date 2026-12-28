@@ -1,11 +1,11 @@
+use crate::adapter::inspect_item;
 use crate::{
     HostAuditBundle, S2Engine, S2Error, S2Response, capture_host_snapshot, collect_host_audit,
 };
-use crate::adapter::inspect_item;
 use s2_spec::ResourcePath as Resource;
 use s2_spec::{
-    DoctorReport, ExplainReport, ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo, MutationReceipt,
-    ServiceStatus, SocketState,
+    DoctorReport, ExplainReport, ExplainStep, HostDiff, HostSnapshot, KoiRouteInfo,
+    MutationReceipt, ServiceStatus, SocketState,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -20,9 +20,21 @@ impl S2Engine {
     pub(super) fn execute_explain(&self, target: &str) -> Result<S2Response, S2Error> {
         let trimmed = target.trim();
         let target_low = trimmed.to_ascii_lowercase();
-        for domain in ["system.host.explain","system.service.inventory","system.process.inventory","system.network.socket.inventory","system.compute.memory.inventory","system.storage.volume.inventory","system.device.inventory"]{
-            self.check_policy(domain, s2_spec::PolicyVerb::Read,
-                self.caller_ring, self.caller_read_only)?;
+        for domain in [
+            "system.host.explain",
+            "system.service.inventory",
+            "system.process.inventory",
+            "system.network.socket.inventory",
+            "system.compute.memory.inventory",
+            "system.storage.volume.inventory",
+            "system.device.inventory",
+        ] {
+            self.check_policy(
+                domain,
+                s2_spec::PolicyVerb::Read,
+                self.caller_ring,
+                self.caller_read_only,
+            )?;
         }
         let local = self.caller_ring == s2_spec::TrustRing::Local;
         let target_port = parse_target_port(trimmed).or_else(|| local_port(trimmed));
@@ -53,11 +65,9 @@ impl S2Engine {
                 axis: "horizontal".into(),
                 layer: "koi".into(),
                 status: "unknown".into(),
-                detail: "Local mesh router not detected; running host-only trace."
-                    .into(),
+                detail: "Local mesh router not detected; running host-only trace.".into(),
             });
         } else {
-
             for route in &koi_summary.local_routes {
                 let route_port = local_port(&route.upstream);
                 let route_matches = route.prefix.eq_ignore_ascii_case(&target_low)
@@ -90,7 +100,11 @@ impl S2Engine {
                             "Route `{}` ({}) -> upstream `{}` (source: {}, loopback_only: {})",
                             route.prefix,
                             route_target,
-                            if self.caller_ring == s2_spec::TrustRing::Lan { "[redacted]" } else { &route.upstream },
+                            if self.caller_ring == s2_spec::TrustRing::Lan {
+                                "[redacted]"
+                            } else {
+                                &route.upstream
+                            },
                             route.source,
                             route.loopback_only
                         ),
@@ -273,10 +287,9 @@ impl S2Engine {
 
         if !matched_sockets.is_empty() {
             for sock in &matched_sockets {
-                let has_finding = doctor
-                    .findings
-                    .iter()
-                    .any(|f| f.domain == Resource::NETWORK_SOCKET_INVENTORY.name() && f.entity_id == sock.id);
+                let has_finding = doctor.findings.iter().any(|f| {
+                    f.domain == Resource::NETWORK_SOCKET_INVENTORY.name() && f.entity_id == sock.id
+                });
                 let pid_label = sock
                     .pid
                     .map_or_else(|| "unprivileged".to_owned(), |p| p.to_string());
@@ -287,14 +300,24 @@ impl S2Engine {
                     detail: format!(
                         "{:?} {}:{} listening (exposure: {:?}, process: {}, pid: {})",
                         sock.protocol,
-                        if self.caller_ring == s2_spec::TrustRing::Lan { "[redacted]" } else { &sock.local_addr },
+                        if self.caller_ring == s2_spec::TrustRing::Lan {
+                            "[redacted]"
+                        } else {
+                            &sock.local_addr
+                        },
                         sock.port,
                         sock.exposure,
                         sock.process_name,
                         pid_label
                     ),
                 });
-                push_unique_cmd(&mut inspect_cmds, format!("s2 system.network.socket.inventory where port={}", sock.port));
+                push_unique_cmd(
+                    &mut inspect_cmds,
+                    format!(
+                        "s2 system.network.socket.inventory where port={}",
+                        sock.port
+                    ),
+                );
             }
         }
         if !missing_expected_ports.is_empty() {
@@ -314,7 +337,10 @@ impl S2Engine {
             });
             push_unique_cmd(
                 &mut inspect_cmds,
-                format!("s2 system.network.socket.inventory where port={}", missing_expected_ports[0]),
+                format!(
+                    "s2 system.network.socket.inventory where port={}",
+                    missing_expected_ports[0]
+                ),
             );
         }
 
@@ -344,7 +370,10 @@ impl S2Engine {
                     svc.dependents_running
                 ),
             });
-            push_unique_cmd(&mut inspect_cmds, inspect_item(Resource::SERVICE_INVENTORY, &svc.id));
+            push_unique_cmd(
+                &mut inspect_cmds,
+                inspect_item(Resource::SERVICE_INVENTORY, &svc.id),
+            );
         }
 
         for proc in &matched_processes {
@@ -362,7 +391,10 @@ impl S2Engine {
                     proc.name, proc.id, proc.working_set_mb, proc.threads
                 ),
             });
-            push_unique_cmd(&mut inspect_cmds, inspect_item(Resource::PROCESS_INVENTORY, &proc.id.to_string()));
+            push_unique_cmd(
+                &mut inspect_cmds,
+                inspect_item(Resource::PROCESS_INVENTORY, &proc.id.to_string()),
+            );
         }
 
         let matched_any_vertical = !matched_sockets.is_empty()
@@ -381,15 +413,28 @@ impl S2Engine {
             });
         }
 
-        if self.check_policy("system.condition.inventory", s2_spec::PolicyVerb::Read,
-            self.caller_ring, self.caller_read_only).is_ok() {
+        if self
+            .check_policy(
+                "system.condition.inventory",
+                s2_spec::PolicyVerb::Read,
+                self.caller_ring,
+                self.caller_read_only,
+            )
+            .is_ok()
+        {
             for condition in crate::conditions::observe(self.adapter.as_ref()) {
-                if matches!(condition.severity.as_str(), "warning" | "critical" | "error") {
+                if matches!(
+                    condition.severity.as_str(),
+                    "warning" | "critical" | "error"
+                ) {
                     steps.push(ExplainStep {
                         axis: "vertical".into(),
                         layer: "s2.conditions".into(),
                         status: "attention".into(),
-                        detail: format!("{} is {} ({})", condition.id, condition.state, condition.evidence),
+                        detail: format!(
+                            "{} is {} ({})",
+                            condition.id, condition.state, condition.evidence
+                        ),
                     });
                     push_unique_cmd(&mut inspect_cmds, "s2 condition.inventory".into());
                 }
@@ -409,7 +454,11 @@ impl S2Engine {
                 || matches_any_term(&finding.summary, &match_terms);
             let is_host_bottleneck = matches!(
                 Resource::resolve(&finding.domain),
-                Some(Resource::STORAGE_VOLUME_INVENTORY | Resource::DEVICE_INVENTORY | Resource::COMPUTE_MEMORY_INVENTORY)
+                Some(
+                    Resource::STORAGE_VOLUME_INVENTORY
+                        | Resource::DEVICE_INVENTORY
+                        | Resource::COMPUTE_MEMORY_INVENTORY
+                )
             );
 
             if affects_entity || is_host_bottleneck {
@@ -451,7 +500,9 @@ impl S2Engine {
             if let Some(svc) = down_service {
                 format!(
                     "Unreachable: no listener on {ports_csv}. Service `{}` {} (exit code {}). Check its logs before restarting it.",
-                    svc.id, if svc.crashed { "crashed" } else { "is stopped" }, svc.exit_code
+                    svc.id,
+                    if svc.crashed { "crashed" } else { "is stopped" },
+                    svc.exit_code
                 )
             } else {
                 format!(
@@ -507,7 +558,11 @@ impl S2Engine {
         }))
     }
 
-    pub(super) fn enrich_receipt_horizontal_routes(&self, service_id: &str, receipt: &mut MutationReceipt) {
+    pub(super) fn enrich_receipt_horizontal_routes(
+        &self,
+        service_id: &str,
+        receipt: &mut MutationReceipt,
+    ) {
         let koi = self.koi_space_summary();
         if !koi.connected || koi.local_routes.is_empty() {
             return;
@@ -538,8 +593,8 @@ impl S2Engine {
 
         let mut routes: Vec<String> = Vec::new();
         for route in &koi.local_routes {
-            let port_match =
-                extract_port_from_upstream(&route.upstream).is_some_and(|p| owned_ports.contains(&p));
+            let port_match = extract_port_from_upstream(&route.upstream)
+                .is_some_and(|p| owned_ports.contains(&p));
             if is_runtime || port_match {
                 let lhs = if !route.url.trim().is_empty() {
                     route.url.trim()
@@ -569,15 +624,16 @@ impl S2Engine {
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent).map_err(|e| {
-                    S2Error::Adapter(format!("failed to create snapshot directory `{}`: {e}", parent.display()))
+                    S2Error::Adapter(format!(
+                        "failed to create snapshot directory `{}`: {e}",
+                        parent.display()
+                    ))
                 })?;
             }
-            let json = serde_json::to_string_pretty(&snapshot).map_err(|e| {
-                S2Error::Adapter(format!("failed to serialize host snapshot: {e}"))
-            })?;
-            fs::write(file_path, json).map_err(|e| {
-                S2Error::Adapter(format!("failed to write snapshot to `{p}`: {e}"))
-            })?;
+            let json = serde_json::to_string_pretty(&snapshot)
+                .map_err(|e| S2Error::Adapter(format!("failed to serialize host snapshot: {e}")))?;
+            fs::write(file_path, json)
+                .map_err(|e| S2Error::Adapter(format!("failed to write snapshot to `{p}`: {e}")))?;
         }
         Ok(S2Response::Snapshot {
             snapshot,
@@ -589,9 +645,8 @@ impl S2Engine {
         let raw = fs::read_to_string(path).map_err(|e| {
             S2Error::Adapter(format!("failed to read baseline snapshot `{path}`: {e}"))
         })?;
-        let baseline: HostSnapshot = serde_json::from_str(&raw).map_err(|e| {
-            S2Error::Adapter(format!("invalid snapshot JSON in `{path}`: {e}"))
-        })?;
+        let baseline: HostSnapshot = serde_json::from_str(&raw)
+            .map_err(|e| S2Error::Adapter(format!("invalid snapshot JSON in `{path}`: {e}")))?;
         let current = capture_host_snapshot(self.adapter.as_ref())?;
         Ok(S2Response::Diff(HostDiff::between(&baseline, &current)))
     }
@@ -603,7 +658,10 @@ fn parse_target_port(target: &str) -> Option<u64> {
         .strip_prefix("port:")
         .or_else(|| target.trim().strip_prefix(':'))
         .unwrap_or(target.trim());
-    candidate.parse::<u64>().ok().filter(|p| *p > 0 && *p <= 65_535)
+    candidate
+        .parse::<u64>()
+        .ok()
+        .filter(|p| *p > 0 && *p <= 65_535)
 }
 
 fn extract_prefix_candidate(target: &str) -> Option<String> {
@@ -648,11 +706,16 @@ fn extract_port_from_upstream(upstream: &str) -> Option<u64> {
 // Never turn an arbitrary remote endpoint's port into a missing local listener.
 fn local_port(endpoint: &str) -> Option<u64> {
     let raw = endpoint.trim();
-    let authority = raw.split_once("://").map_or(raw, |(_, rest)| rest)
-        .split(['/', '?', '#']).next()?;
+    let authority = raw
+        .split_once("://")
+        .map_or(raw, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()?;
     let (host, port) = authority.rsplit_once(':')?;
     let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
-    if host.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified()) {
+    if host.eq_ignore_ascii_case("localhost")
+        || ip.is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified())
+    {
         parse_target_port(port)
     } else {
         None
@@ -667,8 +730,12 @@ fn collect_upstreams(value: &Value, ports: &mut BTreeSet<u64>, terms: &mut Vec<S
         return;
     }
     let endpoint = value.as_str().or_else(|| value.get("upstream")?.as_str());
-    let host = ["host", "address", "addr"].iter().find_map(|k| value.get(k)?.as_str());
-    let port = value.get("port").or_else(|| value.get("upstream_port"))
+    let host = ["host", "address", "addr"]
+        .iter()
+        .find_map(|k| value.get(k)?.as_str());
+    let port = value
+        .get("port")
+        .or_else(|| value.get("upstream_port"))
         .and_then(|v| parse_target_port(&v.to_string()));
     let local = match (endpoint, host, port) {
         (Some(addr), _, _) => local_port(addr),
@@ -686,7 +753,15 @@ fn collect_upstreams(value: &Value, ports: &mut BTreeSet<u64>, terms: &mut Vec<S
             }
         }
     }
-    for key in ["steps", "routes", "route", "upstreams", "upstream", "details", "data"] {
+    for key in [
+        "steps",
+        "routes",
+        "route",
+        "upstreams",
+        "upstream",
+        "details",
+        "data",
+    ] {
         if let Some(child) = value.get(key) {
             collect_upstreams(child, ports, terms);
         }

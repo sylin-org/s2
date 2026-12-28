@@ -152,12 +152,7 @@ Threads:\t6
         assert_eq!(parsed.vm_data_kb, 262_144);
         assert_eq!(parsed.threads, 6);
 
-        let rec = process_record_from_status(
-            1842,
-            parsed,
-            "/usr/bin/postgres".to_owned(),
-            16_384,
-        );
+        let rec = process_record_from_status(1842, parsed, "/usr/bin/postgres".to_owned(), 16_384);
         assert_eq!(rec.id, 1842);
         assert_eq!(rec.parent_pid, 1);
         assert_eq!(rec.status, ProcessStatus::running);

@@ -1,9 +1,9 @@
+use crate::fleet_query::{FleetFailureKind, can_conclusively_prune_peer_for_vram};
+use crate::observation::{CoverageState, ObservationCoverage, SourceObservation};
 use crate::{
     AnomalyFinding, CardHealth, CardTrust, MachineCard, MemoryMeasurementKind, MemoryMedium,
     MemoryPool, StorageVolume,
 };
-use crate::fleet_query::{FleetFailureKind, can_conclusively_prune_peer_for_vram};
-use crate::observation::{CoverageState, ObservationCoverage, SourceObservation};
 use linqr::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -166,13 +166,19 @@ impl CapacityRules {
 
     fn installed(&self, total_mb: u64) -> bool {
         self.installed
-            .matches(&WorkloadCapacity { total_mb, ..Default::default() })
+            .matches(&WorkloadCapacity {
+                total_mb,
+                ..Default::default()
+            })
             .expect("integer capacity comparison")
     }
 
     fn sufficient(&self, total_mb: u64, available_mb: u64) -> bool {
         self.sufficient
-            .matches(&WorkloadCapacity { total_mb, available_mb })
+            .matches(&WorkloadCapacity {
+                total_mb,
+                available_mb,
+            })
             .expect("integer headroom comparison")
     }
 }
@@ -1256,7 +1262,9 @@ pub fn evaluate_workload_recommendations(
 
         // 5. CPU core requirement check (used by `build` or explicit `cores=N`).
         if let Some(req_cores) = spec.min_cpu_cores.filter(|&c| c > 0)
-            && !cpu.matches(&peer.card).expect("integer CPU core comparison")
+            && !cpu
+                .matches(&peer.card)
+                .expect("integer CPU core comparison")
         {
             eval.decision = WorkloadDecision::InsufficientPerDevice;
             eval.reason_codes

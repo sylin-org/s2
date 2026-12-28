@@ -10,7 +10,7 @@
       - windows : x86_64-pc-windows-msvc     -> dist/s2-windows-x86_64.exe
       - linux   : x86_64-unknown-linux-musl  -> dist/s2-linux-x86_64-musl
       - freebsd : x86_64-unknown-freebsd     -> dist/s2-freebsd-x86_64
-      - linux-i686 (optional) : i686-unknown-linux-musl -> dist/s2-linux-i686-musl
+      - linux-i686 : i686-unknown-linux-musl -> dist/s2-linux-i686-musl
 
     For FreeBSD, the script automatically downloads and caches the minimal official
     FreeBSD base sysroot under `.build/freebsd-sysroot/` (gitignored), materializes
@@ -19,8 +19,7 @@
     cleanly without zlib.
 
 .PARAMETER Targets
-    Defaults to 'windows', 'linux', 'freebsd'. Select 'linux-i686' explicitly
-    for 32-bit x86 Linux, alone or alongside the other targets.
+    Defaults to all four targets including 32-bit x86 Linux.
 
 .PARAMETER Check
     Run strict Clippy (`-D warnings`) across the host workspace and each requested
@@ -47,7 +46,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('windows', 'linux', 'freebsd', 'linux-i686')]
-    [string[]]$Targets = @('windows', 'linux', 'freebsd'),
+    [string[]]$Targets = @('windows', 'linux', 'freebsd', 'linux-i686'),
 
     [switch]$Check,
 

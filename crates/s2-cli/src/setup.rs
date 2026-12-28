@@ -7,16 +7,17 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::{Command, ExitCode, Stdio};
 
 const CATEGORY_HINT: &str = "Valid categories: network (network_fleet), privileges, media (media_desktop), daemon. Example: `s2 setup network`";
-const USAGE_HINT: &str = "Usage: `s2 setup [category] [--check | --dry-run] [--apply] [--yes] [--category <cat>] [--json] [--compact] [--help]`";
+const USAGE_HINT: &str = "Usage: `s2 setup [category] [--check | --dry-run] [--enable media-codecs] [--apply] [--yes] [--category <cat>] [--json] [--compact] [--help]`";
 
 const SETUP_HELP_TEXT: &str = "\
-Usage: s2 setup [category] [--check | --dry-run] [--apply] [--yes] [--category <cat>] [--json] [--compact] [--help]
+Usage: s2 setup [category] [--check | --dry-run] [--enable media-codecs] [--apply] [--yes] [--category <cat>] [--json] [--compact] [--help]
 
 Inspect host firewall, privilege, media/desktop, and daemon readiness.
 Read-only by default; never edits declarative system configuration files silently.
 
 Options:
   --check, --dry-run    Inspect and print setup report only (never prompt or execute)
+  --enable media-codecs Preview the optional encoder install. Add --apply --yes to install only this helper.
   --apply               Apply auto-applicable items (prompts unless --yes is also given)
   --yes, -y             With --apply, execute auto-applicable action_needed items non-interactively
   --category <cat>      Filter to a single category (same as passing positional [category])
@@ -33,6 +34,7 @@ Categories:
 /// Parsed flags and category filter for `s2 setup`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SetupOptions {
+    pub media_codecs: bool,
     pub check_only: bool,
     pub apply: bool,
     pub yes: bool,
@@ -73,6 +75,15 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupAction, (String, Option<
         } else if arg == "--check" || arg == "--dry-run" {
             opts.check_only = true;
             i += 1;
+        } else if arg == "--enable" {
+            if opts.media_codecs || args.get(i + 1).map(String::as_str) != Some("media-codecs") {
+                return Err((
+                    "Select the optional helper with --enable media-codecs.".into(),
+                    Some(USAGE_HINT.into()),
+                ));
+            }
+            opts.media_codecs = true;
+            i += 2;
         } else if arg == "--apply" {
             opts.apply = true;
             i += 1;
@@ -117,6 +128,26 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupAction, (String, Option<
         }
     }
 
+    if opts.check_only && opts.apply {
+        return Err((
+            "Choose either a preview or --apply.".into(),
+            Some(USAGE_HINT.into()),
+        ));
+    }
+    if opts.media_codecs {
+        if opts
+            .category
+            .is_some_and(|cat| cat != SetupCategory::media_desktop)
+            || opts.apply && !opts.yes
+        {
+            return Err((
+                "Preview with s2 setup media --enable media-codecs. To approve add --apply --yes."
+                    .into(),
+                None,
+            ));
+        }
+        opts.category = Some(SetupCategory::media_desktop);
+    }
     Ok(SetupAction::Run(opts))
 }
 
@@ -242,8 +273,17 @@ where
         }
     };
 
-    if matches!(setup_opts.category, None | Some(s2_spec::SetupCategory::media_desktop))
-        && engine.check_policy("system.package.suggestion.inventory", s2_spec::PolicyVerb::Read, s2_spec::TrustRing::Local, false).is_ok()
+    if matches!(
+        setup_opts.category,
+        None | Some(s2_spec::SetupCategory::media_desktop)
+    ) && engine
+        .check_policy(
+            "system.package.suggestion.inventory",
+            s2_spec::PolicyVerb::Read,
+            s2_spec::TrustRing::Local,
+            false,
+        )
+        .is_ok()
     {
         report.suggested_package_count = engine.adapter().package_suggestions().ok().map(|rows| {
             if setup_opts.category.is_some() {
@@ -254,7 +294,66 @@ where
         });
     }
 
+    if setup_opts.media_codecs {
+        if report
+            .items
+            .iter()
+            .any(|i| i.id == "media.ffmpeg" && i.status == SetupItemStatus::satisfied)
+        {
+            if !as_json {
+                let _ = writeln!(
+                    stdout,
+                    "FFmpeg is already available. Check s2 capabilities for device and session requirements."
+                );
+                return ExitCode::SUCCESS;
+            }
+        } else {
+            let action = if setup_opts.apply {
+                "run package.suggestion.install media-codecs"
+            } else {
+                "run package.suggestion.install media-codecs --dry-run"
+            };
+            return match engine.execute_str(action) {
+                Ok(response) => {
+                    let line = if as_json {
+                        render::render_json(&response, compact)
+                    } else {
+                        render::render_response(&response)
+                    };
+                    let _ = writeln!(stdout, "{line}");
+                    if response.action_failed() {
+                        ExitCode::FAILURE
+                    } else {
+                        if !as_json && !setup_opts.apply {
+                            let _ = writeln!(
+                                stdout,
+                                "Review package size and dependencies with your manager. Approve with s2 setup media --enable media-codecs --apply --yes."
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(error) => {
+                    let _ = writeln!(stderr, "{}", render::render_error(&error, as_json, compact));
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     if as_json {
+        if setup_opts.apply && !setup_opts.media_codecs {
+            let _ = writeln!(
+                stderr,
+                "{}",
+                render::render_cli_error(
+                    "Generic --apply requires human output.",
+                    Some("Preview with --json or select --enable media-codecs --apply --yes."),
+                    true,
+                    compact
+                )
+            );
+            return ExitCode::FAILURE;
+        }
         let rendered = render::render_json(&S2Response::Setup(report), compact);
         let _ = writeln!(stdout, "{rendered}");
         return ExitCode::SUCCESS;
@@ -263,6 +362,16 @@ where
     let rendered = render::render_setup(&report);
     let _ = writeln!(stdout, "{rendered}");
 
+    if report
+        .items
+        .iter()
+        .any(|i| i.id == "media.ffmpeg" && i.status == SetupItemStatus::optional)
+    {
+        let _ = writeln!(
+            stdout,
+            "Preview optional codecs with s2 setup media --enable media-codecs. Device and session requirements still apply."
+        );
+    }
     if setup_opts.check_only {
         return ExitCode::SUCCESS;
     }
@@ -279,9 +388,10 @@ where
             return ExitCode::SUCCESS;
         }
 
-        let (applied, had_failure) = apply_items(&needed_eligible, stdout, exec_cmd);
-        if applied > 0 {
-            emit_post_check_summary(engine, setup_opts.category, stdout, stderr);
+        let (applied, mut had_failure) = apply_items(&needed_eligible, stdout, exec_cmd);
+        if !applied.is_empty() {
+            had_failure |=
+                !emit_post_check_summary(engine, setup_opts.category, &applied, stdout, stderr);
         } else {
             emit_manual_declarative_reminder(&manual_items, stdout);
         }
@@ -334,14 +444,14 @@ where
 
     let choice = read_trimmed_lower(reader);
 
-    let (applied, had_failure) = match choice.as_str() {
+    let (applied, mut had_failure) = match choice.as_str() {
         "a" | "all" => {
             if needed_eligible.is_empty() {
                 let _ = writeln!(
                     stdout,
                     "No auto-applicable action_needed items found (use [i]nteractive pick for optional items)."
                 );
-                (0usize, false)
+                (Vec::new(), false)
             } else {
                 apply_items(&needed_eligible, stdout, exec_cmd)
             }
@@ -357,8 +467,9 @@ where
         }
     };
 
-    if applied > 0 {
-        emit_post_check_summary(engine, setup_opts.category, stdout, stderr);
+    if !applied.is_empty() {
+        had_failure |=
+            !emit_post_check_summary(engine, setup_opts.category, &applied, stdout, stderr);
     } else {
         let _ = writeln!(
             stdout,
@@ -397,13 +508,13 @@ fn interactive_pick<R, W, F>(
     reader: &mut R,
     stdout: &mut W,
     exec_cmd: &mut F,
-) -> (usize, bool)
+) -> (Vec<String>, bool)
 where
     R: BufRead,
     W: Write,
     F: FnMut(&str) -> io::Result<CommandOutcome>,
 {
-    let mut applied = 0usize;
+    let mut applied = Vec::new();
     let mut had_failure = false;
 
     for item in items {
@@ -426,7 +537,7 @@ where
         let answer = read_trimmed_lower(reader);
         if matches!(answer.as_str(), "y" | "yes") {
             let ok = apply_single_item(item, stdout, exec_cmd);
-            applied += 1;
+            applied.push(item.id.clone());
             if !ok {
                 had_failure = true;
             }
@@ -442,12 +553,12 @@ fn apply_items<W, F>(
     items: &[&SetupCheckItem],
     stdout: &mut W,
     exec_cmd: &mut F,
-) -> (usize, bool)
+) -> (Vec<String>, bool)
 where
     W: Write,
     F: FnMut(&str) -> io::Result<CommandOutcome>,
 {
-    let mut applied = 0usize;
+    let mut applied = Vec::new();
     let mut had_failure = false;
 
     for item in items {
@@ -455,7 +566,7 @@ where
             continue;
         }
         let ok = apply_single_item(item, stdout, exec_cmd);
-        applied += 1;
+        applied.push(item.id.clone());
         if !ok {
             had_failure = true;
         }
@@ -480,9 +591,10 @@ where
                 let _ = writeln!(stdout, "  -> ok (exit {code})");
             }
             Ok(outcome) => {
-                let code_desc = outcome
-                    .exit_code
-                    .map_or_else(|| "terminated by signal".to_owned(), |c| format!("exit {c}"));
+                let code_desc = outcome.exit_code.map_or_else(
+                    || "terminated by signal".to_owned(),
+                    |c| format!("exit {c}"),
+                );
                 let _ = writeln!(stdout, "  -> failed ({code_desc})");
                 return false;
             }
@@ -498,9 +610,11 @@ where
 fn emit_post_check_summary<WOut, WErr>(
     engine: &S2Engine,
     category: Option<SetupCategory>,
+    applied: &[String],
     stdout: &mut WOut,
     stderr: &mut WErr,
-) where
+) -> bool
+where
     WOut: Write,
     WErr: Write,
 {
@@ -514,9 +628,25 @@ fn emit_post_check_summary<WOut, WErr>(
             );
             let remaining_manual = manual_declarative_items(&post);
             emit_manual_declarative_reminder(&remaining_manual, stdout);
+            let mut verified = true;
+            for id in applied {
+                if !post
+                    .items
+                    .iter()
+                    .any(|i| i.id == *id && i.status == SetupItemStatus::satisfied)
+                {
+                    let _ = writeln!(
+                        stderr,
+                        "Setup could not verify {id}. Review s2 setup --check."
+                    );
+                    verified = false;
+                }
+            }
+            verified
         }
         Err(err) => {
-            let _ = writeln!(stderr, "warning: post-check setup probe failed: {err}");
+            let _ = writeln!(stderr, "post-check setup probe failed: {err}");
+            false
         }
     }
 }
@@ -572,9 +702,9 @@ mod tests {
     use super::*;
     use crate::{CliAction, parse_cli_args};
     use s2_engine::{
-        FixtureAdapter, HostFacts, HostAdapter, ComputeAdapter, StorageAdapter, DeviceAdapter,
-        RuntimeAdapter, NetworkAdapter, PowerAdapter, PackagesAdapter, DesktopAdapter,
-        MetaAdapter, S2Error,
+        ComputeAdapter, DesktopAdapter, DeviceAdapter, FixtureAdapter, HostAdapter, HostFacts,
+        MetaAdapter, NetworkAdapter, PackagesAdapter, PowerAdapter, RuntimeAdapter, S2Error,
+        StorageAdapter,
     };
     use s2_spec::{
         AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MetricSample, MutationReceipt,
@@ -698,8 +828,9 @@ mod tests {
     }
 
     impl s2_engine::MediaAdapter for MockSetupAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     #[test]
@@ -714,6 +845,7 @@ mod tests {
         assert_eq!(
             action,
             CliAction::Setup(SetupOptions {
+                media_codecs: false,
                 check_only: true,
                 apply: false,
                 yes: false,
@@ -724,6 +856,7 @@ mod tests {
         assert_eq!(
             action,
             CliAction::Setup(SetupOptions {
+                media_codecs: false,
                 check_only: true,
                 apply: false,
                 yes: false,
@@ -774,6 +907,7 @@ mod tests {
         assert_eq!(
             action,
             CliAction::Setup(SetupOptions {
+                media_codecs: false,
                 check_only: false,
                 apply: true,
                 yes: true,
@@ -931,6 +1065,7 @@ mod tests {
         let code = run_setup_with_io(
             &engine,
             &SetupOptions {
+                media_codecs: false,
                 check_only: false,
                 apply: true,
                 yes: true,
@@ -958,7 +1093,11 @@ mod tests {
         assert_eq!(executed, vec!["sudo ufw allow 7722/tcp"]);
 
         let out_str = String::from_utf8(stdout).unwrap();
-        assert!(out_str.contains("Post-check summary: ready_for_fleet=false | action_needed=0 | satisfied=1"));
+        assert!(
+            out_str.contains(
+                "Post-check summary: ready_for_fleet=false | action_needed=0 | satisfied=1"
+            )
+        );
         assert!(out_str.contains("firewall.nixos"));
         assert!(out_str.contains("never edits system config files silently"));
     }
@@ -974,7 +1113,7 @@ mod tests {
         )]));
         let engine = S2Engine::isolated(Arc::new(MockSetupAdapter { items }));
 
-        // 1. `--json` exits 0 without prompting or executing
+        // Generic JSON apply must not report success without a change.
         let mut executed = Vec::new();
         let mut stdin = Cursor::new(b"a\n".to_vec());
         let mut stdout = Vec::new();
@@ -1000,12 +1139,10 @@ mod tests {
                 })
             },
         );
-        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(code, ExitCode::FAILURE);
         assert!(executed.is_empty());
-        let json_val: serde_json::Value =
-            serde_json::from_str(std::str::from_utf8(&stdout).unwrap().trim()).unwrap();
-        assert_eq!(json_val["kind"], "setup");
-        assert_eq!(json_val["host"], "mock-host");
+        assert!(stdout.is_empty());
+        assert!(serde_json::from_slice::<serde_json::Value>(&stderr).is_ok());
 
         // 2. Non-TTY plain `s2 setup` prints report and exits 0 without prompting/hanging
         let mut stdin = Cursor::new(b"a\n".to_vec());

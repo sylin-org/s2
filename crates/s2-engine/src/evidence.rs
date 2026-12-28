@@ -3,7 +3,7 @@
 use super::*;
 use s2_spec::{
     CapabilityStatus, HistoricalSignal, ObservationEvidence as Evidence,
-    catalog::{Catalog,ResourceNode,Shape},
+    catalog::{Catalog, ResourceNode, Shape},
 };
 use std::collections::BTreeMap;
 

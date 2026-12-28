@@ -63,51 +63,29 @@ fn missing(path: &NamespacePath) -> S2Error {
 fn provider(name: &str) -> Result<NamespacePath, S2Error> {
     NamespacePath::parse(name).map_err(S2Error::Adapter)
 }
-fn value(path: &NamespacePath, v: Value) -> Result<S2Response, S2Error> {
-    let node = Catalog::resolve(path);
-    let object = v.is_object();
-    let value = match v {
-        Value::Null => NamespaceValue::Null,
-        Value::Bool(value) => NamespaceValue::Bool { value },
-        Value::String(value) => NamespaceValue::String { value },
-        Value::Number(n) if n.is_u64() => NamespaceValue::Integer {
-            value: n.as_u64().unwrap(),
-        },
-        Value::Number(n) => NamespaceValue::Float {
-            value: n
-                .as_f64()
-                .ok_or_else(|| err(path, "Invalid numeric observation"))?,
-        },
-        Value::Object(m) => NamespaceValue::Subtree {
-            entries: m.into_iter().collect(),
-        },
-        Value::Array(a) => NamespaceValue::Subtree {
-            entries: [("items".into(), Value::Array(a))].into_iter().collect(),
-        },
-    };
-    Ok(S2Response::NamespaceRead(NamespaceReadReport {
-        namespace: path.canonical.clone(),
-        kind: if object {
-            NamespaceKind::Subtree
-        } else {
-            NamespaceKind::Property
-        },
-        access: if node.is_some_and(|n| n.shape == Shape::Control) {
-            NamespaceAccess::Rw
-        } else {
-            NamespaceAccess::Ro
-        },
-        sensitivity: if path.canonical.starts_with("system.audio.recording")
-            || path.canonical.starts_with("system.clipboard")
-            || path.canonical.starts_with("system.console")
-        {
-            NamespaceSensitivity::Secret
-        } else {
-            NamespaceSensitivity::Public
-        },
-        backend: node.map_or("s2/observation", |n| n.path).into(),
-        value,
-    }))
+impl S2Engine {
+    fn value(&self, path: &NamespacePath, v: Value) -> Result<S2Response, S2Error> {
+        let value = match v {
+            Value::Null => NamespaceValue::Null,
+            Value::Bool(value) => NamespaceValue::Bool { value },
+            Value::String(value) => NamespaceValue::String { value },
+            Value::Number(n) if n.is_u64() => NamespaceValue::Integer {
+                value: n.as_u64().unwrap(),
+            },
+            Value::Number(n) => NamespaceValue::Float {
+                value: n
+                    .as_f64()
+                    .ok_or_else(|| err(path, "Invalid numeric observation"))?,
+            },
+            Value::Object(m) => NamespaceValue::Subtree {
+                entries: m.into_iter().collect(),
+            },
+            Value::Array(a) => NamespaceValue::Subtree {
+                entries: [("items".into(), Value::Array(a))].into_iter().collect(),
+            },
+        };
+        self.read_report(path, value)
+    }
 }
 fn retag(mut r: S2Response, path: &NamespacePath) -> S2Response {
     match &mut r {
@@ -144,12 +122,10 @@ fn rows<T: Queryable>(
 }
 fn select_item(path: &NamespacePath, rs: &[Value]) -> Result<Value, S2Error> {
     let k = path.item_key.as_deref().ok_or_else(|| missing(path))?;
-    let col = match path.collection.as_deref() {
-        Some("system.capability") => "namespace",
-        Some("system.package.manager") => "name",
-        Some("system.power.wake_on_lan") => "interface",
-        _ => "id",
-    };
+    let col = Catalog::resolve(path)
+        .ok_or_else(|| missing(path))?
+        .presentation
+        .key_column;
     let mut it = rs.iter().filter(|r| {
         r.get(col).is_some_and(|v| {
             v.as_str() == Some(k) || v.as_u64().is_some_and(|i| k == i.to_string())
@@ -161,18 +137,20 @@ fn select_item(path: &NamespacePath, rs: &[Value]) -> Result<Value, S2Error> {
     }
     Ok(v.clone())
 }
-fn leaf(path: &NamespacePath, root: &str, mut v: Value) -> Result<S2Response, S2Error> {
-    let member = path
-        .member
-        .as_deref()
-        .or_else(|| path.canonical.strip_prefix(root)?.strip_prefix('.'));
-    if let Some(m) = member {
-        v = v
-            .get(m)
-            .cloned()
-            .ok_or_else(|| err(path, "Unknown resource property"))?;
+impl S2Engine {
+    fn leaf(&self, path: &NamespacePath, root: &str, mut v: Value) -> Result<S2Response, S2Error> {
+        let member = path
+            .member
+            .as_deref()
+            .or_else(|| path.canonical.strip_prefix(root)?.strip_prefix('.'));
+        if let Some(m) = member {
+            v = v
+                .get(m)
+                .cloned()
+                .ok_or_else(|| err(path, "Unknown resource property"))?;
+        }
+        self.value(path, v)
     }
-    value(path, v)
 }
 const BAT: &str = "system.power.battery";
 const PLAY: &str = "system.audio.playback";
@@ -545,6 +523,19 @@ impl S2Engine {
             return Err(err(path, "Invalid resource selector"));
         }
         let node = Catalog::resolve(path).ok_or_else(|| err(path, "Unknown resource"))?;
+        if let Write { args, dry, .. } | Run { args, dry, .. } = &request {
+            let action = if matches!(&request, Write { .. }) {
+                PolicyVerb::Write
+            } else {
+                PolicyVerb::Run
+            };
+            if node.requires_apply(action, args) && *dry == args.iter().any(|a| a == "--apply") {
+                return Err(err(
+                    path,
+                    "Preview and explicit --apply must agree with the requested operation",
+                ));
+            }
+        }
         if matches!(verb, PolicyVerb::Write | PolicyVerb::Run) && self.caller_ring == TrustRing::Lan
         {
             return Err(err(path, "Unverified callers cannot mutate resources"));
@@ -594,6 +585,11 @@ impl S2Engine {
                 blob,
                 dry,
             } => match (Catalog::owner(node).name, node.shape) {
+                ("power", Shape::Control)
+                    if node.path == "system.power.policy" && blob.is_none() =>
+                {
+                    self.set_power_policy(path, args, dry)
+                }
                 ("host", Shape::Control) => self
                     .adapter
                     .namespace_set(path, args, blob, dry)
@@ -782,7 +778,7 @@ impl S2Engine {
                 ..
             }) = r
             {
-                return value(
+                return self.value(
                     path,
                     entries
                         .get(path.member.as_ref().unwrap())
@@ -801,7 +797,7 @@ impl S2Engine {
             let result =
                 self.execute_namespace_get(&provider(name)?, None, None, true, None, None)?;
             if let S2Response::QueryResult { rows, .. } = result {
-                return value(path, select_item(path, &rows)?);
+                return self.value(path, select_item(path, &rows)?);
             }
             return Err(missing(path));
         }
@@ -918,7 +914,7 @@ impl S2Engine {
                         primary.map_or(Value::Null, |m| m[key].clone());
                 }
             }
-            return value(path, data);
+            return self.value(path, data);
         }
 
         Err(missing(path))
@@ -1065,6 +1061,19 @@ mod tests {
         };
         for n in Catalog::nodes() {
             check(format!("describe {}", n.path));
+            if n.path == "system.power.policy" {
+                // This adapter has no OS policy backend. It must never inspect
+                // or change the machine that happens to run the test suite.
+                for cmd in [
+                    n.path,
+                    "set power.policy awake",
+                    "set power.policy restore --apply",
+                ] {
+                    assert!(matches!(e.execute_str(cmd),
+                        Err(S2Error::CapabilityUnavailable { namespace, .. }) if namespace == n.path));
+                }
+                continue;
+            }
             if !matches!(n.shape, Shape::Stream | Shape::Action) && !n.path.contains("/k.") {
                 check(n.path.to_string());
             }

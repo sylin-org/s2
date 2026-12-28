@@ -240,10 +240,16 @@ fn power_actions_cover_init_commands_dry_run_elevation_and_cancel() {
         execute_power_action(InitSystem::OpenRc, false, &sched, "shutdown", 5, true).unwrap();
     assert_eq!(dry_openrc.native_action.as_deref(), Some("poweroff"));
 
-    let dry_runit =
-        execute_power_action(InitSystem::Runit, false, &sched, "suspend", 1, true).unwrap();
-    assert_eq!(dry_runit.native_action.as_deref(), Some("zzz"));
-    assert!(!dry_runit.elevation_required);
+    let dry_runit = execute_power_action(InitSystem::Runit, false, &sched, "suspend", 1, true);
+    match native_power_command(InitSystem::Runit, "suspend") {
+        Some((_, _, action)) => {
+            assert_eq!(dry_runit.unwrap().native_action.as_deref(), Some(action))
+        }
+        None => assert!(matches!(
+            dry_runit,
+            Err(S2Error::CapabilityUnavailable { .. })
+        )),
+    }
 
     // Elevation check on live reboot/shutdown/cancel
     for act in ["reboot", "shutdown", "cancel"] {
@@ -262,7 +268,7 @@ fn power_actions_cover_init_commands_dry_run_elevation_and_cancel() {
     let live =
         execute_power_action(InitSystem::Systemd, true, &sched, "reboot", 60, false).unwrap();
     assert!(!live.dry_run);
-    assert_eq!(live.outcome, "applied");
+    assert_eq!(live.outcome, "scheduled");
     assert!(sched.pending().is_some());
 
     let cancelled =

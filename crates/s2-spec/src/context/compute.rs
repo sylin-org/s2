@@ -4,19 +4,20 @@ pub use model::*;
 mod projection;
 pub use projection::*;
 
-use crate::catalog::{Access, ContextModule, Shape, moniker, node};
+use crate::PolicyVerb::*;
+use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "compute",
     nodes: &[
-        node("system.compute.cpu", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<Cpu>()), "Brand, physical cores, logical CPUs and measured utilization."),
-        node("system.compute.cpu.usage", Shape::Read, "ratio", Access::Shared, None, "Host sample. Keep the observing interval in details."),
-        node("system.compute.gpu", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Count and primary identity when known. Keep heterogeneous device budgets separate."),
-        node("system.compute.gpu.inventory", Shape::Inventory, "DeviceRecord", Access::Shared, Some(crate::catalog::bind::<crate::DeviceRecord>()), "Typed subset keyed by device ID. Do not assume a stable join to a memory pool.").with_fields(super::device::device_record_field),
-        node("system.compute.memory", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Report DRAM and VRAM separately, with evidence for each."),
-        node("system.compute.memory.inventory", Shape::Inventory, "MemoryPool", Access::Shared, Some(crate::catalog::bind::<crate::MemoryPool>()), "Per pool. Preserve DRAM vs VRAM, measurement kind, capacity-only and OS budget semantics.").with_fields(memory_pool_field).keyed_watch(),
-        node("system.compute.gpu.acceleration", Shape::Table, "DiagnosticReading", Access::Shared, Some(crate::catalog::bind::<crate::DiagnosticReading>()), "Driver-advertised profiles. Availability of a profile alone cannot prove an encoder works."),
+        node("system.compute.cpu", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<Cpu>()), "Brand, physical cores, logical CPUs and measured utilization."),
+        node("system.compute.cpu.usage", Shape::Read, &[Read], "ratio", Access::Shared, None, "Host sample. Keep the observing interval in details."),
+        node("system.compute.gpu", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Count and primary identity when known. Keep heterogeneous device budgets separate."),
+        node("system.compute.gpu.inventory", Shape::Inventory, &[Read], "DeviceRecord", Access::Shared, Some(crate::catalog::bind::<crate::DeviceRecord>()), "Typed subset keyed by device ID. Do not assume a stable join to a memory pool.").with_fields(super::device::device_record_field),
+        node("system.compute.memory", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Report DRAM and VRAM separately, with evidence for each."),
+        node("system.compute.memory.inventory", Shape::Inventory, &[Read], "MemoryPool", Access::Shared, Some(crate::catalog::bind::<crate::MemoryPool>()), "Per pool. Preserve DRAM vs VRAM, measurement kind, capacity-only and OS budget semantics.").with_fields(memory_pool_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","medium","adapter","used_mb","available_mb","total_mb","usage_ratio","pressure"]),
+        node("system.compute.gpu.acceleration", Shape::Table, &[Read], "DiagnosticReading", Access::Shared, Some(crate::catalog::bind::<crate::DiagnosticReading>()), "Driver-advertised profiles. Availability of a profile alone cannot prove an encoder works."),
     ],
     monikers: &[
         moniker("cpu", "system.compute.cpu"),

@@ -48,7 +48,9 @@ pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S
         .count();
     let wildcard_sockets = sockets
         .iter()
-        .filter(|s| s.state == SocketState::listen && s.exposure == s2_spec::ExposureScope::wildcard)
+        .filter(|s| {
+            s.state == SocketState::listen && s.exposure == s2_spec::ExposureScope::wildcard
+        })
         .count();
 
     let mut top_anomalies = doctor.findings;
@@ -122,65 +124,8 @@ fn setup_item_matches_descriptor(desc: &NamespaceDescriptor, item: &SetupCheckIt
     if item.status == SetupItemStatus::satisfied {
         return false;
     }
-    let ns_low = desc.namespace.to_ascii_lowercase();
-    let id_low = item.id.to_ascii_lowercase();
-    let title_low = item.title.to_ascii_lowercase();
-    let unlocks_low = item.unlocks.to_ascii_lowercase();
-
-    let is_console_item = id_low == "priv-tty-console"
-        || id_low.contains("tty")
-        || id_low.contains("console")
-        || title_low.contains("console")
-        || title_low.contains("vcsa")
-        || unlocks_low.contains("system.console");
-    let is_clipboard_item = id_low.contains("clipboard") || title_low.contains("clipboard");
-    let is_audio_item = id_low.starts_with("audio")
-        || id_low.contains("audio")
-        || id_low.contains("pipewire")
-        || id_low.contains("pulse")
-        || id_low.contains("oss")
-        || title_low.contains("audio")
-        || title_low.contains("pipewire")
-        || title_low.contains("pulseaudio")
-        || unlocks_low.contains("audio")
-        || unlocks_low.contains("aac");
-    let is_display_media_item = (id_low.starts_with("media")
-        || id_low.contains("ffmpeg")
-        || id_low.contains("display")
-        || id_low.contains("screen")
-        || id_low.contains("desktop")
-        || item.category == SetupCategory::media_desktop)
-        && !is_clipboard_item
-        && !is_console_item
-        && !(id_low.starts_with("audio")
-            || id_low.contains("pipewire")
-            || id_low.contains("pulse")
-            || id_low.contains("oss"));
-    let is_priv_item = (item.category == SetupCategory::privileges
-        || id_low.starts_with("priv")
-        || id_low.contains("sudo")
-        || id_low.contains("doas")
-        || id_low.contains("polkit")
-        || id_low.contains("elevation")
-        || id_low.contains("uac"))
-        && !is_console_item;
-
-    if ns_low.starts_with("system.console") && is_console_item {
-        return true;
-    }
-    if ns_low.starts_with("system.clipboard") && is_clipboard_item {
-        return true;
-    }
-    if ns_low.starts_with("system.audio") && is_audio_item {
-        return true;
-    }
-    if ns_low.starts_with("system.display") && is_display_media_item {
-        return true;
-    }
-    if desc.elevation_required && is_priv_item {
-        return true;
-    }
-    false
+    s2_spec::Catalog::lookup(&desc.namespace)
+        .is_some_and(|n| n.provider.setup_items.contains(&item.id.as_str()))
 }
 
 fn find_applicable_setup_item_id(
@@ -216,12 +161,12 @@ pub fn reconcile_namespace_descriptors(
             read_only,
         );
 
-        #[cfg(not(feature = "media"))]
-        if matches!(desc.namespace.as_str(),
-            "system.display.capture" | "system.display.preview" | "system.audio.playback.spectrum" | "system.audio.recording.spectrum" | "system.audio.playback.samples" | "system.audio.recording.samples")
+        if let Some(feature) =
+            s2_spec::Catalog::lookup(&desc.namespace).and_then(|n| n.provider.required_feature)
+            && !matches!(feature,"media" if cfg!(feature="media"))
         {
             desc.availability.implemented = false;
-            desc.availability.unavailable_reason = Some("Requires the media feature".into());
+            desc.availability.unavailable_reason = Some(format!("Requires the {feature} feature"));
         }
 
         // 2. Backend hardware / session / implementation cues already present on the descriptor.
@@ -236,8 +181,14 @@ pub fn reconcile_namespace_descriptors(
             }
         }
         // A missing backend or login session says nothing about physical presence.
-        if ["none","absent","headless","unavailable"].iter().any(|word|
-            backend_low.split(|c:char| !c.is_ascii_alphanumeric()).any(|part|part==*word)) {
+        if ["none", "absent", "headless", "unavailable"]
+            .iter()
+            .any(|word| {
+                backend_low
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| part == *word)
+            })
+        {
             desc.availability.session_available = Some(false);
             if desc.availability.unavailable_reason.is_none() {
                 desc.availability.unavailable_reason = Some(format!(
@@ -260,7 +211,8 @@ pub fn reconcile_namespace_descriptors(
             desc.availability.caller_permitted = false;
             policy_denial_reason = Some(denial.message);
         } else if desc.access == NamespaceAccess::Rw
-            && let Err(denial) = policy.check(&desc.namespace, PolicyVerb::Read, caller_ring, read_only)
+            && let Err(denial) =
+                policy.check(&desc.namespace, PolicyVerb::Read, caller_ring, read_only)
         {
             desc.availability.caller_permitted = false;
             policy_denial_reason = Some(denial.message);
@@ -275,7 +227,11 @@ pub fn reconcile_namespace_descriptors(
         desc.availability.recompute_status();
         let setup_status = setup.and_then(|report| {
             let id = desc.availability.setup_item_id.as_ref()?;
-            report.items.iter().find(|item| &item.id == id).map(|item| item.status)
+            report
+                .items
+                .iter()
+                .find(|item| &item.id == id)
+                .map(|item| item.status)
         });
         desc.availability.evidence = Some(crate::evidence::declaration(desc, setup_status));
         match desc.availability.status {
@@ -494,10 +450,8 @@ pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot
         .map(|s| (s.id, format!("{:?}", s.status)))
         .collect();
 
-    let process_names: BTreeMap<u64, String> = processes
-        .into_iter()
-        .map(|p| (p.id, p.name))
-        .collect();
+    let process_names: BTreeMap<u64, String> =
+        processes.into_iter().map(|p| (p.id, p.name)).collect();
 
     let anomaly_set: BTreeSet<String> = doctor
         .findings

@@ -257,6 +257,10 @@ fn bearer_is_local_private_and_reloaded() {
         symlink(&path, &link).unwrap();
         assert!(private_token(&link).is_none());
         fs::remove_file(link).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(private_token(&path).is_some());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(private_token(&path).is_none());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(bridge.client().is_none());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -409,8 +413,10 @@ fn explain_correlates_without_a_space_or_route_listing() {
     });
     let fleet = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
         .with_koi_url(Some(server.url.clone()));
-    let engine =
-        s2_engine::S2Engine::isolated_with_fleet(Arc::new(s2_engine::FixtureAdapter), Arc::new(fleet));
+    let engine = s2_engine::S2Engine::isolated_with_fleet(
+        Arc::new(s2_engine::FixtureAdapter),
+        Arc::new(fleet),
+    );
     let result = engine.execute_str("explain printing").unwrap();
     let s2_engine::S2Response::Explain(report) = result else {
         panic!()
@@ -439,20 +445,20 @@ fn koi_bridge_fetch_space_context_and_explain() {
                 "active": true,
                 "space_name": "home",
                 "suffix": "internal",
-                "machine_name": "LEO-DESKTOP-01",
+                "machine_name": "WORKSTATION-01",
                 "routes": [
                     {
                         "prefix": "koi",
-                        "fqdn": "koi.leo-desktop-01.internal",
-                        "url": "https://koi.leo-desktop-01.internal",
+                        "fqdn": "koi.workstation-01.internal",
+                        "url": "https://koi.workstation-01.internal",
                         "upstream": "127.0.0.1:5641",
                         "source": "builtin",
                         "loopback_only": false
                     },
                     {
                         "prefix": "s2",
-                        "fqdn": "s2.leo-desktop-01.internal",
-                        "url": "https://s2.leo-desktop-01.internal",
+                        "fqdn": "s2.workstation-01.internal",
+                        "url": "https://s2.workstation-01.internal",
                         "upstream": "127.0.0.1:7722",
                         "source": "api",
                         "loopback_only": false
@@ -461,10 +467,10 @@ fn koi_bridge_fetch_space_context_and_explain() {
                 "mesh_routes": [
                     {
                         "prefix": "koi",
-                        "machine": "stone-coral-prairie",
-                        "fqdn": "koi.stone-coral-prairie.internal",
-                        "url": "https://koi.stone-coral-prairie.internal",
-                        "address": "192.168.1.242",
+                        "machine": "node-remote",
+                        "fqdn": "koi.node-remote.internal",
+                        "url": "https://koi.node-remote.internal",
+                        "address": "192.0.2.42",
                         "port": 443
                     },
                     {
@@ -484,9 +490,9 @@ fn koi_bridge_fetch_space_context_and_explain() {
             match parsed.get("source").and_then(Value::as_str) {
                 Some("machines") => (
                     200,
-                    r#"{"value":[{"machine_key_id":"leo-desktop-01","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"LEO-DESKTOP-01","is_local":true,"state":"member"},
+                    r#"{"value":[{"machine_key_id":"workstation-01","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"WORKSTATION-01","is_local":true,"state":"member"},
                         {"machine_key_id":"gpu-rig-02","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"gpu-rig-02","is_local":false,"state":"member"},
-                        {"machine_key_id":"stone-coral-prairie","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"stone-coral-prairie","is_local":false,"state":"member"}],"revision":1,"coverage":{"state":"available"}}"#
+                        {"machine_key_id":"node-remote","duties":"","web_root_status":"ready","adopted_epoch":1,"adopted_number":1,"name":"node-remote","is_local":false,"state":"member"}],"revision":1,"coverage":{"state":"available"}}"#
                     .to_owned(),
                 ),
                 Some("mdns_records") => (
@@ -497,9 +503,9 @@ fn koi_bridge_fetch_space_context_and_explain() {
                 ),
                 Some("offers") => (
                     200,
-                    r#"{"value":[{"offer_id":"0","endpoint_id":"0","owner":"node","stable_id":"0","generation":"v1","address":"127.0.0.1","port":7722,"locality":"loopback","network_scope":"loopback","exposure":"local_only","lifetime":"session","readiness_mode":"reported","readiness_path":"","host":"leo-desktop-01","kind":"_http._tcp","project":"s2","service_name":"s2"},
-                        {"offer_id":"1","endpoint_id":"1","owner":"node","stable_id":"1","generation":"v1","address":"127.0.0.1","port":7722,"locality":"loopback","network_scope":"loopback","exposure":"local_only","lifetime":"session","readiness_mode":"reported","readiness_path":"","host":"leo-desktop-01","kind":"_mcp._tcp","project":"s2","service_name":"s2-mcp"},
-                        {"offer_id":"2","endpoint_id":"2","owner":"node","stable_id":"2","generation":"v1","address":"127.0.0.1","port":7722,"locality":"loopback","network_scope":"loopback","exposure":"local_only","lifetime":"session","readiness_mode":"reported","readiness_path":"","host":"stone-coral-prairie","kind":"_http._tcp","project":"koi","service_name":"koi"}],"revision":1,"coverage":{"state":"available"}}"#
+                    r#"{"value":[{"offer_id":"0","endpoint_id":"0","owner":"node","stable_id":"0","generation":"v1","address":"127.0.0.1","port":7722,"locality":"loopback","network_scope":"loopback","exposure":"local_only","lifetime":"session","readiness_mode":"reported","readiness_path":"","host":"workstation-01","kind":"_http._tcp","project":"s2","service_name":"s2"},
+                        {"offer_id":"1","endpoint_id":"1","owner":"node","stable_id":"1","generation":"v1","address":"127.0.0.1","port":7722,"locality":"loopback","network_scope":"loopback","exposure":"local_only","lifetime":"session","readiness_mode":"reported","readiness_path":"","host":"workstation-01","kind":"_mcp._tcp","project":"s2","service_name":"s2-mcp"},
+                        {"offer_id":"2","endpoint_id":"2","owner":"node","stable_id":"2","generation":"v1","address":"127.0.0.1","port":7722,"locality":"loopback","network_scope":"loopback","exposure":"local_only","lifetime":"session","readiness_mode":"reported","readiness_path":"","host":"node-remote","kind":"_http._tcp","project":"koi","service_name":"koi"}],"revision":1,"coverage":{"state":"available"}}"#
                     .to_owned(),
                 ),
                 _ => (404, r#"{"error":"unknown source"}"#.to_owned()),
@@ -526,34 +532,34 @@ fn koi_bridge_fetch_space_context_and_explain() {
     assert_eq!(ctx.summary.koi_version, "0.1.0-dev.0");
     assert_eq!(ctx.summary.space_name, "home");
     assert_eq!(ctx.summary.suffix, "internal");
-    assert_eq!(ctx.summary.machine_name, "LEO-DESKTOP-01");
+    assert_eq!(ctx.summary.machine_name, "workstation-01");
     assert_eq!(
         ctx.summary.s2_https_url.as_deref(),
-        Some("https://s2.leo-desktop-01.internal")
+        Some("https://s2.workstation-01.internal")
     );
     assert_eq!(ctx.summary.local_routes.len(), 2);
     assert_eq!(ctx.summary.local_offers_count, 2);
 
     assert_eq!(ctx.verified_set.len(), 3);
-    assert!(ctx.verified_set.contains("leo-desktop-01"));
+    assert!(ctx.verified_set.contains("workstation-01"));
     assert!(ctx.verified_set.contains("gpu-rig-02"));
-    assert!(ctx.verified_set.contains("stone-coral-prairie"));
+    assert!(ctx.verified_set.contains("node-remote"));
     assert_eq!(ctx.summary.verified_machines.len(), 3);
 
-    // `LEO-DESKTOP-01` has local S² route & `gpu-rig-02` advertises `_s2._tcp`,
-    // leaving only `stone-coral-prairie` as uninstrumented.
+    // `WORKSTATION-01` has local S² route & `gpu-rig-02` advertises `_s2._tcp`,
+    // leaving only `node-remote` as uninstrumented.
     assert_eq!(
         ctx.summary.uninstrumented_machines,
         vec![KoiPeerStub {
-            name: "stone-coral-prairie".to_owned(),
-            address: "192.168.1.242".to_owned(),
-            koi_url: "https://koi.stone-coral-prairie.internal".to_owned(),
+            name: "node-remote".to_owned(),
+            address: "192.0.2.42".to_owned(),
+            koi_url: "https://koi.node-remote.internal".to_owned(),
         }]
     );
 
     assert_eq!(
-        ctx.mesh_s2_urls.get("leo-desktop-01").map(String::as_str),
-        Some("https://s2.leo-desktop-01.internal")
+        ctx.mesh_s2_urls.get("workstation-01").map(String::as_str),
+        Some("https://s2.workstation-01.internal")
     );
     assert_eq!(
         ctx.mesh_s2_urls.get("gpu-rig-02").map(String::as_str),
@@ -827,4 +833,22 @@ fn koi_bridge_rejects_expired_revoked_machines_and_expired_evidence() {
     assert_eq!(revoked_signals.verified_identity, None);
     assert_eq!(revoked_signals.https_url, None);
     assert_eq!(revoked_signals.assurance, TransportAssurance::Unavailable);
+}
+
+#[test]
+fn verified_alias_wins_only_at_same_endpoint() {
+    let mut peer = sample_card("ambient-peer", 0);
+    peer.address = "192.0.2.137".into();
+    peer.trust = s2_spec::CardTrust::Ambient;
+    let mut trusted = peer.clone();
+    trusted.id = "workstation-01".into();
+    trusted.trust = s2_spec::CardTrust::Verified;
+    trusted.https_url = "https://s2.workstation-01.internal".into();
+    let mut cards = BTreeMap::from([
+        (peer.id.clone(), peer),
+        (trusted.id.clone(), trusted.clone()),
+    ]);
+    crate::fanout::reconcile_cards(&mut cards);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[&trusted.id].https_url, trusted.https_url);
 }

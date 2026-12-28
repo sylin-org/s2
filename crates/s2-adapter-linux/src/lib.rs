@@ -82,22 +82,36 @@ pub struct LinuxAdapter {
     tty_appearance: Mutex<TtyAppearanceState>,
     helpers: Mutex<Arc<HelperProbes>>,
     power_scheduler: Arc<PowerActionScheduler>,
+    foreground_suspend: bool,
     update_jobs: UpdateJobManager,
 }
 
 impl LinuxAdapter {
     fn helpers(&self) -> Arc<HelperProbes> {
-        Arc::clone(
-            &self
-                .helpers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        let mut helpers = self
+            .helpers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if helpers.media.get().is_some_and(|probe| {
+            probe.has_ffmpeg != s2_media::ffmpeg::process::executable("ffmpeg").is_some()
+        }) {
+            *helpers = Arc::default();
+        }
+        Arc::clone(&helpers)
     }
 
     /// Creates a live Linux adapter, passively detecting `systemd`, `OpenRC`, or `runit`.
     pub fn new() -> Self {
         Self::with_init_system(InitSystem::detect())
+    }
+
+    /// A one-shot CLI exits after the receipt, so it must wait for suspend.
+    /// Long-lived services keep the cancellable scheduler.
+    pub fn with_foreground_actions(mut self) -> Self {
+        self.update_jobs = UpdateJobManager::foreground();
+        self.power_scheduler = Arc::new(PowerActionScheduler::foreground());
+        self.foreground_suspend = true;
+        self
     }
 
     /// Creates a Linux adapter pinned to an explicit `InitSystem` (useful in tests or custom environments).
@@ -109,6 +123,7 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             helpers: Mutex::default(),
             power_scheduler: Arc::new(PowerActionScheduler::new()),
+            foreground_suspend: false,
             update_jobs: UpdateJobManager::new(),
         }
     }
@@ -127,6 +142,7 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             helpers: Mutex::default(),
             power_scheduler: Arc::new(PowerActionScheduler::new()),
+            foreground_suspend: false,
             update_jobs: UpdateJobManager::new(),
         }
     }
@@ -263,7 +279,10 @@ mod tests {
         let caps = dyn_ref.namespace_capabilities();
         assert!(caps.iter().any(|d| d.namespace == "system.power"));
         assert!(caps.iter().any(|d| d.namespace == "system.power.reboot"));
-        assert!(caps.iter().any(|d| d.namespace == "system.power.wake_on_lan.inventory"));
+        assert!(
+            caps.iter()
+                .any(|d| d.namespace == "system.power.wake_on_lan.inventory")
+        );
         assert!(caps.iter().any(|d| d.namespace == "system.session"));
         assert!(caps.iter().any(|d| d.namespace == "system.session.uptime"));
         assert!(!caps.iter().any(|d| d.namespace == "system.session.lock"));
@@ -272,11 +291,11 @@ mod tests {
             caps.iter()
                 .any(|d| d.namespace == "system.substrate.uptime")
         );
-        assert!(caps.iter().any(|d| d.namespace == "system.package.inventory"));
         assert!(
             caps.iter()
-                .any(|d| d.namespace == "system.package.updates")
+                .any(|d| d.namespace == "system.package.inventory")
         );
+        assert!(caps.iter().any(|d| d.namespace == "system.package.updates"));
         assert!(
             caps.iter()
                 .any(|d| d.namespace == "system.package.manager.inventory")

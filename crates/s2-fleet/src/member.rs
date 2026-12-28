@@ -24,6 +24,59 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
+// Independent broker opt-ins. A catalog addition must never grant relay access.
+#[cfg(any(windows, test))]
+const WORKLOAD_READ: &[&str] = &[
+    "system.metric.inventory",
+    "system.power.battery",
+    "system.power.battery.inventory",
+    "system.condition.inventory",
+    "system.thermal.readings",
+    "system.package.suggestion.inventory",
+    "system.diagnostics",
+    "system.power.readiness",
+    "system.power.history",
+    "system.power.inhibitors",
+    "system.power.coverage",
+];
+#[cfg(any(windows, test))]
+const SUGGESTION_READ: &[&str] = &[
+    "system.power.battery",
+    "system.condition.inventory",
+    "system.package.suggestion.inventory",
+    "system.power",
+    "system.power.policy",
+    "system.power.source",
+    "system.thermal.readings",
+    "system.power.coverage",
+    "system.power.inhibitors",
+    "system.power.history",
+    "system.power.readiness",
+    "system.diagnostics",
+    "system.power.battery.inventory",
+    "system.power.battery.supported",
+    "system.power.battery.present",
+    "system.power.battery.count",
+    "system.power.battery.state",
+    "system.power.battery.charge",
+    "system.power.battery.capacity",
+    "system.power.battery.design_capacity",
+    "system.power.battery.energy",
+    "system.power.battery.health",
+    "system.power.battery.draw",
+    "system.power.battery.voltage",
+    "system.power.battery.temperature",
+    "system.power.battery.cycles",
+    "system.power.battery.runtime",
+    "system.power.battery.time_to_full",
+    "system.power.battery.critical",
+];
+#[test]
+fn broker_paths_are_declared() {
+    for path in WORKLOAD_READ.iter().chain(SUGGESTION_READ) {
+        assert!(s2_spec::Catalog::lookup(path).is_some(), "{path}");
+    }
+}
 /// The workload evaluator requests unmodified detail rows for exactly these domains.
 #[cfg(any(windows, test))]
 pub fn workload_read(query: &s2_spec::ResourceWireQuery) -> bool {
@@ -35,20 +88,7 @@ pub fn workload_read(query: &s2_spec::ResourceWireQuery) -> bool {
         R::COMPUTE_MEMORY_INVENTORY | R::STORAGE_VOLUME_INVENTORY => {
             query.details && query.wire_query == Default::default()
         }
-        resource => matches!(
-            resource.name(),
-            "system.metric.inventory"
-                | "system.power.battery"
-                | "system.power.battery.inventory"
-                | "system.condition.inventory"
-                | "system.thermal.readings"
-                | "system.package.suggestion.inventory"
-                | "system.diagnostics"
-                | "system.power.readiness"
-                | "system.power.history"
-                | "system.power.inhibitors"
-                | "system.power.coverage"
-        ),
+        resource => WORKLOAD_READ.contains(&resource.name()),
     }
 }
 
@@ -103,27 +143,17 @@ pub fn suggestion_read(body: &[u8]) -> Option<Vec<u8>> {
             capture_opts: None,
             ..
         } => s2_spec::Catalog::resolve(&path)?.path,
+        s2_engine::S2Command::NamespaceSet {
+            path,
+            dry_run: true,
+            ..
+        } if path.canonical == "system.power.policy" => "system.power.policy",
         s2_engine::S2Command::Query(q) if q.having.is_none() && q.output_format.is_none() => {
             q.domain.name()
         }
         _ => return None,
     };
-    if resource.starts_with("system.power.battery.")
-        || matches!(
-            resource,
-            "system.power.battery"
-                | "system.condition.inventory"
-                | "system.package.suggestion.inventory"
-                | "system.power"
-                | "system.power.source"
-                | "system.thermal.readings"
-                | "system.power.coverage"
-                | "system.power.inhibitors"
-                | "system.power.history"
-                | "system.power.readiness"
-                | "system.diagnostics"
-        )
-    {
+    if SUGGESTION_READ.contains(&resource) {
         serde_json::to_vec(&request).ok()
     } else {
         None
@@ -178,12 +208,44 @@ fn broker_admits_only_supported_read_collections() {
     assert!(suggestion_read(br#"{"cmd":"package.suggestion.inventory","other":1}"#).is_none());
 }
 
+/// Koi's root-owned IPC directory. Linux does not require /var/run to
+/// alias /run. Both sides must use the same directory as the daemon.
+#[cfg(unix)]
+pub fn member_runtime_dir() -> io::Result<&'static std::path::Path> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::path::Path::new(if cfg!(target_os = "linux") {
+        "/run"
+    } else {
+        "/var/run"
+    });
+    for parent in dir.ancestors() {
+        let meta = parent.symlink_metadata()?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(denied());
+        }
+    }
+    Ok(dir)
+}
+
 #[cfg(unix)]
 async fn dial(
     fqdn: &str,
     pin: &str,
 ) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>> {
-    member::dial_member(fqdn, pin).await
+    member::dial_with(fqdn, pin, || async {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let path = member_runtime_dir()?.join("koi-mesh.sock");
+        let meta = path.symlink_metadata()?;
+        if !meta.file_type().is_socket() || meta.uid() != 0 {
+            return Err(denied());
+        }
+        let stream = tokio::net::UnixStream::connect(path).await?;
+        if stream.peer_cred()?.uid() != 0 {
+            return Err(denied());
+        }
+        Ok(stream)
+    })
+    .await
 }
 
 #[cfg(windows)]
@@ -195,6 +257,7 @@ async fn dial(
 }
 
 async fn exchange(
+    #[cfg(windows)] koi: &KoiBridge,
     fqdn: &str,
     pin: &str,
     body: &[u8],
@@ -216,16 +279,16 @@ async fn exchange(
                     .is_ok_and(|q| workload_read(&q)))
         {
             let name = fqdn.split('.').nth(1).ok_or_else(denied)?;
-            let local = tokio::time::timeout(
-                connect_timeout,
-                tokio::net::TcpStream::connect("127.0.0.1:7722"),
-            )
-            .await??;
-            if !s2_adapter_windows::local_relay::verified(local.local_addr()?) {
+            let port = koi.broker_port().ok_or_else(denied)?;
+            let host = format!("127.0.0.1:{port}");
+            let local =
+                tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&host))
+                    .await??;
+            if !s2_adapter_windows::local_relay::verified(local.local_addr()?, port) {
                 return Err(denied());
             }
             let path = format!("/api/v1/member/{name}/metrics/{pin}");
-            return request(local, "127.0.0.1:7722", &path, body, read_timeout).await;
+            return request(local, &host, &path, body, read_timeout).await;
         }
         let mut stream = opened?;
         tokio::time::timeout(connect_timeout, member::connect_on(&mut stream, fqdn, pin)).await??;
@@ -333,7 +396,15 @@ pub(super) fn post(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(exchange(&fqdn, &pin, body, connect_timeout, read_timeout))
+                    .block_on(exchange(
+                        #[cfg(windows)]
+                        koi,
+                        &fqdn,
+                        &pin,
+                        body,
+                        connect_timeout,
+                        read_timeout,
+                    ))
             })?
             .join()
             .map_err(|_| io::Error::other("member worker failed"))?

@@ -20,19 +20,8 @@ pub struct DeduplicatedMount {
 }
 
 const REAL_FS_TYPES: &[&str] = &[
-    "ext4",
-    "ext3",
-    "ext2",
-    "btrfs",
-    "xfs",
-    "zfs",
-    "vfat",
-    "exfat",
-    "ntfs3",
-    "ntfs",
-    "fuseblk",
-    "f2fs",
-    "bcachefs",
+    "ext4", "ext3", "ext2", "btrfs", "xfs", "zfs", "vfat", "exfat", "ntfs3", "ntfs", "fuseblk",
+    "f2fs", "bcachefs",
 ];
 
 /// Decodes octal escape sequences used by `/proc/mounts` (e.g. `\040` -> `' '`).
@@ -491,19 +480,26 @@ overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0
         assert_eq!(
             infer_block_bus_from_sysfs_path(
                 "sdb",
-                Some("/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb")
+                Some(
+                    "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb"
+                )
             ),
             BusFamily::usb
         );
         assert_eq!(
             infer_block_bus_from_sysfs_path(
                 "sda",
-                Some("/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda")
+                Some(
+                    "/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda"
+                )
             ),
             BusFamily::sata
         );
         assert_eq!(
-            infer_block_bus_from_sysfs_path("vda", Some("/sys/devices/pci0000:00/0000:00:04.0/virtio1/block/vda")),
+            infer_block_bus_from_sysfs_path(
+                "vda",
+                Some("/sys/devices/pci0000:00/0000:00:04.0/virtio1/block/vda")
+            ),
             BusFamily::virtual_bus
         );
     }
@@ -525,7 +521,10 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         assert_eq!(volume_id_from_mount("/"), "root");
         assert_eq!(volume_id_from_mount("/boot/efi"), "boot-efi");
-        assert_eq!(volume_id_from_mount("/mnt/backup drive"), "mnt-backup-drive");
+        assert_eq!(
+            volume_id_from_mount("/mnt/backup drive"),
+            "mnt-backup-drive"
+        );
     }
 
     #[test]

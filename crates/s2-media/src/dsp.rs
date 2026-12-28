@@ -374,7 +374,11 @@ fn downmix_frame_to_stereo(frame: &[f32]) -> [f32; 2] {
                     r_cnt += 1;
                 }
             }
-            let l = if l_cnt > 0 { l_sum / (l_cnt as f32) } else { 0.0 };
+            let l = if l_cnt > 0 {
+                l_sum / (l_cnt as f32)
+            } else {
+                0.0
+            };
             let r = if r_cnt > 0 { r_sum / (r_cnt as f32) } else { l };
             [l, r]
         }
@@ -517,8 +521,7 @@ impl SpectrumProcessor {
             for (ring, label) in self.channel_rings.iter().zip(labels) {
                 let buf = ring_to_array(ring);
                 let mags = fft_512_magnitudes(&buf);
-                let ch_bands =
-                    quantize_magnitudes(&mags, chunk.sample_rate_hz, self.options.bins);
+                let ch_bands = quantize_magnitudes(&mags, chunk.sample_rate_hz, self.options.bins);
                 channels.insert(label.to_owned(), ch_bands);
             }
         }
@@ -604,8 +607,16 @@ impl AnalyzedAudioFrame {
                         r_cnt += 1;
                     }
                 }
-                l_mags[k] = if l_cnt > 0 { l_sum / (l_cnt as f64) } else { self.mono_mags[k] };
-                r_mags[k] = if r_cnt > 0 { r_sum / (r_cnt as f64) } else { l_mags[k] };
+                l_mags[k] = if l_cnt > 0 {
+                    l_sum / (l_cnt as f64)
+                } else {
+                    self.mono_mags[k]
+                };
+                r_mags[k] = if r_cnt > 0 {
+                    r_sum / (r_cnt as f64)
+                } else {
+                    l_mags[k]
+                };
             }
             channels.insert(
                 "left".to_owned(),

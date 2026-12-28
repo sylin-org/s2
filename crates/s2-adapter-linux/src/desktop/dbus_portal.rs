@@ -400,9 +400,7 @@ impl<'a> GVariantParser<'a> {
 
     fn parse_keyword_or_typed(&mut self, depth: usize) -> Option<GVariant> {
         // GVariant bytestring literal `b'...'` or `b"..."`
-        if self.peek() == Some(b'b')
-            && matches!(self.bytes.get(self.pos + 1), Some(b'\'' | b'"'))
-        {
+        if self.peek() == Some(b'b') && matches!(self.bytes.get(self.pos + 1), Some(b'\'' | b'"')) {
             self.pos += 1;
             return self.parse_string().map(GVariant::Str);
         }
@@ -938,10 +936,7 @@ fn split_single_complete_type(sig: &str) -> Result<(&str, &str), String> {
             }
             Err(format!("unterminated D-Bus container signature `{sig}`"))
         }
-        other => Err(format!(
-            "invalid D-Bus type code '{}'",
-            char::from(other)
-        )),
+        other => Err(format!("invalid D-Bus type code '{}'", char::from(other))),
     }
 }
 
@@ -1239,8 +1234,7 @@ pub fn parse_portal_response_body(body: &[u8], endian: Endian) -> Result<String,
 
     let uri = uri_value
         .ok_or_else(|| "xdg-desktop-portal Response missing string `uri` entry".to_owned())?;
-    decode_file_uri(&uri)
-        .ok_or_else(|| format!("xdg-desktop-portal returned non-file URI `{uri}`"))
+    decode_file_uri(&uri).ok_or_else(|| format!("xdg-desktop-portal returned non-file URI `{uri}`"))
 }
 
 #[cfg(unix)]
@@ -1399,9 +1393,7 @@ pub fn request_portal_screenshot_path(
     stream
         .write_all(&screenshot_call)
         .and_then(|()| stream.flush())
-        .map_err(|e| {
-            S2Error::Adapter(format!("D-Bus Screenshot.Screenshot write failed: {e}"))
-        })?;
+        .map_err(|e| S2Error::Adapter(format!("D-Bus Screenshot.Screenshot write failed: {e}")))?;
 
     // 5. Await METHOD_RETURN (request object path) and unicast Request.Response signal
     let mut request_path: Option<String> = None;
@@ -1446,8 +1438,7 @@ pub fn request_portal_screenshot_path(
                     .is_some_and(|p| p.ends_with(&token_suffix)),
             };
             if matches {
-                return parse_portal_response_body(&msg.body, msg.endian)
-                    .map_err(S2Error::Adapter);
+                return parse_portal_response_body(&msg.body, msg.endian).map_err(S2Error::Adapter);
             }
         }
     }
@@ -1503,24 +1494,24 @@ mod tests {
     #[test]
     fn parse_portal_screenshot_uri_extracts_and_decodes_file_uri() {
         // Plain path without percent-encoding
-        let plain = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_0: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'file:///home/leo/Pictures/Screenshot.png'>})";
+        let plain = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_0: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'file:///home/sam/Pictures/Screenshot.png'>})";
         assert_eq!(
             parse_portal_screenshot_uri(plain).as_deref(),
-            Some("/home/leo/Pictures/Screenshot.png")
+            Some("/home/sam/Pictures/Screenshot.png")
         );
 
         // Path with `%20` spaces and UTF-8 percent-encoding
-        let encoded = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_1: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'file:///home/leo/Pictures/Screenshot%20from%202026-04-19%2012-34-56.png'>})";
+        let encoded = "/org/freedesktop/portal/desktop/request/1_245/s2_9001_1: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <'file:///home/sam/Pictures/Screenshot%20from%202026-04-19%2012-34-56.png'>})";
         assert_eq!(
             parse_portal_screenshot_uri(encoded).as_deref(),
-            Some("/home/leo/Pictures/Screenshot from 2026-04-19 12-34-56.png")
+            Some("/home/sam/Pictures/Screenshot from 2026-04-19 12-34-56.png")
         );
 
         // Double-quoted GVariant string when filename contains an apostrophe
-        let quoted = r#"/org/freedesktop/portal/desktop/request/1_245/s2_9001_2: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <"file:///home/leo/Leo's%20Shots/cap.png">})"#;
+        let quoted = r#"/org/freedesktop/portal/desktop/request/1_245/s2_9001_2: org.freedesktop.portal.Request.Response (uint32 0, {'uri': <"file:///home/sam/Sam's%20Shots/cap.png">})"#;
         assert_eq!(
             parse_portal_screenshot_uri(quoted).as_deref(),
-            Some("/home/leo/Leo's Shots/cap.png")
+            Some("/home/sam/Sam's Shots/cap.png")
         );
 
         // Cancelled response (status != 0), missing URI, non-file URI, and unrelated monitor lines
@@ -1546,7 +1537,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_dbus_unix_socket_path_handles_standard_guid_percent_encoded_lists_and_ignores_others() {
+    fn parse_dbus_unix_socket_path_handles_standard_guid_percent_encoded_lists_and_ignores_others()
+    {
         assert_eq!(
             parse_dbus_unix_socket_path("unix:path=/run/user/1000/bus"),
             Some(PathBuf::from("/run/user/1000/bus"))
@@ -1752,11 +1744,11 @@ mod tests {
             be_body.push(0);
         }
         be_body.extend_from_slice(&0x1234_5678u32.to_be_bytes());
-        // Entry 2 (8-byte aligned): "uri" => variant(string, "file:///home/leo/My%20Shot.png")
+        // Entry 2 (8-byte aligned): "uri" => variant(string, "file:///home/sam/My%20Shot.png")
         while be_body.len() % 8 != 0 {
             be_body.push(0);
         }
-        let be_uri = "file:///home/leo/My%20Shot.png";
+        let be_uri = "file:///home/sam/My%20Shot.png";
         be_body.extend_from_slice(&3u32.to_be_bytes());
         be_body.extend_from_slice(b"uri\0");
         be_body.extend_from_slice(&[1, b's', 0]);
@@ -1796,15 +1788,14 @@ mod tests {
         assert_eq!(parsed_be.reply_serial, Some(3));
         assert_eq!(
             parse_portal_response_body(&parsed_be.body, parsed_be.endian).unwrap(),
-            "/home/leo/My Shot.png"
+            "/home/sam/My Shot.png"
         );
 
         // 3. Reject non-zero portal response codes (1 = cancelled, 2 = error)
         let mut cancelled_body = Vec::new();
         cancelled_body.extend_from_slice(&1u32.to_le_bytes());
         cancelled_body.extend_from_slice(&0u32.to_le_bytes());
-        let cancel_err =
-            parse_portal_response_body(&cancelled_body, Endian::Little).unwrap_err();
+        let cancel_err = parse_portal_response_body(&cancelled_body, Endian::Little).unwrap_err();
         assert!(
             cancel_err.contains("cancelled/denied") && cancel_err.contains("code 1"),
             "unexpected cancel error: {cancel_err}"

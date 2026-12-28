@@ -12,6 +12,9 @@ readme = "README.md"
 keywords = ["s2", "media", "audio", "video", "linqr"]
 categories = ["multimedia", "multimedia::audio"]
 
+[features]
+ffmpeg = []
+
 [dependencies]
 s2-spec.workspace = true
 linqr.workspace = true

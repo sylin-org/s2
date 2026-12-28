@@ -126,21 +126,21 @@ server -4 time.nist.gov iburst
     assert_eq!(
         resolve_openrc_ntpd_status(true, Some(alpine_confd), Some(ntp_conf)),
         NtpStatus {
-            synced: true,
+            synced: false,
             server: "pool.ntp.org".to_owned(),
         }
     );
     assert_eq!(
         resolve_openrc_ntpd_status(true, Some("NTPD_OPTS=\"-N\""), Some(ntp_conf)),
         NtpStatus {
-            synced: true,
+            synced: false,
             server: "0.alpine.pool.ntp.org".to_owned(),
         }
     );
     assert_eq!(
         resolve_openrc_ntpd_status(true, None, None),
         NtpStatus {
-            synced: true,
+            synced: false,
             server: String::new(),
         }
     );

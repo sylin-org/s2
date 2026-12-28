@@ -8,6 +8,8 @@ Use `s2 describe <path>` for the local backend and `s2 capability.inventory` for
 - The last column lists the node's declared ceilings in **read / stream / write / run** order. The active posture, explicit overrides, source checks and safety lock determine effective access. A stream ceiling alone does not imply a watch implementation.
 - See the [shape and addressing rules](STANDARD.md), [examples](USAGE.md) and [security model](../../SECURITY.md).
 
+Use `s2 describe power.policy --json` to see an operation contract. Both `awake` and `restore` return previews unless explicitly committed with `--apply`. A machine may permit inspection while denying changes. Each destination checks the caller, active policy, safety lock and native privileges before it changes settings.
+
 ## Host
 
 Nested monikers include `hostname` → `system.host.name`, `card` → `system.host.card`, `doctor` → `system.host.audit`.
@@ -94,6 +96,7 @@ Nested monikers include `battery` → `system.power.battery`.
 | `system.power` | Root | `object` | mesh / mesh / off / off |
 | `system.power.source` | Read | `enum` | mesh / mesh / off / off |
 | `system.power.external.online` | Read | `bool` | mesh / mesh / off / off |
+| `system.power.policy` | Control | `PowerPolicyReport` | mesh / mesh / local / off |
 | `system.power.plan` | Read | `string` | mesh / mesh / off / off |
 | `system.power.governor` | Read | `string` | mesh / mesh / off / off |
 | `system.power.sleep.states` | Read | `set` | mesh / mesh / off / off |
@@ -234,4 +237,4 @@ Nested monikers include `playback` → `system.audio.playback`, `recording` → 
 | `system.metric` | Root | `object` | mesh / mesh / off / off |
 | `system.metric.inventory` | Inventory | `MetricSample` | mesh / mesh / off / off |
 | `system.diagnostics` | Table | `DiagnosticReading` | mesh / mesh / off / off |
-| `system.events` | Stream | `SystemEventRecord` | off / mesh / off / off |
+| `system.events` | Stream | `stream<SystemEventRecord>` | off / mesh / off / off |

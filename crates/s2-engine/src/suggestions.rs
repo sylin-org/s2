@@ -81,13 +81,17 @@ pub(super) fn install(
                     .map(|s| &s.id)
                     .collect();
                 if !remaining.is_empty() {
+                    receipt.outcome = "incomplete".into();
                     receipt.message.push_str(" Some helpers are still suggested. Check the service environment and refresh.");
                 }
                 current["remaining_ids"] = json!(remaining);
             }
-            Err(_) => receipt
-                .message
-                .push_str(" Could not recheck suggestions after installation."),
+            Err(error) => {
+                receipt.outcome = "incomplete".into();
+                receipt.message.push_str(&format!(
+                    " Could not recheck suggestions after installation. {error}"
+                ));
+            }
         }
     }
     receipt.current = Some(current);

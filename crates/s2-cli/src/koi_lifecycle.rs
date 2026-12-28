@@ -1,13 +1,17 @@
 //! One registration worker per ordinary S² server. Koi's lifecycle stream
 //! wakes it on restart without polling the host or keeping media active.
-use futures_util::{Stream, StreamExt};
-use koi_wire::{ClientError, DaemonLifecycle};
+use futures_util::{
+    Stream, StreamExt,
+    stream::{self, BoxStream},
+};
+use koi_wire::{ClientError, DaemonLifecycle, QueryRequest, Source, StreamEvent};
+use linqr_wire::{WireFilter, WireOp};
 use s2_engine::{S2Engine, assemble_machine_card};
 use s2_fleet::{KoiBridge, KoiRegistrar};
 use s2_spec::CardMode;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 const HEALTH: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(1);
@@ -43,7 +47,15 @@ async fn run(
         };
         if let Ok(Ok(session)) = connected {
             let mut instance = session.as_ref().map(|(id, _)| id.clone());
-            let mut retry_local = false;
+            // Subscribe before taking the authoritative snapshot to close
+            // the race between initial publication and a membership change.
+            let mut changes = tokio::select! {
+                _ = &mut stop => break,
+                stream = invalidations(&bridge) => stream,
+            };
+            let mut health = Instant::now();
+            let mut check_projection = None;
+            let mut tick = true;
             let lost = async move {
                 let Some((_, mut stream)) = session else {
                     return std::future::pending::<()>().await;
@@ -59,9 +71,12 @@ async fn run(
                 let source = Arc::clone(&engine);
                 let ready = instance.take();
                 let work = tokio::task::spawn_blocking(move || {
-                    let result =
+                    let result = if tick {
                         assemble_machine_card(source.adapter().as_ref(), mode, port.into())
-                            .and_then(|card| registrar.refresh(&card, ready.as_deref()));
+                            .and_then(|card| registrar.refresh(&card, ready.as_deref()))
+                    } else {
+                        registrar.refresh_projection()
+                    };
                     (registrar, result)
                 });
                 let Ok((reg, result)) = work.await else {
@@ -71,34 +86,52 @@ async fn run(
                 match result {
                     Ok(true) => eprintln!(
                         "s2 koi published web and MCP offers ({})",
-                        registrar.s2_https_url().unwrap_or("local only")
+                        registrar
+                            .s2_https_url()
+                            .unwrap_or(if registrar.awaiting_projection() {
+                                "HTTPS pending"
+                            } else {
+                                "local only"
+                            })
                     ),
                     Ok(false) => {}
                     Err(_) => {
                         if delay == RETRY {
-                            eprintln!("s2 koi registration or readiness unavailable, retrying");
+                            eprintln!(
+                                "s2 koi registration or readiness unavailable, retrying. Check koi routes for a conflicting s2 mapping."
+                            );
                         }
                         break;
                     }
                 }
                 delay = RETRY;
-                // Koi can accept session offers before HTTPS has converged.
-                // Recheck a newly local-only publication once, then go idle.
-                let next = if matches!(result, Ok(true))
-                    && registrar.s2_https_url().is_none()
-                    && !retry_local
-                {
-                    retry_local = true;
-                    Duration::from_secs(5)
-                } else {
-                    HEALTH
-                };
-                tokio::select! {
+                if tick {
+                    health = Instant::now() + HEALTH;
+                }
+                // A mesh PUT can race the HTTPS coordinator. One bounded
+                // follow-up per publication, never a periodic probe. Local
+                // startup cannot consume a later admission's follow-up.
+                if !registrar.awaiting_projection() {
+                    check_projection = None;
+                } else if matches!(result, Ok(true)) {
+                    check_projection = Some(Instant::now() + Duration::from_millis(120));
+                }
+                tick = tokio::select! {
                     biased;
                     _ = &mut stop => break 'connect,
                     _ = &mut lost => break,
-                    _ = sleep(next) => {},
-                }
+                    _ = sleep_until(health) => true,
+                    _ = sleep_until(check_projection.unwrap_or(health)), if check_projection.is_some() => {
+                        check_projection = None;
+                        false
+                    }
+                    Some(_) = changes.next() => {
+                        // Let the coordinator commit the snapshot that
+                        // triggered this notification before reading it.
+                        sleep(Duration::from_millis(35)).await;
+                        false
+                    }
+                };
             }
         }
         tokio::select! {
@@ -107,6 +140,59 @@ async fn run(
         }
     }
     let _ = tokio::task::spawn_blocking(move || registrar.shutdown()).await;
+}
+
+/// Koi 2.2 exposes local route names in its CertMesh DNS table. It has
+/// no routes query source. Activity covers HTTPS readiness even if the
+/// DNS set stays unchanged. Neither stream grants authority to publish.
+/// Unsupported/closed streams fall back to lifecycle and scheduled health.
+async fn invalidations(bridge: &KoiBridge) -> BoxStream<'static, ()> {
+    let Some(client) = bridge.client() else {
+        return stream::empty().boxed();
+    };
+    let mut query = QueryRequest::rows(Source::DnsRecords);
+    query.query.filter = Some(WireFilter::Predicate {
+        field: "owner".into(),
+        op: WireOp::Eq,
+        value: Some("certmesh".into()),
+    });
+    query.query.select = Some(vec!["fqdn".into()]);
+    let limit = Duration::from_secs(1);
+    let (dns, activity) = tokio::join!(
+        timeout(limit, client.watch(&query)),
+        timeout(limit, client.watch_activity())
+    );
+    let mut events = stream::SelectAll::<BoxStream<'static, ()>>::new();
+    if let Ok(Ok(dns)) = dns {
+        events.push(
+            dns.take_while(|r| std::future::ready(r.is_ok()))
+                .map(|_| ())
+                .boxed(),
+        );
+    }
+    if let Ok(Ok(activity)) = activity {
+        events.push(
+            activity
+                .take_while(|r| std::future::ready(r.is_ok()))
+                .filter_map(|event| async move {
+                    match event.ok()? {
+                        StreamEvent::Gap { .. } => Some(()),
+                        StreamEvent::Item(e) => matches!(
+                            e.kind.as_str(),
+                            "certmesh.https_ready"
+                                | "certmesh.https_changed"
+                                | "certmesh.https_rotated"
+                                | "certmesh.founded"
+                                | "certmesh.removed"
+                                | "certmesh.renamed"
+                        )
+                        .then_some(()),
+                    }
+                })
+                .boxed(),
+        );
+    }
+    events.ready_chunks(32).map(|_| ()).boxed()
 }
 
 async fn session(
@@ -194,7 +280,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_eof_restores_offers_before_heartbeat_and_stops_cleanly() {
+    async fn older_daemon_without_watches_recovers_on_lifecycle_eof() {
+        exercise_worker(false).await;
+    }
+
+    #[tokio::test]
+    async fn join_project_and_depart_without_restarting_or_waiting_for_health() {
+        exercise_worker(true).await;
+    }
+
+    async fn exercise_worker(watches: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let bridge = KoiBridge::new(Some(url));
@@ -206,7 +301,13 @@ mod tests {
         let mut events = None;
         let mut epoch = 0;
         let mut counts = [0; 3];
-        let mut route_writes = 0;
+        let mut dns = None;
+        let mut activity = None;
+        let mut subscriptions = 0;
+        let mut active = false;
+        let mut projected = false;
+        let mut transition = Instant::now();
+        let url = "https://s2.workstation-01.internal";
         timeout(Duration::from_secs(12),async {
             loop {
                 let (socket,_) = listener.accept().await.unwrap();
@@ -236,9 +337,26 @@ mod tests {
                         events=Some(socket);
                         continue;
                     }
+                    path @ ("/v1/watch" | "/v1/activity") => {
+                        subscriptions += 1;
+                        if watches {
+                            socket.write_all(SSE.as_bytes()).await.unwrap();
+                            if path == "/v1/watch" {
+                                let query:QueryRequest=serde_json::from_slice(&buf).unwrap();
+                                assert_eq!(query.source,Source::DnsRecords);
+                                dns=Some(socket);
+                            } else {
+                                activity=Some(socket);
+                            }
+                            continue;
+                        }
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                        continue;
+                    }
                     "/v1/status" => json!({"version":"2.1","api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"instance_id":epoch.to_string()}),
-                    "/v1/certmesh/https-info" => json!({"active":false}),
-                    "/v1/routes" => {route_writes+=1;json!({})}
+                    "/v1/certmesh/https-info" => if projected {
+                        json!({"active":true,"routes":[{"prefix":"s2","source":"offer:s2","url":url,"upstream":"127.0.0.1:17722"}]})
+                    } else { json!({"active":active}) },
                     "/v1/offers" => {
                         let req:Value=serde_json::from_slice(&buf).unwrap();
                         let offers=req["offers"].as_array().unwrap();
@@ -250,22 +368,62 @@ mod tests {
                             assert_eq!(offers[0]["port"],17722);
                             assert_eq!(offers[1]["port"],17722);
                             counts[epoch]+=1;
+                            if watches {
+                                let (exposure,project) = match counts[epoch] {
+                                    1 | 4 => ("local_only","http://127.0.0.1:17722"),
+                                    2 => ("mesh_https",""),
+                                    3 => ("mesh_https",url),
+                                    _ => panic!("unexpected publication"),
+                                };
+                                for offer in offers {
+                                    assert_eq!(offer["exposure"], exposure);
+                                    assert_eq!(offer["lease_ttl_ms"], 90_000);
+                                }
+                                assert_eq!(offers[0]["project"].as_str().unwrap_or_default(), project);
+                                let mcp = if project.is_empty() {String::new()} else {format!("{project}/mcp")};
+                                assert_eq!(offers[1]["project"].as_str().unwrap_or_default(),mcp);
+                            }
                         }
                         json!({"revision":1})
                     }
                     "/v1/evidence/readiness/batch" => {
-                        assert_eq!(counts[epoch],1);
+                        if !watches {assert_eq!(counts[epoch],1);}
                         let req:Value=serde_json::from_slice(&buf).unwrap();
-                        doctor=req[2]["observer"]=="s2.doctor";
+                        doctor=watches || req[2]["observer"]=="s2.doctor";
                         json!({"revision":1})
                     }
-                    "/v1/routes/s2" => json!({}),
                     other=>panic!("unexpected path {other}"),
                 }.to_string();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                 if terminate {break;}
-                if doctor {
-                    if epoch==1 {
+                if doctor && stop.is_some() {
+                    if watches {
+                        match counts[epoch] {
+                            1 => {
+                                // Enrollment after the initial local publication has completed.
+                                transition=Instant::now();
+                                active=true;
+                                let item=json!({"event":"item","data":{"seq":1,"timestamp_ms":1,"kind":"certmesh.https_ready","subject":"","summary":""}});
+                                activity.as_mut().unwrap().write_all(format!("event: activity\ndata: {item}\n\n").as_bytes()).await.unwrap();
+                            }
+                            // No DNS notification for the first projection. This
+                            // must be repaired by the per-publication recheck.
+                            2 => projected=true,
+                            3 => {
+                                assert!(transition.elapsed()<Duration::from_secs(3));
+                                active=false;
+                                projected=false;
+                                transition=Instant::now();
+                                let answer=json!({"coverage":{"state":"available"},"revision":2,"value":[]});
+                                dns.as_mut().unwrap().write_all(format!("event: answer\ndata: {answer}\n\n").as_bytes()).await.unwrap();
+                            }
+                            4 => {
+                                assert!(transition.elapsed()<Duration::from_secs(3));
+                                stop.take().unwrap().send(()).unwrap();
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else if epoch==1 {
                         // A crash gives no stopping frame.
                         drop(events.take().unwrap());
                     } else {
@@ -275,7 +433,7 @@ mod tests {
             }
             task.await.unwrap();
         }).await.unwrap();
-        assert_eq!(counts, [0, 1, 1]);
-        assert_eq!(route_writes, 1);
+        assert_eq!(counts, if watches { [0, 4, 0] } else { [0, 1, 1] });
+        assert_eq!(subscriptions, 2 * epoch);
     }
 }

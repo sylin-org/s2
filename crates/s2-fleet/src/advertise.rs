@@ -3,7 +3,7 @@ use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use s2_engine::S2Error;
 use s2_spec::MachineCard;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
@@ -45,11 +45,11 @@ fn internal(name: &str) -> bool {
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Preference {
     Standalone,
     Wait,
-    Koi(Ipv4Addr),
+    Koi(IpAddr),
 }
 
 fn preference(info: &serde_json::Value) -> Preference {
@@ -94,48 +94,74 @@ fn select(
         .min_by(|a, b| (Some(a.ip) != route, a).cmp(&(Some(b.ip) != route, b)))
 }
 
-fn choose(bind: IpAddr, koi: Option<&KoiBridge>) -> Option<Link> {
-    let standalone = bind.is_unspecified() && bind.is_ipv4();
-    let pref = if standalone {
-        koi.and_then(KoiBridge::lan_snapshot)
-            .as_ref()
-            .map(preference)
-            .unwrap_or(Preference::Standalone)
-    } else {
-        Preference::Standalone
-    };
-    let route = if standalone && pref == Preference::Standalone {
-        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .ok()
-            .and_then(|s| {
-                s.connect("192.0.2.1:80").ok()?;
+/// A connected UDP socket asks the kernel for a route without sending a datagram.
+/// Without a usable default, keep one address per eligible local interface.
+fn choose(bind: Option<IpAddr>, koi: Option<&KoiBridge>) -> Result<Vec<Link>, S2Error> {
+    let pref = koi
+        .and_then(KoiBridge::lan_snapshot)
+        .as_ref()
+        .map(preference)
+        .unwrap_or(Preference::Standalone);
+    let mut links = Vec::new();
+    for i in
+        if_addrs::get_if_addrs().map_err(|e| S2Error::Adapter(format!("mDNS interfaces: {e}")))?
+    {
+        let up = i.is_oper_up();
+        let link = Link {
+            p2p: i.is_p2p(),
+            ip: i.ip(),
+            name: i.name,
+            index: i.index,
+        };
+        links.push((link, up));
+    }
+    let mut selected = Vec::new();
+    for (wildcard, probe) in [
+        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), "192.0.2.1:80"),
+        (IpAddr::V6(Ipv6Addr::UNSPECIFIED), "[2001:db8::1]:80"),
+    ] {
+        if bind.is_some_and(|ip| ip.is_ipv4() != wildcard.is_ipv4()) {
+            continue;
+        }
+        let addr = bind.unwrap_or(wildcard);
+        let route = if addr.is_unspecified() && pref == Preference::Standalone {
+            UdpSocket::bind((wildcard, 0)).ok().and_then(|s| {
+                s.connect(probe).ok()?;
                 Some(s.local_addr().ok()?.ip())
             })
-    } else {
-        None
-    };
-    let links = if_addrs::get_if_addrs().ok()?.into_iter().map(|i| {
-        let up = i.is_oper_up();
-        (
-            Link {
-                p2p: i.is_p2p(),
-                ip: i.ip(),
-                name: i.name,
-                index: i.index,
-            },
-            up,
-        )
-    });
-    select(links, bind, pref, route)
+        } else {
+            None
+        };
+        let Some(best) = select(links.iter().cloned(), addr, pref, route) else {
+            continue;
+        };
+        if !addr.is_unspecified() || pref != Preference::Standalone || Some(best.ip) == route {
+            selected.push(best);
+            continue;
+        }
+        let mut isolated = links
+            .iter()
+            .cloned()
+            .filter_map(|item| select(std::iter::once(item), addr, pref, None))
+            .collect::<Vec<_>>();
+        isolated.sort();
+        isolated.dedup_by(|a, b| a.name == b.name);
+        selected.extend(isolated);
+    }
+    Ok(selected)
 }
 
-/// Use the same IPv4 selection for browse and publish. A daemon with
-/// no eligible link must never enqueue even a PTR question.
+/// Browse both families. Never enqueue a PTR question on an unselected link.
 pub(crate) fn browse_daemon(koi: &KoiBridge) -> Option<ServiceDaemon> {
-    let link = choose(Ipv4Addr::UNSPECIFIED.into(), Some(koi))?;
+    let links = choose(None, Some(koi)).ok()?;
+    if links.is_empty() {
+        return None;
+    }
     let daemon = ServiceDaemon::new().ok()?;
     if daemon.disable_interface(IfKind::All).is_err()
-        || daemon.enable_interface(IfKind::Addr(link.ip)).is_err()
+        || links
+            .iter()
+            .any(|link| daemon.enable_interface(IfKind::Addr(link.ip)).is_err())
     {
         let _ = daemon.shutdown();
         return None;
@@ -160,10 +186,10 @@ impl Drop for Publication {
     }
 }
 
-/// IPv4 listeners publish one eligible A record. A machine without an
+/// Each link publishes only its own reachable address. A machine without an
 /// eligible link stays idle until the next reconciliation.
 pub struct MdnsAdvertiser {
-    publication: Option<Publication>,
+    publications: Vec<Publication>,
     addr: SocketAddr,
     fullname: String,
     card: MachineCard,
@@ -172,7 +198,16 @@ pub struct MdnsAdvertiser {
 
 impl MdnsAdvertiser {
     pub fn start(card: &MachineCard, port: u16) -> Result<Self, S2Error> {
-        Self::start_on(card, SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), None)
+        let ip = choose(None, None)?
+            .first()
+            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |link| {
+                if link.ip.is_ipv4() {
+                    Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    Ipv6Addr::UNSPECIFIED.into()
+                }
+            });
+        Self::start_on(card, SocketAddr::new(ip, port), None)
     }
 
     pub fn start_on(
@@ -181,7 +216,7 @@ impl MdnsAdvertiser {
         koi: Option<KoiBridge>,
     ) -> Result<Self, S2Error> {
         let mut adv = Self {
-            publication: None,
+            publications: Vec::new(),
             addr,
             fullname: format!("{}.{S2_MDNS_SERVICE_TYPE}", sanitize_instance(&card.id)),
             card: card.clone(),
@@ -196,36 +231,30 @@ impl MdnsAdvertiser {
     }
 
     pub fn reconcile(&mut self, card: Option<&MachineCard>) -> Result<(), S2Error> {
-        let link = choose(self.addr.ip(), self.koi.as_ref());
-        let changed = card
-            .is_some_and(|c| c.id != self.card.id || c.to_mdns_txt() != self.card.to_mdns_txt());
-        if let Some(card) = card {
-            self.card = card.clone();
-        }
-        if link.as_ref() == self.publication.as_ref().map(|p| &p.link) && !changed {
-            return Ok(());
-        }
-        let Some(link) = link else {
-            self.publication = None;
-            return Ok(());
+        let links = match choose(Some(self.addr.ip()), self.koi.as_ref()) {
+            Ok(links) => links,
+            Err(e) => {
+                self.publications.clear();
+                return Err(e);
+            }
         };
-        let fullname = format!(
-            "{}.{S2_MDNS_SERVICE_TYPE}",
-            sanitize_instance(&self.card.id)
-        );
-        if self
-            .publication
-            .as_ref()
-            .is_some_and(|p| p.link != link || p.fullname != fullname)
-        {
-            self.publication = None;
-        }
-        let info = build_service_info(&self.card, self.addr.port(), link.ip)?;
-        self.fullname = info.get_fullname().to_owned();
+        let next = card.unwrap_or(&self.card);
+        let changed = next.id != self.card.id
+            || (card.is_some() && next.to_mdns_txt() != self.card.to_mdns_txt());
+        self.fullname = format!("{}.{S2_MDNS_SERVICE_TYPE}", sanitize_instance(&next.id));
+        self.publications
+            .retain(|p| p.fullname == self.fullname && links.contains(&p.link));
         let err = |e| S2Error::Adapter(format!("mDNS registration failed: {e}"));
-        let publication = if let Some(p) = self.publication.take() {
-            p
-        } else {
+        for link in links {
+            if let Some(p) = self.publications.iter().find(|p| p.link == link) {
+                if changed {
+                    p.daemon
+                        .register(build_service_info(next, self.addr.port(), link.ip)?)
+                        .map_err(err)?;
+                }
+                continue;
+            }
+            let info = build_service_info(next, self.addr.port(), link.ip)?;
             let p = Publication {
                 daemon: ServiceDaemon::new().map_err(err)?,
                 link,
@@ -235,15 +264,17 @@ impl MdnsAdvertiser {
             p.daemon
                 .enable_interface(IfKind::Addr(p.link.ip))
                 .map_err(err)?;
-            p
-        };
-        publication.daemon.register(info).map_err(err)?;
-        self.publication = Some(publication);
+            p.daemon.register(info).map_err(err)?;
+            self.publications.push(p);
+        }
+        if let Some(card) = card {
+            self.card = card.clone();
+        }
         Ok(())
     }
 
     pub fn address(&self) -> Option<IpAddr> {
-        self.publication.as_ref().map(|p| p.link.ip)
+        self.publications.first().map(|p| p.link.ip)
     }
     pub fn fullname(&self) -> &str {
         &self.fullname

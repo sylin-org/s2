@@ -4,6 +4,8 @@ pub mod advertise;
 pub mod http_client;
 pub mod koi;
 mod member;
+#[cfg(unix)]
+pub use member::member_runtime_dir;
 pub use member::open_member;
 #[cfg(windows)]
 pub use member::open_pinned;

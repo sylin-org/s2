@@ -8,9 +8,9 @@
 
 mod adapter;
 
-use crate::identity::InitSystem;
 #[cfg(unix)]
 use crate::command::command_in_path;
+use crate::identity::InitSystem;
 use crate::power::{detect_reboot_required_from, native_power_command};
 use s2_engine::{PowerActionScheduler, S2Error, UpdateJobManager};
 use s2_spec::{
@@ -186,8 +186,8 @@ pub fn probe_package_signals() -> PackageProbeSignals {
         let has_rpm_ostree = command_in_path("rpm-ostree")
             && (Path::new("/ostree/deploy").exists() || Path::new("/run/ostree-booted").exists());
         let is_nixos = crate::hostname::detect_is_nixos();
-        let has_apt = command_in_path("dpkg-query")
-            && (command_in_path("apt-get") || command_in_path("apt"));
+        let has_apt =
+            command_in_path("dpkg-query") && (command_in_path("apt-get") || command_in_path("apt"));
         let has_pacman = command_in_path("pacman");
         let has_apk = command_in_path("apk");
         let has_xbps = command_in_path("xbps-query");
@@ -851,10 +851,7 @@ pub fn parse_xbps_updates(output: &str) -> Vec<PackageRecord> {
 
 /// Parses `rpm-ostree upgrade --check` output into pending package or atomic image update records.
 pub fn parse_rpm_ostree_check(output: &str, default_arch: &str) -> Vec<PackageRecord> {
-    if output
-        .to_ascii_lowercase()
-        .contains("no upgrade available")
-    {
+    if output.to_ascii_lowercase().contains("no upgrade available") {
         return Vec::new();
     }
 
@@ -1327,7 +1324,11 @@ pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
                     if command_in_path("rpm") {
                         let out = run_pkg_cmd(
                             "rpm",
-                            &["-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SUMMARY}\n"],
+                            &[
+                                "-qa",
+                                "--qf",
+                                "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SUMMARY}\n",
+                            ],
                             C_LOCALE_ENV,
                             PKG_QUERY_TIMEOUT,
                             MAX_PKG_OUTPUT_BYTES,
@@ -1441,115 +1442,65 @@ pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
         let mut updates = Vec::new();
 
         for mgr in &managers {
-            match mgr.name.as_str() {
-                "apt" => {
-                    if command_in_path("apt")
-                        && let Ok(o) = run_pkg_cmd(
-                            "apt",
-                            &["list", "--upgradable"],
-                            C_LOCALE_ENV,
-                            PKG_CHECK_TIMEOUT,
-                            MAX_PKG_OUTPUT_BYTES,
-                        )
-                        && o.success
-                    {
-                        updates.extend(parse_apt_upgradable(&String::from_utf8_lossy(&o.stdout)));
-                    }
+            let (program, args, empty): (&str, &[&str], Option<i32>) = match mgr.name.as_str() {
+                "apt" => ("apt", &["list", "--upgradable"], None),
+                "pacman" if sig.has_checkupdates => ("checkupdates", &[], Some(2)),
+                "pacman" => ("pacman", &["-Qu"], Some(1)),
+                "apk" => ("apk", &["list", "--upgradable"], None),
+                "xbps" => ("xbps-install", &["-Mun"], None),
+                "rpm-ostree" => ("rpm-ostree", &["upgrade", "--check"], Some(77)),
+                "flatpak" => (
+                    "flatpak",
+                    &[
+                        "remote-ls",
+                        "--updates",
+                        "--columns=application,version,arch,description",
+                    ],
+                    None,
+                ),
+                _ => {
+                    return Err(S2Error::CapabilityUnavailable {
+                        namespace: "system.package.updates".into(),
+                        host: "linux".into(),
+                        reason: format!(
+                            "Cannot measure pending updates with {}. Review the native deployment or configuration.",
+                            mgr.name
+                        ),
+                        siblings: vec!["system.package.manager.inventory".into()],
+                    });
                 }
-                "pacman" => {
-                    // Strictly read-only: prefer `checkupdates` (private temp DB), fall back to `pacman -Qu`.
-                    // NEVER run `pacman -Sy`!
-                    if sig.has_checkupdates {
-                        if let Ok(o) = run_pkg_cmd(
-                            "checkupdates",
-                            &[],
-                            C_LOCALE_ENV,
-                            PKG_CHECK_TIMEOUT,
-                            MAX_PKG_OUTPUT_BYTES,
-                        ) && (o.success || o.exit_code == Some(2))
-                        {
-                            updates.extend(parse_pacman_updates(
-                                &String::from_utf8_lossy(&o.stdout),
-                                arch,
-                            ));
-                        }
-                    } else if let Ok(o) = run_pkg_cmd(
-                        "pacman",
-                        &["-Qu"],
-                        C_LOCALE_ENV,
-                        PKG_CHECK_TIMEOUT,
-                        MAX_PKG_OUTPUT_BYTES,
-                    ) && (o.success || o.exit_code == Some(1))
-                    {
-                        updates.extend(parse_pacman_updates(
-                            &String::from_utf8_lossy(&o.stdout),
-                            arch,
-                        ));
-                    }
+            };
+            let o = run_pkg_cmd(
+                program,
+                args,
+                C_LOCALE_ENV,
+                PKG_CHECK_TIMEOUT,
+                MAX_PKG_OUTPUT_BYTES,
+            )
+            .map_err(|error| S2Error::Adapter(format!("{program} update check failed. {error}")))?;
+            if !o.success {
+                if empty.is_some()
+                    && o.exit_code == empty
+                    && (program != "pacman" || o.stderr.is_empty())
+                {
+                    continue;
                 }
-                "apk" => {
-                    if let Ok(o) = run_pkg_cmd(
-                        "apk",
-                        &["list", "--upgradable"],
-                        C_LOCALE_ENV,
-                        PKG_CHECK_TIMEOUT,
-                        MAX_PKG_OUTPUT_BYTES,
-                    ) && o.success
-                    {
-                        updates.extend(parse_apk_upgradable(&String::from_utf8_lossy(&o.stdout)));
-                    }
-                }
-                "xbps" => {
-                    if command_in_path("xbps-install")
-                        && let Ok(o) = run_pkg_cmd(
-                            "xbps-install",
-                            &["-Mun"],
-                            C_LOCALE_ENV,
-                            PKG_CHECK_TIMEOUT,
-                            MAX_PKG_OUTPUT_BYTES,
-                        )
-                        && o.success
-                    {
-                        updates.extend(parse_xbps_updates(&String::from_utf8_lossy(&o.stdout)));
-                    }
-                }
-                "rpm-ostree" => {
-                    // `rpm-ostree upgrade --check` exits 77 when no upgrade is available.
-                    if let Ok(o) = run_pkg_cmd(
-                        "rpm-ostree",
-                        &["upgrade", "--check"],
-                        C_LOCALE_ENV,
-                        PKG_CHECK_TIMEOUT,
-                        MAX_PKG_OUTPUT_BYTES,
-                    ) && o.success
-                    {
-                        updates.extend(parse_rpm_ostree_check(
-                            &String::from_utf8_lossy(&o.stdout),
-                            arch,
-                        ));
-                    }
-                }
-                "nix" => {
-                    // Declarative NixOS: honestly report no imperative pending updates.
-                }
-                "flatpak" => {
-                    if let Ok(o) = run_pkg_cmd(
-                        "flatpak",
-                        &[
-                            "remote-ls",
-                            "--updates",
-                            "--columns=application,version,arch,description",
-                        ],
-                        C_LOCALE_ENV,
-                        PKG_CHECK_TIMEOUT,
-                        MAX_PKG_OUTPUT_BYTES,
-                    ) && o.success
-                    {
-                        updates.extend(parse_flatpak_updates(&String::from_utf8_lossy(&o.stdout)));
-                    }
-                }
-                _ => {}
+                return Err(S2Error::Adapter(format!(
+                    "Cannot measure pending updates. Check {program} {} (exit {:?}).",
+                    args.join(" "),
+                    o.exit_code
+                )));
             }
+            let text = String::from_utf8_lossy(&o.stdout);
+            updates.extend(match mgr.name.as_str() {
+                "apt" => parse_apt_upgradable(&text),
+                "pacman" => parse_pacman_updates(&text, arch),
+                "apk" => parse_apk_upgradable(&text),
+                "xbps" => parse_xbps_updates(&text),
+                "rpm-ostree" => parse_rpm_ostree_check(&text, arch),
+                "flatpak" => parse_flatpak_updates(&text),
+                _ => unreachable!(),
+            });
         }
 
         updates.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2019,7 +1970,9 @@ pub fn execute_package_action_with_managers(
         });
     }
 
-    let cmd = plan.command.expect("non-declarative plan always has command");
+    let cmd = plan
+        .command
+        .expect("non-declarative plan always has command");
 
     if dry_run {
         return Ok(NamespaceReceipt {
@@ -2320,7 +2273,7 @@ pub fn assemble_system_update_status(
         last_run_at_ms,
         last_outcome,
         tracks,
-        pending_software_count,
+        pending_software_count: Some(pending_software_count),
         pending_security_count,
         pending_firmware_count,
         firmware_updates,
@@ -2352,7 +2305,9 @@ fn probe_systemd_timer(unit: &str) -> (bool, Option<u64>) {
         )
         .ok()
         .is_some_and(|o| {
-            let text = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+            let text = String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .to_ascii_lowercase();
             o.success || text == "enabled" || text == "enabled-runtime"
         })
     } else {
@@ -2379,7 +2334,10 @@ fn probe_systemd_timer(unit: &str) -> (bool, Option<u64>) {
     (enabled, last_run)
 }
 
-fn probe_auto_update_signals(init: InitSystem, managers: &[PackageManagerInfo]) -> AutoUpdateSignals {
+fn probe_auto_update_signals(
+    init: InitSystem,
+    managers: &[PackageManagerInfo],
+) -> AutoUpdateSignals {
     #[cfg(unix)]
     {
         let mut sig = AutoUpdateSignals::default();
@@ -2437,21 +2395,29 @@ pub fn read_system_update_status(
     let sig = probe_package_signals();
     let managers = detect_package_managers_from_signals(&sig);
     let auto_sig = probe_auto_update_signals(init, &managers);
-    let pending = list_package_updates().unwrap_or_default();
+    let pending = list_package_updates();
     let firmware = probe_firmware_updates();
     let (reboot_required, reboot_reasons) = live_reboot_required();
     let active_job = job_mgr.snapshot();
 
-    assemble_system_update_status(
+    let mut status = assemble_system_update_status(
         &managers,
         sig.has_fwupdmgr,
         &auto_sig,
-        &pending,
+        pending.as_deref().unwrap_or_default(),
         firmware,
         reboot_required,
         &reboot_reasons,
         active_job,
-    )
+    );
+    if let Err(error) = pending {
+        status.pending_software_count = None;
+        if status.active_job.is_none() && !status.reboot_required {
+            status.state = "unknown".into();
+        }
+        status.detail = Some(format!("Software count unknown. {error}"));
+    }
+    status
 }
 
 // ============================================================================
@@ -2496,7 +2462,8 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
     let sig = probe_package_signals();
     let managers = detect_package_managers_from_signals(&sig);
     let backend = update_backend_for(&managers, sig.has_fwupdmgr);
-    let check_cmds = plan_system_update_check_commands(&managers, sig.has_checkupdates, sig.has_fwupdmgr);
+    let check_cmds =
+        plan_system_update_check_commands(&managers, sig.has_checkupdates, sig.has_fwupdmgr);
     let native_action = if check_cmds.is_empty() {
         "none (declarative or no checkable feeds)".to_owned()
     } else {
@@ -2514,9 +2481,7 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
             elapsed_ms: 0,
             previous: None,
             current: Some(json!({ "commands": check_cmds })),
-            message: format!(
-                "[dry-run] Would run read-only update checks: `{native_action}`."
-            ),
+            message: format!("[dry-run] Would run read-only update checks: `{native_action}`."),
             native_action: Some(native_action),
             inspect_cmd: Some("s2 get update".into()),
         });
@@ -2525,7 +2490,7 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
     #[cfg(unix)]
     let started = Instant::now();
 
-    let pending = list_package_updates().unwrap_or_default();
+    let pending = list_package_updates()?;
     let firmware = probe_firmware_updates();
     let sw_count = pending.len() as u32;
     let sec_count = pending.iter().filter(|p| p.security).count() as u32;
@@ -2591,7 +2556,10 @@ pub fn plan_system_update_steps(
                 namespace: "system.update.apply".into(),
                 host: host.to_owned(),
                 reason: "no supported Linux package manager detected for software updates".into(),
-                siblings: vec!["system.update".into(), "system.package.manager.inventory".into()],
+                siblings: vec![
+                    "system.update".into(),
+                    "system.package.manager.inventory".into(),
+                ],
             });
         };
         match p.name.as_str() {
@@ -2695,7 +2663,9 @@ pub fn plan_system_update_steps(
                 return Err(S2Error::CapabilityUnavailable {
                     namespace: "system.update.apply".into(),
                     host: host.to_owned(),
-                    reason: format!("package manager `{other}` does not support `system.update.apply`"),
+                    reason: format!(
+                        "package manager `{other}` does not support `system.update.apply`"
+                    ),
                     siblings: vec!["system.update".into()],
                 });
             }
@@ -2723,11 +2693,7 @@ pub fn plan_system_update_steps(
             steps.push(PlannedCommand {
                 label: "Applying firmware updates via fwupdmgr".into(),
                 program: "fwupdmgr".into(),
-                args: vec![
-                    "update".into(),
-                    "-y".into(),
-                    "--no-reboot-check".into(),
-                ],
+                args: vec!["update".into(), "-y".into(), "--no-reboot-check".into()],
                 extra_env: Vec::new(),
                 display: "fwupdmgr update -y --no-reboot-check".into(),
                 elevation_required: true,
@@ -2747,7 +2713,10 @@ pub fn plan_system_update_steps(
         return Err(S2Error::CapabilityUnavailable {
             namespace: "system.update.apply".into(),
             host: host.to_owned(),
-            reason: format!("no executable update steps available for scope `{}`", scope.as_str()),
+            reason: format!(
+                "no executable update steps available for scope `{}`",
+                scope.as_str()
+            ),
             siblings: vec!["system.update".into()],
         });
     }
@@ -2808,9 +2777,7 @@ pub fn execute_system_update_run_with_managers(
     }
 
     let mut command_list: Vec<String> = steps.iter().map(|s| s.display.clone()).collect();
-    if auto_reboot
-        && let Some((_, _, reboot_cmd)) = native_power_command(init, "reboot")
-    {
+    if auto_reboot && let Some((_, _, reboot_cmd)) = native_power_command(init, "reboot") {
         command_list.push(format!("if reboot_required: {reboot_cmd} (delay=5s)"));
     }
     let native_action = command_list.join(" && ");
@@ -2903,14 +2870,13 @@ pub fn execute_system_update_run_with_managers(
                     handle.push_log(format!(
                         "Scheduling automatic reboot in 5s via `{reboot_display}` (cancelable via `s2 run power.cancel`)."
                     ));
-                    power_sched.schedule("reboot", 5, reboot_display, move || {
-                        let _ = Command::new(prog)
-                            .args(cmd_args)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    });
+                    if let Err(error) = power_sched.schedule("reboot",5,reboot_display,move || {
+                        let result = Command::new(prog).args(cmd_args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                        if result.is_ok_and(|s|s.success()) {Ok(())} else {Err(S2Error::Adapter("Reboot request failed".into()))}
+                    }) {
+                        handle.finish_err(error.to_string());
+                        return;
+                    }
                 }
             }
             handle.finish_ok(
@@ -2928,18 +2894,29 @@ pub fn execute_system_update_run_with_managers(
                 namespace: "system.update.apply".into(),
                 verb: "run".into(),
                 dry_run: false,
-                outcome: "started".into(),
+                outcome: if snap.error.is_some() {
+                    "failed"
+                } else if snap.finished_at_ms.is_some() {
+                    "applied"
+                } else {
+                    "started"
+                }
+                .into(),
                 backend,
                 elevation_required,
                 elapsed_ms: 0,
                 previous: None,
                 current: Some(json!(snap)),
-                message: format!(
-                    "Started async system update job `{}` (scope={}, reboot={}); follow with `s2 watch update`.",
-                    snap.job_id,
-                    scope.as_str(),
-                    if auto_reboot { "if_needed" } else { "never" }
-                ),
+                message: if let Some(error) = &snap.error {
+                    format!("Update {} failed. {error}", snap.job_id)
+                } else if snap.finished_at_ms.is_some() {
+                    snap.phase.clone()
+                } else {
+                    format!(
+                        "Started update {}. Follow it on this service with watch update.",
+                        snap.job_id
+                    )
+                },
                 native_action: Some(native_action),
                 inspect_cmd: Some("s2 watch update".into()),
             }),
@@ -3066,7 +3043,10 @@ fn run_pkg_cmd(
                     let _ = child.wait();
                     let _ = out_handle.join();
                     let _ = err_handle.join();
-                    return Err(format!("`{program}` timed out after {}ms", timeout.as_millis()));
+                    return Err(format!(
+                        "`{program}` timed out after {}ms",
+                        timeout.as_millis()
+                    ));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -3143,7 +3123,10 @@ fn run_pkg_cmd_streaming(
                     let _ = child.wait();
                     let _ = out_thread.join();
                     let _ = err_thread.join();
-                    return Err(format!("`{program}` timed out after {}s", timeout.as_secs()));
+                    return Err(format!(
+                        "`{program}` timed out after {}s",
+                        timeout.as_secs()
+                    ));
                 }
                 thread::sleep(Duration::from_millis(50));
             }
@@ -3637,10 +3620,18 @@ org.mozilla.firefox\t133.0.3\tx86_64\tFast, Private & Safe Web Browser\n";
             ..PackageProbeSignals::default()
         });
         assert_eq!(
-            execute_package_action_with_managers(&apk, false, "alpine", false, "remove", &["curl".into()], true)
-                .unwrap()
-                .native_action
-                .as_deref(),
+            execute_package_action_with_managers(
+                &apk,
+                false,
+                "alpine",
+                false,
+                "remove",
+                &["curl".into()],
+                true
+            )
+            .unwrap()
+            .native_action
+            .as_deref(),
             Some("apk del curl")
         );
 
@@ -3661,10 +3652,18 @@ org.mozilla.firefox\t133.0.3\tx86_64\tFast, Private & Safe Web Browser\n";
             ..PackageProbeSignals::default()
         });
         assert_eq!(
-            execute_package_action_with_managers(&ostree, false, "bluefin", false, "install", &["htop".into()], true)
-                .unwrap()
-                .native_action
-                .as_deref(),
+            execute_package_action_with_managers(
+                &ostree,
+                false,
+                "bluefin",
+                false,
+                "install",
+                &["htop".into()],
+                true
+            )
+            .unwrap()
+            .native_action
+            .as_deref(),
             Some("rpm-ostree install htop")
         );
 

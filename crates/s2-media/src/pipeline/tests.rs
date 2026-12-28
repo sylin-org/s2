@@ -911,7 +911,10 @@ async fn subscribed_finite_graph_delivers_bounded_preroll_gain_and_eos() {
     let mut sub = hub.subscribe_graph(&adapter, &taps, &g).unwrap();
     let mut levels = Vec::new();
     loop {
-        match tokio::time::timeout(Duration::from_secs(3), sub.rx.recv()).await.unwrap() {
+        match tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await
+            .unwrap()
+        {
             Ok(row) => {
                 let bytes = &row.as_ref().as_ref().unwrap().bytes;
                 assert_eq!(bytes.len(), 2 * 960);
@@ -924,5 +927,8 @@ async fn subscribed_finite_graph_delivers_bounded_preroll_gain_and_eos() {
     drop(sub);
     fs::remove_file(path).unwrap();
     assert_eq!(hub.active_pipeline_count(), 0);
-    assert!(matches!(levels.as_slice(), [0, 0, 4999..=5000, 0]), "{levels:?}");
+    assert!(
+        matches!(levels.as_slice(), [0, 0, 4999..=5000, 0]),
+        "{levels:?}"
+    );
 }

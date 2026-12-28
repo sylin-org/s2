@@ -424,47 +424,46 @@ pub fn synthesize_rc_services(
             ServiceStartMode::disabled
         };
 
-        let (status, pid, exit_code, exit_meaning) = if let Some(st) = status_overrides.get(&sc.name)
-        {
-            match *st {
-                RcStatusParse::Running(p) => {
-                    let resolved_pid = p.or_else(|| match_ps_for_service(sc, ps_rows).map(|r| r.pid));
-                    (ServiceStatus::up, resolved_pid, 0, String::new())
-                }
-                RcStatusParse::Stopped => {
-                    if enabled && !oneshot {
-                        (
-                            ServiceStatus::down,
-                            None,
-                            1,
-                            "rc.d enabled daemon is not running".to_owned(),
-                        )
-                    } else if enabled && oneshot {
-                        (ServiceStatus::up, None, 0, String::new())
-                    } else {
-                        (ServiceStatus::down, None, 0, String::new())
+        let (status, pid, exit_code, exit_meaning) =
+            if let Some(st) = status_overrides.get(&sc.name) {
+                match *st {
+                    RcStatusParse::Running(p) => {
+                        let resolved_pid =
+                            p.or_else(|| match_ps_for_service(sc, ps_rows).map(|r| r.pid));
+                        (ServiceStatus::up, resolved_pid, 0, String::new())
+                    }
+                    RcStatusParse::Stopped => {
+                        if enabled && !oneshot {
+                            (
+                                ServiceStatus::down,
+                                None,
+                                1,
+                                "rc.d enabled daemon is not running".to_owned(),
+                            )
+                        } else if enabled && oneshot {
+                            (ServiceStatus::up, None, 0, String::new())
+                        } else {
+                            (ServiceStatus::down, None, 0, String::new())
+                        }
+                    }
+                    RcStatusParse::Unknown => {
+                        if let Some(p) = match_ps_for_service(sc, ps_rows) {
+                            (ServiceStatus::up, Some(p.pid), 0, String::new())
+                        } else if enabled && oneshot {
+                            (ServiceStatus::up, None, 0, String::new())
+                        } else {
+                            (ServiceStatus::down, None, 0, String::new())
+                        }
                     }
                 }
-                RcStatusParse::Unknown => {
-                    if let Some(p) = match_ps_for_service(sc, ps_rows) {
-                        (ServiceStatus::up, Some(p.pid), 0, String::new())
-                    } else if enabled && oneshot {
-                        (ServiceStatus::up, None, 0, String::new())
-                    } else {
-                        (ServiceStatus::down, None, 0, String::new())
-                    }
-                }
-            }
-        } else if enabled && oneshot {
-            // Completed boot one-shot script: never falsely flag as crashed.
-            (ServiceStatus::up, None, 0, String::new())
-        } else if !oneshot
-            && let Some(p) = match_ps_for_service(sc, ps_rows)
-        {
-            (ServiceStatus::up, Some(p.pid), 0, String::new())
-        } else {
-            (ServiceStatus::down, None, 0, String::new())
-        };
+            } else if enabled && oneshot {
+                // Completed boot one-shot script: never falsely flag as crashed.
+                (ServiceStatus::up, None, 0, String::new())
+            } else if !oneshot && let Some(p) = match_ps_for_service(sc, ps_rows) {
+                (ServiceStatus::up, Some(p.pid), 0, String::new())
+            } else {
+                (ServiceStatus::down, None, 0, String::new())
+            };
 
         if status == ServiceStatus::up {
             running_set.insert(sc.name.clone());
@@ -519,9 +518,7 @@ pub fn synthesize_rc_services(
         let working_set_mb = match pid {
             Some(p) => {
                 let mut total_kb = ps_by_pid.get(&p).map_or(0, |r| r.rss_kb);
-                if is_daemon_supervisor
-                    && let Some(kids) = children_by_ppid.get(&p)
-                {
+                if is_daemon_supervisor && let Some(kids) = children_by_ppid.get(&p) {
                     for kid in kids {
                         total_kb = total_kb.saturating_add(kid.rss_kb);
                     }
@@ -550,10 +547,7 @@ pub fn synthesize_rc_services(
             }
             None => (0, ServiceExposure::none),
         };
-        let binary_path = sc
-            .command
-            .clone()
-            .unwrap_or_else(|| sc.script_path.clone());
+        let binary_path = sc.command.clone().unwrap_or_else(|| sc.script_path.clone());
         let display_name = if sc.description.is_empty() {
             sc.name.clone()
         } else {
@@ -573,7 +567,10 @@ pub fn synthesize_rc_services(
             exit_code_meaning: exit_meaning,
             trigger_started: false,
             recovery_action: ServiceRecoveryAction::none,
-            depends_on_count: depends_on_counts.get(sc.name.as_str()).copied().unwrap_or(0),
+            depends_on_count: depends_on_counts
+                .get(sc.name.as_str())
+                .copied()
+                .unwrap_or(0),
             dependents_running: dependents_running
                 .get(sc.name.as_str())
                 .copied()
@@ -781,7 +778,9 @@ pub fn build_service_verb_plan(
 ) -> MutationReceipt {
     let pre_status = match verb {
         ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
-        ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => format!("{:?}", svc.status),
+        ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
+            format!("{:?}", svc.status)
+        }
     };
     let expected_status = verb.expected_post_state_label().to_owned();
     let native_action = native_action_for_verb(&svc.id, verb);
@@ -790,9 +789,9 @@ pub fn build_service_verb_plan(
     let blast_count = blast_radius.len();
 
     let message = match impact.summary_clause() {
-        Some(clause) => format!(
-            "Dry-run plan: `{native_action}` ({pre_status} -> {expected_status}); {clause}"
-        ),
+        Some(clause) => {
+            format!("Dry-run plan: `{native_action}` ({pre_status} -> {expected_status}); {clause}")
+        }
         None => format!("Dry-run plan: `{native_action}` ({pre_status} -> {expected_status})"),
     };
 
@@ -848,7 +847,10 @@ pub fn execute_service_verb(
         verb,
         ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
     ) {
-        match (read_services(None, caller_elevated), read_service_dependencies()) {
+        match (
+            read_services(None, caller_elevated),
+            read_service_dependencies(),
+        ) {
             (Ok(all), Ok(deps)) => plan_service_impact(&svc.id, verb, &all, Ok(&deps)),
             (Err(err), _) => plan_service_impact(
                 &svc.id,
@@ -860,7 +862,9 @@ pub fn execute_service_verb(
                 &svc.id,
                 verb,
                 &all,
-                Err(format!("failed to enumerate FreeBSD rc.d dependencies: {err}")),
+                Err(format!(
+                    "failed to enumerate FreeBSD rc.d dependencies: {err}"
+                )),
             ),
         }
     } else {
@@ -1117,7 +1121,10 @@ command=\"/usr/local/bin/koi\"
         assert!(sshd.elevation_required);
 
         // Transitive blast radius for stopping `dbus` includes both `koi` and `lightdm`.
-        assert!(deps.iter().all(|d| d.relation == DependencyRelation::Required));
+        assert!(
+            deps.iter()
+                .all(|d| d.relation == DependencyRelation::Required)
+        );
         let stop_impact = plan_service_impact("dbus", ServiceVerb::stop, &records, Ok(&deps));
         assert_eq!(
             stop_impact.primary_confirmed(),
@@ -1178,7 +1185,10 @@ command=\"/usr/local/bin/koi\"
     fn handles_0600_pidfile_permission_denied_dummy_milestones_and_daemon8_supervisor() {
         let cron_out =
             "cron is not running.\neval: cannot open /var/run/cron.pid: Permission denied\n";
-        assert_eq!(parse_service_status_output(cron_out), RcStatusParse::Unknown);
+        assert_eq!(
+            parse_service_status_output(cron_out),
+            RcStatusParse::Unknown
+        );
 
         let rc_cron = "\
 #!/bin/sh
@@ -1269,7 +1279,9 @@ command=\"/usr/sbin/${name}\"
         .map(str::to_owned)
         .collect();
         let mut status = HashMap::new();
-        for up in ["core", "mid", "app", "left", "right", "top", "cyc_a", "cyc_b"] {
+        for up in [
+            "core", "mid", "app", "left", "right", "top", "cyc_a", "cyc_b",
+        ] {
             status.insert(up.to_owned(), RcStatusParse::Running(Some(100)));
         }
         status.insert("dormant".to_owned(), RcStatusParse::Stopped);

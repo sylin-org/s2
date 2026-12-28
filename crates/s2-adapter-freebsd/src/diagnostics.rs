@@ -1,7 +1,7 @@
 use crate::cmd::run_cmd_capture_bounded;
+use s2_media::ffmpeg::process::executable;
 use s2_spec::DiagnosticReading as Row;
 use std::fs;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub fn diagnostics() -> Vec<Row> {
@@ -15,9 +15,9 @@ pub fn diagnostics() -> Vec<Row> {
             .ok()
             .map(|out| out.stdout_string())
     };
-    let smart = "/usr/local/sbin/smartctl";
+    let smart = executable("smartctl");
     for (dir, prefixes) in [
-        ("/dev", &["ada", "nda", "nvd"][..]),
+        ("/dev", &["ada", "da", "nda", "nvd"][..]),
         ("/dev/dri", &["renderD"][..]),
     ] {
         let mut names: Vec<_> = fs::read_dir(dir)
@@ -37,8 +37,8 @@ pub fn diagnostics() -> Vec<Row> {
             let dev = format!("{dir}/{id}");
             if dir == "/dev/dri" {
                 crate::display::collect_profiles(id, &dev, run, &mut rows);
-            } else if Path::new(smart).is_file() {
-                let args = if id.starts_with("ada") {
+            } else if let Some(smart) = smart.as_ref().and_then(|p| p.to_str()) {
+                let args = if id.starts_with("ada") || id.starts_with("da") {
                     vec!["-n", "standby", "-j", "-H", "-A", &dev]
                 } else {
                     vec!["-j", "-H", "-A", &dev]

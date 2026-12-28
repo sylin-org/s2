@@ -103,7 +103,9 @@ fn decode_nt_image_name(
     if !raw_ptr.is_null() && byte_len >= 2 {
         let ptr_addr = raw_ptr as usize;
         if ptr_addr >= base_addr
-            && ptr_addr.checked_add(byte_len).is_some_and(|e| e <= end_addr)
+            && ptr_addr
+                .checked_add(byte_len)
+                .is_some_and(|e| e <= end_addr)
             && ptr_addr.is_multiple_of(align_of::<u16>())
         {
             let wide = unsafe { std::slice::from_raw_parts(raw_ptr, byte_len / 2) };
@@ -268,7 +270,11 @@ pub(crate) fn pid_working_set_mb(pid: u32) -> u64 {
 
 fn pid_working_set_mb_open_process(pid: u32) -> u64 {
     let handle = match unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            false,
+            pid,
+        )
     } {
         Ok(h) if !h.is_invalid() => OwnedHandle(h),
         _ => match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
@@ -312,7 +318,11 @@ fn query_process_exe_path(pid: u32, path_buf: &mut [u16]) -> String {
 
 fn inspect_process_details(pid: u32, path_buf: &mut [u16]) -> (u64, u64, String) {
     let handle = match unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            false,
+            pid,
+        )
     } {
         Ok(h) if !h.is_invalid() => OwnedHandle(h),
         _ => match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
@@ -325,15 +335,15 @@ fn inspect_process_details(pid: u32, path_buf: &mut [u16]) -> (u64, u64, String)
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
     };
-    let (ws_mb, priv_mb) = if unsafe { GetProcessMemoryInfo(handle.raw(), &mut mem, mem.cb) }.is_ok()
-    {
-        (
-            bytes_to_mb(mem.WorkingSetSize as u64),
-            bytes_to_mb(mem.PagefileUsage as u64),
-        )
-    } else {
-        (0, 0)
-    };
+    let (ws_mb, priv_mb) =
+        if unsafe { GetProcessMemoryInfo(handle.raw(), &mut mem, mem.cb) }.is_ok() {
+            (
+                bytes_to_mb(mem.WorkingSetSize as u64),
+                bytes_to_mb(mem.PagefileUsage as u64),
+            )
+        } else {
+            (0, 0)
+        };
 
     let mut len = path_buf.len() as u32;
     let exe_path = if unsafe {

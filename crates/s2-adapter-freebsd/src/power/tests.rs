@@ -5,9 +5,9 @@ const FREEBSD_IFCONFIG_FIXTURE: &str = "\
 re0: flags=1008843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST,LOWER_UP> metric 0 mtu 1500
 \toptions=8209b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,WOL_MAGIC,LINKSTATE>
 \tcapabilities=8209b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,WOL_MAGIC,LINKSTATE>
-\tether 1c:69:7a:09:2b:4d
-\tinet 192.168.1.55 netmask 0xffffff00 broadcast 192.168.1.255
-\tinet6 fe80::1e69:7aff:fe09:2b4d%re0 prefixlen 64 scopeid 0x1
+\tether 02:00:00:00:00:55
+\tinet 192.0.2.55 netmask 0xffffff00 broadcast 192.0.2.255
+\tinet6 fe80::ff:fe00:55%re0 prefixlen 64 scopeid 0x1
 \tmedia: Ethernet autoselect (1000baseT <full-duplex>)
 \tstatus: active
 \tnd6 options=23<PERFORMNUD,ACCEPT_RTADV,AUTO_LINKLOCAL>
@@ -34,8 +34,8 @@ fn parses_ifconfig_wol_nics_and_skips_loopback() {
 
     // re0: WOL_MAGIC enabled in options
     assert_eq!(nics[0].interface, "re0");
-    assert_eq!(nics[0].mac, "1c:69:7a:09:2b:4d");
-    assert_eq!(nics[0].ipv4_broadcast.as_deref(), Some("192.168.1.255"));
+    assert_eq!(nics[0].mac, "02:00:00:00:00:55");
+    assert_eq!(nics[0].ipv4_broadcast.as_deref(), Some("192.0.2.255"));
     assert_eq!(nics[0].wol_capable, Some(true));
     assert_eq!(nics[0].wol_enabled, Some(true));
 
@@ -134,7 +134,8 @@ fn power_and_substrate_dry_run_and_elevation_receipts() {
     assert!(sub_dry.elevation_required);
 
     // Substrate restart: rc.d installed + live without elevation
-    let sub_denied = execute_substrate_restart_with_rc(true, false, false).unwrap();
-    assert!(!sub_denied.dry_run);
-    assert_eq!(sub_denied.outcome, "elevation_required");
+    assert!(matches!(
+        execute_substrate_restart_with_rc(true, false, false),
+        Err(s2_engine::S2Error::Adapter(_))
+    ));
 }

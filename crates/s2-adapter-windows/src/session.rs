@@ -88,7 +88,7 @@ pub fn read_session_overview() -> SessionOverview {
         uptime_secs: primary.map(|s| s.uptime_secs),
         started_at_ms: primary.and_then(|s| s.started_at_ms),
         locked: primary.and_then(|s| s.locked),
-        lock_supported: active_count > 0,
+        lock_supported: active_count > 0 && interactive_session(),
         sessions,
     }
 }
@@ -153,6 +153,19 @@ pub fn execute_session_lock(dry_run: bool) -> Result<NamespaceReceipt, S2Error> 
         native_action: Some(native_action),
         inspect_cmd: Some("s2 get session".into()),
     })
+}
+
+pub(crate) fn interactive_session() -> bool {
+    let mut session = 0;
+    // SAFETY: session is writable and the process ID belongs to this process.
+    unsafe {
+        windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+            std::process::id(),
+            &mut session,
+        )
+        .is_ok()
+            && session != 0
+    }
 }
 
 #[cfg(test)]

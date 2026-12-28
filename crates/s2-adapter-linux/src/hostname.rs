@@ -31,7 +31,7 @@ pub fn hostname_backend_for(init: InitSystem, is_nixos: bool) -> &'static str {
             InitSystem::Systemd => "linux/hostnamectl",
             InitSystem::OpenRc => "linux/openrc-hostname",
             InitSystem::Runit => "linux/runit-hostname",
-            InitSystem::Unknown => "linux/hostname",
+            InitSystem::S6 | InitSystem::Unknown => "linux/hostname",
         }
     }
 }
@@ -57,7 +57,7 @@ pub fn plan_linux_set_hostname(
         InitSystem::OpenRc => {
             format!("printf '%s\\n' {target} > /etc/hostname && hostname -F /etc/hostname")
         }
-        InitSystem::Runit | InitSystem::Unknown => {
+        InitSystem::Runit | InitSystem::S6 | InitSystem::Unknown => {
             format!("printf '%s\\n' {target} > /etc/hostname && hostname {target}")
         }
     };
@@ -219,7 +219,7 @@ pub(crate) fn set_system_name_with_context(
                 }
             }
         }
-        InitSystem::Runit | InitSystem::Unknown => {
+        InitSystem::Runit | InitSystem::S6 | InitSystem::Unknown => {
             fs::write("/etc/hostname", format!("{target}\n")).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     S2Error::Adapter(

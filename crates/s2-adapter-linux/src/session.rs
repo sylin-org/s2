@@ -25,11 +25,20 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn has_logind(init: InitSystem) -> bool {
+    init == InitSystem::Systemd || crate::command::command_in_path("loginctl")
+}
+
 /// Canonical backend identifier for `system.session.*` on Linux.
 pub fn session_backend_for(init: InitSystem) -> &'static str {
+    if has_logind(init) {
+        return "linux/loginctl";
+    }
     match init {
         InitSystem::Systemd => "linux/loginctl",
-        InitSystem::OpenRc | InitSystem::Runit | InitSystem::Unknown => "linux/utmp-who",
+        InitSystem::OpenRc | InitSystem::Runit | InitSystem::S6 | InitSystem::Unknown => {
+            "linux/utmp-who"
+        }
     }
 }
 
@@ -406,15 +415,14 @@ pub fn build_session_overview(
     }
 }
 
-/// Reads active interactive sessions on Linux via `loginctl` (systemd) or `who -u` (non-systemd fallback).
+/// Reads active interactive sessions on Linux via `loginctl` (logind or elogind) or `who -u` (non-systemd fallback).
 pub fn read_session_overview(init: InitSystem) -> SessionOverview {
     #[cfg(unix)]
     {
         let now_ms = now_epoch_ms();
         let utc_env = [("TZ", "UTC"), ("LC_ALL", "C")];
 
-        if init == InitSystem::Systemd
-            && command_in_path("loginctl")
+        if command_in_path("loginctl")
             && let Ok(list_out) = run_cmd_capture_bounded_with_env(
                 "loginctl",
                 &["list-sessions", "--no-legend"],
@@ -462,7 +470,9 @@ pub fn read_session_overview(init: InitSystem) -> SessionOverview {
                     entries.push(entry);
                 }
             }
-            return build_session_overview(init, entries);
+            let mut overview = build_session_overview(init, entries);
+            overview.lock_supported = overview.sessions.iter().any(is_active_graphical_session);
+            return overview;
         }
 
         if command_in_path("who") {
@@ -509,11 +519,11 @@ pub fn execute_session_lock_with_overview(
     overview: &SessionOverview,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if init != InitSystem::Systemd {
+    if !has_logind(init) || !overview.lock_supported {
         return Err(S2Error::CapabilityUnavailable {
             namespace: "system.session.lock".into(),
             host: "linux".into(),
-            reason: "interactive session locking requires systemd-logind (`loginctl`) on Linux"
+            reason: "interactive session locking requires logind or elogind (`loginctl`) on Linux"
                 .into(),
             siblings: vec!["system.session".into()],
         });
@@ -594,7 +604,7 @@ pub fn execute_session_lock_with_overview(
     }
 }
 
-/// Locks the active graphical Linux session via `loginctl lock-session <id>` on systemd.
+/// Locks the active graphical Linux session via `loginctl lock-session <id>` via logind or elogind.
 pub fn execute_session_lock(init: InitSystem, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
     let overview = read_session_overview(init);
     execute_session_lock_with_overview(init, &overview, dry_run)

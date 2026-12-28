@@ -16,12 +16,10 @@ use std::time::{Duration, Instant};
 
 const RULE_NAME_TCP_7722: &str = "S2 Semantic Substrate (TCP 7722)";
 const RULE_NAME_MDNS_5353: &str = "S2 Semantic Substrate (mDNS UDP 5353)";
-const SCHEDULED_TASK_NAME: &str = "S2Daemon";
 
 const CMD_FIREWALL_TCP_7722: &str = "powershell -NoProfile -Command \"New-NetFirewallRule -DisplayName 'S2 Semantic Substrate (TCP 7722)' -Direction Inbound -Protocol TCP -LocalPort 7722 -Action Allow -Profile Private\"";
 const CMD_FIREWALL_MDNS_5353: &str = "powershell -NoProfile -Command \"New-NetFirewallRule -DisplayName 'S2 Semantic Substrate (mDNS UDP 5353)' -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private\"";
-const CMD_DAEMON_SCHTASKS: &str =
-    "schtasks /Create /SC ONLOGON /TN S2Daemon /TR \"s2 serve --bind 0.0.0.0:7722 --read-only\" /F";
+const CMD_DAEMON_SCHTASKS: &str = "s2 install --user";
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -46,7 +44,7 @@ pub struct WindowsSetupProbe {
     pub tcp_7722_allowed: bool,
     /// True if an enabled inbound allow rule for mDNS UDP 5353 is present.
     pub mdns_5353_allowed: bool,
-    /// True if the `S2Daemon` Scheduled Task or a Windows Startup entry for `s2` exists.
+    /// True if the S² scheduled task or a Windows Startup entry for `s2` exists.
     pub daemon_autostart_configured: bool,
     /// Optional human-readable observation for the daemon autostart check.
     pub daemon_detail: Option<String>,
@@ -345,7 +343,7 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
             requires_elevation: false,
             elevation_tool: String::new(),
             impact_without: "Start on demand anytime with `s2 launch` or `s2 serve`.".into(),
-            unlocks: "Automatic background `s2 serve --read-only` startup at Windows logon.".into(),
+            unlocks: "Managed service startup at Windows logon.".into(),
             detected_detail: probe.daemon_detail.clone().unwrap_or_else(|| {
                 "Scheduled Task `S2Daemon` or Windows Startup entry is configured.".into()
             }),
@@ -362,9 +360,9 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
             requires_elevation: false,
             elevation_tool: String::new(),
             impact_without: "Start on demand anytime with `s2 launch` or `s2 serve`.".into(),
-            unlocks: "Automatic background `s2 serve --read-only` startup at Windows logon.".into(),
+            unlocks: "Managed service startup at Windows logon.".into(),
             detected_detail: probe.daemon_detail.clone().unwrap_or_else(|| {
-                "No `S2Daemon` Scheduled Task or Windows Startup folder entry detected.".into()
+                "No S² scheduled task or Windows Startup folder entry detected.".into()
             }),
             native_commands: vec![CMD_DAEMON_SCHTASKS.into()],
             config_snippet: None,
@@ -387,7 +385,8 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
 
 fn build_firewall_item(probe: &WindowsSetupProbe) -> SetupCheckItem {
     let impact_without = "Local CLI, localhost Web Console (`http://127.0.0.1:7722`), and outbound `s2 peer.inventory` queries work normally.";
-    let unlocks = "Inbound LAN `s2 fleet/<host>` queries and mDNS peer discovery from other machines.";
+    let unlocks =
+        "Inbound LAN `s2 fleet/<host>` queries and mDNS peer discovery from other machines.";
 
     let profile_suffix = if probe.active_firewall_profiles.is_empty() {
         String::new()
@@ -470,19 +469,21 @@ pub fn collect_windows_setup(info: &AdapterInfo, facts: &HostFacts) -> SetupRepo
 
         // If the S²-named TCP 7722 rule is absent, also check for any generic inbound allow rule
         // opening TCP port 7722 (e.g. created manually by an administrator).
-        if !tcp_ok && let Some(res) = run_bounded_command(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "show",
-                "rule",
-                "name=all",
-                "dir=in",
-                "verbose",
-            ],
-            SUBPROCESS_TIMEOUT,
-        ) {
+        if !tcp_ok
+            && let Some(res) = run_bounded_command(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    "name=all",
+                    "dir=in",
+                    "verbose",
+                ],
+                SUBPROCESS_TIMEOUT,
+            )
+        {
             tcp_ok = parse_netsh_port_rule_allowed(&res.stdout, 7722, "TCP");
         }
 
@@ -545,15 +546,18 @@ fn probe_named_firewall_rule(rule_name: &str) -> bool {
 }
 
 fn probe_daemon_autostart() -> (bool, Option<String>) {
-    if let Some(res) = run_bounded_command(
-        "schtasks",
-        &["/Query", "/TN", SCHEDULED_TASK_NAME],
-        SUBPROCESS_TIMEOUT,
-    ) && res.success
-    {
+    #[cfg(windows)]
+    if let Some(name) = crate::substrate::task() {
+        let scope = if name == "S2-Machine" {
+            "machine"
+        } else if name == "S2Daemon" {
+            "legacy"
+        } else {
+            "user"
+        };
         return (
             true,
-            Some("Scheduled Task `S2Daemon` is registered for Windows logon.".into()),
+            Some(format!("Windows scheduled task found ({scope} scope).")),
         );
     }
 
@@ -576,7 +580,7 @@ fn probe_daemon_autostart() -> (bool, Option<String>) {
 
     (
         false,
-        Some("No `S2Daemon` Scheduled Task or Windows Startup folder entry detected.".into()),
+        Some("No S² scheduled task or Windows Startup folder entry detected.".into()),
     )
 }
 

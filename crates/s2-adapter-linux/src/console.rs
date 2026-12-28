@@ -90,8 +90,10 @@ pub fn decode_vcsa_and_vcsu(
     active: bool,
     observed_at_ms: u64,
 ) -> Result<ConsoleScreen, String> {
-    let (rows, cols, cursor_x, cursor_y) = parse_vcsa_header(vcsa_bytes)
-        .ok_or_else(|| "invalid or truncated /dev/vcsa header (expected 4 bytes with rows > 0 and cols > 0)".to_owned())?;
+    let (rows, cols, cursor_x, cursor_y) = parse_vcsa_header(vcsa_bytes).ok_or_else(|| {
+        "invalid or truncated /dev/vcsa header (expected 4 bytes with rows > 0 and cols > 0)"
+            .to_owned()
+    })?;
 
     let rows_usize = rows as usize;
     let cols_usize = cols as usize;
@@ -530,7 +532,10 @@ pub fn read_console_screen_from(
             });
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            if vt_key.is_none() && scan_vcsa_indices(dev_root).is_empty() && !dev_root.join("vcsa").exists() {
+            if vt_key.is_none()
+                && scan_vcsa_indices(dev_root).is_empty()
+                && !dev_root.join("vcsa").exists()
+            {
                 return Err(S2Error::CapabilityUnavailable {
                     namespace: namespace_label,
                     host: "linux".to_owned(),
@@ -730,13 +735,17 @@ mod tests {
         assert!(fallback.ansi_lines[0].contains("\x1b[92;40m!"));
 
         // Truncated vcsa buffer fails cleanly.
-        let truncated = decode_vcsa_and_vcsu(&[2, 4, 0, 0, b'A', 0x07], None, "tty1".into(), 1, true, 0);
+        let truncated =
+            decode_vcsa_and_vcsu(&[2, 4, 0, 0, b'A', 0x07], None, "tty1".into(), 1, true, 0);
         assert!(truncated.is_err());
 
         // MIME report rendering for text/plain, text/x-ansi, and default ConsoleScreen.
         let path = NamespacePath::parse("console/tty1").unwrap();
         let default_rep = console_screen_to_read_report(&path, screen.clone(), None);
-        assert!(matches!(default_rep.value, NamespaceValue::ConsoleScreen(_)));
+        assert!(matches!(
+            default_rep.value,
+            NamespaceValue::ConsoleScreen(_)
+        ));
 
         let plain_rep = console_screen_to_read_report(&path, screen.clone(), Some("text/plain"));
         match plain_rep.value {
@@ -829,14 +838,16 @@ mod tests {
         assert_eq!(vts[1].device_path, "/dev/vcsa2");
 
         // Active VT screen (vt_key = None) reads tty1 with Unicode.
-        let active_screen = read_console_screen_from(&dev_root, &sys_root, None).expect("active screen");
+        let active_screen =
+            read_console_screen_from(&dev_root, &sys_root, None).expect("active screen");
         assert_eq!(active_screen.id, "tty1");
         assert!(active_screen.active);
         assert!(active_screen.unicode);
         assert_eq!(active_screen.lines, vec!["┌─┐", "OK"]);
 
         // Explicit key "2" and "TTY2" read tty2 without Unicode.
-        let vt2_screen = read_console_screen_from(&dev_root, &sys_root, Some("TTY2")).expect("tty2 screen");
+        let vt2_screen =
+            read_console_screen_from(&dev_root, &sys_root, Some("TTY2")).expect("tty2 screen");
         assert_eq!(vt2_screen.id, "tty2");
         assert!(!vt2_screen.active);
         assert!(!vt2_screen.unicode);
@@ -844,11 +855,14 @@ mod tests {
 
         // Missing VT returns NotFound.
         let missing = read_console_screen_from(&dev_root, &sys_root, Some("tty9")).unwrap_err();
-        assert!(matches!(missing, S2Error::NotFound { domain, id } if domain == "console" && id == "tty9"));
+        assert!(
+            matches!(missing, S2Error::NotFound { domain, id } if domain == "console" && id == "tty9")
+        );
 
         // Unreadable/malformed vcsa3 header still emits VT record with readable: false, cols: 0, rows: 0.
         fs::write(dev_root.join("vcsa3"), b"").unwrap();
-        let vts_with_unreadable = list_console_vts_from(&dev_root, &sys_root).expect("list vts with vcsa3");
+        let vts_with_unreadable =
+            list_console_vts_from(&dev_root, &sys_root).expect("list vts with vcsa3");
         assert_eq!(vts_with_unreadable.len(), 3);
         assert_eq!(vts_with_unreadable[2].id, "tty3");
         assert!(!vts_with_unreadable[2].readable);
@@ -865,7 +879,8 @@ mod tests {
         let alias_probe = probe_console_availability(&alias_dev, &empty_sys);
         assert!(alias_probe.present);
         assert!(alias_probe.readable);
-        let alias_screen = read_console_screen_from(&alias_dev, &empty_sys, None).expect("vcsa alias screen");
+        let alias_screen =
+            read_console_screen_from(&alias_dev, &empty_sys, None).expect("vcsa alias screen");
         assert_eq!(alias_screen.id, "tty1");
         assert_eq!(alias_screen.index, 1);
         assert!(alias_screen.active);

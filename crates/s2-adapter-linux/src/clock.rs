@@ -259,7 +259,7 @@ pub(crate) fn resolve_openrc_ntpd_status(
         .or_else(|| ntp_conf_content.and_then(parse_ntp_conf_server))
         .unwrap_or_default();
     NtpStatus {
-        synced: true,
+        synced: false,
         server,
     }
 }
@@ -311,16 +311,16 @@ fn read_clock_timestamps() -> (String, String) {
 }
 
 fn read_host_timezone() -> String {
+    if let Ok(target) = fs::read_link("/etc/localtime")
+        && let Some(tz) = parse_localtime_symlink(&target.to_string_lossy())
+    {
+        return tz;
+    }
     if let Ok(content) = fs::read_to_string("/etc/timezone") {
         let tz = content.trim();
         if !tz.is_empty() {
             return tz.to_owned();
         }
-    }
-    if let Ok(target) = fs::read_link("/etc/localtime")
-        && let Some(tz) = parse_localtime_symlink(&target.to_string_lossy())
-    {
-        return tz;
     }
     if command_in_path("timedatectl")
         && let Ok(out) = run_cmd_capture(
@@ -379,10 +379,24 @@ fn read_host_ntp_status() -> NtpStatus {
         }
     }
 
-    if !has_timedatectl && !has_chronyc && is_openrc_ntpd_running() {
+    if !status.synced && is_openrc_ntpd_running() {
         let confd = fs::read_to_string("/etc/conf.d/ntpd").ok();
         let ntp_conf = fs::read_to_string("/etc/ntp.conf").ok();
-        return resolve_openrc_ntpd_status(true, confd.as_deref(), ntp_conf.as_deref());
+        let mut ntp = resolve_openrc_ntpd_status(true, confd.as_deref(), ntp_conf.as_deref());
+        // Daemon presence is not proof of kernel synchronization (STA_UNSYNC).
+        ntp.synced = crate::sysfs::command("adjtimex", &[], PROBE_TIMEOUT)
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("status:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u32>()
+                        .ok()
+                })
+            })
+            .is_some_and(|flags| flags & 0x40 == 0);
+        return ntp;
     }
 
     status
@@ -631,10 +645,17 @@ pub(crate) fn run_clock_sync(
     let prev = read_host_ntp_status();
     let has_chronyc = command_in_path("chronyc");
     let has_systemctl = command_in_path("systemctl");
+    let openrc = command_in_path("rc-service") && std::path::Path::new("/etc/init.d/ntpd").exists();
 
     let (program, cmd_args, base_action): (&str, Vec<&str>, String) =
         if probe.clock == ClockBackend::Chronyc || has_chronyc {
             ("chronyc", vec!["makestep"], "chronyc makestep".into())
+        } else if openrc {
+            (
+                "rc-service",
+                vec!["ntpd", "restart"],
+                "rc-service ntpd restart".into(),
+            )
         } else if probe.clock == ClockBackend::SystemdTimedatectl || has_systemctl {
             (
                 "systemctl",
@@ -685,9 +706,9 @@ pub(crate) fn run_clock_sync(
         });
     }
 
-    if !has_chronyc && !has_systemctl {
+    if !has_chronyc && !has_systemctl && !openrc {
         return Err(S2Error::Adapter(
-            "cannot trigger NTP sync: neither `chronyc` nor `systemctl` (`systemd-timesyncd`) is available on this host".into(),
+            "cannot trigger NTP sync: no chronyc, OpenRC ntpd or systemd-timesyncd provider is available".into(),
         ));
     }
 

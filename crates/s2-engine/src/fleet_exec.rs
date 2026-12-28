@@ -191,6 +191,16 @@ impl S2Engine {
             }
         }
 
+        // Preview and commit belong to the same destination. Keep a verified
+        // self slot on this caller-scoped engine, including all policy, explicit
+        // apply and native privilege checks. Remote relay opt-ins are independent.
+        let local_operation = match &parsed_inner {
+            Ok(S2Command::NamespaceSet { path, args, .. }) => s2_spec::Catalog::resolve(path)
+                .is_some_and(|n| n.requires_apply(s2_spec::PolicyVerb::Write, args)),
+            Ok(S2Command::NamespaceRun { path, args, .. }) => s2_spec::Catalog::resolve(path)
+                .is_some_and(|n| n.requires_apply(s2_spec::PolicyVerb::Run, args)),
+            _ => false,
+        };
         // The signed roster includes this machine. A member tunnel to self
         // is deliberately impossible. Use the already authorized local
         // query, retaining the projection and global sort fields for this slot.
@@ -201,14 +211,15 @@ impl S2Engine {
                     .as_deref()
                     .is_some_and(|id| id.eq_ignore_ascii_case(&peer.id))
                 && let Ok(inner) = &parsed_inner
-                && matches!(
-                    inner,
-                    S2Command::Query(_)
-                        | S2Command::Card
-                        | S2Command::HostRollup
-                        | S2Command::Doctor
-                        | S2Command::NamespaceGet { .. }
-                )
+                && (local_operation
+                    || matches!(
+                        inner,
+                        S2Command::Query(_)
+                            | S2Command::Card
+                            | S2Command::HostRollup
+                            | S2Command::Doctor
+                            | S2Command::NamespaceGet { .. }
+                    ))
             {
                 let result = if let Some(req) = &wire_req {
                     self.execute_wire_query_with_details(

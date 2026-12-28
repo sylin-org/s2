@@ -21,8 +21,7 @@ use windows::Win32::Foundation::{
     GENERIC_READ, HGLOBAL, HMODULE, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -31,10 +30,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -304,9 +304,7 @@ fn query_display_settings(device_name: &str) -> (u32, u32, u32) {
         ..Default::default()
     };
     // SAFETY: `wide` is NUL-terminated UTF-16 and `dm.dmSize` equals `size_of::<DEVMODEW>()`.
-    let ok = unsafe {
-        EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
-    };
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) };
     if !ok.as_bool() {
         return (0, 0, 0);
     }
@@ -540,10 +538,7 @@ pub fn probe_virtual_display_status() -> WindowsVirtualDisplayStatus {
 ///
 /// Returns an empty `Vec` cleanly in headless / Session-0 contexts with no active displays.
 pub fn collect_display_monitors() -> Result<Vec<DisplayMonitorRecord>, S2Error> {
-    Ok(enumerate_monitors()
-        .into_iter()
-        .map(|m| m.record)
-        .collect())
+    Ok(enumerate_monitors().into_iter().map(|m| m.record).collect())
 }
 
 // ============================================================================
@@ -558,11 +553,7 @@ pub(crate) const fn dib24_row_stride(width: u32) -> usize {
 /// Computes target `(dst_w, dst_h)` for a capture rect `(src_w, src_h)` and optional `width`.
 ///
 /// Downscales preserving aspect ratio only when `requested_w < src_w`; never upscales.
-pub(crate) fn compute_capture_dims(
-    src_w: u32,
-    src_h: u32,
-    requested_w: Option<u32>,
-) -> (u32, u32) {
+pub(crate) fn compute_capture_dims(src_w: u32, src_h: u32, requested_w: Option<u32>) -> (u32, u32) {
     if let Some(w) = requested_w
         && w < src_w
         && src_w > 0
@@ -700,15 +691,16 @@ pub fn capture_display_screenshot(
     monitor_key: Option<&str>,
     opts: DisplayCaptureOptions,
 ) -> Result<RawDisplayImage, S2Error> {
-    let validated_width = match opts.width {
-        Some(w) => Some(DisplayCaptureOptions::validate_width(w).map_err(|message| {
-            S2Error::Parse {
-                message,
-                hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
-            }
-        })?),
-        None => None,
-    };
+    let validated_width =
+        match opts.width {
+            Some(w) => Some(DisplayCaptureOptions::validate_width(w).map_err(|message| {
+                S2Error::Parse {
+                    message,
+                    hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+                }
+            })?),
+            None => None,
+        };
 
     let monitors = enumerate_monitors();
     let mon = resolve_target_monitor(&monitors, monitor_key)?;
@@ -996,7 +988,11 @@ impl VideoScaleResources {
         };
         // SAFETY: `content_desc` specifies valid non-zero progressive video dimensions.
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
-            .map_err(|e| format!("CreateVideoProcessorEnumerator({src_w}x{src_h}->{dst_w}x{dst_h}) failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "CreateVideoProcessorEnumerator({src_w}x{src_h}->{dst_w}x{dst_h}) failed: {e}"
+                )
+            })?;
         // SAFETY: `enumerator` is valid and rate conversion index 0 always exists.
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
             .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
@@ -1060,8 +1056,8 @@ impl VideoScaleResources {
             )
         }
         .map_err(|e| format!("CreateVideoProcessorOutputView failed: {e}"))?;
-        let output_view =
-            out_view_opt.ok_or_else(|| "CreateVideoProcessorOutputView returned None".to_owned())?;
+        let output_view = out_view_opt
+            .ok_or_else(|| "CreateVideoProcessorOutputView returned None".to_owned())?;
 
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Width: dst_w,
@@ -1370,7 +1366,8 @@ impl DxgiGpuPipeline {
             .checked_mul(dst_h as usize)
             .ok_or(DxgiFrameError::Fatal)?;
         // SAFETY: D3D11 guarantees `mapped.pData` is readable for `RowPitch * dst_h` bytes until `Unmap`.
-        let bgra_slice = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_mapped) };
+        let bgra_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_mapped) };
         let rgb = bgra32_pitched_to_rgb24(bgra_slice, row_pitch, dst_w, dst_h);
 
         #[cfg(test)]
@@ -1597,11 +1594,8 @@ impl WindowsDisplaySession {
 
         match DxgiGpuPipeline::open(&self.target, self.validated_width) {
             Ok(mut new_dxgi) => {
-                let attempt = new_dxgi.acquire_and_scale(
-                    33,
-                    self.validated_width,
-                    &self.target.monitor_id,
-                );
+                let attempt =
+                    new_dxgi.acquire_and_scale(33, self.validated_width, &self.target.monitor_id);
                 match attempt {
                     Ok(img) => {
                         self.pipeline = CapturePipeline::Dxgi(Box::new(new_dxgi));
@@ -1710,15 +1704,16 @@ pub fn open_display_session(
     monitor_key: Option<&str>,
     opts: DisplayCaptureOptions,
 ) -> Result<Box<dyn DisplayCaptureSession>, S2Error> {
-    let validated_width = match opts.width {
-        Some(w) => Some(DisplayCaptureOptions::validate_width(w).map_err(|message| {
-            S2Error::Parse {
-                message,
-                hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
-            }
-        })?),
-        None => None,
-    };
+    let validated_width =
+        match opts.width {
+            Some(w) => Some(DisplayCaptureOptions::validate_width(w).map_err(|message| {
+                S2Error::Parse {
+                    message,
+                    hint: "Specify width between 32 and 3840 pixels (e.g. `width=320`).".into(),
+                }
+            })?),
+            None => None,
+        };
 
     let target = resolve_cached_monitor(monitor_key, validated_width)?;
     let timer_guard = TimerPeriodGuard::acquire_1ms();
@@ -2082,7 +2077,11 @@ fn decode_image_file_with_wic_inner(
             WICDecodeMetadataCacheOnDemand,
         )
     }
-    .map_err(|e| S2Error::Adapter(format!("WIC CreateDecoderFromFilename(`{path}`) failed: {e}")))?;
+    .map_err(|e| {
+        S2Error::Adapter(format!(
+            "WIC CreateDecoderFromFilename(`{path}`) failed: {e}"
+        ))
+    })?;
 
     // SAFETY: `decoder` succeeded and exposes at least frame 0 for all valid image containers.
     let frame = unsafe { decoder.GetFrame(0) }
@@ -2100,12 +2099,12 @@ fn decode_image_file_with_wic_inner(
         )));
     }
 
-    let stride = w
-        .checked_mul(3)
-        .ok_or_else(|| S2Error::Adapter(format!("WIC row stride overflow for `{path}` ({w}x{h})")))?;
-    let total_bytes = (stride as usize)
-        .checked_mul(h as usize)
-        .ok_or_else(|| S2Error::Adapter(format!("WIC pixel buffer overflow for `{path}` ({w}x{h})")))?;
+    let stride = w.checked_mul(3).ok_or_else(|| {
+        S2Error::Adapter(format!("WIC row stride overflow for `{path}` ({w}x{h})"))
+    })?;
+    let total_bytes = (stride as usize).checked_mul(h as usize).ok_or_else(|| {
+        S2Error::Adapter(format!("WIC pixel buffer overflow for `{path}` ({w}x{h})"))
+    })?;
 
     // SAFETY: `factory` is valid; creates an `IWICFormatConverter` to convert any decoded pixel
     // format (indexed, BGRA, grayscale, CMYK, etc.) into tightly packed 24-bit RGB.
@@ -2124,7 +2123,11 @@ fn decode_image_file_with_wic_inner(
             WICBitmapPaletteTypeMedianCut,
         )
     }
-    .map_err(|e| S2Error::Adapter(format!("WIC format conversion to RGB24 failed for `{path}`: {e}")))?;
+    .map_err(|e| {
+        S2Error::Adapter(format!(
+            "WIC format conversion to RGB24 failed for `{path}`: {e}"
+        ))
+    })?;
 
     let mut rgb = vec![0u8; total_bytes];
     // SAFETY: `rgb` has length `stride * h`, matching the full unclipped image rect (`null()`).
@@ -2277,21 +2280,36 @@ mod tests {
         assert_eq!(monitors[2].record.x, 1920);
 
         // Resolution by None, "primary", id, native_id, and name (case-insensitive)
-        assert_eq!(resolve_target_monitor(&monitors, None).unwrap().record.id, "mon-1");
         assert_eq!(
-            resolve_target_monitor(&monitors, Some("PRIMARY")).unwrap().record.id,
+            resolve_target_monitor(&monitors, None).unwrap().record.id,
             "mon-1"
         );
         assert_eq!(
-            resolve_target_monitor(&monitors, Some("MON-3")).unwrap().record.id,
+            resolve_target_monitor(&monitors, Some("PRIMARY"))
+                .unwrap()
+                .record
+                .id,
+            "mon-1"
+        );
+        assert_eq!(
+            resolve_target_monitor(&monitors, Some("MON-3"))
+                .unwrap()
+                .record
+                .id,
             "mon-3"
         );
         assert_eq!(
-            resolve_target_monitor(&monitors, Some("\\\\.\\display2")).unwrap().record.id,
+            resolve_target_monitor(&monitors, Some("\\\\.\\display2"))
+                .unwrap()
+                .record
+                .id,
             "mon-2"
         );
         assert_eq!(
-            resolve_target_monitor(&monitors, Some("side monitor")).unwrap().record.id,
+            resolve_target_monitor(&monitors, Some("side monitor"))
+                .unwrap()
+                .record
+                .id,
             "mon-3"
         );
 
@@ -2414,8 +2432,8 @@ mod tests {
             mode: DisplayColorMode::Rgb,
             ..DisplayCaptureOptions::default()
         };
-        let img = capture_display_screenshot(None, rgb_opts)
-            .expect("capture 256px live desktop preview");
+        let img =
+            capture_display_screenshot(None, rgb_opts).expect("capture 256px live desktop preview");
         let raw_bytes = img.rgb.len();
         assert_eq!(raw_bytes, (img.width as usize) * (img.height as usize) * 3);
 
@@ -2426,11 +2444,11 @@ mod tests {
         assert_eq!(wic_png.encoder, "windows/wic-png");
         assert!(wic_png.bytes.len() > 8);
         assert_eq!(&wic_png.bytes[..8], &PNG_SIG);
-        assert!(
-            wic_png.bytes.len() < raw_bytes,
-            "expected WIC PNG ({} B) < raw RGB ({raw_bytes} B)",
-            wic_png.bytes.len()
-        );
+        // Compression depends on the actual desktop. A flat desktop can encode
+        // smaller as PNG, and a noisy one can exceed the uncompressed byte count.
+        let (w, h, decoded) = decode_image_bytes_to_rgb24_with_wic(&wic_png.bytes);
+        assert_eq!((w, h), (img.width, img.height));
+        assert!(decoded == img.rgb, "lossless desktop pixels changed");
 
         // 2. WIC JPEG (RGB)
         let wic_jpeg =
@@ -2440,12 +2458,9 @@ mod tests {
         assert!(wic_jpeg.bytes.len() > 5);
         assert_eq!(&wic_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
         assert_eq!(&wic_jpeg.bytes[wic_jpeg.bytes.len() - 2..], &[0xFF, 0xD9]);
-        assert!(
-            wic_jpeg.bytes.len() < wic_png.bytes.len(),
-            "expected WIC JPEG ({} B) < WIC PNG ({} B)",
-            wic_jpeg.bytes.len(),
-            wic_png.bytes.len()
-        );
+        let (w, h, decoded) = decode_image_bytes_to_rgb24_with_wic(&wic_jpeg.bytes);
+        assert_eq!((w, h), (img.width, img.height));
+        assert_eq!(decoded.len(), raw_bytes);
 
         eprintln!(
             "[WIC live {}x{}] raw={} B | wic-png={} B | wic-jpeg={} B",
@@ -2462,14 +2477,12 @@ mod tests {
             mode: DisplayColorMode::Gray,
             ..DisplayCaptureOptions::default()
         };
-        let gray_png =
-            encode_with_wic(&img, gray_opts, false).expect("WIC PNG encode (gray)");
+        let gray_png = encode_with_wic(&img, gray_opts, false).expect("WIC PNG encode (gray)");
         assert_eq!(gray_png.mime, "image/png");
         assert_eq!(gray_png.encoder, "windows/wic-png");
         assert_eq!(&gray_png.bytes[..8], &PNG_SIG);
 
-        let gray_jpeg =
-            encode_with_wic(&img, gray_opts, true).expect("WIC JPEG encode (gray)");
+        let gray_jpeg = encode_with_wic(&img, gray_opts, true).expect("WIC JPEG encode (gray)");
         assert_eq!(gray_jpeg.mime, "image/jpeg");
         assert_eq!(gray_jpeg.encoder, "windows/wic-jpeg");
         assert_eq!(&gray_jpeg.bytes[..3], &[0xFF, 0xD8, 0xFF]);
@@ -2559,7 +2572,8 @@ mod tests {
         let validated_width = opts
             .width
             .map(|w| DisplayCaptureOptions::validate_width(w).unwrap());
-        let target = resolve_cached_monitor(None, validated_width).expect("resolve primary monitor");
+        let target =
+            resolve_cached_monitor(None, validated_width).expect("resolve primary monitor");
         let mut session = WindowsDisplaySession {
             monitor_key: None,
             validated_width,
@@ -2713,7 +2727,10 @@ mod tests {
         assert_eq!(dec_png.native_width, w);
         assert_eq!(dec_png.native_height, h);
         assert_eq!(dec_png.rgb.len(), (w * h * 3) as usize);
-        assert_eq!(dec_png.rgb, src.rgb, "lossless PNG roundtrip must match exact RGB");
+        assert_eq!(
+            dec_png.rgb, src.rgb,
+            "lossless PNG roundtrip must match exact RGB"
+        );
         assert!(dec_png.monitor_id.ends_with(".png"));
 
         let dec_jpg = jpg_res.expect("WIC decode JPEG file");
@@ -2727,7 +2744,9 @@ mod tests {
         // Verify corner pixel (bottom-right: R~255, G~255, B~180) without R/B inversion
         let br_idx = (((h - 1) * w + (w - 1)) * 3) as usize;
         assert!(
-            dec_jpg.rgb[br_idx] > 220 && dec_jpg.rgb[br_idx + 1] > 220 && dec_jpg.rgb[br_idx + 2] > 140,
+            dec_jpg.rgb[br_idx] > 220
+                && dec_jpg.rgb[br_idx + 1] > 220
+                && dec_jpg.rgb[br_idx + 2] > 140,
             "JPEG bottom-right pixel mismatch: {:?}",
             &dec_jpg.rgb[br_idx..br_idx + 3]
         );

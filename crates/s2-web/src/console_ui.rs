@@ -30,9 +30,7 @@ fn wants_html(accept_header: Option<&str>) -> bool {
         let mut q = 1.0f32;
         for param in segments {
             let p = param.trim();
-            if let Some(val) = p
-                .strip_prefix("q=")
-                .or_else(|| p.strip_prefix("Q="))
+            if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
                 && let Ok(parsed) = val.trim().parse::<f32>()
             {
                 q = parsed;
@@ -128,7 +126,10 @@ pub(super) async fn root_handler(State(state): State<AppState>, headers: HeaderM
 }
 
 pub(super) async fn styles_css_handler() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS)
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLES_CSS,
+    )
 }
 
 pub(super) async fn kit_css_handler() -> impl IntoResponse {

@@ -52,6 +52,7 @@ struct KoiEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KoiSpaceContext {
     pub summary: KoiSpaceSummary,
+    pub(crate) local_endpoint: Option<std::net::SocketAddr>,
     pub verified_set: HashSet<String>,
     pub verified_identities: BTreeMap<String, String>,
     pub expired_or_revoked_set: HashSet<String>,
@@ -69,6 +70,14 @@ pub struct KoiBridge {
     endpoint: Option<KoiEndpoint>,
 }
 
+pub(crate) fn label(name: &str) -> String {
+    if name.trim().is_empty() {
+        String::new()
+    } else {
+        koi_wire::sanitize_dns_label(name)
+    }
+}
+
 fn private_token(path: &Path) -> Option<String> {
     const LIMIT: u64 = 4096;
     let mut options = std::fs::File::options();
@@ -83,7 +92,10 @@ fn private_token(path: &Path) -> Option<String> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let file = options.open(path).ok()?;
+    let file = options
+        .open(path)
+        .map_err(|e| eprintln!("KOI_TOKEN_FILE cannot be opened: {e}"))
+        .ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > LIMIT {
         return None;
@@ -91,7 +103,8 @@ fn private_token(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
+        if meta.permissions().mode() & 0o037 != 0 {
+            eprintln!("KOI_TOKEN_FILE rejected. Require mode 0600 or 0640 with a trusted group.");
             return None;
         }
     }
@@ -272,7 +285,8 @@ impl KoiBridge {
                     https_info.machine_name.trim().to_owned()
                 }
             });
-        let machine_name_lower = machine_name.to_ascii_lowercase();
+        let machine_name = label(&machine_name);
+        let machine_name_lower = machine_name.clone();
         let suffix = inventory
             .as_ref()
             .map(|v| v.suffix.clone())
@@ -306,7 +320,7 @@ impl KoiBridge {
         let mut expired_or_revoked_set: HashSet<String> = HashSet::new();
 
         for mr in &https_info.mesh_routes {
-            let m_lower = mr.machine.trim().to_ascii_lowercase();
+            let m_lower = label(&mr.machine);
             if m_lower.is_empty() {
                 continue;
             }
@@ -344,7 +358,7 @@ impl KoiBridge {
                 .to_ascii_lowercase()
                 .starts_with("_s2._tcp")
             {
-                let inst = rec.instance.trim().to_ascii_lowercase();
+                let inst = label(&rec.instance);
                 if !inst.is_empty() {
                     s2_mdns_instances.insert(inst);
                 }
@@ -394,7 +408,7 @@ impl KoiBridge {
             Some(count)
         } else {
             for m in machines.into_iter().flatten() {
-                let key = m.name.trim().to_ascii_lowercase();
+                let key = label(&m.name);
                 if key.is_empty() || is_machine_trust_invalid(&m) || members.contains_key(&key) {
                     expired_or_revoked_set.insert(key);
                     continue;
@@ -454,7 +468,18 @@ impl KoiBridge {
             local_offers_count,
         };
 
+        let local_endpoint = offers
+            .iter()
+            .find(|o| o.owner == KOI_OFFER_OWNER && o.stable_id == "s2-web")
+            .and_then(|o| {
+                let port = o.generation.rsplit_once(':')?.1.parse().ok()?;
+                Some(std::net::SocketAddr::new(
+                    https_info.lan_ip.as_ref()?.parse().ok()?,
+                    port,
+                ))
+            });
         Some(KoiSpaceContext {
+            local_endpoint,
             summary,
             verified_set,
             verified_identities,
@@ -621,6 +646,24 @@ impl KoiBridge {
     pub(crate) fn lan_snapshot(&self) -> Option<Value> {
         self.get_json("/v1/certmesh/https-info").ok()
     }
+    #[cfg(windows)]
+    pub(super) fn broker_port(&self) -> Option<u16> {
+        let offers = self.rows::<OfferRow>(Source::Offers)?;
+        let mut matches = offers.iter().filter(|o| {
+            o.owner == KOI_OFFER_OWNER
+                && o.stable_id == "s2-web"
+                && o.address == "127.0.0.1"
+                && o.port != 0
+        });
+        let port = matches
+            .next()?
+            .generation
+            .rsplit_once(':')?
+            .1
+            .parse::<u16>()
+            .ok()?;
+        matches.next().is_none().then_some(port)
+    }
     fn get_https_info(&self) -> Option<KoiHttpsInfoResponse> {
         self.get_json("/v1/certmesh/https-info").ok()
     }
@@ -670,6 +713,8 @@ fn optional_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
 #[derive(Deserialize, Default)]
 struct KoiHttpsInfoResponse {
     #[serde(default)]
+    lan_ip: Option<String>,
+    #[serde(default)]
     active: bool,
     #[serde(default, deserialize_with = "optional_label")]
     space_name: String,
@@ -715,24 +760,6 @@ struct KoiMeshRouteRow {
     expired: bool,
     #[serde(default)]
     expires_at: Option<Value>,
-}
-
-#[derive(Serialize)]
-struct KoiRoutePutRequest<'a> {
-    prefix: &'a str,
-    upstream: String,
-    path: &'a str,
-    loopback_only: bool,
-}
-
-fn extract_route_url(resp: Option<&Value>) -> Option<String> {
-    let val = resp?;
-    val.get("url")
-        .and_then(Value::as_str)
-        .or_else(|| val.pointer("/route/url").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn host_matches_local(offer_host: &str, machine_name_lower: &str, suffix_lower: &str) -> bool {

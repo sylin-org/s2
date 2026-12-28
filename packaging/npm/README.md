@@ -73,6 +73,7 @@ s2 fleet/all suitable inference vram=12GiB ram=16GiB
 | --- | --- | --- |
 | Windows | `x64` | `s2-windows-x86_64.exe` |
 | Linux (glibc & musl) | `x64` | Static `s2-linux-x86_64-musl` |
+| Linux | ia32 | Static s2-linux-i686-musl from the next release |
 | FreeBSD | `x64` | `s2-freebsd-x86_64` |
 
 ## Downloads, Integrity & Offline Use
@@ -92,3 +93,5 @@ For hosts without Node.js, download the standalone binary from [GitHub Releases]
 - [Resource Catalog Manifest](https://github.com/sylin-org/s2/blob/main/docs/namespaces/MANIFEST.md)
 - [Security & Privacy Boundaries](https://github.com/sylin-org/s2/blob/main/SECURITY.md)
 - License: Dual-licensed under MIT OR Apache-2.0
+
+Read-only global installations use a per-user cache under sylin/s2/VERSION. Cached binaries are checked against the release SHA-256 pin.

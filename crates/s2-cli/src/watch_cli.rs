@@ -45,7 +45,8 @@ pub(super) async fn stream_watch<W: Write, E: Write>(
 ) -> ExitCode {
     if let Some(pipeline_output) = spec.pipeline.as_ref().map(|p| p.output) {
         let has_passes = spec.pipeline.as_ref().is_some_and(|p| !p.passes.is_empty());
-        if !has_passes && pipeline_output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
+        if !has_passes && pipeline_output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)
+        {
             return stream_watch_multipart(engine, spec, opts, stdout, stderr).await;
         }
         if has_passes || pipeline_output.is_media_stream() {
@@ -84,27 +85,29 @@ pub(super) async fn stream_watch<W: Write, E: Write>(
         Some(S2OutputFormat::Wire(WireFormat::Protobuf)) => {
             stream_watch_binary(engine, spec, WireFormat::Protobuf, opts, stdout, stderr).await
         }
-        Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) => {
-            emit_proto_schema(engine.as_ref(), watch_entity_name(&spec), opts, stdout, stderr)
-        }
+        Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) => emit_proto_schema(
+            engine.as_ref(),
+            watch_entity_name(&spec),
+            opts,
+            stdout,
+            stderr,
+        ),
         None
         | Some(S2OutputFormat::Wire(WireFormat::Sse | WireFormat::Ndjson | WireFormat::Json))
         | Some(
             S2OutputFormat::TextPlain
-                | S2OutputFormat::TextAnsi
-                | S2OutputFormat::ImagePng
-                | S2OutputFormat::ImageJpeg
-                | S2OutputFormat::AudioWav
-                | S2OutputFormat::AudioAac
-                | S2OutputFormat::AudioMp3
-                | S2OutputFormat::VideoMp4,
-        ) => {
-            stream_watch_ndjson(engine, spec, opts, stdout, stderr).await
-        }
+            | S2OutputFormat::TextAnsi
+            | S2OutputFormat::ImagePng
+            | S2OutputFormat::ImageJpeg
+            | S2OutputFormat::AudioWav
+            | S2OutputFormat::AudioAac
+            | S2OutputFormat::AudioMp3
+            | S2OutputFormat::VideoMp4,
+        ) => stream_watch_ndjson(engine, spec, opts, stdout, stderr).await,
     }
 }
 
-async fn wait_ctrl_c() {
+pub(super) async fn wait_ctrl_c() {
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -158,9 +161,8 @@ async fn stream_watch_media_pipeline<W: Write, E: Write>(
             S2OutputFormat::VideoMp4 => "s2 watch display.capture as mp4 --out clip.mp4",
             _ => "s2 watch playback.samples as wav --out clip.wav",
         };
-        let msg = format!(
-            "binary media stream ({mime}) requires --out <file> or --raw (or pipe stdout)"
-        );
+        let msg =
+            format!("binary media stream ({mime}) requires --out <file> or --raw (or pipe stdout)");
         let hint = format!(
             "Record to a file with `--out clipboard.{ext}` (e.g. `{example}`) or pass `--raw` / pipe stdout."
         );
@@ -285,9 +287,7 @@ async fn stream_watch_media_pipeline<W: Write, E: Write>(
             }
         }
 
-        if !broken_pipe
-            && let Err(err) = sink.flush()
-        {
+        if !broken_pipe && let Err(err) = sink.flush() {
             if err.kind() == ErrorKind::BrokenPipe {
                 broken_pipe = true;
             } else {

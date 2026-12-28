@@ -125,8 +125,9 @@ impl MetaAdapter for CoverageFixtureAdapter {
 
 #[cfg(feature = "media")]
 impl crate::adapter::MediaAdapter for CoverageFixtureAdapter {
-    fn media_host(&self) -> String { self.info().adapter_id }
-
+    fn media_host(&self) -> String {
+        self.info().adapter_id
+    }
 }
 
 fn sample_finding() -> AnomalyFinding {
@@ -340,7 +341,7 @@ fn infer_init_system_maps_runit_capability() {
         adapter_id: "linux/procfs+sysfs+runit".to_owned(),
         os_family: "linux".to_owned(),
         arch: "x86_64".to_owned(),
-        caller_user: "leo".to_owned(),
+        caller_user: "sam".to_owned(),
         elevation: ElevationLevel::standard,
         capabilities: vec!["procfs".to_owned(), "runit".to_owned()],
     };
@@ -358,7 +359,10 @@ fn composed_adapter_exposes_lossless_context_views() {
     assert_eq!(power.diagnostics().unwrap().len(), 1);
     assert!(compute.gpu_acceleration().unwrap().is_empty());
     assert!(storage.drive_health().unwrap().is_empty());
-    assert_eq!(network.wol_nics().unwrap(), power.power_status().unwrap().wol_nics);
+    assert_eq!(
+        network.wol_nics().unwrap(),
+        power.power_status().unwrap().wol_nics
+    );
     assert!(power.power_readiness().is_ok());
     #[cfg(feature = "media")]
     {

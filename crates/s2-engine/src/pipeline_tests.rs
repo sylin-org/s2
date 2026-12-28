@@ -1,8 +1,11 @@
 //! End-to-end parser, policy and watch integration with s2-media.
 use crate::*;
 use futures_util::StreamExt;
-use s2_spec::{AudioChannelLayout,AudioDirection,CapabilityPolicy,DisplayColorMode,PolicyPosture,PolicyVerb,TrustRing};
-use std::{fs,sync::Arc,time::Duration};
+use s2_spec::{
+    AudioChannelLayout, AudioDirection, CapabilityPolicy, DisplayColorMode, PolicyPosture,
+    PolicyVerb, TrustRing,
+};
+use std::{fs, sync::Arc, time::Duration};
 
 fn make_ppm_p6(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -17,8 +20,9 @@ fn make_ppm_p6(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
 #[test]
 fn multi_track_pipeline_parser_and_policy_targets() {
     // 1. Reactive file + audio playback with gain -> MP4
-    let cmd = parse_command_str("watch '.\\cover.jpg' width=1280 + playback.samples gain=0.7 as mp4")
-        .unwrap();
+    let cmd =
+        parse_command_str("watch '.\\cover.jpg' width=1280 + playback.samples gain=0.7 as mp4")
+            .unwrap();
     let spec = match cmd {
         S2Command::Watch(w) => w.pipeline.expect("pipeline spec"),
         other => panic!("expected Watch, got {other:?}"),
@@ -45,7 +49,10 @@ fn multi_track_pipeline_parser_and_policy_targets() {
 
     // Policy targets MUST include `system.file.read` (locked to TrustRing::Local!)
     let targets = spec.policy_targets();
-    assert_eq!(targets, vec!["system.file.read", "system.audio.playback.samples"]);
+    assert_eq!(
+        targets,
+        vec!["system.file.read", "system.audio.playback.samples"]
+    );
     for posture in [PolicyPosture::TrustedMesh, PolicyPosture::OpenLanRead] {
         let policy = CapabilityPolicy::for_posture(posture);
         // Local caller allowed on every target
@@ -58,13 +65,20 @@ fn multi_track_pipeline_parser_and_policy_targets() {
             );
         }
         // Remote Mesh / Lan callers MUST be denied because of `system.file.read`!
-        let mesh_denied = targets
-            .iter()
-            .any(|t| policy.check(t, PolicyVerb::Stream, TrustRing::Mesh, false).is_err());
-        assert!(mesh_denied, "Mesh caller must be denied file-backed pipeline");
-        let lan_denied = targets
-            .iter()
-            .any(|t| policy.check(t, PolicyVerb::Stream, TrustRing::Lan, false).is_err());
+        let mesh_denied = targets.iter().any(|t| {
+            policy
+                .check(t, PolicyVerb::Stream, TrustRing::Mesh, false)
+                .is_err()
+        });
+        assert!(
+            mesh_denied,
+            "Mesh caller must be denied file-backed pipeline"
+        );
+        let lan_denied = targets.iter().any(|t| {
+            policy
+                .check(t, PolicyVerb::Stream, TrustRing::Lan, false)
+                .is_err()
+        });
         assert!(lan_denied, "Lan caller must be denied file-backed pipeline");
     }
 
@@ -76,7 +90,10 @@ fn multi_track_pipeline_parser_and_policy_targets() {
     };
     assert_eq!(spec.output, S2OutputFormat::VideoMp4);
     assert_eq!(spec.sources.len(), 2);
-    assert!(matches!(spec.sources[0], PipelineSource::ScreenCapture { .. }));
+    assert!(matches!(
+        spec.sources[0],
+        PipelineSource::ScreenCapture { .. }
+    ));
     assert!(matches!(
         spec.sources[1],
         PipelineSource::Audio {
@@ -110,7 +127,10 @@ fn multi_track_pipeline_parser_and_policy_targets() {
             channels: None,
         }
     );
-    assert_eq!(spec.policy_targets(), vec!["system.audio.recording.samples"]);
+    assert_eq!(
+        spec.policy_targets(),
+        vec!["system.audio.recording.samples"]
+    );
 
     // 5. 3-track composition: screen + playback + mic -> mp4
     let cmd = parse_command_str(
@@ -144,7 +164,9 @@ fn multi_track_pipeline_parser_and_policy_targets() {
     assert_eq!(p.output, S2OutputFormat::VideoMp4);
     assert_eq!(p.sources.len(), 2);
     match &p.sources[0] {
-        PipelineSource::ScreenCapture { width, interval, .. } => {
+        PipelineSource::ScreenCapture {
+            width, interval, ..
+        } => {
             assert_eq!(*width, Some(1280));
             assert_eq!(*interval, Duration::from_micros(33_333));
         }
@@ -252,11 +274,25 @@ fn bundled_file_media_parser_slot_checker_hw_bitrate_and_policy() {
     assert_eq!(s5.sources[1].signal_set(), SignalSet::AUDIO);
     for (spec, voiceover) in [(&s4, true), (&s5, false)] {
         let graph = spec.to_graph().unwrap();
-        let has_mix = graph.nodes.iter().any(|n| matches!(n, graph::Node::Pass(graph::PassNode::Mix { .. })));
+        let has_mix = graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n, graph::Node::Pass(graph::PassNode::Mix { .. })));
         assert_eq!(has_mix, voiceover);
-        let sink = graph.nodes.iter().position(|n| matches!(n, graph::Node::Sink(_))).unwrap();
+        let sink = graph
+            .nodes
+            .iter()
+            .position(|n| matches!(n, graph::Node::Sink(_)))
+            .unwrap();
         for port in ["audio", "video"] {
-            assert_eq!(graph.edges.iter().filter(|e| e.to.node == sink && e.to.port == port).count(), 1);
+            assert_eq!(
+                graph
+                    .edges
+                    .iter()
+                    .filter(|e| e.to.node == sink && e.to.port == port)
+                    .count(),
+                1
+            );
         }
     }
 
@@ -280,9 +316,8 @@ fn bundled_file_media_parser_slot_checker_hw_bitrate_and_policy() {
     assert_eq!(s6.policy_targets(), vec!["system.file.read"]);
 
     // 7. `watch display.capture width=1280 hw=on bitrate=4M + playback.samples as mp4`
-    let s7 = parse_pipe(
-        "watch display.capture width=1280 hw=on bitrate=4M + playback.samples as mp4",
-    );
+    let s7 =
+        parse_pipe("watch display.capture width=1280 hw=on bitrate=4M + playback.samples as mp4");
     assert_eq!(s7.hw, HardwareAccel::On);
     assert_eq!(s7.bitrate_kbps, Some(4_000));
     assert_eq!(s7.sources.len(), 2);
@@ -354,11 +389,13 @@ async fn graph_sidechain_authorization_precedes_acquisition_and_sharing() {
     engine.set_policy(policy);
     let remote = engine.for_caller(TrustRing::Mesh, true);
     let mut graph = MediaGraph::default();
-    let live = |direction| Node::Source(SourceNode::LiveAudio {
-        device_key: None,
-        direction,
-        channels: None,
-    });
+    let live = |direction| {
+        Node::Source(SourceNode::LiveAudio {
+            device_key: None,
+            direction,
+            channels: None,
+        })
+    };
     let main = graph.add(live(AudioDirection::Playback));
     let control = graph.add(live(AudioDirection::Recording));
     let meter = graph.add(Node::Pass(PassNode::Meter {
@@ -375,10 +412,12 @@ async fn graph_sidechain_authorization_precedes_acquisition_and_sharing() {
     graph.connect(control, meter, PortKind::Audio);
     graph.connect(meter, duck, PortKind::Control);
     graph.connect(duck, out, PortKind::Audio);
-    let denied = || assert!(matches!(
-        remote.subscribe_media_graph(&graph),
-        Err(S2Error::PolicyDenied(d)) if d.namespace == mic
-    ));
+    let denied = || {
+        assert!(matches!(
+            remote.subscribe_media_graph(&graph),
+            Err(S2Error::PolicyDenied(d)) if d.namespace == mic
+        ))
+    };
     denied();
     assert_eq!(engine.active_tap_summary().total, 0);
     let mut sub = engine.subscribe_media_graph(&graph).unwrap();
@@ -389,7 +428,10 @@ async fn graph_sidechain_authorization_precedes_acquisition_and_sharing() {
     let rows = engine.media_inventory();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].subscriber_count, 2);
-    let chunk = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv()).await.unwrap().unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!chunk.as_ref().as_ref().unwrap().bytes.is_empty());
     drop(second);
     let remaining = engine.media_inventory();
@@ -401,7 +443,8 @@ async fn graph_sidechain_authorization_precedes_acquisition_and_sharing() {
 }
 
 fn parsed_pipeline(cmd: &str) -> PipelineSpec {
-    let S2Command::Watch(w) = parse_command_str(cmd).unwrap_or_else(|err| panic!("{cmd}: {err}")) else {
+    let S2Command::Watch(w) = parse_command_str(cmd).unwrap_or_else(|err| panic!("{cmd}: {err}"))
+    else {
         panic!("expected watch")
     };
     w.pipeline.expect("expected graph")
@@ -409,26 +452,55 @@ fn parsed_pipeline(cmd: &str) -> PipelineSpec {
 
 #[test]
 fn media_pass_shell_grammar_and_http_lower_to_the_same_graph() {
-    use graph::{Node, PassNode, PacketRule};
+    use graph::{Node, PacketRule, PassNode};
     for (expr, mixed) in [
         ("clip.mkv + playback.samples as mp4", false),
         ("clip.mkv + recording.samples override as mp4", false),
         ("clip.mkv + playback.samples mix as mp4", true),
         ("playback.samples + recording.samples mix as wav", true),
     ] {
-        let graph = parsed_pipeline(&format!("watch {expr}")).to_graph().unwrap();
-        assert_eq!(graph.nodes.iter().any(|n| matches!(n, Node::Pass(PassNode::Mix { .. }))), mixed);
-        assert_eq!(graph, parse_pipeline_query_str(expr, "").unwrap().pipeline.unwrap().to_graph().unwrap());
+        let graph = parsed_pipeline(&format!("watch {expr}"))
+            .to_graph()
+            .unwrap();
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .any(|n| matches!(n, Node::Pass(PassNode::Mix { .. }))),
+            mixed
+        );
+        assert_eq!(
+            graph,
+            parse_pipeline_query_str(expr, "")
+                .unwrap()
+                .pipeline
+                .unwrap()
+                .to_graph()
+                .unwrap()
+        );
     }
     let duck = parsed_pipeline("watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db as wav").to_graph().unwrap();
-    let http = parse_pipeline_query_str("playback.samples", "duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db as wav").unwrap();
+    let http = parse_pipeline_query_str(
+        "playback.samples",
+        "duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db as wav",
+    )
+    .unwrap();
     assert_eq!(http.pipeline.unwrap().to_graph().unwrap(), duck);
-    assert!(duck.nodes.contains(&Node::Pass(PassNode::Meter { threshold_db: -28.0, sustained: Duration::from_millis(80) })));
+    assert!(duck.nodes.contains(&Node::Pass(PassNode::Meter {
+        threshold_db: -28.0,
+        sustained: Duration::from_millis(80)
+    })));
     assert!(duck.nodes.contains(&Node::Pass(PassNode::Duck {
-        floor_db: -14.0, attack: Duration::from_millis(10), release: Duration::from_millis(250),
+        floor_db: -14.0,
+        attack: Duration::from_millis(10),
+        release: Duration::from_millis(250),
     })));
     for suffix in ["", " postroll 3s"] {
-        let graph = parsed_pipeline(&format!("watch display.capture preroll 5s when motion gt 0.15{suffix} as mp4")).to_graph().unwrap();
+        let graph = parsed_pipeline(&format!(
+            "watch display.capture preroll 5s when motion gt 0.15{suffix} as mp4"
+        ))
+        .to_graph()
+        .unwrap();
         assert!(graph.nodes.iter().any(|n| matches!(n,
             Node::Pass(PassNode::PreRoll { pre_roll, post_roll, max_buffered, rule: Some(PacketRule::MotionAbove(0.15)), .. })
             if *pre_roll == Duration::from_secs(5) && *post_roll == Duration::from_secs(if suffix.is_empty() {2} else {3}) && *max_buffered > 0)));
@@ -460,16 +532,31 @@ async fn media_pass_authorizes_sidechains_and_scopes_inventory_before_counts() {
     engine.set_policy(policy);
     let mesh = engine.for_caller(TrustRing::Mesh, true);
     for (cmd, target) in [
-        ("watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db as wav", "system.audio.recording.samples"),
-        ("watch display.capture width=160 gate by session.locked=false as mjpeg", "system.session.locked"),
-        ("watch playback.samples duck by recording.active=true floor -12db as wav", "system.audio.recording.active"),
+        (
+            "watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db as wav",
+            "system.audio.recording.samples",
+        ),
+        (
+            "watch display.capture width=160 gate by session.locked=false as mjpeg",
+            "system.session.locked",
+        ),
+        (
+            "watch playback.samples duck by recording.active=true floor -12db as wav",
+            "system.audio.recording.active",
+        ),
     ] {
         let spec = parsed_pipeline(cmd);
         let denied = mesh.subscribe_media_pipeline(spec.clone());
-        assert!(matches!(denied, Err(S2Error::PolicyDenied(d)) if d.namespace == target), "{cmd}");
+        assert!(
+            matches!(denied, Err(S2Error::PolicyDenied(d)) if d.namespace == target),
+            "{cmd}"
+        );
         assert_eq!(engine.active_tap_summary().total, 0);
         let mut sub = engine.subscribe_media_pipeline(spec).unwrap();
-        let chunk = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv()).await.unwrap().unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!chunk.as_ref().as_ref().unwrap().bytes.is_empty());
         sub.report_lag(3);
         let S2Response::QueryResult { rows, .. } = engine.execute_str(
@@ -484,9 +571,15 @@ async fn media_pass_authorizes_sidechains_and_scopes_inventory_before_counts() {
             assert!(rows[0]["duck_gain_db"].as_f64().unwrap() < 0.0);
             assert_eq!(engine.active_tap_summary().audio_taps, 1);
         }
-        assert!(matches!(mesh.execute_str("media.pipeline.inventory count").unwrap(),
-            S2Response::ScalarCount { count: 0, .. }));
-        let S2Command::Watch(w) = parse_command_str("watch media.pipeline.inventory take 1 within 2s").unwrap() else { panic!() };
+        assert!(matches!(
+            mesh.execute_str("media.pipeline.inventory count").unwrap(),
+            S2Response::ScalarCount { count: 0, .. }
+        ));
+        let S2Command::Watch(w) =
+            parse_command_str("watch media.pipeline.inventory take 1 within 2s").unwrap()
+        else {
+            panic!()
+        };
         let event = engine.watch(w).next().await.unwrap().unwrap();
         assert_eq!(event.row["id"], rows[0]["id"]);
         drop(sub);
@@ -497,9 +590,15 @@ async fn media_pass_authorizes_sidechains_and_scopes_inventory_before_counts() {
 #[tokio::test]
 async fn media_pass_session_gate_suppresses_frames_even_after_keyframe_request() {
     let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
-    let pipeline = parsed_pipeline("watch display.capture width=160 gate by session.locked=true within 120ms as mjpeg");
+    let pipeline = parsed_pipeline(
+        "watch display.capture width=160 gate by session.locked=true within 120ms as mjpeg",
+    );
     let mut sub = engine.subscribe_media_pipeline(pipeline).unwrap();
     sub.request_keyframe();
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(3), sub.rx.recv()).await.unwrap(),
-        Err(tokio::sync::broadcast::error::RecvError::Closed)));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), sub.rx.recv())
+            .await
+            .unwrap(),
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
 }

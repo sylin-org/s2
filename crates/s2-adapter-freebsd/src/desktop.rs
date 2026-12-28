@@ -28,9 +28,7 @@ pub fn namespace_get(
     if let Some(ref col) = path.collection
         && matches!(
             col.as_str(),
-            "system.audio.inventory"
-                | "system.audio.playback"
-                | "system.audio.recording"
+            "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
         )
     {
         return get_audio_namespace(&probe, host, path);
@@ -77,9 +75,7 @@ pub fn namespace_set(
     if let Some(ref col) = path.collection
         && matches!(
             col.as_str(),
-            "system.audio.inventory"
-                | "system.audio.playback"
-                | "system.audio.recording"
+            "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
         )
     {
         return set_audio_namespace(&probe, host, path, args, dry_run);

@@ -8,7 +8,15 @@ use super::*;
 /// Parses a domain-relative watch query string (e.g. from Web `/api/watch/<domain>?q=...`).
 pub fn parse_watch_query_str(domain: ResourcePath, query_str: &str) -> Result<WatchSpec, S2Error> {
     let rest = tokenize_command_str(query_str)?;
-    parse_watch_clauses(domain, &rest)
+    if domain.node().keyed_watch() {
+        return parse_watch_clauses(domain, &rest);
+    }
+    let mut args = vec![domain.name().to_string()];
+    args.extend(rest);
+    match parse_watch_command(&args)? {
+        S2Command::Watch(spec) => Ok(spec),
+        _ => unreachable!("watch parser returns a watch"),
+    }
 }
 
 pub(super) fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error> {
@@ -30,7 +38,7 @@ pub(super) fn parse_watch_command(tail: &[String]) -> Result<S2Command, S2Error>
             .map(|r| format!("{r}.inventory"))
             .as_deref()
             .unwrap_or(&ns_path.canonical),
-    ) && domain.node().keyed_watch
+    ) && domain.node().keyed_watch()
         && ns_path.member.is_none()
     {
         let mut spec = parse_watch_clauses(domain, &tail[1..])?;
@@ -77,18 +85,18 @@ pub fn parse_spectrum_watch_query_str(
 pub(super) fn resolve_spectrum_watch_target(
     path: &NamespacePath,
 ) -> Result<Option<(Option<String>, AudioDirection)>, S2Error> {
-    if let Some(node) = Catalog::resolve(path) {
-        match node.path {
-            "system.audio.playback.spectrum" => {
-                return Ok(Some((path.item_key.clone(), AudioDirection::Playback)));
+    use s2_spec::catalog::WatchKind;
+    Ok(
+        match Catalog::resolve(path).and_then(|n| n.watch).map(|w| w.kind) {
+            Some(WatchKind::PlaybackSpectrum) => {
+                Some((path.item_key.clone(), AudioDirection::Playback))
             }
-            "system.audio.recording.spectrum" => {
-                return Ok(Some((path.item_key.clone(), AudioDirection::Recording)));
+            Some(WatchKind::RecordingSpectrum) => {
+                Some((path.item_key.clone(), AudioDirection::Recording))
             }
-            _ => {}
-        }
-    }
-    Ok(None)
+            _ => None,
+        },
+    )
 }
 fn parse_spectrum_bins_value(raw: &str) -> Result<u8, S2Error> {
     let parsed: u8 = raw.trim().parse().map_err(|_| S2Error::Parse {
@@ -145,9 +153,21 @@ pub(super) fn parse_spectrum_watch_clauses(
         options.layout = parse_spectrum_layout_value(raw_layout)?;
     }
 
+    let domain = ResourcePath::resolve(if direction == AudioDirection::Recording {
+        "recording.spectrum"
+    } else {
+        "playback.spectrum"
+    })
+    .expect("validated watch target");
     let interval = match decoded.clauses.value("every") {
         Some(raw) => parse_duration(raw)?,
-        None => default_spectrum_interval(),
+        None => {
+            domain
+                .node()
+                .watch
+                .expect("validated watch contract")
+                .interval
+        }
     };
     let within = match decoded.clauses.value("within") {
         Some(raw) => Some(parse_duration(raw)?),
@@ -161,12 +181,7 @@ pub(super) fn parse_spectrum_watch_clauses(
 
     Ok(WatchSpec {
         temporal: None,
-        domain: ResourcePath::resolve(if direction == AudioDirection::Recording {
-            "recording.spectrum"
-        } else {
-            "playback.spectrum"
-        })
-        .expect("validated watch target"),
+        domain,
         point_key: None,
         wire_query,
         take,
@@ -274,9 +289,21 @@ pub(super) fn parse_display_watch_clauses(
         options.compression = parse_display_compression_value(raw_c)?;
     }
 
+    let domain = ResourcePath::resolve(if is_preview {
+        "display.preview"
+    } else {
+        "display.capture"
+    })
+    .expect("validated watch target");
     let interval = match decoded.clauses.value("every") {
         Some(raw) => parse_duration(raw)?,
-        None => default_display_watch_interval(),
+        None => {
+            domain
+                .node()
+                .watch
+                .expect("validated watch contract")
+                .interval
+        }
     };
     let within = match decoded.clauses.value("within") {
         Some(raw) => Some(parse_duration(raw)?),
@@ -290,12 +317,7 @@ pub(super) fn parse_display_watch_clauses(
 
     Ok(WatchSpec {
         temporal: None,
-        domain: ResourcePath::resolve(if is_preview {
-            "display.preview"
-        } else {
-            "display.capture"
-        })
-        .expect("validated watch target"),
+        domain,
         point_key: None,
         wire_query,
         take,
@@ -335,7 +357,10 @@ pub fn parse_console_watch_query_str(
 }
 
 pub(super) fn resolve_console_watch_target(path: &NamespacePath) -> Option<ConsoleWatchTarget> {
-    if Catalog::resolve(path).is_some_and(|n| n.path == "system.console.screen") {
+    if Catalog::resolve(path).is_some_and(|n| {
+        n.watch
+            .is_some_and(|w| w.kind == s2_spec::catalog::WatchKind::Console)
+    }) {
         return Some(ConsoleWatchTarget {
             vt_key: path.item_key.clone(),
         });
@@ -548,7 +573,10 @@ pub(super) fn parse_watch_clauses(
 
     let interval = match decoded.clauses.value("every") {
         Some(raw) => parse_duration(raw)?,
-        None => default_watch_interval(),
+        None => domain
+            .node()
+            .watch
+            .map_or_else(default_watch_interval, |w| w.interval),
     };
     let within = match decoded.clauses.value("within") {
         Some(raw) => Some(parse_duration(raw)?),

@@ -54,7 +54,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: Check and build all three x86_64 binaries
+      - name: Check and build all four binaries
         if: needs.verify.outputs.native == 'true'
         run: |
           cargo fetch --locked
@@ -69,7 +69,7 @@ jobs:
           $title = if ($env:TAG -like 'v0.*') { "S²:Prelude $($env:TAG)" } else { "S² $($env:TAG)" }
           gh release create $env:TAG --title "$title" --target $env:GITHUB_SHA --generate-notes @flags `
             dist/s2-windows-x86_64.exe dist/s2-linux-x86_64-musl `
-            dist/s2-freebsd-x86_64 dist/SHA256SUMS.txt
+            dist/s2-freebsd-x86_64 dist/s2-linux-i686-musl dist/SHA256SUMS.txt
       - name: Verify the public release before opening either registry job
         env:
           GH_TOKEN: ${{ github.token }}

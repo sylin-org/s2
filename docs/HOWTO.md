@@ -34,6 +34,35 @@ s2 condition.inventory where state=unknown select id,evidence
 
 If battery evidence is missing, inspect `power.coverage`. A desktop might have no battery. A VM can also hide the source. Look at `power.readiness` and recent history before planning a workload. Never assume that a missing inhibitor proves a machine can sleep safely.
 
+## Keep a machine available unattended
+
+Run `s2 describe power.policy --json` to see the operations, elevation hints and commit modes. Inspect the active policy and preview the exact changes before writing. The preview does not create a checkpoint.
+
+```sh
+s2 power.policy
+s2 set power.policy awake
+s2 set power.policy awake --apply
+s2 set power.policy restore
+s2 set power.policy restore --apply
+```
+
+Use administrator privileges to apply or restore. The first successful apply keeps the prior values on that host. Reapplying preserves them. Restore verifies the original values before clearing the checkpoint. If a plan, session or managed setting changed independently, resolve the reported conflict first. Keep portable machines ventilated and on external power.
+
+For an authenticated fleet, inspect everyone and start with one verified target. Replace `member` with its name.
+
+```sh
+s2 fleet/all power.policy --json
+s2 fleet/all set power.policy awake --json
+s2 fleet/member set power.policy awake --apply
+s2 fleet/member set power.policy restore --apply
+```
+
+Use `fleet/all` for a reviewed fleet-wide change. Check each receipt and failure independently. Targets enforce their own policy, read-only mode and native privileges. No caller can change an ambient peer. The same commands work through the HTTP command endpoint and MCP `s2_exec`. A checkpoint belongs to one machine, with no distributed rollback.
+
+Use `s2 power.policy --json` to inspect `value.entries.evidence`. Each component reports its scope, whether it was observed, warnings and blockers. An inactive account remains unknown. For GNOME the `.source` entries distinguish inherited defaults from explicit values. Restore resets inherited keys and verifies both the value and its source. Keep the same desktop session active through restoration. Even an already compliant policy can create a checkpoint on apply.
+
+Windows manages AC and battery timers and the lid action on the active scheme. Linux uses a dedicated login-manager drop-in and checks active GNOME desktop and greeter timers separately. Declarative settings in an immutable store remain under the system administrator's control. FreeBSD uses ACPI lid and sleep-button settings plus a boot override, and refuses to overwrite an existing administrator override. Desktop agents outside the reported providers may still request sleep. Display blanking, locking, the power button and critical battery actions remain independent.
+
 ## Services and processes
 
 ```sh
@@ -198,6 +227,18 @@ s2 run package.suggestion.install preview-jpeg --dry-run
 
 Suggestion installation requires both permission to read the suggestions and permission to install software. Recheck availability after any approved installation.
 
+### When a media feature is missing
+
+Start with `s2 setup media --check` and `s2 get recording.available`. A codec can enable transcoding even on a headless machine. It cannot provide a microphone, a playback monitor or access to another person's desktop.
+
+On a supported Linux or FreeBSD host, preview just the optional encoder with `s2 setup media --enable media-codecs`. Check the package name, size and dependencies. On FreeBSD, `pkg install -n -U ffmpeg` shows the transaction against the local catalogue. With approval and the required privilege run `s2 setup media --enable media-codecs --apply --yes`. Run the check again and try the original operation. Repeating the selection with FFmpeg present skips installation. For declarative hosts, review the system configuration instead.
+
+The selected operation supports `--json`. Generic setup JSON is inspection only. A negative or incomplete receipt has a nonzero exit status and sets the MCP tool error flag. Inspect its message even if the command produced structured output.
+
+### Updates and delayed actions
+
+An unknown pending software count is JSON null. Review the manager-specific detail and try `s2 package.updates` under the intended identity. The one-shot CLI stays open for native dispatch or update completion. To schedule cancellable work, use the managed service. Submit `run power.cancel` to that same service before dispatch and confirm the pending action has cleared with `get power`. An accepted schedule and a completed operation have different receipts.
+
 Review the native package manager, selected package names and reboot implications. `setup --apply` is for selected, supported local changes. Follow the printed manual instructions for declarative systems. Use [the playbook](adapters/ADAPTER_PLAYBOOK.md) to report an adapter gap.
 
 ## Fleet queries
@@ -237,6 +278,10 @@ For Koi 2.2, keep the token file private and configure the account that runs the
 Verified calls use the member route. The [fleet transport](../crates/s2-fleet/src/member.rs) checks identity and acknowledgement and reports a failed connection without downgrading it. An ordinary proxied HTTPS connection gets LAN permissions. See [caller classification](../SECURITY.md#trust-rings-and-caller-classification).
 
 ### Check a member route
+
+Run `koi routes` locally. Current S² versions let Koi derive `s2` and `s2-mcp` from leased offers. Look for `source` equal to `offer:s2`. Both upstreams should match the S² process’s restricted loopback listener. The ordinary console port is never a substitute.
+
+Older S² versions could leave an `operator` mapping for `s2`. Before upgrading, compare it with the installed process’s restricted socket and both S² offers. Record which mapping belongs to that installation. If it still points at the retired socket after upgrading, use `koi unmap s2` **only after confirming it was the old automatic registration**. The running service retries on its own. Preserve deliberate mappings and investigate any uncertain owner. See the [restart checks](findings/verified-fleet-routes.md#restart-check).
 
 1. Inspect `s2 peer.inventory where trust=verified` and select the exact peer ID. Compare the card and the Koi roster before making a request.
 2. Replace `lab-node` with that ID in `s2 fleet/lab-node doctor`. Inspect the per-host result even when the command completes successfully.
@@ -287,7 +332,8 @@ Set `S2_POLICY_HOT_RELOAD=1` before startup to follow file changes. A malformed 
 
 Preview the user plan before applying it. The removal steps below are separate operations. Use them only when retiring the service.
 
-The server binds to loopback. The startup plan carries `KOI_URL`,
+The server defaults to loopback. Use `--bind IP:PORT` only after reviewing the
+network posture and policy for remote clients. The startup plan carries `KOI_URL`,
 `KOI_TOKEN_FILE` and `KOI_DISABLED` when set. Ensure the selected account
 can read the token file. The plan never reads its contents.
 
@@ -302,21 +348,87 @@ s2 uninstall --user --apply
 | Platform | User scope (default) | Machine scope |
 | --- | --- | --- |
 | Windows | Scheduled Task at sign-in | SYSTEM task at startup |
-| Linux | `~/.config/systemd/user/s2.service` under the user manager | `/etc/systemd/system/s2.service` |
+| Linux with systemd | `~/.config/systemd/user/s2.service` under the user manager | `/etc/systemd/system/s2.service` |
+| OpenRC | Use machine scope | `/etc/init.d/s2` in the default runlevel |
+| runit | Use machine scope | `/etc/sv/s2/run` supervised through `/var/service/s2` |
+| NixOS | User systemd manager | Generated `/etc/nixos/s2.nix` module |
+| Guix System | Use machine scope | Declare the packaged Shepherd service as shown below |
 | FreeBSD | `~/.local/etc/rc.d/s2` with a user crontab `@reboot` entry | `/usr/local/etc/rc.d/s2` with `s2_enable` |
 
 Use `--machine` with an administrator-owned binary and configuration.
+Run `s2 install --machine --check` from the verified release first. The preview
+shows the executable the supervisor will start. JSON reports `executable` and
+`stage_executable`. Linux and FreeBSD reuse a protected, root-owned executable.
+For an upload in a writable directory, `--apply` copies the running image to
+`/usr/local/libexec/s2/s2` by atomic replacement. The destination and its
+parents must be root-owned, free of symlinks and closed to group and other
+writes. On Windows place the release in an administrator-controlled directory
+such as Program Files. A machine task rejects writable paths and reparse points.
+Always verify the download before running it with privileges.
+
 Applying machine changes requires Administrator or root. Use the same scope
-to uninstall. Remove the existing startup definition before changing options.
+to uninstall. Rerun the installer with the full set of desired options to update a
+managed definition. Review and retire any independently managed definition first.
 Removing startup leaves the binary, policy, logs and history in place.
 
+For an existing single-seat wlroots installation, pass `S2_WLROOTS_USER=UID:GID`
+explicitly to the Linux machine installer on each install or update. Both IDs
+must be nonzero. This preserves the active, unlocked local seat checks and
+does not export the user's runtime directory or session bus to the daemon.
+
+On NixOS keep the verified binary at a persistent, root-owned path. Preview
+`s2 install --machine`, then run it with `--apply` as root. Review the generated
+module and include `./s2.nix` in the system's `imports` once. Activate the
+configuration with `nixos-rebuild switch`. This lets NixOS manage the unit
+across rebuilds. The optional `--open-firewall` adds a TCP rule for the chosen
+port. Uninstall writes an empty module so the import still resolves. Switch
+again to deactivate the service. No manual unit or Nix store edits are needed.
+
+On Guix System use [the packaged Shepherd service](../packaging/guix/s2.scm).
+Keep the module and verified static release at root-owned paths. For example,
+with the module at `/etc/s2/s2.scm` and a matching 0.4.1 release, add these
+forms before `operating-system` in the system configuration.
+
+```scheme
+(include "/etc/s2/s2.scm")
+(define s2 (s2-package (local-file "/etc/s2/releases/0.4.1/s2") "0.4.1"))
+```
+
+Add `s2` to the system packages and `(s2-service s2)` to the services.
+The default is read-only on loopback. On an enrolled Koi host, use
+`(s2-service s2 #:posture "trusted_mesh")` for restricted peer access.
+Run `guix system reconfigure /etc/config.scm` as root, then check
+`herd status s2`. On upgrades, update the release path and version, reconfigure
+and restart with `herd restart s2`. Remove both entries and reconfigure to
+uninstall. Keep policy and logs outside the store.
+
 `s2 serve` writes startup and HTTP status events to `~/.s2/s2.log` under
-the server account. Each line is JSON. Headers, URLs, query text and bodies
+the interactive account. Linux and FreeBSD machine installs use `/var/log/s2`.
+Explicit `--log-dir` takes priority over `S2_LOG_DIR` and `LOGS_DIRECTORY`.
+State uses `S2_STATE_DIR` or `STATE_DIRECTORY` before the account directory.
+Without a home, Unix state defaults to `/var/lib/s2` (`/var/db/s2` on FreeBSD)
+and Windows uses `%ProgramData%\s2`. If the log file cannot be opened, the
+server reports the problem and continues with stderr. Each line is JSON. Headers, URLs, query text and bodies
 are excluded. The file rotates at 5 MiB and keeps one previous file,
 `s2.log.1`. On Unix the logs are private to the owner. Pass `--no-log-file`
 to disable file logging. To use another directory, pass `--log-dir DIR` to
 both `s2 serve` and `s2 logs`. The reader shows the last 50 lines by default.
 Use `--tail 0 --follow` for new events only. Press Ctrl+C to stop following.
+
+For scripts, `s2 --version --json` reports the installed version. Add `--json`
+to `install` or `uninstall` to inspect the plan before applying it. CLI parse
+errors in JSON mode go to stderr with a nonzero exit status. `s2 logs --json`
+returns an array. With `--follow` it emits one JSON record per line.
+
+`s2 launch` accepts the same server flags as `s2 serve`, including
+`--log-dir=DIR` and `--history=PATH` in history-enabled builds. If a server
+is already running, a plain launch can reuse it. Requests for safety, storage,
+foreground or discovery changes require a fresh launch. Check the default
+loopback service with `s2 get substrate`. For another port, send `get substrate`
+directly to that listener. With no explicit log directory, `s2 logs` also
+looks for a machine log if the user log is absent. On Linux and FreeBSD, `BROWSER` takes
+precedence over `xdg-open`. Use `--no-open` over SSH. For an IPv6 listener,
+put brackets around the address, for example `s2 serve --bind [::1]:7722`.
 
 ## Embedding options and history
 

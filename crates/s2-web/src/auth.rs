@@ -1,10 +1,10 @@
 use crate::{ApiError, ErrorBody};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, StatusCode, header};
-use s2_engine::{S2Command, S2Engine, parse_command_str, parse_fleet_scope_prefix};
 pub(super) use s2_engine::mcp::{
     check_command_policy, check_pipeline_policy, command_contains_mutation, watch_policy_target,
 };
+use s2_engine::{S2Command, S2Engine, parse_command_str, parse_fleet_scope_prefix};
 use s2_spec::{KoiSpaceSummary, TrustRing};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 pub(super) fn force_dry_run(cmd: &mut S2Command) {
     match cmd {
-        S2Command::NamespaceSet { dry_run, .. }
-        | S2Command::NamespaceRun { dry_run, .. } => {
+        S2Command::NamespaceSet { dry_run, .. } | S2Command::NamespaceRun { dry_run, .. } => {
             *dry_run = true;
         }
         S2Command::Batch { clauses, .. } => {
@@ -39,8 +38,16 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
 }
 
 pub(super) fn has_forwarding_headers(headers: &HeaderMap) -> bool {
-    ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-proto",
-     "x-forwarded-host", "x-koi-caller"].iter().any(|key| headers.contains_key(*key))
+    [
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-koi-caller",
+    ]
+    .iter()
+    .any(|key| headers.contains_key(*key))
 }
 
 fn extract_host_without_port(headers: &HeaderMap) -> Option<String> {
@@ -69,7 +76,12 @@ fn extract_origin_host_without_port(headers: &HeaderMap) -> Option<Option<String
     let rest = raw
         .strip_prefix("http://")
         .or_else(|| raw.strip_prefix("https://"))?;
-    let authority = rest.split('/').next().unwrap_or("").trim().to_ascii_lowercase();
+    let authority = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let host = if let Some(after_open) = authority.strip_prefix('[') {
         after_open.split(']').next().unwrap_or("")
     } else {
@@ -92,7 +104,11 @@ fn is_allowed_koi_host(host: &str, koi: &KoiSpaceSummary) -> bool {
     if !koi.connected {
         return false;
     }
-    let suffix = koi.suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+    let suffix = koi
+        .suffix
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
     let matches_suffix =
         !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")));
     let matches_route = koi
@@ -154,7 +170,9 @@ fn validate_request_host_and_origin(
         };
         let allowed = match primary_host.as_deref() {
             Some(host) if origin_host == host => true,
-            Some(host) if is_loopback_host_name(host) && is_loopback_host_name(&origin_host) => true,
+            Some(host) if is_loopback_host_name(host) && is_loopback_host_name(&origin_host) => {
+                true
+            }
             None if is_loopback_host_name(&origin_host) => true,
             _ => is_allowed_koi_host(&origin_host, koi),
         };
@@ -190,7 +208,10 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for MaybeConnectInfo {
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
         Ok(Self {
-            addr: parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0),
+            addr: parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
             ingress: parts.extensions.get::<Ingress>().copied(),
         })
     }
@@ -227,7 +248,9 @@ pub(super) async fn resolve_caller_ring_and_validate(
     }) || (check_origin && headers.contains_key(header::ORIGIN));
     let koi = if needs_koi {
         let eng = Arc::clone(engine);
-        tokio::task::spawn_blocking(move || eng.koi_space_summary()).await.unwrap_or_default()
+        tokio::task::spawn_blocking(move || eng.koi_space_summary())
+            .await
+            .unwrap_or_default()
     } else {
         KoiSpaceSummary::default()
     };
@@ -364,7 +387,10 @@ mod policy_watch_tests {
     #[tokio::test]
     async fn policy_file_edit_hot_reloads_and_bumps_policy_epoch() {
         // Only this engine may advance the global codec epoch during the assertion.
-        if crate::isolated_test::in_child(module_path!(), "policy_file_edit_hot_reloads_and_bumps_policy_epoch") {
+        if crate::isolated_test::in_child(
+            module_path!(),
+            "policy_file_edit_hot_reloads_and_bumps_policy_epoch",
+        ) {
             edit_policy(true).await;
         }
     }
@@ -372,7 +398,10 @@ mod policy_watch_tests {
     #[tokio::test]
     async fn malformed_policy_file_edit_preserves_last_good_policy() {
         // Only this engine may advance the global codec epoch during the assertion.
-        if crate::isolated_test::in_child(module_path!(), "malformed_policy_file_edit_preserves_last_good_policy") {
+        if crate::isolated_test::in_child(
+            module_path!(),
+            "malformed_policy_file_edit_preserves_last_good_policy",
+        ) {
             edit_policy(false).await;
         }
     }

@@ -28,8 +28,12 @@ impl DesktopAdapter for LinuxAdapter {
     fn recording_active(&self) -> Option<bool> {
         use crate::command::{PROBE_TIMEOUT, run_cmd_capture_bounded};
         let result = run_cmd_capture_bounded(
-            "pactl", &["list", "short", "sources"], PROBE_TIMEOUT, 64 * 1024,
-        ).ok()?;
+            "pactl",
+            &["list", "short", "sources"],
+            PROBE_TIMEOUT,
+            64 * 1024,
+        )
+        .ok()?;
         if !result.success || result.stdout.len() >= 64 * 1024 {
             return None;
         }

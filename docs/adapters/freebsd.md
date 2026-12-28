@@ -103,10 +103,8 @@ Declared cold (no hardware probing) in `crates/s2-adapter-freebsd/src/identity.r
 
 - OS quirk / trap: legacy FreeBSD `syscons(4)` allowed dumping virtual terminal screen contents via `vidcontrol -p </dev/ttyv0` (`CONS_SCRSHOT`). Modern FreeBSD (`kern.vty: vt`, default on FreeBSD 15.2) removed `-p` from `vidcontrol` and does not expose a general read-only text screen-buffer dump device equivalent to Linux `/dev/vcsa*`.
 - Observed live symptom: live probing on `node-freebsd` (FreeBSD 15.2-RELEASE, `kern.vty: vt`) returned `vidcontrol: illegal option -- p`.
-- Adapter decision: do not shell out to `vidcontrol -p` or fabricate console contents on FreeBSD `vt(4)`. Leave `DesktopAdapter::namespace_console_vts` and `namespace_console_screen` returning `CapabilityUnavailable` (`Unsupported`) on FreeBSD.
-- Capability handle: `system.console` *(unsupported on `vt(4)`)*
-- Code and test anchor:
-  - `crates/s2-engine/src/adapter/platform/desktop.rs`: default `DesktopAdapter::namespace_console_screen` / `namespace_console_vts`
+- `system.console.inventory` uses `vidcontrol -i active` on a ttyv device and `stty -f /dev/ttyvN size` to report the active VT and geometry. The device suffix is zero-based hexadecimal and the active index is one-based. `readable=false` means no cursor or screen data was observed. `system.console.screen` stays unavailable.
+- See [console.rs](../../crates/s2-adapter-freebsd/src/console.rs).
 
 ### 9. Cold-cache `service -e` (`rcorder`) >5s timeout surfaced as `Indeterminate`
 
@@ -117,3 +115,17 @@ Declared cold (no hardware probing) in `crates/s2-adapter-freebsd/src/identity.r
 - Code and test anchor:
   - `crates/s2-adapter-freebsd/src/services.rs`: `read_services`
   - `crates/s2-engine/src/adapter/audit.rs`: `collect_host_audit`, `aggregate_doctor_report`
+
+### Checking optional media and session providers
+
+Run `s2 get recording.inventory` before requesting samples. Playback-only devices can have DSP nodes. Only endpoints marked for recording by `/dev/sndstat` qualify. `fstat` provides evidence of read-open descriptors. Lack of permission can leave activity unknown. Audio input requires FFmpeg with OSS support. A local 8-bit non-interlaced PNG can be decoded directly, even on an installation without FFmpeg.
+
+A graphical login on another terminal does not grant a machine service desktop access. In an authorized X11 session, use `xrandr` with FFmpeg X11 capture and `xclip` or `xsel` for clipboard reads. Wayland capture uses `grim` on supporting compositors and clipboard reads use `wl-paste`. The clipboard adapter is read-only. Keep display and clipboard access local.
+
+Machine services may have a minimal `PATH`. Provider discovery also checks `LOCALBASE/bin` and `LOCALBASE/sbin`, including the standard `/usr/local` locations. Check `da` disks as well as `ada` and NVMe disks.
+
+### X11 desktops without active monitor outputs
+
+A signed-in desktop can have a viewable X screen while `xrandr --listmonitors` reports zero. In that session `s2 display.inventory` returns zero monitor rows. An unkeyed `s2 display.capture` or `s2 display.preview` reads the native X screen through FFmpeg when `xprop -root _NET_CURRENT_DESKTOP` confirms the desktop property. A request for a particular monitor still requires that active output. The caller must already have X access. Keep the machine service outside the desktop session.
+
+For recording, check `cat /dev/sndstat`, `mixer -a` and USB audio enumeration before changing drivers. An input-capable codec can expose only playback if no recording path is configured. Verify a real microphone is connected, check firmware microphone settings for an analog headset, and confirm that OSS lists a recording endpoint before requesting samples.

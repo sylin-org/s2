@@ -110,7 +110,10 @@ pub fn http_get_bytes(
         path,
         None,
         "application/x-x509-ca-cert, text/plain, */*",
-        RequestTimeouts { connect_timeout, read_timeout },
+        RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
     )?;
     if !(200..300).contains(&resp.status) {
         let detail = extract_error_detail(&resp.body);
@@ -137,7 +140,10 @@ pub fn http_get_json<T: DeserializeOwned>(
         path,
         None,
         "application/json",
-        RequestTimeouts { connect_timeout, read_timeout },
+        RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
     )?;
     decode_json_response(host, port, resp)
 }
@@ -160,7 +166,10 @@ pub fn http_post_json<B: Serialize, T: DeserializeOwned>(
         path,
         Some(&payload),
         "application/json",
-        RequestTimeouts { connect_timeout, read_timeout },
+        RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
     )?;
     decode_json_response(host, port, resp)
 }
@@ -183,7 +192,10 @@ pub fn http_put_json<Req: Serialize, Resp: DeserializeOwned>(
         path,
         Some(&payload),
         "application/json",
-        RequestTimeouts { connect_timeout, read_timeout },
+        RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
     )?;
     decode_json_response(host, port, resp)
 }
@@ -203,7 +215,10 @@ pub fn http_delete(
         path,
         None,
         "application/json",
-        RequestTimeouts { connect_timeout, read_timeout },
+        RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
     )?;
     if !(200..300).contains(&resp.status) {
         let detail = extract_error_detail(&resp.body);
@@ -238,7 +253,10 @@ pub fn http_post_json_classified<B: Serialize, T: DeserializeOwned>(
         path,
         Some(&payload),
         "application/json",
-        RequestTimeouts { connect_timeout, read_timeout },
+        RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
     )?;
     decode_json_response_classified(host, port, resp)
 }
@@ -353,16 +371,8 @@ fn send_http_request(
     accept: &str,
     timeouts: RequestTimeouts,
 ) -> Result<HttpResponse, S2Error> {
-    send_http_request_classified(
-        method,
-        host,
-        port,
-        path,
-        body,
-        accept,
-        timeouts,
-    )
-    .map_err(|(_, msg)| S2Error::Adapter(msg))
+    send_http_request_classified(method, host, port, path, body, accept, timeouts)
+        .map_err(|(_, msg)| S2Error::Adapter(msg))
 }
 
 fn send_http_request_classified(
@@ -880,7 +890,10 @@ mod tests {
                 "/",
                 None,
                 "*/*",
-                RequestTimeouts { connect_timeout: limit, read_timeout: limit },
+                RequestTimeouts {
+                    connect_timeout: limit,
+                    read_timeout: limit,
+                },
             )
             .unwrap_err();
             assert_eq!(kind, FleetFailureKind::InvalidResponse);

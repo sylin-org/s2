@@ -664,9 +664,7 @@ pub(crate) fn get_audio_namespace(
                 value: def_rec.map_or_else(String::new, |d| d.id.clone()),
             },
         }),
-        "system.audio.inventory"
-        | "system.audio.playback"
-        | "system.audio.recording" => {
+        "system.audio.inventory" | "system.audio.playback" | "system.audio.recording" => {
             let filter_dir = match path.canonical.as_str() {
                 "system.audio.playback" => Some(AudioDirection::Playback),
                 "system.audio.recording" => Some(AudioDirection::Recording),
@@ -754,6 +752,45 @@ pub(crate) fn set_audio_namespace(
         message: plan.message.replace("Dry-run plan: would set", "Set"),
         ..plan
     })
+}
+
+/// A read-open DSP descriptor is positive capture evidence. Without
+/// visibility into other users' descriptors inactivity is unknown.
+pub(crate) fn recording_active() -> Option<bool> {
+    let devices = parse_sndstat(&std::fs::read_to_string("/dev/sndstat").ok()?);
+    if devices.is_empty() {
+        return None;
+    }
+    let paths: Vec<_> = devices
+        .iter()
+        .filter(|d| d.has_rec)
+        .map(|d| format!("/dev/dsp{}", d.unit))
+        .collect();
+    if paths.is_empty() {
+        return Some(false);
+    }
+    let args: Vec<_> = paths.iter().map(String::as_str).collect();
+    let output = run_cmd_capture("/usr/bin/fstat", &args, PROBE_TIMEOUT).ok()?;
+    if !output.success {
+        return None;
+    }
+    let text = output.stdout_string();
+    let mut lines = text.lines();
+    if !lines.next()?.contains("R/W NAME") {
+        return None;
+    }
+    for line in lines {
+        let mut fields = line.split_whitespace().rev();
+        let name = fields.next()?;
+        if !args.contains(&name) {
+            return None;
+        }
+        if fields.next()?.contains('r') {
+            return Some(true);
+        }
+    }
+    let uid = run_cmd_capture("/usr/bin/id", &["-u"], PROBE_TIMEOUT).ok()?;
+    (uid.success && uid.stdout_string().trim() == "0").then_some(false)
 }
 
 pub fn namespace_audio_devices(

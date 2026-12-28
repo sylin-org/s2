@@ -63,16 +63,23 @@ fn contexts_own_unique_typed_paths_and_policy_keys() {
                 assert!(n.schema.is_some(), "{key}");
             }
             use PolicyVerb::{Read, Run, Stream, Write};
-            let verbs: &[_] = match n.shape {
-                Shape::Action => &[Run],
-                Shape::Stream => &[Stream],
-                Shape::Control => &[Read, Stream, Write],
-                Shape::Root | Shape::Read | Shape::Table | Shape::Inventory => &[Read, Stream],
-            };
-            assert_eq!(n.verbs, verbs, "{key}");
+            assert_eq!(n.verbs.contains(&Stream), n.watch.is_some(), "{key}");
+            assert_eq!(
+                n.verbs.contains(&Read),
+                !matches!(n.shape, Shape::Stream | Shape::Action),
+                "{key}"
+            );
+            assert_eq!(n.verbs.contains(&Run), n.shape == Shape::Action, "{key}");
+            assert_eq!(n.verbs.contains(&Write), n.shape == Shape::Control, "{key}");
+            for op in n.ops {
+                assert!(n.verbs.contains(&op.verb), "{key}");
+            }
+            if let Some(parent) = n.provider.inherits_from {
+                assert!(Catalog::lookup(parent).is_some(), "{key}");
+            }
             for verb in [Read, Write, Run, Stream] {
                 let ring = n.default_policy.for_verb(verb).expect("explicit policy");
-                if !verbs.contains(&verb) {
+                if !n.verbs.contains(&verb) && verb != Stream {
                     assert_eq!(ring, TrustRing::Off, "{key} {verb}");
                 }
                 if matches!(verb, Write | Run) || n.sensitivity == NamespaceSensitivity::Secret {
@@ -85,13 +92,12 @@ fn contexts_own_unique_typed_paths_and_policy_keys() {
 
 #[test]
 fn fixture_describes_and_dispatches_every_resource() {
-    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    let engine =
+        S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
     assert!(engine.wol_cache().list().is_empty());
-    engine.wol_cache().record_host_nics(
-        "node-zero",
-        None,
-        &engine.adapter().wol_nics().unwrap(),
-    );
+    engine
+        .wol_cache()
+        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap());
     engine.set_policy(CapabilityPolicy::default());
     let mut failures = Vec::new();
     for node in Catalog::nodes() {
@@ -106,7 +112,20 @@ fn fixture_describes_and_dispatches_every_resource() {
             "{key}"
         );
         match engine.execute_str(&format!("describe {key}")).unwrap() {
-            S2Response::DescribeDomain(d) => assert_eq!(d.domain, key),
+            S2Response::DescribeDomain(d) => {
+                assert_eq!(d.domain, key);
+                assert_eq!(
+                    (d.node_kind, d.sensitivity, d.access, &d.backend, &d.ops),
+                    (
+                        descriptor.kind,
+                        descriptor.sensitivity,
+                        descriptor.access,
+                        &descriptor.backend,
+                        &descriptor.ops
+                    ),
+                    "{key}"
+                );
+            }
             S2Response::DescribeNamespace(d) => assert_eq!(d.namespace, key),
             _ => panic!("no description for {key}"),
         }
@@ -136,12 +155,24 @@ fn fixture_describes_and_dispatches_every_resource() {
             _ => target,
         };
         match engine.execute_str(&command) {
+            Ok(S2Response::NamespaceRead(r)) => {
+                assert_eq!(
+                    (r.kind, r.sensitivity, r.access, r.backend),
+                    (
+                        descriptor.kind,
+                        descriptor.sensitivity,
+                        descriptor.access,
+                        descriptor.backend
+                    ),
+                    "{key}"
+                );
+            }
             Ok(S2Response::WatchRequired(_)) => assert_eq!(node.shape, Shape::Stream),
             Ok(S2Response::NamespaceReceipt(r)) => assert!(r.dry_run),
             Ok(S2Response::Mutation(r)) => assert!(r.dry_run),
             Ok(_) if !matches!(node.shape, Shape::Stream | Shape::Action) => {}
             Err(S2Error::CapabilityUnavailable { .. })
-                if key == "system.display.virtual"
+                if matches!(key, "system.display.virtual" | "system.power.policy")
                     || (!cfg!(feature = "media")
                         && matches!(key, "system.display.capture" | "system.display.preview")) => {}
             other => failures.push(format!("{command}: {other:?}")),
@@ -432,7 +463,9 @@ fn media_inventory_is_private_typed_and_dormant_with_or_without_media() {
     assert_eq!(node.default_policy.stream, Some(TrustRing::Local));
     let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     engine.set_policy(CapabilityPolicy::default());
-    let desc = engine.describe_namespace(&NamespacePath::parse(name).unwrap()).unwrap();
+    let desc = engine
+        .describe_namespace(&NamespacePath::parse(name).unwrap())
+        .unwrap();
     assert_eq!(desc.availability.implemented, cfg!(feature = "media"));
     let query = "media.pipeline.inventory select id,sink_format,node_count,dropped_frames,duck_gain_db,subscriber_count";
     let S2Response::QueryResult { rows, .. } = engine.execute_str(query).unwrap() else {
@@ -443,4 +476,130 @@ fn media_inventory_is_private_typed_and_dormant_with_or_without_media() {
         engine.for_caller(TrustRing::Mesh, true).execute_str(query),
         Err(S2Error::PolicyDenied(_))
     ));
+}
+
+#[test]
+fn catalog_controls_watch_and_commit() {
+    use s2_spec::catalog::{CommitMode, WatchKind};
+    let engine =
+        S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    for n in Catalog::nodes() {
+        let samples = n.watch.is_some_and(|w| {
+            matches!(
+                w.kind,
+                WatchKind::PlaybackSamples | WatchKind::RecordingSamples
+            )
+        });
+        let cmd = format!("watch {}{}", n.path, if samples { " as wav" } else { "" });
+        let parsed = parse_command_str(&cmd);
+        assert_eq!(
+            matches!(parsed, Ok(s2_engine::S2Command::Watch(_))),
+            n.watch.is_some() && (!samples || cfg!(feature = "media")),
+            "{cmd}: {parsed:?}"
+        );
+        for op in n
+            .ops
+            .iter()
+            .filter(|op| op.commit_mode == CommitMode::PreviewByDefaultApply)
+        {
+            let action = match op.verb {
+                PolicyVerb::Write => "set",
+                PolicyVerb::Run => "run",
+                _ => panic!("preview on a read"),
+            };
+            let text = format!("{action} {} {}", n.path, op.name);
+            assert!(matches!(
+                parse_command_str(&text).unwrap(),
+                s2_engine::S2Command::NamespaceSet { dry_run: true, .. }
+                    | s2_engine::S2Command::NamespaceRun { dry_run: true, .. }
+            ));
+            assert!(parse_command_str(&format!("{text} --dry-run --apply")).is_err());
+            let path = NamespacePath::parse(n.path).unwrap();
+            for dry in [true, false] {
+                let mut args = vec![op.name.to_owned()];
+                if dry {
+                    args.push("--apply".into());
+                }
+                let forged = match op.verb {
+                    PolicyVerb::Write => s2_engine::ResourceRequest::Write {
+                        path: &path,
+                        args: &args,
+                        blob: None,
+                        dry,
+                    },
+                    PolicyVerb::Run => s2_engine::ResourceRequest::Run {
+                        path: &path,
+                        args: &args,
+                        dry,
+                    },
+                    _ => unreachable!(),
+                };
+                assert!(matches!(engine.execute(forged), Err(S2Error::Query { .. })));
+            }
+            let apply = format!("{text} --apply");
+            assert!(matches!(
+                parse_command_str(&apply).unwrap(),
+                s2_engine::S2Command::NamespaceSet { dry_run: false, .. }
+                    | s2_engine::S2Command::NamespaceRun { dry_run: false, .. }
+            ));
+            for (ring, ro) in [
+                (TrustRing::Local, true),
+                (TrustRing::Lan, false),
+                (TrustRing::Mesh, false),
+            ] {
+                let err = engine.for_caller(ring, ro).execute_str(&apply).unwrap_err();
+                assert!(
+                    matches!(err, S2Error::PolicyDenied(_) | S2Error::Query { .. }),
+                    "reached provider: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_consumers_do_not_dispatch_lists_of_resource_literals() {
+    let root = workspace().join("crates");
+    let mut files = vec![
+        root.join("s2-engine/src/context/meta.rs"),
+        root.join("s2-engine/src/adapter/inventory.rs"),
+        root.join("s2-cli/src/render/tables.rs"),
+    ];
+    for file in fs::read_dir(root.join("s2-engine/src/linq_parser")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|e| e == "rs") {
+            files.push(file);
+        }
+    }
+    for file in files {
+        let src = fs::read_to_string(&file).unwrap();
+        let body = src.split("#[cfg(test)]").next().unwrap();
+        let mut arms = Vec::new();
+        for line in body.lines() {
+            let line = line.trim();
+            if (line.starts_with("\"system.") || line.starts_with("| \"system."))
+                && (line.contains("=>") || line.starts_with('|') || line.contains("\" | \"system."))
+            {
+                arms.push(line);
+            }
+        }
+        // Existing context execution and typed relational joins own these dispatches.
+        let allowed = match file.file_name().unwrap().to_str().unwrap() {
+            "meta.rs" => &[
+                "\"system.metric.inventory\"",
+                "\"system.capability\" | \"system.capability.inventory\"",
+                "\"system.condition.inventory\"",
+                "\"system.diagnostics\"",
+            ][..],
+            "mod.rs" => &["\"system.service/k.dependencies\" | \"system.process.inventory\""][..],
+            _ => &[],
+        };
+        for arm in arms {
+            assert!(
+                allowed.iter().any(|prefix| arm.starts_with(prefix)),
+                "undeclared path switch in {}: {arm}",
+                file.display()
+            );
+        }
+    }
 }

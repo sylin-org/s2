@@ -8,8 +8,8 @@ use super::{
     LinuxDesktopAdapter, MAX_MONITOR_TEXT_BYTES, MONITOR_QUERY_TIMEOUT, emit_tty_osc_color,
     finalize_monitors, run_display_cmd, sanitize_refresh_hz, sanitize_scale, strip_file_uri,
 };
-use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use crate::command::{CMD_TIMEOUT, PROBE_TIMEOUT, command_in_path, run_cmd_capture};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use s2_engine::S2Error;
 use s2_spec::{DisplayMonitorRecord, normalize_color_token};
 use std::collections::HashMap;
@@ -519,7 +519,9 @@ mod tests {
             "gsettings set org.gnome.desktop.interface color-scheme prefer-dark"
         );
         assert_eq!(
-            gnome.set_wallpaper("/home/user/bg.png", "contain", true).unwrap(),
+            gnome
+                .set_wallpaper("/home/user/bg.png", "contain", true)
+                .unwrap(),
             "gsettings set org.gnome.desktop.background picture-uri file:///home/user/bg.png && picture-options scaled"
         );
         assert_eq!(

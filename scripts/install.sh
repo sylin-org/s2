@@ -29,11 +29,6 @@ done
 
 if [ -z "${BINARY_PATH}" ]; then
   if [ "${SKIP_BUILD}" -eq 0 ]; then
-    if [ ! -d "${REPO_ROOT}/../LinqR/core/linqr" ]; then
-      echo "error: sibling '../LinqR' workspace not found next to '${REPO_ROOT}'." >&2
-      echo "Clone it first: git clone https://github.com/sylin-org/LinqR.git \"${REPO_ROOT}/../LinqR\"" >&2
-      exit 1
-    fi
     echo "Building S² release binary..."
     (cd "${REPO_ROOT}" && cargo build --release -p s2-cli)
   fi

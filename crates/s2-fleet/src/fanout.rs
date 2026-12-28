@@ -150,6 +150,23 @@ fn bounded_map<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync)
         .collect()
 }
 
+/// Only an authenticated member result can supersede an ambient alias.
+/// Never copy an advertised URL or use endpoint equality as proof of identity.
+pub(crate) fn reconcile_cards(cards: &mut std::collections::BTreeMap<String, MachineCard>) {
+    let endpoints: std::collections::HashSet<_> = cards
+        .values()
+        .filter(|c| c.trust == CardTrust::Verified && c.port != 0)
+        .filter_map(|c| Some((c.address.parse::<std::net::IpAddr>().ok()?, c.port)))
+        .collect();
+    cards.retain(|_, c| {
+        c.trust == CardTrust::Verified
+            || !c
+                .address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| endpoints.contains(&(ip, c.port)))
+    });
+}
+
 impl FleetProvider for MdnsFleetProvider {
     fn local_fleet_id(&self) -> Option<String> {
         let (host, _) = self.koi.local_member()?;
@@ -170,6 +187,26 @@ impl FleetProvider for MdnsFleetProvider {
         let mut failures = Vec::new();
         let context = self.koi.fetch_space_context();
         if let Some(ctx) = &context {
+            if let Some(addr) = ctx.local_endpoint
+                && !ctx.roster_stale
+                && ctx.verified_set.contains(&ctx.summary.machine_name)
+            {
+                let alias = cards
+                    .iter()
+                    .find(|(key, c)| {
+                        !ctx.verified_set.contains(*key)
+                            && !ctx.expired_or_revoked_set.contains(*key)
+                            && c.port == u64::from(addr.port())
+                            && c.address.parse().ok() == Some(addr.ip())
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(alias) = alias
+                    && let Some(mut card) = cards.remove(&alias)
+                {
+                    card.id = ctx.summary.machine_name.clone();
+                    cards.entry(card.id.clone()).or_insert(card);
+                }
+            }
             cards.retain(|key, card| {
                 // An advertisement cannot replace a denied roster identity.
                 if ctx.expired_or_revoked_set.contains(key) {
@@ -216,9 +253,12 @@ impl FleetProvider for MdnsFleetProvider {
                     self.exec_read_timeout,
                 )?;
                 if let S2Response::Card(mut card) = response
-                    && card.id.eq_ignore_ascii_case(key)
+                    && !card.id.is_empty()
                 {
                     card.trust = CardTrust::Verified;
+                    // The pinned KOI/2 handshake identifies the member even if
+                    // its OS hostname differs from the roster name.
+                    card.id = (*key).clone();
                     card.https_url = (*url).clone();
                     Ok(card)
                 } else {
@@ -241,6 +281,7 @@ impl FleetProvider for MdnsFleetProvider {
                 }
             }
         }
+        reconcile_cards(&mut cards);
         Ok((cards.into_values().collect(), failures))
     }
 

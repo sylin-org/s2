@@ -53,7 +53,9 @@ fn snapshot(
     Ok((result, readings, power.clone()))
 }
 
-pub(super) fn conditions(adapter: &(impl PowerAdapter + ?Sized)) -> (PowerReadiness, PowerConditions) {
+pub(super) fn conditions(
+    adapter: &(impl PowerAdapter + ?Sized),
+) -> (PowerReadiness, PowerConditions) {
     // An unavailable source must not hide observations from independent probes.
     let power = adapter
         .power_telemetry()

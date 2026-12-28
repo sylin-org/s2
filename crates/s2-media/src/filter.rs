@@ -1,7 +1,7 @@
 //! Projection-independent scalar predicates for display frames.
 use linqr::entity::Queryable;
 use linqr_wire::{AuthorizedRule, Questions, WireQuery};
-use s2_spec::{ResourcePath, CapabilityPolicy, S2Error, TrustRing, permits::permit_for_ring};
+use s2_spec::{CapabilityPolicy, ResourcePath, S2Error, TrustRing, permits::permit_for_ring};
 
 fn query_error(domain: &str, error: impl std::fmt::Display) -> S2Error {
     S2Error::Query {

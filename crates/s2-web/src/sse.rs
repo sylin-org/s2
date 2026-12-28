@@ -50,7 +50,11 @@ pub(super) fn sse_watch_response(
             }));
 
         let mut response = Sse::new(sse_stream)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(15))
+                    .text("keep-alive"),
+            )
             .into_response();
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -63,14 +67,20 @@ pub(super) fn sse_watch_response(
         return Ok(response);
     }
 
-    let raw_stream = state.engine.watch_for_caller(spec, caller_ring, state.is_effective_read_only());
+    let raw_stream =
+        state
+            .engine
+            .watch_for_caller(spec, caller_ring, state.is_effective_read_only());
     let sse_stream = raw_stream
         .map(|item| -> Result<Event, Infallible> {
             match item {
                 Ok(ev) => {
                     let kind = stream_event_kind_str(ev.event);
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                    Ok(Event::default().event(kind).id(ev.seq.to_string()).data(data))
+                    Ok(Event::default()
+                        .event(kind)
+                        .id(ev.seq.to_string())
+                        .data(data))
                 }
                 Err(err) => {
                     let api_err = ApiError::from_s2(err);
@@ -86,7 +96,11 @@ pub(super) fn sse_watch_response(
         }));
 
     let mut response = Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
         .into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,

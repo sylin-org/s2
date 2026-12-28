@@ -12,13 +12,34 @@ const assets = new Map([
 ]);
 
 function target(platform = process.platform, arch = process.arch) {
+  if (platform === "linux" && arch === "ia32") return "s2-linux-i686-musl";
   if (arch !== "x64" || !assets.has(platform)) {
     throw new Error(`Unsupported S² platform: ${platform}-${arch}`);
   }
   return assets.get(platform);
 }
 
-async function ensureBinary(dir = path.join(__dirname, "..", "vendor"), request = fetch, manifest = pins) {
+const VENDOR_DIR = path.join(__dirname, "..", "vendor");
+function cacheDirectory(env = process.env, platform = process.platform) {
+  const base = platform === "win32" ? env.LOCALAPPDATA : env.XDG_CACHE_HOME;
+  return path.join(base && path.isAbsolute(base) ? base : path.join(require("node:os").homedir(), ".cache"),
+    "sylin", "s2", pkg.version);
+}
+
+async function installWithFallback(write, vendor = VENDOR_DIR, cache = cacheDirectory) {
+  try {
+    return await write(vendor);
+  } catch (error) {
+    if (!["EACCES", "EROFS", "EPERM"].includes(error.code)) throw error;
+    return write(cache());
+  }
+}
+
+async function ensureBinary(dir = VENDOR_DIR, request = fetch, manifest = pins) {
+  return installWithFallback(dest => install(dest, request, manifest), dir);
+}
+
+async function install(dir, request, manifest) {
   const asset = target();
   const expected = manifest.archives[asset];
   if (manifest.version !== pkg.version || manifest.algorithm !== "sha256" ||
@@ -27,16 +48,20 @@ async function ensureBinary(dir = path.join(__dirname, "..", "vendor"), request 
   }
   const dest = path.join(dir, asset);
   try {
-    await fs.access(dest);
+    const info = await fs.lstat(dest);
+    if (!info.isFile() || info.size > 128 * 1024 * 1024 ||
+        createHash("sha256").update(await fs.readFile(dest)).digest("hex") !== expected)
+      throw new Error("Cached binary checksum mismatch");
     return dest;
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
 
+  await fs.mkdir(dir, { recursive: true });
+  await fs.access(dir, fs.constants.W_OK);
   const url = `https://github.com/sylin-org/s2/releases/download/v${pkg.version}/${asset}`;
   const response = await request(url, { signal: AbortSignal.timeout(120000) });
   if (!response.ok || !response.body) throw new Error(`Download failed: HTTP ${response.status}`);
-  await fs.mkdir(dir, { recursive: true });
   const tmp = dest + "." + randomUUID();
   const hash = createHash("sha256");
   let size = 0;
@@ -61,7 +86,7 @@ async function ensureBinary(dir = path.join(__dirname, "..", "vendor"), request 
   return dest;
 }
 
-module.exports = { target, ensureBinary };
+module.exports = { target, ensureBinary, cacheDirectory, installWithFallback };
 if (require.main === module && process.env.S2_SKIP_DOWNLOAD !== "1") {
   ensureBinary().catch(error => {
     console.error("s2:", error.message);

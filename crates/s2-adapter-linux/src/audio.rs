@@ -535,7 +535,11 @@ pub(crate) fn set_audio_namespace(
             let prev = read_audio_devices_for_backend(probe, host, &path.canonical)
                 .ok()
                 .and_then(|devs| default_device(&devs, AudioDirection::Playback).map(|d| d.muted));
-            let muted = parse_mute_token("system.audio.playback.muted", raw_val, prev.unwrap_or(false))?;
+            let muted = parse_mute_token(
+                "system.audio.playback.muted",
+                raw_val,
+                prev.unwrap_or(false),
+            )?;
             let flag = if muted { "1" } else { "0" };
 
             let (prog, cmd_args): (&str, Vec<String>) = match probe.audio {

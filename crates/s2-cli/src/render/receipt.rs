@@ -156,7 +156,86 @@ pub(super) fn render_batch(mode: BatchMode, results: &[S2Response]) -> String {
     trim_trailing_newline(out)
 }
 
+#[derive(serde::Deserialize)]
+struct Change {
+    setting: String,
+    from: String,
+    to: String,
+}
+#[derive(serde::Deserialize)]
+struct Plan {
+    provider: String,
+    operation: String,
+    checkpoint: bool,
+    settings: std::collections::BTreeMap<String, String>,
+    changes: Vec<Change>,
+    warnings: Vec<String>,
+    blockers: Vec<String>,
+}
+pub(super) fn operation_report(path: &str, v: Value, preview: bool) -> Option<String> {
+    let node = s2_spec::Catalog::lookup(path)?;
+    let p = serde_json::from_value::<Plan>(v).ok()?;
+    let op = node.ops.iter().find(|op| op.name == p.operation)?;
+    let name = path.trim_start_matches("system.");
+    let verb = if op.verb == s2_spec::PolicyVerb::Run {
+        "run"
+    } else {
+        "set"
+    };
+    let mut out = format!(
+        "{name} · {} · {}\n",
+        p.provider,
+        if preview {
+            "preview"
+        } else if op.verb == s2_spec::PolicyVerb::Read {
+            "current"
+        } else {
+            "verified"
+        }
+    );
+    if op.verb == s2_spec::PolicyVerb::Read {
+        for (k, v) in p.settings {
+            let _ = writeln!(out, "  {k:<40} {v}");
+        }
+    } else if p.changes.is_empty() {
+        out.push_str("  No native setting changes required.\n");
+    } else {
+        for c in p.changes {
+            let _ = writeln!(out, "  {}   {} → {}", c.setting, c.from, c.to);
+        }
+    }
+    for w in p.warnings {
+        let _ = writeln!(out, "  Note  {w}");
+    }
+    for b in &p.blockers {
+        let _ = writeln!(out, "  Blocked  {b}");
+    }
+    if p.checkpoint {
+        out.push_str("  Prior policy saved on this machine.\n");
+    }
+    if preview
+        && p.blockers.is_empty()
+        && op.commit_mode == s2_spec::catalog::CommitMode::PreviewByDefaultApply
+    {
+        let _ = write!(out, "Apply with s2 {verb} {name} {} --apply", op.name);
+    } else if !preview {
+        for next in node.ops.iter().filter(|o| {
+            o.commit_mode == s2_spec::catalog::CommitMode::PreviewByDefaultApply
+                && o.supports_restore != p.checkpoint
+        }) {
+            let _ = writeln!(out, "Preview with s2 {verb} {name} {}", next.name);
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
+    if s2_spec::Catalog::lookup(&receipt.namespace).is_some_and(|n| !n.ops.is_empty())
+        && let Some(current) = receipt.current.clone()
+        && let Some(text) = operation_report(&receipt.namespace, current, receipt.dry_run)
+    {
+        return text;
+    }
     let mut out = receipt_header(&receipt.namespace, &receipt.verb, receipt.dry_run);
     let _ = writeln!(
         out,

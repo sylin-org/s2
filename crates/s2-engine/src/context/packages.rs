@@ -80,13 +80,7 @@ impl S2Engine {
             .adapter
             .system_update_status()
             .map_err(|e| self.enrich_capability_unavailable(e))?;
-        let backend = self
-            .adapter
-            .namespace_capabilities()
-            .into_iter()
-            .find(|d| d.namespace == "system.update")
-            .map(|d| d.backend)
-            .unwrap_or_else(|| self.adapter.info().adapter_id);
+
         let mut entries = std::collections::BTreeMap::new();
         entries.insert(
             "auto_update_enabled".into(),
@@ -132,13 +126,6 @@ impl S2Engine {
         );
         entries.insert("detail".into(), serde_json::json!(status.detail));
         entries.insert("active_job".into(), serde_json::json!(status.active_job));
-        Ok(S2Response::NamespaceRead(NamespaceReadReport {
-            namespace: path.canonical.clone(),
-            kind: NamespaceKind::Subtree,
-            access: NamespaceAccess::Ro,
-            sensitivity: NamespaceSensitivity::Public,
-            backend,
-            value: NamespaceValue::Subtree { entries },
-        }))
+        self.read_report(path, NamespaceValue::Subtree { entries })
     }
 }

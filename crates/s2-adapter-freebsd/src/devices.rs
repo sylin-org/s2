@@ -255,13 +255,8 @@ fn classify_pciconf_device(dev: &PciDeviceRaw) -> Option<DeviceClass> {
         "serial bus" if sub_low.contains("usb") => Some(DeviceClass::usb),
         // Skip noisy host bridges, PCI bridges, LPC/ISA bridges, SMBus, memory controllers,
         // and benign unbound base-peripheral GMM devices (`none0`).
-        "bridge"
-        | "memory"
-        | "base peripheral"
-        | "signal processing"
-        | "simple comms"
-        | "encryption"
-        | "serial bus" => None,
+        "bridge" | "memory" | "base peripheral" | "signal processing" | "simple comms"
+        | "encryption" | "serial bus" => None,
         _ => {
             // Fall back to PCI class hex if class_name was absent.
             let cleaned = dev
@@ -434,7 +429,10 @@ pub fn build_devices(
             .descr
             .split_whitespace()
             .next()
-            .filter(|tok| !tok.chars().all(|c| c.is_ascii_digit() || c == 'G' || c == 'B' || c == 'T'))
+            .filter(|tok| {
+                !tok.chars()
+                    .all(|c| c.is_ascii_digit() || c == 'G' || c == 'B' || c == 'T')
+            })
             .unwrap_or("Generic")
             .to_owned();
 
@@ -578,8 +576,16 @@ Providers:
         let (devices, exports) = build_devices(&pci, &nics, &disks, &[root_vol]);
         // hostb0 (bridge) and none0 (base peripheral) skipped cleanly -> 6 PCI + 1 disk = 7
         assert_eq!(devices.len(), 7);
-        assert!(!devices.iter().any(|d| d.native_instance_id.starts_with("none0")));
-        assert!(!devices.iter().any(|d| d.native_instance_id.starts_with("hostb0")));
+        assert!(
+            !devices
+                .iter()
+                .any(|d| d.native_instance_id.starts_with("none0"))
+        );
+        assert!(
+            !devices
+                .iter()
+                .any(|d| d.native_instance_id.starts_with("hostb0"))
+        );
 
         let gpu = devices
             .iter()
@@ -600,7 +606,10 @@ Providers:
             Some("re0: 1000baseT <full-duplex> (active)")
         );
 
-        let disk = devices.iter().find(|d| d.id == "disk-ada0").expect("disk-ada0");
+        let disk = devices
+            .iter()
+            .find(|d| d.id == "disk-ada0")
+            .expect("disk-ada0");
         assert_eq!(disk.name, "64GB SATA Flash Drive");
         assert_eq!(disk.bus.family, BusFamily::sata);
         assert_eq!(disk.export_target.as_deref(), Some("storage/root"));

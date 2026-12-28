@@ -28,6 +28,7 @@ fn denied() -> io::Error {
 /// Admit only typed metrics and workload evidence, single suggestions or diagnostic reads and the discovery card.
 #[cfg(windows)]
 pub(super) async fn metrics(
+    axum::Extension(port): axum::Extension<u16>,
     axum::extract::Path((name, pin)): axum::extract::Path<(String, String)>,
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
@@ -35,7 +36,7 @@ pub(super) async fn metrics(
 ) -> axum::response::Response {
     if addr.ip() != std::net::Ipv4Addr::LOCALHOST
         || headers.get_all(header::HOST).iter().count() != 1
-        || headers[header::HOST] != "127.0.0.1:7722"
+        || headers[header::HOST] != format!("127.0.0.1:{port}")
         || headers.contains_key(header::ORIGIN)
         || headers.contains_key("sec-fetch-site")
         || !headers
@@ -243,7 +244,7 @@ mod platform {
     use super::*;
     pub(super) async fn listen(app: Router, lookup: MemberLookup) -> io::Result<()> {
         let mut listener =
-            member::MemberListener::bind_with("s2", s2_adapter_windows::koi_pipe::open)?;
+            member::MemberListener::bind_with("s2", s2_adapter_windows::koi_pipe::open_member)?;
         let mut active = tokio::task::JoinSet::new();
         let mut delay = 1;
         loop {
@@ -280,22 +281,22 @@ mod platform {
     use std::{
         fs,
         os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        path::Path,
+        path::PathBuf,
     };
     use tokio::net::{UnixListener, UnixStream};
-    const PATH: &str = "/var/run/koi-member-s2.sock";
 
     struct Bound {
         listener: UnixListener,
         inode: u64,
+        path: PathBuf,
         _lock: fs::File,
     }
     impl Drop for Bound {
         fn drop(&mut self) {
-            if fs::symlink_metadata(PATH)
+            if fs::symlink_metadata(&self.path)
                 .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.inode)
             {
-                let _ = fs::remove_file(PATH);
+                let _ = fs::remove_file(&self.path);
             }
         }
     }
@@ -304,15 +305,10 @@ mod platform {
         if UnixStream::pair()?.0.peer_cred()?.uid() != 0 {
             return Err(denied());
         }
-        for dir in Path::new("/var/run").canonicalize()?.ancestors() {
-            let meta = fs::symlink_metadata(dir)?;
-            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                return Err(denied());
-            }
-        }
+        let path = s2_fleet::member_runtime_dir()?.join("koi-member-s2.sock");
         // Serialize stale recovery across overlapping S² starts. The trusted
         // parent is not writable by unprivileged users. Keep the lock inode.
-        let lock = format!("{PATH}.lock");
+        let lock = path.with_extension("sock.lock");
         if let Ok(meta) = fs::symlink_metadata(&lock)
             && (!meta.is_file() || meta.uid() != 0 || meta.mode() & 0o077 != 0)
         {
@@ -325,20 +321,21 @@ mod platform {
             .mode(0o600)
             .open(lock)?;
         lock.try_lock()?;
-        if let Ok(meta) = fs::symlink_metadata(PATH) {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
             if !meta.file_type().is_socket() || meta.uid() != 0 {
                 return Err(denied());
             }
-            match UnixStream::connect(PATH).await {
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(PATH)?,
+            match UnixStream::connect(&path).await {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
                 _ => return Err(io::ErrorKind::AddrInUse.into()),
             }
         }
-        let listener = UnixListener::bind(PATH)?;
-        fs::set_permissions(PATH, fs::Permissions::from_mode(0o600))?;
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         Ok(Bound {
             listener,
-            inode: fs::symlink_metadata(PATH)?.ino(),
+            inode: fs::symlink_metadata(&path)?.ino(),
+            path,
             _lock: lock,
         })
     }

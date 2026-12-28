@@ -41,6 +41,14 @@ impl PowerAdapter for FreeBsdAdapter {
         Ok(crate::power::read_power_status(&self.power_scheduler))
     }
 
+    #[cfg(target_os = "freebsd")]
+    fn power_policy(
+        &self,
+        request: s2_engine::power_policy::Request,
+    ) -> Result<s2_spec::context::power::PowerPolicyReport, S2Error> {
+        super::policy::execute(request)
+    }
+
     fn power_action(
         &self,
         action: &str,

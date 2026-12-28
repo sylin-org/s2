@@ -13,6 +13,9 @@ from stage_cargo import stage
 
 
 class PublicationTests(unittest.TestCase):
+    def test_i686_pin_required(self):
+        self.assertIn("s2-linux-i686-musl", p.FILES)
+
     def test_cargo_staging_uses_public_names_metadata_and_exact_pins(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "stage"

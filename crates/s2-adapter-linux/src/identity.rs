@@ -8,16 +8,27 @@ pub enum InitSystem {
     Systemd,
     OpenRc,
     Runit,
+    S6,
     Unknown,
 }
 
 impl InitSystem {
     /// Passive, zero-subprocess detection of the host init system.
     pub fn detect() -> Self {
+        if fs::read_to_string("/proc/1/comm")
+            .is_ok_and(|v| matches!(v.trim(), "s6-svscan" | "s6-linux-init"))
+            || Path::new("/run/s6/services").is_dir()
+        {
+            return Self::S6;
+        }
         Self::detect_from_paths(
             Path::new("/run/systemd/system"),
             Path::new("/run/openrc"),
-            Path::new("/sbin/rc-service"),
+            if Path::new("/usr/sbin/rc-service").is_file() {
+                Path::new("/usr/sbin/rc-service")
+            } else {
+                Path::new("/sbin/rc-service")
+            },
             Path::new("/run/runit"),
             Path::new("/var/service"),
             Path::new("/etc/runit"),
@@ -48,6 +59,7 @@ impl InitSystem {
             Self::Systemd => "systemd",
             Self::OpenRc => "openrc",
             Self::Runit => "runit",
+            Self::S6 => "s6",
             Self::Unknown => "unknown",
         }
     }
@@ -108,6 +120,7 @@ pub fn build_adapter_info_with_flags(
         InitSystem::Systemd => capabilities.push("systemd".to_owned()),
         InitSystem::OpenRc => capabilities.push("openrc".to_owned()),
         InitSystem::Runit => capabilities.push("runit".to_owned()),
+        InitSystem::S6 => capabilities.push("s6".to_owned()),
         InitSystem::Unknown => {}
     }
     capabilities.push("proc_net_sockets".to_owned());
@@ -124,15 +137,29 @@ pub fn build_adapter_info_with_flags(
 
 /// Reads passive caller identity and elevation from env + `/proc/self/status`.
 pub fn read_adapter_info(init: InitSystem) -> AdapterInfo {
-    let caller_user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-
     let uids = fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| parse_proc_status_uids(&s));
+    let caller_user = ["USER", "LOGNAME"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|n| !n.trim().is_empty())
+        .or_else(|| {
+            uids.map(|(_, uid)| {
+                let id = uid.to_string();
+                fs::read_to_string("/etc/passwd")
+                    .ok()
+                    .and_then(|data| {
+                        data.lines().find_map(|line| {
+                            let mut cols = line.split(':');
+                            let name = cols.next()?;
+                            (cols.nth(1)? == id).then(|| name.to_owned())
+                        })
+                    })
+                    .unwrap_or(id)
+            })
+        })
+        .unwrap_or_else(|| "unknown".into());
     let has_sudo_user = std::env::var_os("SUDO_USER").is_some();
     let elevation = elevation_from_uids(uids, has_sudo_user);
     let has_nvidia_vram =
@@ -239,7 +266,7 @@ mod tests {
     fn builds_adapter_info_for_systemd_openrc_runit_and_unknown() {
         let sd = build_adapter_info(
             InitSystem::Systemd,
-            "leo".to_owned(),
+            "sam".to_owned(),
             ElevationLevel::standard,
         );
         assert_eq!(sd.adapter_id, "linux/procfs+sysfs+systemd");
@@ -252,7 +279,7 @@ mod tests {
 
         let nv = build_adapter_info_with_flags(
             InitSystem::Systemd,
-            "leo".to_owned(),
+            "sam".to_owned(),
             ElevationLevel::standard,
             true,
         );

@@ -384,7 +384,9 @@ pub(crate) fn recording_active() -> Option<bool> {
     // SAFETY: All COM interfaces live on this initialized thread. Both
     // enumerators supply their own bounds, and no interface escapes the guard.
     unsafe {
-        let devices = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE).ok()?;
+        let devices = enumerator
+            .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+            .ok()?;
         for i in 0..devices.GetCount().ok()? {
             let device = devices.Item(i).ok()?;
             let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
@@ -901,14 +903,8 @@ pub fn set_default_device(
 ) -> Result<NamespaceReceipt, S2Error> {
     let t0 = Instant::now();
     let (ns, col) = match dir {
-        AudioDirection::Playback => (
-            "system.audio.playback.default",
-            "system.audio.playback",
-        ),
-        AudioDirection::Recording => (
-            "system.audio.recording.default",
-            "system.audio.recording",
-        ),
+        AudioDirection::Playback => ("system.audio.playback.default", "system.audio.playback"),
+        AudioDirection::Recording => ("system.audio.recording.default", "system.audio.recording"),
     };
     let target_query = args.first().ok_or_else(|| S2Error::Parse {
         message: format!("missing target device id for `{ns}`"),

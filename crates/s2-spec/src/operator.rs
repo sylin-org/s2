@@ -5,17 +5,8 @@
 //!
 //! Zero `unsafe`, zero third-party runtime dependencies beyond `serde`.
 
-pub use crate::context::power::{
-    WolNicInfo,
-    PendingPowerAction,
-    PowerStatus,
-    WolCacheEntry,
-};
-pub use crate::context::runtime::{
-    SessionEntry,
-    SessionOverview,
-    SubstrateInfo,
-};
+pub use crate::context::power::{PendingPowerAction, PowerStatus, WolCacheEntry, WolNicInfo};
+pub use crate::context::runtime::{SessionEntry, SessionOverview, SubstrateInfo};
 
 /// Default receipt-safe handoff delay (in seconds) for `power.reboot` and `power.shutdown`
 /// so HTTP/CLI responses flush cleanly before the OS tears down sockets.
@@ -185,7 +176,10 @@ mod tests {
 
     #[test]
     fn power_delay_parsing_supports_default_units_and_bounds() {
-        assert_eq!(parse_power_delay_secs(&[]).unwrap(), DEFAULT_POWER_DELAY_SECS);
+        assert_eq!(
+            parse_power_delay_secs(&[]).unwrap(),
+            DEFAULT_POWER_DELAY_SECS
+        );
         assert_eq!(parse_power_delay_secs(&["delay=15s".into()]).unwrap(), 15);
         assert_eq!(parse_power_delay_secs(&["delay=5m".into()]).unwrap(), 300);
         assert_eq!(parse_power_delay_secs(&["1h".into()]).unwrap(), 3600);

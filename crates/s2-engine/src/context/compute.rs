@@ -35,7 +35,7 @@ impl S2Engine {
             "system.compute.cpu" | "system.compute.cpu.usage" => {
                 let r = assemble_this_rollup(self.adapter.as_ref())?;
                 if name.ends_with(".usage") {
-                    return value(path, json!(r.cpu_usage_ratio));
+                    return self.value(path, json!(r.cpu_usage_ratio));
                 }
                 let cpu = Cpu {
                     brand: r.cpu_brand,
@@ -46,7 +46,7 @@ impl S2Engine {
                 if q.is_some() {
                     rows(self.caller_ring, path, &[cpu], q, details)
                 } else {
-                    value(path, json!(cpu))
+                    self.value(path, json!(cpu))
                 }
             }
 

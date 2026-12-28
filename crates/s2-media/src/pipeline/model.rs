@@ -1,8 +1,8 @@
 //! Serializable command model shared by the parser and optional media runtime.
 use crate::adapter::{HardwareAccel, S2Error};
-use s2_spec::{S2OutputFormat, WireFormat};
 use linqr_wire::WireQuery;
 use s2_spec::{AudioChannelLayout, AudioDirection, DisplayColorMode};
+use s2_spec::{S2OutputFormat, WireFormat};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::time::Duration;
@@ -257,7 +257,11 @@ pub struct PipelineSpec {
     pub output: S2OutputFormat,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub take: Option<usize>,
-    #[serde(with = "opt_duration_ms", skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        with = "opt_duration_ms",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
     pub within: Option<Duration>,
     #[serde(default)]
     pub hw: HardwareAccel,
@@ -271,14 +275,18 @@ impl PipelineSpec {
     pub fn policy_targets(&self) -> Vec<String> {
         // Invalid specifications are rejected before acquisition. Still report
         // every declared target to inspection callers on the error path.
-        self.to_graph().map(|graph| graph.policy_targets()).unwrap_or_else(|_| {
-            let mut targets = Vec::new();
-            for source in &self.sources {
-                let key = source.policy_target();
-                if !targets.contains(&key) { targets.push(key); }
-            }
-            targets
-        })
+        self.to_graph()
+            .map(|graph| graph.policy_targets())
+            .unwrap_or_else(|_| {
+                let mut targets = Vec::new();
+                for source in &self.sources {
+                    let key = source.policy_target();
+                    if !targets.contains(&key) {
+                        targets.push(key);
+                    }
+                }
+                targets
+            })
     }
 
     /// Validates track signal sets against output sink slots.
@@ -311,9 +319,7 @@ impl PipelineSpec {
 
     /// Returns `Some((path, width, mode, loop_media))` when this pipeline is a single
     /// video-bearing `FileMedia` source targeting an image/MJPEG output sink.
-    pub fn single_file_media_visual(
-        &self,
-    ) -> Option<(&str, Option<u32>, DisplayColorMode, bool)> {
+    pub fn single_file_media_visual(&self) -> Option<(&str, Option<u32>, DisplayColorMode, bool)> {
         if self.sources.len() != 1 || !self.passes.is_empty() {
             return None;
         }

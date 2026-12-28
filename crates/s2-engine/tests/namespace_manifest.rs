@@ -1,14 +1,15 @@
 //! Public entry-point checks. Parse actions without invoking any native operations.
 use s2_engine::{S2Command, parse_command_str};
-use s2_spec::{
-    CapabilityPolicy, NamespacePath, PolicyVerb, Catalog, TrustRing,
-    catalog::Shape,
-};
+use s2_spec::{CapabilityPolicy, Catalog, NamespacePath, PolicyVerb, TrustRing, catalog::Shape};
 
 #[test]
 fn every_registered_shortcut_round_trips_through_the_public_parser() {
     for node in Catalog::nodes() {
-        for (moniker, root) in Catalog::MODULES.iter().flat_map(|m|m.monikers).map(|m|(m.alias,m.canonical_prefix)) {
+        for (moniker, root) in Catalog::MODULES
+            .iter()
+            .flat_map(|m| m.monikers)
+            .map(|m| (m.alias, m.canonical_prefix))
+        {
             let Some(tail) = node.path.strip_prefix(root) else {
                 continue;
             };
@@ -17,10 +18,10 @@ fn every_registered_shortcut_round_trips_through_the_public_parser() {
             }
             let spelling = format!("{moniker}{tail}");
             let cmd = format!("describe {spelling}");
-            let path=match parse_command_str(&cmd).unwrap(){
-                S2Command::DescribeNamespace(path)=>path,
-                S2Command::DescribeDomain(id)=>NamespacePath::parse(id.name()).unwrap(),
-                _=>panic!("{cmd}")
+            let path = match parse_command_str(&cmd).unwrap() {
+                S2Command::DescribeNamespace(path) => path,
+                S2Command::DescribeDomain(id) => NamespacePath::parse(id.name()).unwrap(),
+                _ => panic!("{cmd}"),
             };
             assert_eq!(path.canonical, node.path, "{cmd}");
             assert_eq!(Catalog::resolve(&path).unwrap().path, node.path, "{cmd}");
@@ -98,5 +99,38 @@ fn normalized_policy_preserves_privacy_and_provider_restrictions() {
             false
         ),
         TrustRing::Off
+    );
+}
+
+#[test]
+fn unattended_policy_requires_explicit_commit_and_a_writable_caller() {
+    use s2_engine::power_policy::Request;
+    for profile in ["awake", "restore"] {
+        for (flag, dry) in [("", true), (" --dry-run", true), (" --apply", false)] {
+            let text = format!("set power.policy {profile}{flag}");
+            let S2Command::NamespaceSet {
+                path,
+                args,
+                dry_run,
+            } = parse_command_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(path.canonical, "system.power.policy");
+            assert_eq!(dry_run, dry);
+            assert!(Request::parse(&args, dry_run).is_ok());
+            assert!(Request::parse(&args, !dry_run).is_err());
+        }
+    }
+    assert!(parse_command_str("set power.policy awake --dry-run --apply").is_err());
+    assert!(Request::parse(&["awake".into(), "--apply".into(), "--apply".into()], false).is_err());
+    let p = CapabilityPolicy::default();
+    assert_eq!(
+        p.effective_ceiling("system.power.policy", PolicyVerb::Write, true),
+        TrustRing::Off
+    );
+    assert_eq!(
+        p.effective_ceiling("system.power.policy", PolicyVerb::Write, false),
+        TrustRing::Local
     );
 }

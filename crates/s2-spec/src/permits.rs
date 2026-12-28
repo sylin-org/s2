@@ -1,9 +1,9 @@
 //! Column grants for a single caller. The source policy is checked before acquisition.
+use crate::{CapabilityPolicy, ResourcePath, TrustRing};
 use linqr::entity::Queryable;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit, Veil};
 use linqr::ir::ColumnDef;
 use linqr::prelude::Rule;
-use crate::{ResourcePath, CapabilityPolicy, TrustRing};
 
 struct RingGuard(TrustRing);
 
@@ -46,8 +46,8 @@ pub fn permit_for_ring<T: Queryable>(
 ) -> Permit<'static, T> {
     let source = domain.name();
     let caller_ring = if !policy
-            .effective_ceiling(source, crate::PolicyVerb::Read, false)
-            .allows(caller_ring)
+        .effective_ceiling(source, crate::PolicyVerb::Read, false)
+        .allows(caller_ring)
     {
         TrustRing::Off
     } else {
@@ -57,7 +57,7 @@ pub fn permit_for_ring<T: Queryable>(
 }
 
 /// Apply column veils after the caller's source grant was checked.
-pub fn permit_for_authorized_source<T: Queryable>(caller_ring:TrustRing)->Permit<'static,T>{
+pub fn permit_for_authorized_source<T: Queryable>(caller_ring: TrustRing) -> Permit<'static, T> {
     let rule = if caller_ring == TrustRing::Off {
         !Rule::<T>::empty()
     } else {

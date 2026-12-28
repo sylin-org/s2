@@ -31,18 +31,5 @@ pub fn validate_hostname(raw: &str) -> Result<String, String> {
 
 /// Builds the canonical `system.host.name` (host name) Tier-0 capability descriptor.
 pub fn system_name_descriptor(backend: &str) -> NamespaceDescriptor {
-    NamespaceDescriptor {
-        value_type: ValueType::Host.label(),
-        elevation_required: true,
-        params: vec![ParamSpec {
-            position: 0,
-            name: "hostname".into(),
-            value_type: ValueType::Host,
-            required: true,
-            default: None,
-            description: "RFC-1123 hostname label (1..=63 ASCII letters, digits, and hyphens)"
-                .into(),
-        }],
-        ..resource_descriptor("system.host.name", backend)
-    }
+    resource_descriptor("system.host.name", backend)
 }

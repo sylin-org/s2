@@ -31,10 +31,7 @@ pub fn default_wol_cache_path() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
-    Some(home.join(".s2").join("wol-cache.json"))
+    Some(s2_spec::directories::state().join("wol-cache.json"))
 }
 
 /// Thread-safe Wake-on-LAN cache persisted to `~/.s2/wol-cache.json` so offline fleet hosts
@@ -78,12 +75,7 @@ impl WolCache {
     /// Records or updates a host's Wake-on-LAN entry from an observed NIC list.
     /// Prefers an interface with `wol_enabled == Some(true)`, then `wol_capable == Some(true)`,
     /// then the first valid non-loopback NIC MAC.
-    pub fn record_host_nics(
-        &self,
-        hostname: &str,
-        os_family: Option<&str>,
-        nics: &[WolNicInfo],
-    ) {
+    pub fn record_host_nics(&self, hostname: &str, os_family: Option<&str>, nics: &[WolNicInfo]) {
         let host = hostname.trim();
         if host.is_empty() || nics.is_empty() {
             return;
@@ -222,14 +214,34 @@ struct ActiveSchedule {
 
 /// In-process cancellable timer for delayed power actions (`reboot`, `shutdown`, `suspend`).
 ///
-/// Guarantees that the HTTP/CLI `200 OK` receipt is flushed cleanly before the OS begins
-/// shutting down sockets, and allows `system.power.cancel` to abort any pending countdown.
+/// Foreground owners wait for native dispatch. A service owns its cancellable queue.
 #[derive(Default)]
 pub struct PowerActionScheduler {
+    foreground: bool,
     active: Arc<Mutex<Option<ActiveSchedule>>>,
 }
 
 impl PowerActionScheduler {
+    pub fn foreground() -> Self {
+        Self {
+            foreground: true,
+            ..Self::default()
+        }
+    }
+    pub fn waits_for_dispatch(&self, delay_secs: u64) -> bool {
+        self.foreground || delay_secs == 0
+    }
+    pub fn description(&self, action: &PendingPowerAction) -> String {
+        if self.waits_for_dispatch(action.delay_secs) {
+            format!("Native {} request dispatched.", action.action)
+        } else {
+            format!(
+                "Scheduled {} in {}s on this service. Send power.cancel to the same service before dispatch.",
+                action.action, action.delay_secs
+            )
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -251,9 +263,9 @@ impl PowerActionScheduler {
         delay_secs: u64,
         native_action: impl Into<String>,
         execute: F,
-    ) -> PendingPowerAction
+    ) -> Result<PendingPowerAction, crate::S2Error>
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce() -> Result<(), crate::S2Error> + Send + 'static,
     {
         let now = now_epoch_ms();
         let info = PendingPowerAction {
@@ -263,57 +275,62 @@ impl PowerActionScheduler {
             delay_secs,
             native_action: native_action.into(),
         };
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        {
-            let mut guard = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::clone(&self.active);
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.waits_for_dispatch(delay_secs) {
             if let Some(prev) = guard.take() {
                 prev.cancelled.store(true, Ordering::Release);
             }
-            *guard = Some(ActiveSchedule {
-                info: info.clone(),
-                cancelled: Arc::clone(&cancel_flag),
-            });
-        }
-
-        let active_ref = Arc::clone(&self.active);
-        let cancel_ref = Arc::clone(&cancel_flag);
-        let _ = std::thread::Builder::new()
-            .name(format!("s2-power-{}", info.action))
-            .spawn(move || {
-                // Sleep in 200ms slices so cancellation takes effect almost immediately.
-                let mut remaining_ms = delay_secs.saturating_mul(1000);
-                while remaining_ms > 0 {
-                    if cancel_ref.load(Ordering::Acquire) {
-                        return;
+            drop(guard);
+            if delay_secs > 0 {
+                std::thread::sleep(Duration::from_secs(delay_secs));
+            }
+            execute()?;
+        } else {
+            let flag = cancel.clone();
+            // Keep the lock until enrollment succeeds so a failed spawn cannot displace a pending action.
+            std::thread::Builder::new()
+                .name(format!("s2-power-{}", info.action))
+                .spawn(move || {
+                    let mut remaining = Duration::from_secs(delay_secs);
+                    while !remaining.is_zero() {
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let step = remaining.min(Duration::from_millis(200));
+                        std::thread::sleep(step);
+                        remaining -= step;
                     }
-                    let slice = remaining_ms.min(200);
-                    std::thread::sleep(Duration::from_millis(slice));
-                    remaining_ms = remaining_ms.saturating_sub(slice);
-                }
-                if cancel_ref.load(Ordering::Acquire) {
-                    return;
-                }
-                // Clear active slot only if it still corresponds to this schedule.
-                {
-                    let mut guard = active_ref
+                    let mut slot = active
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard
+                    if !slot
                         .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(&cur.cancelled, &cancel_ref))
+                        .is_some_and(|cur| Arc::ptr_eq(&cur.cancelled, &flag))
                     {
-                        *guard = None;
+                        return;
                     }
-                }
-                if !cancel_ref.load(Ordering::Acquire) {
-                    execute();
-                }
-            });
-
-        info
+                    *slot = None;
+                    drop(slot);
+                    if let Err(error) = execute() {
+                        eprintln!("Scheduled power dispatch failed. {error}");
+                    }
+                })
+                .map_err(|err| {
+                    crate::S2Error::Adapter(format!("Cannot schedule power action. {err}"))
+                })?;
+            if let Some(prev) = guard.replace(ActiveSchedule {
+                info: info.clone(),
+                cancelled: cancel,
+            }) {
+                prev.cancelled.store(true, Ordering::Release);
+            }
+        }
+        Ok(info)
     }
 
     /// Cancels any pending scheduled power action and returns it if one was active.
@@ -333,7 +350,6 @@ impl PowerActionScheduler {
 #[derive(Clone)]
 pub struct UpdateJobHandle {
     state: Arc<Mutex<Option<UpdateJobSnapshot>>>,
-    running: Arc<AtomicBool>,
 }
 
 impl UpdateJobHandle {
@@ -396,7 +412,6 @@ impl UpdateJobHandle {
                 job.finished_at_ms = Some(now);
             }
         }
-        self.running.store(false, Ordering::Release);
     }
 
     /// Marks the job as failed with a structured error message.
@@ -416,7 +431,6 @@ impl UpdateJobHandle {
                 job.finished_at_ms = Some(now);
             }
         }
-        self.running.store(false, Ordering::Release);
     }
 }
 
@@ -426,12 +440,20 @@ impl UpdateJobHandle {
 /// immediate (<5ms), and feeds live state into `GET /api/v1/s2?c=get%20system.update` & `s2 watch update`.
 #[derive(Default)]
 pub struct UpdateJobManager {
+    foreground: bool,
     state: Arc<Mutex<Option<UpdateJobSnapshot>>>,
     running: Arc<AtomicBool>,
     seq: AtomicU64,
 }
 
 impl UpdateJobManager {
+    pub fn foreground() -> Self {
+        Self {
+            foreground: true,
+            ..Self::default()
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -506,23 +528,38 @@ impl UpdateJobManager {
 
         let handle = UpdateJobHandle {
             state: Arc::clone(&self.state),
-            running: Arc::clone(&self.running),
         };
-        let panic_guard_running = Arc::clone(&self.running);
-        let _ = std::thread::Builder::new()
+        let running = self.running.clone();
+        let fallback = handle.clone();
+        let run = move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(handle.clone())));
+            if result.is_err() {
+                handle.finish_err("Update worker panicked unexpectedly");
+            } else if handle
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|job| job.finished_at_ms.is_none())
+            {
+                handle.finish_err("Update worker returned without reporting completion");
+            }
+            running.store(false, Ordering::Release);
+        };
+        if self.foreground {
+            run();
+            return Ok(self.snapshot().expect("job was registered"));
+        }
+        if let Err(error) = std::thread::Builder::new()
             .name(format!("s2-update-{seq}"))
-            .spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker(handle.clone());
-                }));
-                if res.is_err() {
-                    handle.finish_err("update worker panicked unexpectedly");
-                } else if panic_guard_running.load(Ordering::Acquire) {
-                    // Ensure running flag is always cleared even if worker returned early.
-                    handle.finish_ok("Update worker finished", false);
-                }
-            });
-
+            .spawn(run)
+        {
+            fallback.finish_err(format!("Cannot start update worker. {error}"));
+            let failed = self.snapshot().expect("job was registered");
+            self.running.store(false, Ordering::Release);
+            return Ok(failed);
+        }
         Ok(snap)
     }
 }
@@ -537,7 +574,7 @@ mod tests {
 
         let cache = WolCache::load_from_path(Some(tmp.clone()));
         cache.record_host_nics(
-            "test-popos",
+            "office-laptop",
             Some("linux"),
             &[
                 WolNicInfo {
@@ -561,7 +598,7 @@ mod tests {
 
         let reloaded = WolCache::load_from_path(Some(tmp.clone()));
         let found = reloaded
-            .lookup_hostname("TEST-POPOS.local")
+            .lookup_hostname("OFFICE-LAPTOP.local")
             .expect("cached wol entry");
         assert_eq!(found.mac, "aa:bb:cc:dd:ee:01");
         assert_eq!(found.broadcast_ip.as_deref(), Some("192.168.1.255"));
@@ -576,9 +613,12 @@ mod tests {
         let fired = Arc::new(AtomicBool::new(false));
         let fired_ref = Arc::clone(&fired);
 
-        let scheduled = scheduler.schedule("reboot", 5, "systemctl reboot", move || {
-            fired_ref.store(true, Ordering::Release);
-        });
+        let scheduled = scheduler
+            .schedule("reboot", 5, "systemctl reboot", move || {
+                fired_ref.store(true, Ordering::Release);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(scheduled.action, "reboot");
         assert!(scheduler.pending().is_some());
 

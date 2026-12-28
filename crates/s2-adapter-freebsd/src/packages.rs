@@ -350,7 +350,10 @@ pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
                 namespace: "system.package.updates".into(),
                 host: "freebsd".into(),
                 reason: format!("FreeBSD `pkg` update check unavailable: {err}"),
-                siblings: vec!["system.package.inventory".into(), "system.package.manager.inventory".into()],
+                siblings: vec![
+                    "system.package.inventory".into(),
+                    "system.package.manager.inventory".into(),
+                ],
             });
         }
     }
@@ -418,18 +421,15 @@ pub fn execute_package_action(
             if args.is_empty() {
                 return Err(invalid("missing package name".into()));
             }
-            let names = args.iter().map(|s| validate_package_name(s).map_err(invalid))
+            let names = args
+                .iter()
+                .map(|s| validate_package_name(s).map_err(invalid))
                 .collect::<Result<Vec<_>, _>>()?;
             let pkg = names.join(" ");
             let native = format!("pkg install -y {pkg}");
             let mut command = vec!["install".into(), "-y".into()];
             command.extend(names);
-            (
-                Some(pkg),
-                command,
-                native,
-                "s2 package.inventory",
-            )
+            (Some(pkg), command, native, "s2 package.inventory")
         }
         "remove" => {
             let raw = args.first().map(String::as_str).unwrap_or("");
@@ -463,6 +463,41 @@ pub fn execute_package_action(
     let namespace = format!("system.package.{norm}");
 
     if dry_run {
+        let mut preview = String::new();
+        if norm == "install" {
+            preview.push_str(" Review size and dependencies with pkg install -n -U ");
+            preview.push_str(&args.join(" "));
+            preview.push('.');
+            #[cfg(target_os = "freebsd")]
+            {
+                let mut plan = vec!["install", "-n", "-U"];
+                plan.extend(args.iter().map(String::as_str));
+                // pkg exits 1 for a declined transaction under -n, even with a complete plan.
+                // Accept only a positive transaction summary and never apply this rule to writes.
+                if let Ok(out) = run_cmd_capture("pkg", &plan, PKG_UPDATE_CHECK_TIMEOUT)
+                    && (out.success
+                        || (out.exit_code == Some(1)
+                            && out.stderr.is_empty()
+                            && out.stdout_string().lines().any(|line| {
+                                line.starts_with("Number of packages to be installed:")
+                            })))
+                {
+                    for line in out
+                        .stdout_string()
+                        .lines()
+                        .filter(|line| {
+                            line.starts_with("Number of packages")
+                                || line.contains("more space")
+                                || line.contains("to be downloaded")
+                        })
+                        .take(6)
+                    {
+                        preview.push(' ');
+                        preview.push_str(line.trim());
+                    }
+                }
+            }
+        }
         return Ok(NamespaceReceipt {
             namespace,
             verb: "run".into(),
@@ -478,7 +513,7 @@ pub fn execute_package_action(
                 "native_action": native_action,
             })),
             message: format!(
-                "Dry-run plan: would execute `{native_action}` via FreeBSD pkg (requires elevation)."
+                "Dry-run plan: would execute `{native_action}` via FreeBSD pkg (requires elevation).{preview}"
             ),
             native_action: Some(native_action),
             inspect_cmd: Some(inspect_cmd.into()),
@@ -608,8 +643,7 @@ pub fn parse_freebsd_auto_update_config(
                 continue;
             }
             let lower = line.to_ascii_lowercase();
-            let is_freebsd_update_cron =
-                lower.contains("freebsd-update") && lower.contains("cron");
+            let is_freebsd_update_cron = lower.contains("freebsd-update") && lower.contains("cron");
             let is_pkg_upgrade_cron =
                 (lower.contains("pkg ") || lower.contains("/pkg ")) && lower.contains("upgrade");
             if is_freebsd_update_cron || is_pkg_upgrade_cron {
@@ -631,11 +665,7 @@ pub fn parse_freebsd_auto_update_config(
                 continue;
             };
             let key = raw_key.trim();
-            let val = raw_val
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim();
+            let val = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
             let key_low = key.to_ascii_lowercase();
             let relevant_key = (key_low.contains("pkg") || key_low.contains("freebsd_update"))
                 && key_low.ends_with("_enable");
@@ -680,8 +710,8 @@ pub fn read_system_update_status(
         parse_freebsd_auto_update_config(crontab.as_deref(), combined_periodic.as_deref());
 
     let power = read_power_status(power_scheduler);
-    let pending_updates = list_package_updates().unwrap_or_default();
-    let pending_software_count = pending_updates.len() as u32;
+    let pending_updates = list_package_updates();
+    let pending_software_count = pending_updates.as_ref().ok().map(|rows| rows.len() as u32);
     let active_job = job_mgr.snapshot();
 
     let reboot_required =
@@ -716,9 +746,13 @@ pub fn read_system_update_status(
         }
     };
 
-    let detail = if !power.reboot_reasons.is_empty() {
+    let detail = if let Err(error) = pending_updates {
+        Some(format!(
+            "Software count unknown. Check pkg repositories. {error}"
+        ))
+    } else if !power.reboot_reasons.is_empty() {
         Some(power.reboot_reasons.join("; "))
-    } else if pending_software_count > 0 {
+    } else if let Some(pending_software_count @ 1..) = pending_software_count {
         Some(format!(
             "{pending_software_count} FreeBSD package update(s) available via `pkg`"
         ))
@@ -729,7 +763,11 @@ pub fn read_system_update_status(
     SystemUpdateStatus {
         auto_update_enabled,
         auto_update_schedule,
-        state,
+        state: if pending_software_count.is_none() && state == "idle" {
+            "unknown".into()
+        } else {
+            state
+        },
         last_run_at_ms,
         last_outcome,
         tracks: vec!["os".to_owned(), "packages".to_owned()],
@@ -1074,9 +1112,10 @@ pub fn execute_system_update_run(
             handle.push_log(
                 "Reboot required and `reboot=if_needed` requested; executing `shutdown -r now` in 5s.",
             );
-            handle.finish_ok("Update completed; rebooting host in 5s", true);
             thread::sleep(Duration::from_secs(5));
-            let _ = run_cmd_capture("shutdown", &["-r", "now"], CMD_TIMEOUT);
+            if run_cmd_capture("shutdown", &["-r","now"], CMD_TIMEOUT).is_ok_and(|out|out.success) {
+                handle.finish_ok("Update completed and reboot requested",true);
+            } else { handle.finish_err("Update completed but reboot request failed"); }
         } else if reboot_required {
             handle.finish_ok(
                 "Update completed; reboot required to activate updated kernel",
@@ -1092,17 +1131,29 @@ pub fn execute_system_update_run(
             namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
-            outcome: "started".into(),
+            outcome: if snap.error.is_some() {
+                "failed"
+            } else if snap.finished_at_ms.is_some() {
+                "applied"
+            } else {
+                "started"
+            }
+            .into(),
             backend: UPDATE_BACKEND.into(),
             elevation_required: true,
             elapsed_ms: 0,
             previous: None,
             current: serde_json::to_value(&snap).ok(),
-            message: format!(
-                "Started async FreeBSD update job `{}` (scope={}); follow progress with `s2 watch update`.",
-                snap.job_id,
-                scope.as_str()
-            ),
+            message: if let Some(error) = &snap.error {
+                format!("Update {} failed. {error}", snap.job_id)
+            } else if snap.finished_at_ms.is_some() {
+                snap.phase.clone()
+            } else {
+                format!(
+                    "Started update {}. Follow it on this service with watch update.",
+                    snap.job_id
+                )
+            },
             native_action: Some(native_action),
             inspect_cmd: Some("s2 watch update".into()),
         }),
@@ -1287,9 +1338,21 @@ Number of packages to be upgraded: 3
 
     #[test]
     fn package_actions_validate_names_and_enforce_dry_run_and_elevation() {
-        let several = execute_package_action(false, "install", &["ffmpeg".into(), "smartmontools".into()], true).unwrap();
-        assert_eq!(several.native_action.as_deref(), Some("pkg install -y ffmpeg smartmontools"));
-        assert!(execute_package_action(false, "install", &["ffmpeg".into(), "-f".into()], true).is_err());
+        let several = execute_package_action(
+            false,
+            "install",
+            &["ffmpeg".into(), "smartmontools".into()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            several.native_action.as_deref(),
+            Some("pkg install -y ffmpeg smartmontools")
+        );
+        assert!(
+            execute_package_action(false, "install", &["ffmpeg".into(), "-f".into()], true)
+                .is_err()
+        );
         // Dry-run plans across all 4 actions
         let refresh = execute_package_action(false, "refresh", &[], true).unwrap();
         assert_eq!(refresh.outcome, "planned_dry_run");
@@ -1299,16 +1362,14 @@ Number of packages to be upgraded: 3
         assert_eq!(upgrade.outcome, "planned_dry_run");
         assert_eq!(upgrade.native_action.as_deref(), Some("pkg upgrade -y"));
 
-        let install =
-            execute_package_action(false, "install", &["ripgrep".into()], true).unwrap();
+        let install = execute_package_action(false, "install", &["ripgrep".into()], true).unwrap();
         assert_eq!(install.outcome, "planned_dry_run");
         assert_eq!(
             install.native_action.as_deref(),
             Some("pkg install -y ripgrep")
         );
 
-        let remove =
-            execute_package_action(false, "remove", &["ripgrep".into()], true).unwrap();
+        let remove = execute_package_action(false, "remove", &["ripgrep".into()], true).unwrap();
         assert_eq!(remove.outcome, "planned_dry_run");
         assert_eq!(
             remove.native_action.as_deref(),
@@ -1316,8 +1377,7 @@ Number of packages to be upgraded: 3
         );
 
         // Live unprivileged call returns upfront elevation_required without mutating
-        let unpriv =
-            execute_package_action(false, "install", &["ripgrep".into()], false).unwrap();
+        let unpriv = execute_package_action(false, "install", &["ripgrep".into()], false).unwrap();
         assert_eq!(unpriv.outcome, "elevation_required");
         assert!(unpriv.elevation_required);
         assert!(!unpriv.dry_run);

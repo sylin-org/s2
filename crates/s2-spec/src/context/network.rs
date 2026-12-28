@@ -2,16 +2,17 @@
 mod model;
 pub use model::*;
 
-use crate::catalog::{Access, ContextModule, Shape, moniker, node};
+use crate::PolicyVerb::*;
+use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "network",
     nodes: &[
-        node("system.peer", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Observer's discovery status and counts. Discovery can include the observer."),
-        node("system.peer.inventory", Shape::Inventory, "MachineCard", Access::Shared, Some(crate::catalog::bind::<crate::MachineCard>()), "Discovered cards with trust, provenance, capability and route evidence. A label alone cannot authenticate a peer.").with_fields(super::host::machine_card_field).keyed_watch(),
-        node("system.network.socket", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Listener and wildcard counts."),
-        node("system.network.socket.inventory", Shape::Inventory, "SocketBinding", Access::Shared, Some(crate::catalog::bind::<crate::SocketBinding>()), "Binding ID, owner, protocol, endpoint and exposure. Encode native IDs containing punctuation losslessly.").with_fields(socket_binding_field).keyed_watch(),
+        node("system.peer", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Observer's discovery status and counts. Discovery can include the observer."),
+        node("system.peer.inventory", Shape::Inventory, &[Read], "MachineCard", Access::Shared, Some(crate::catalog::bind::<crate::MachineCard>()), "Discovered cards with trust, provenance, capability and route evidence. A label alone cannot authenticate a peer.").with_fields(super::host::machine_card_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","trust","os","arch","cpu_cores","dram_mb","vram_mb","storage_gb","health","anomalies","address","port","mode"]),
+        node("system.network.socket", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Listener and wildcard counts."),
+        node("system.network.socket.inventory", Shape::Inventory, &[Read], "SocketBinding", Access::Shared, Some(crate::catalog::bind::<crate::SocketBinding>()), "Binding ID, owner, protocol, endpoint and exposure. Encode native IDs containing punctuation losslessly.").with_fields(socket_binding_field).setup(&["privileges.socket_pids"]).watch(WatchContract::new(WatchKind::Keyed)).columns(&["protocol","local_addr","port","state","exposure","pid","process_name"]),
     ],
     monikers: &[
         moniker("socket", "system.network.socket"),

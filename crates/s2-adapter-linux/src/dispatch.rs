@@ -33,9 +33,7 @@ pub fn namespace_get(
     if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
         && matches!(
             col.as_str(),
-            "system.audio.inventory"
-                | "system.audio.playback"
-                | "system.audio.recording"
+            "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
         )
     {
         return get_audio_device_item(&probe, host, path, col, item_key);
@@ -62,10 +60,7 @@ pub fn namespace_get(
     }
     if path.canonical == "system.console.screen"
         || path.canonical.starts_with("system.console.")
-        || matches!(
-            path.collection.as_deref(),
-            Some("system.console")
-        )
+        || matches!(path.collection.as_deref(), Some("system.console"))
     {
         return get_console_namespace_from(
             &probe,
@@ -109,9 +104,7 @@ pub fn namespace_set(
     if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
         && matches!(
             col.as_str(),
-            "system.audio.inventory"
-                | "system.audio.playback"
-                | "system.audio.recording"
+            "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
         )
     {
         return set_audio_device_item(&probe, host, path, col, item_key, args, dry_run);

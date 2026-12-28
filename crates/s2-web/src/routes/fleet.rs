@@ -24,7 +24,11 @@ fn extract_wol_nics_from_namespace_read(
     if nics.is_empty() { None } else { Some(nics) }
 }
 
-pub(super) fn harvest_wol_nics_from_response(engine: &S2Engine, host_hint: &str, resp: &S2Response) {
+pub(super) fn harvest_wol_nics_from_response(
+    engine: &S2Engine,
+    host_hint: &str,
+    resp: &S2Response,
+) {
     match resp {
         S2Response::FleetResult { results, .. } => {
             for item in results {
@@ -279,9 +283,7 @@ pub(crate) async fn lan_tile_handler(
                     }
                     Err(err) => {
                         let reason = concise_tile_error(&err);
-                        if last_error_reason.is_none()
-                            || reason.starts_with("permission_denied")
-                        {
+                        if last_error_reason.is_none() || reason.starts_with("permission_denied") {
                             last_error_reason = Some(reason);
                         }
                     }
@@ -331,12 +333,21 @@ pub(crate) async fn lan_tile_handler(
 
         // Step 1: The local browser must fetch previews through authenticated Koi IPC.
         let https_base = peer.https_url.trim().trim_end_matches('/');
-        if caller_ring == TrustRing::Local && peer.trust == s2_spec::CardTrust::Verified && !https_base.is_empty() && peer.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if caller_ring == TrustRing::Local
+            && peer.trust == s2_spec::CardTrust::Verified
+            && !https_base.is_empty()
+            && peer
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             match eng.fleet().remote_exec(&peer, "display.inventory") {
                 Ok(S2Response::QueryResult { rows, .. }) if !rows.is_empty() => {
                     tile.kind = "pixel";
-                    tile.image_url =
-                        Some(format!("/api/v1/member/{}/s2?c=display.preview&format=raw", peer.id.to_ascii_lowercase()));
+                    tile.image_url = Some(format!(
+                        "/api/v1/member/{}/s2?c=display.preview&format=raw",
+                        peer.id.to_ascii_lowercase()
+                    ));
                     return Ok(tile);
                 }
                 Ok(_) => {}

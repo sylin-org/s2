@@ -142,7 +142,10 @@ pub fn read_sockets() -> Result<Vec<SocketBinding>, S2Error> {
         .map(|o| o.stdout_string())
         .unwrap_or_default();
 
-    Ok(merge_sockstat_tables(&listen_out.stdout_string(), &conn_out))
+    Ok(merge_sockstat_tables(
+        &listen_out.stdout_string(),
+        &conn_out,
+    ))
 }
 
 #[cfg(test)]

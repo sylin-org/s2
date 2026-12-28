@@ -1,5 +1,7 @@
 mod adapter;
 pub(crate) mod history;
+#[cfg(target_os = "linux")]
+mod policy;
 
 use crate::identity::InitSystem;
 use s2_engine::{PowerActionScheduler, S2Error};
@@ -12,19 +14,13 @@ use std::path::Path;
 
 #[cfg(unix)]
 use crate::command::{IP_ADDR_TIMEOUT, PROBE_CMD_TIMEOUT, command_in_path, run_cmd_capture};
-#[cfg(unix)]
-use std::{
-    process::{Command, Stdio},
-    time::Duration,
-};
-
 /// Canonical backend identifier for `system.power.*` on Linux.
 pub fn power_backend_for(init: InitSystem) -> &'static str {
     match init {
         InitSystem::Systemd => "linux/systemd-power",
         InitSystem::OpenRc => "linux/openrc-power",
         InitSystem::Runit => "linux/runit-power",
-        InitSystem::Unknown => "linux/posix-power",
+        InitSystem::S6 | InitSystem::Unknown => "linux/posix-power",
     }
 }
 
@@ -270,25 +266,29 @@ pub fn host_supports_suspend() -> bool {
         .is_some_and(|s| parse_sys_power_state_supports_suspend(&s))
 }
 
-/// Parses `ip -o -4 addr show` output into a map of `interface -> ipv4_broadcast`.
+/// Accept standard and BusyBox multi-line output as well as single-line records.
 pub fn parse_ip_addr_broadcasts(output: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
+    let mut current = None;
     for line in output.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 4 {
-            continue;
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if let [index, name, ..] = fields.as_slice()
+            && index.trim_end_matches(':').parse::<u32>().is_ok()
+        {
+            current = name
+                .trim_end_matches(':')
+                .split('@')
+                .next()
+                .filter(|s| !s.is_empty() && *s != "lo");
         }
-        let iface_raw = tokens[1].trim_end_matches(':');
-        let iface = iface_raw.split('@').next().unwrap_or(iface_raw);
-        if iface.is_empty() || iface == "lo" {
-            continue;
-        }
-        for pair in tokens.windows(2) {
-            if pair[0] == "brd" && pair[1].parse::<Ipv4Addr>().is_ok() {
-                map.entry(iface.to_owned())
-                    .or_insert_with(|| pair[1].to_owned());
-                break;
-            }
+        let Some(iface) = current else { continue };
+        if fields.contains(&"inet")
+            && let Some(pair) = fields
+                .windows(2)
+                .find(|a| a[0] == "brd" && a[1].parse::<Ipv4Addr>().is_ok())
+        {
+            map.entry(iface.to_owned())
+                .or_insert_with(|| pair[1].to_owned());
         }
     }
     map
@@ -424,7 +424,7 @@ pub fn read_power_status(scheduler: &PowerActionScheduler) -> PowerStatus {
 
     #[cfg(unix)]
     let broadcasts = if command_in_path("ip") {
-        run_cmd_capture("ip", &["-o", "-4", "addr", "show"], IP_ADDR_TIMEOUT)
+        run_cmd_capture("ip", &["-4", "addr", "show"], IP_ADDR_TIMEOUT)
             .ok()
             .filter(|o| o.success)
             .map(|o| parse_ip_addr_broadcasts(&String::from_utf8_lossy(&o.stdout)))
@@ -479,7 +479,28 @@ pub fn native_power_command(
         (InitSystem::Systemd, "suspend") => Some(("systemctl", &["suspend"], "systemctl suspend")),
         (_, "reboot") => Some(("reboot", &[], "reboot")),
         (_, "shutdown") => Some(("poweroff", &[], "poweroff")),
-        (_, "suspend") => Some(("zzz", &[], "zzz")),
+        (_, "suspend") => {
+            if !host_supports_suspend() {
+                return None;
+            }
+            if crate::sysfs::tool("loginctl").is_some()
+                && crate::sysfs::command("loginctl", &["--help"], std::time::Duration::from_secs(1))
+                    .is_some_and(|s| {
+                        s.lines()
+                            .any(|line| line.split_whitespace().next() == Some("suspend"))
+                    })
+            {
+                Some(("loginctl", &["suspend"], "loginctl suspend"))
+            } else if crate::sysfs::tool("zzz").is_some() {
+                Some(("zzz", &[], "zzz"))
+            } else if crate::sysfs::tool("pm-suspend").is_some() {
+                Some(("pm-suspend", &[], "pm-suspend"))
+            } else if Path::new("/sys/power/state").is_file() {
+                Some(("/sys/power/state", &[], "write mem to /sys/power/state"))
+            } else {
+                None
+            }
+        }
         (_, "cancel") => Some(("shutdown", &["-c"], "shutdown -c")),
         _ => None,
     }
@@ -494,20 +515,40 @@ pub fn execute_power_action(
     delay_secs: u64,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
+    execute_with_lifetime(
+        init, elevated, scheduler, action, delay_secs, dry_run, false,
+    )
+}
+
+fn execute_with_lifetime(
+    init: InitSystem,
+    elevated: bool,
+    scheduler: &PowerActionScheduler,
+    action: &str,
+    delay_secs: u64,
+    dry_run: bool,
+    foreground_suspend: bool,
+) -> Result<NamespaceReceipt, S2Error> {
     let norm = action.trim().to_ascii_lowercase();
     let Some((prog, cmd_args, native_cmd)) = native_power_command(init, &norm) else {
         return Err(S2Error::CapabilityUnavailable {
             namespace: format!("system.power.{norm}"),
             host: "linux".into(),
-            reason: format!(
-                "unsupported power action `{action}` (supported: reboot, shutdown, suspend, cancel)"
-            ),
+            reason: if norm == "suspend" {
+                "Suspend requires kernel mem support and loginctl, zzz, pm-suspend or permission to write /sys/power/state.".into()
+            } else {
+                format!(
+                    "unsupported power action {} (supported: reboot, shutdown, suspend, cancel)",
+                    action
+                )
+            },
             siblings: vec!["system.power".into()],
         });
     };
 
     let backend = power_backend_for(init).to_owned();
-    let elevation_required = matches!(norm.as_str(), "reboot" | "shutdown" | "cancel");
+    let elevation_required = matches!(norm.as_str(), "reboot" | "shutdown" | "cancel")
+        || matches!(prog, "zzz" | "pm-suspend" | "/sys/power/state");
 
     if dry_run {
         let prev = scheduler.pending();
@@ -597,42 +638,73 @@ pub fn execute_power_action(
     }
 
     let prev = scheduler.pending();
+    if norm == "suspend" && (delay_secs == 0 || foreground_suspend) {
+        let started = std::time::Instant::now();
+        if delay_secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+        }
+        run_power_command(prog, cmd_args)?;
+        return Ok(NamespaceReceipt {
+            namespace: "system.power.suspend".into(),
+            verb: "run".into(),
+            dry_run: false,
+            outcome: "applied".into(),
+            backend,
+            elevation_required,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            previous: prev.map(|p| json!(p)),
+            current: None,
+            message: "Suspend request completed.".into(),
+            native_action: Some(native_cmd.into()),
+            inspect_cmd: Some("s2 get power".into()),
+        });
+    }
     let scheduled = scheduler.schedule(&norm, delay_secs, native_cmd, move || {
-        #[cfg(unix)]
-        {
-            if delay_secs == 0 {
-                // Ensure HTTP/CLI receipt flushes cleanly before sockets tear down or userspace freezes.
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            let _ = Command::new(prog)
-                .args(cmd_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (prog, cmd_args, delay_secs);
-        }
-    });
+        run_power_command(prog, cmd_args)
+    })?;
 
     Ok(NamespaceReceipt {
         namespace: format!("system.power.{norm}"),
         verb: "run".into(),
         dry_run: false,
-        outcome: "applied".into(),
+        outcome: if scheduler.waits_for_dispatch(delay_secs) {
+            "applied"
+        } else {
+            "scheduled"
+        }
+        .into(),
         backend,
         elevation_required,
         elapsed_ms: 0,
         previous: prev.map(|p| json!(p)),
         current: Some(json!(scheduled)),
-        message: format!(
-            "Scheduled `{norm}` in {delay_secs}s via `{native_cmd}` (cancelable via `s2 run power.cancel`)."
-        ),
+        message: scheduler.description(&scheduled),
         native_action: Some(native_cmd.to_owned()),
         inspect_cmd: Some("s2 get power".into()),
     })
+}
+
+fn run_power_command(prog: &str, args: &[&str]) -> Result<(), S2Error> {
+    if prog == "/sys/power/state" {
+        return fs::OpenOptions::new()
+            .write(true)
+            .open(prog)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"mem"))
+            .map_err(|e| S2Error::Adapter(e.to_string()));
+    }
+    let path = crate::sysfs::tool(prog)
+        .ok_or_else(|| S2Error::Adapter(format!("Missing power provider {prog}")))?;
+    let status = std::process::Command::new(path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| S2Error::Adapter(e.to_string()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(S2Error::Adapter(format!("{prog} failed ({status})")))
+    }
 }
 
 #[cfg(test)]

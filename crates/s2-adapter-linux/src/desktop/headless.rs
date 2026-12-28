@@ -52,7 +52,12 @@ impl LinuxDesktopAdapter for HeadlessDesktop {
         ))
     }
 
-    fn set_wallpaper(&self, _img_path: &str, _fit: &str, _dry_run: bool) -> Result<String, S2Error> {
+    fn set_wallpaper(
+        &self,
+        _img_path: &str,
+        _fit: &str,
+        _dry_run: bool,
+    ) -> Result<String, S2Error> {
         Err(S2Error::Adapter(
             "headless TTY session has no graphical desktop compositor (no DISPLAY/WAYLAND_DISPLAY)"
                 .into(),
@@ -77,11 +82,11 @@ impl LinuxDesktopAdapter for HeadlessDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capabilities::build_capabilities;
     use crate::desktop::display_backend_for_probe;
     use crate::probe::ProbeSignals;
-    use crate::capabilities::build_capabilities;
     use crate::{InitSystem, LinuxAdapter};
-    use s2_engine::{MediaAdapter, DesktopAdapter};
+    use s2_engine::{DesktopAdapter, MediaAdapter};
     use s2_spec::DisplayCaptureOptions;
 
     #[test]

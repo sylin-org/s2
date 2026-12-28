@@ -39,7 +39,7 @@ The notebook firmware reads an embedded-controller presence flag and returns 0x1
 
 ## Where S² loses information
 
-1. [Linux inventory](../../crates/s2-adapter-linux/src/telemetry.rs) omits entries with `present=0` and device-scoped batteries, then sets presence and count from the remaining vector. It can turn a readable directory containing only a mains supply into a confident negative. A battery object with no `present` attribute can also be counted without explicit presence evidence.
+1. [Linux inventory](../../crates/s2-adapter-linux/src/battery.rs) omits entries with `present=0` and device-scoped batteries, then sets presence and count from the remaining vector. It can turn a readable directory containing only a mains supply into a confident negative. A battery object with no `present` attribute can also be counted without explicit presence evidence.
 2. [Shared pack aggregation](../../crates/s2-engine/src/battery.rs) assumes returned rows represent all packs. A partial inventory can overstate confidence in total energy, charge and runtime. A charging or discharging state can fill an otherwise missing supply field.
 3. [Power coverage](../../crates/s2-engine/src/readiness.rs) marks all dependent fields inapplicable after a negative. [Conditions](../../crates/s2-engine/src/conditions.rs) emits a high-confidence inapplicable reserve. The original uncertainty is lost by then.
 4. [Timed placement](../../crates/s2-spec/src/workload.rs) accepts external supply **or** a negative battery flag as no known battery limit. A false negative can therefore affect placement when supply is unknown. In this sample both machines separately reported external power. The observed hold on A came from continuity, not from this bug.

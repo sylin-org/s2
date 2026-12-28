@@ -8,7 +8,6 @@ use s2_spec::{PackageManagerInfo, PackageSuggestion};
 struct Signals {
     wlroots: bool,
     output: bool,
-    audio: bool,
     wayland: bool,
     desktop_session: bool,
     has_randr: bool,
@@ -92,24 +91,20 @@ fn recommend(manager: &PackageManagerInfo, p: &Signals) -> Vec<PackageSuggestion
             "The Wayland session lacks clipboard helpers. Existing clipboard policy still applies.",
         );
     }
-    if (p.output || p.audio) && !p.has_ffmpeg {
+    if !p.has_ffmpeg {
         let package = if backend == "rpm-ostree" {
             "ffmpeg-free"
         } else {
             "ffmpeg"
         };
-        let capability = if p.output {
-            "system.display.capture"
-        } else {
-            "system.audio.inventory"
-        };
+        let capability = "system.media.pipeline";
         add(
             "media-codecs",
             package,
             "ffmpeg",
             capability,
             "extend",
-            "A display or audio device is available. Add optional media codecs supported by the local FFmpeg build.",
+            "Enable file transcoding and encoding with the local FFmpeg build. Capture still needs a device and session.",
         );
     }
     rows
@@ -129,7 +124,6 @@ fn media(manager: &PackageManagerInfo) -> Vec<PackageSuggestion> {
     let probe = crate::probe::probe_host_namespaces();
     let has = crate::command::command_in_path;
     let mut p = Signals {
-        audio: probe.audio != crate::probe::AudioBackend::None,
         has_ffmpeg: has("ffmpeg"),
         has_jpeg: has("cjpeg"),
         ..Signals::default()
@@ -172,12 +166,12 @@ mod tests {
             })
             .remove(0);
         let mut p = Signals::default();
-        assert!(recommend(&mgr, &p).is_empty());
+        assert_eq!(recommend(&mgr, &p)[0].id, "media-codecs");
         p.wlroots = true;
         let rows = recommend(&mgr, &p);
         assert_eq!(
             rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-            ["wlr-randr", "grim"]
+            ["wlr-randr", "grim", "ffmpeg"]
         );
         p.has_randr = true;
         p.has_grim = true;

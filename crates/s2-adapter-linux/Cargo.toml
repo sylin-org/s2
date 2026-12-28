@@ -15,6 +15,7 @@ categories = ["os::linux-apis", "os"]
 [dependencies]
 s2-spec.workspace = true
 s2-engine.workspace = true
+s2-media = { workspace = true, features = ["ffmpeg"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -1,7 +1,7 @@
 //! Native Windows OS adapter for S².
 //!
 //! Uses direct Win32, DXGI 1.4, SetupAPI/CfgMgr32, IP Helper, Toolhelp32, and Service Control
-//! Manager APIs via the `windows` crate — zero PowerShell/WMIC/cmd subprocess spawning.
+//! Manager APIs via the Windows crate. Lifecycle, package and task operations also use native command-line helpers.
 
 #[cfg(windows)]
 mod appearance;
@@ -132,6 +132,13 @@ pub struct WindowsAdapter {
 }
 
 impl WindowsAdapter {
+    #[cfg(windows)]
+    pub fn with_foreground_actions(mut self) -> Self {
+        self.power_scheduler = PowerActionScheduler::foreground();
+        self.update_jobs = UpdateJobManager::foreground();
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

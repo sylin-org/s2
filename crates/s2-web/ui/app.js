@@ -4453,7 +4453,7 @@
       card.appendChild(badgesRow);
 
       // Pending counts strip: Software, Security (amber if >0), Firmware (amber if >0)
-      const swCount = Number(update.pending_software_count || 0);
+      const swCount = update.pending_software_count ?? "Unknown";
       const secCount = Number(update.pending_security_count || 0);
       const fwCount = Number(update.pending_firmware_count || 0);
 

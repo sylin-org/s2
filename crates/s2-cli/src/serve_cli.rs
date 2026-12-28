@@ -1,4 +1,22 @@
+use super::watch_cli::wait_ctrl_c;
 use super::*;
+
+// Service managers send SIGTERM. Let the registration worker withdraw its
+// offers before dropping the listener, just as on interactive Ctrl+C.
+async fn server_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = wait_ctrl_c() => {},
+            }
+            return;
+        }
+    }
+    wait_ctrl_c().await;
+}
 
 pub(super) async fn run_serve(
     addr: SocketAddr,
@@ -26,7 +44,10 @@ pub(super) async fn run_serve(
     };
     let log = match logs::Log::start(&files) {
         Ok(log) => log,
-        Err(e) => return report_result(Err(e), &opts),
+        Err(e) => {
+            eprintln!("Cannot open S² log file ({e}). Continuing with stderr only.");
+            None
+        }
     };
     let card_mode = if serve_opts.read_only {
         CardMode::Ro
@@ -68,8 +89,11 @@ pub(super) async fn run_serve(
 
     let lookup = (!no_koi).then(|| Arc::new(move || bridge.local_member()) as s2_web::MemberLookup);
     let observer = log.as_ref().map(logs::Log::observer);
+    let server = s2_web::serve_observed(engine, listener, proxy, serve_opts, lookup, observer);
+    tokio::pin!(server);
     let serve_result = tokio::select! {
-        result = s2_web::serve_observed(engine, listener, proxy, serve_opts, lookup, observer) => result,
+        result = &mut server => result,
+        () = server_stop() => Ok(()),
         () = history => unreachable!("recording is scoped to the server"),
     };
     if let Some(log) = log {
@@ -102,7 +126,9 @@ pub(super) async fn run_serve(
 
 fn local_console_host(addr: SocketAddr) -> String {
     let ip = addr.ip();
-    if ip.is_unspecified() {
+    if ip.is_unspecified() && ip.is_ipv6() {
+        "::1".to_owned()
+    } else if ip.is_unspecified() {
         "127.0.0.1".to_owned()
     } else {
         ip.to_string()
@@ -159,6 +185,28 @@ fn open_browser_url(url: &str) -> io::Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        if let Ok(browsers) = std::env::var("BROWSER") {
+            for entry in browsers.split(':') {
+                let mut words = entry.split_whitespace();
+                let Some(exe) = words.next() else { continue };
+                let mut cmd = Command::new(exe);
+                for arg in words {
+                    cmd.arg(arg.replace("%s", url));
+                }
+                if !entry.contains("%s") {
+                    cmd.arg(url);
+                }
+                if cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
         Command::new("xdg-open")
             .arg(url)
             .stdin(Stdio::null())
@@ -175,10 +223,36 @@ fn spawn_detached_serve(
     posture: Option<PolicyPosture>,
     no_mdns: bool,
     no_koi: bool,
+    files: &logs::Files,
 ) -> io::Result<u32> {
     let exe = std::env::current_exe()?;
+    #[cfg(windows)]
+    let mut cmd = Command::new(exe);
+    #[cfg(unix)]
+    let mut cmd = {
+        #[cfg(target_os = "freebsd")]
+        let mut c = {
+            let mut d = Command::new("/usr/sbin/daemon");
+            d.args(["-f", "--"]);
+            d
+        };
+        #[cfg(not(target_os = "freebsd"))]
+        let mut c = Command::new("setsid");
+        c.arg(exe);
+        c
+    };
+    #[cfg(not(any(unix, windows)))]
     let mut cmd = Command::new(exe);
     cmd.arg("serve").arg("--bind").arg(addr.to_string());
+    if files.disabled {
+        cmd.arg("--no-log-file");
+    }
+    if let Some(dir) = &files.dir {
+        cmd.arg("--log-dir").arg(dir);
+    }
+    if let Some(db) = &files.history {
+        cmd.arg("--history").arg(db);
+    }
     if serve_opts.read_only {
         cmd.arg("--read-only");
     }
@@ -239,6 +313,7 @@ pub(super) async fn run_launch(
     foreground: bool,
     no_open: bool,
     opts: CliOptions,
+    files: logs::Files,
 ) -> ExitCode {
     let existing = tokio::task::spawn_blocking(move || probe_running_console(addr))
         .await
@@ -246,6 +321,22 @@ pub(super) async fn run_launch(
         .flatten();
 
     if let Some(url) = existing {
+        if serve_opts.read_only
+            || serve_opts.initial_locked
+            || posture.is_some()
+            || no_mdns
+            || no_koi
+            || foreground
+            || files.history.is_some()
+            || files.disabled
+            || files.dir.is_some()
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "S² is already running at {url}. Cannot apply these launch options to an existing service. Stop it or choose a different port."
+            );
+            return ExitCode::FAILURE;
+        }
         if !no_open && let Err(err) = open_browser_url(&url) {
             eprintln!("warning: could not launch browser ({err}); open {url} manually");
         }
@@ -256,17 +347,15 @@ pub(super) async fn run_launch(
     if foreground {
         if !no_open {
             tokio::spawn(async move {
-                if let Some(url) =
-                    wait_for_console_ready(addr, Duration::from_secs(10)).await
-                {
+                if let Some(url) = wait_for_console_ready(addr, Duration::from_secs(10)).await {
                     let _ = open_browser_url(&url);
                 }
             });
         }
-        return run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts, Default::default()).await;
+        return run_serve(addr, serve_opts, posture, no_mdns, no_koi, opts, files).await;
     }
 
-    let pid = match spawn_detached_serve(addr, serve_opts, posture, no_mdns, no_koi) {
+    let pid = match spawn_detached_serve(addr, serve_opts, posture, no_mdns, no_koi, &files) {
         Ok(pid) => pid,
         Err(err) => {
             let formatted = render::render_cli_error(
@@ -281,15 +370,28 @@ pub(super) async fn run_launch(
     };
 
     let local_url = local_console_url(addr);
-    let ready_url = wait_for_console_ready(addr, Duration::from_secs(10))
-        .await
-        .unwrap_or_else(|| local_url.clone());
+    let Some(ready_url) = wait_for_console_ready(addr, Duration::from_secs(10)).await else {
+        eprintln!(
+            "{}",
+            render::render_cli_error(
+                "Server did not become ready",
+                Some("Use s2 launch --foreground to see startup errors"),
+                opts.json,
+                opts.compact
+            )
+        );
+        return ExitCode::FAILURE;
+    };
 
     if !no_open && let Err(err) = open_browser_url(&ready_url) {
         eprintln!("warning: could not launch browser ({err}); open {ready_url} manually");
     }
 
-    let _ = writeln!(io::stdout(), "s2 launched (pid {pid})");
+    if cfg!(target_os = "freebsd") {
+        println!("s2 launched");
+    } else {
+        println!("s2 launched (pid {pid})");
+    }
     let _ = writeln!(io::stdout(), "  console : {ready_url}");
     if ready_url != local_url {
         let _ = writeln!(io::stdout(), "  local   : {local_url}");
@@ -303,7 +405,10 @@ async fn start_mdns_background(
     mode: CardMode,
     addr: SocketAddr,
     use_koi: bool,
-) -> Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+) -> Option<(
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         let mut advertiser: Option<MdnsAdvertiser> = None;
@@ -316,16 +421,27 @@ async fn start_mdns_background(
                 _ = ticker.tick() => {}
             }
             let refresh = advertiser.is_none() || last_card.elapsed() >= MDNS_REFRESH_INTERVAL;
-            if refresh { last_card = Instant::now(); }
+            if refresh {
+                last_card = Instant::now();
+            }
             let source = Arc::clone(&engine);
             let old = advertiser.as_ref().and_then(MdnsAdvertiser::address);
             let result = tokio::task::spawn_blocking(move || {
                 let card = if refresh {
-                    match assemble_machine_card(source.adapter().as_ref(),mode,u64::from(addr.port())) {
+                    match assemble_machine_card(
+                        source.adapter().as_ref(),
+                        mode,
+                        u64::from(addr.port()),
+                    ) {
                         Ok(card) => Some(card),
-                        Err(err) => {eprintln!("warning: mDNS card unavailable: {err}"); None}
+                        Err(err) => {
+                            eprintln!("warning: mDNS card unavailable: {err}");
+                            None
+                        }
                     }
-                } else {None};
+                } else {
+                    None
+                };
                 if let Some(mut adv) = advertiser {
                     if let Err(err) = adv.reconcile(card.as_ref()) {
                         eprintln!("warning: mDNS refresh failed: {err}");
@@ -333,11 +449,14 @@ async fn start_mdns_background(
                     Some(adv)
                 } else {
                     let bridge = use_koi.then(s2_fleet::KoiBridge::from_env);
-                    MdnsAdvertiser::start_on(&card?,addr,bridge).map_err(|err| {
-                        eprintln!("warning: mDNS startup failed: {err}");
-                    }).ok()
+                    MdnsAdvertiser::start_on(&card?, addr, bridge)
+                        .map_err(|err| {
+                            eprintln!("warning: mDNS startup failed: {err}");
+                        })
+                        .ok()
                 }
-            }).await;
+            })
+            .await;
             advertiser = result.unwrap_or_default();
             let current = advertiser.as_ref().and_then(MdnsAdvertiser::address);
             if old != current {

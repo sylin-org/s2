@@ -25,8 +25,26 @@ impl CmdOutput {
     }
 }
 
-/// Checks whether an executable exists on `PATH`.
+// Minimal service environments omit /sbin. Host, memory and identity all
+// depend on the base system's sysctl, even on a loopback-only server.
+fn base_command(name: &str) -> &str {
+    match name {
+        "sysctl" => "/sbin/sysctl",
+        _ => name,
+    }
+}
+
+#[test]
+fn sysctl_does_not_depend_on_service_path() {
+    assert_eq!(base_command("sysctl"), "/sbin/sysctl");
+    assert_eq!(base_command("pkg"), "pkg");
+}
+
+/// Checks for a base command or an executable on PATH.
 pub(crate) fn command_in_path(name: &str) -> bool {
+    if base_command(name) != name {
+        return std::path::Path::new(base_command(name)).is_file();
+    }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -53,7 +71,7 @@ pub(crate) fn run_cmd_capture_bounded(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
-    let mut child = Command::new(program)
+    let mut child = Command::new(base_command(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

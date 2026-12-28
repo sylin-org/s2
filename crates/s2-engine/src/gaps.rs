@@ -25,8 +25,10 @@ pub(super) fn declaration(
     } else if !d.availability.implemented {
         gap(
             "provider",
-            "The active adapter has no provider for this resource. Physical hardware may still exist.",
-            "",
+            d.availability.unavailable_reason.as_deref().unwrap_or("The active adapter has no provider for this resource. Physical hardware may still exist."),
+            if d.availability.setup_item_id.as_deref() == Some("media.ffmpeg") {
+                "Preview s2 setup media --enable media-codecs and check the required input."
+            } else { "Review s2 capabilities on the target for supported alternatives." },
         )
     } else if d.availability.session_available == Some(false) {
         gap(

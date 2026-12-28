@@ -51,19 +51,17 @@ pub fn resource_descriptor(path: &str, backend: &str) -> NamespaceDescriptor {
         },
         backend: backend.into(),
         summary: n.summary.into(),
-        elevation_required: false,
+        elevation_required: n.elevation == crate::catalog::ElevationHint::MachineAdmin
+            || n.ops
+                .iter()
+                .any(|op| op.elevation == crate::catalog::ElevationHint::MachineAdmin),
         example,
-        params: Vec::new(),
+        params: crate::catalog::parameters(n.params),
+        ops: n.ops.iter().map(|op| op.descriptor()).collect(),
         item_properties: Vec::new(),
     }
 }
 /// Builds the canonical `system.events` capability descriptor (streamable, read-only).
 pub fn system_events_descriptor(backend: &str) -> NamespaceDescriptor {
-    NamespaceDescriptor {
-        value_type: ValueType::Stream {
-            record_type: "SystemEventRecord".into(),
-        }
-        .label(),
-        ..resource_descriptor("system.events", backend)
-    }
+    resource_descriptor("system.events", backend)
 }

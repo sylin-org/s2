@@ -1,5 +1,7 @@
 mod adapter;
 pub(crate) mod history;
+#[cfg(target_os = "freebsd")]
+mod policy;
 
 use crate::cmd::{CMD_TIMEOUT, PROBE_TIMEOUT, run_cmd_capture};
 use s2_engine::{PowerActionScheduler, S2Error};
@@ -356,22 +358,29 @@ pub fn execute_power_action(
                 .and_then(|p| serde_json::to_value(p).ok());
             let scheduled =
                 scheduler.schedule(norm.clone(), delay_secs, native_action, move || {
-                    let _ = run_cmd_capture(program, args, CMD_TIMEOUT);
-                });
+                    if run_cmd_capture(program, args, CMD_TIMEOUT).is_ok_and(|o| o.success) {
+                        Ok(())
+                    } else {
+                        Err(S2Error::Adapter(format!("{program} power dispatch failed")))
+                    }
+                })?;
 
             Ok(NamespaceReceipt {
                 namespace,
                 verb: "run".into(),
                 dry_run: false,
-                outcome: "applied".into(),
+                outcome: if scheduler.waits_for_dispatch(delay_secs) {
+                    "applied"
+                } else {
+                    "scheduled"
+                }
+                .into(),
                 backend: POWER_BACKEND.into(),
                 elevation_required: true,
                 elapsed_ms: 0,
                 previous: prev,
                 current: serde_json::to_value(&scheduled).ok(),
-                message: format!(
-                    "Scheduled FreeBSD {label} in {delay_secs}s via `{native_action}` (cancelable via `s2 run power.cancel`)."
-                ),
+                message: scheduler.description(&scheduled),
                 native_action: Some(native_action.to_owned()),
                 inspect_cmd: Some("s2 get power".into()),
             })

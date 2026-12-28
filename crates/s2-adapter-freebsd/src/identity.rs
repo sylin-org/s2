@@ -73,7 +73,10 @@ pub fn build_adapter_info(caller_user: String, elevation: ElevationLevel) -> Ada
         arch: normalize_host_arch(),
         caller_user,
         elevation,
-        capabilities: FREEBSD_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
+        capabilities: FREEBSD_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
     }
 }
 

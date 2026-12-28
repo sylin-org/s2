@@ -18,9 +18,7 @@ pub fn namespace_get(
     if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
         && matches!(
             col.as_str(),
-            "system.audio.inventory"
-                | "system.audio.playback"
-                | "system.audio.recording"
+            "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
         )
     {
         return audio::get_audio_device_item(path, col, item_key);
@@ -80,9 +78,7 @@ pub fn namespace_set(
     if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
         && matches!(
             col.as_str(),
-            "system.audio.inventory"
-                | "system.audio.playback"
-                | "system.audio.recording"
+            "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
         )
     {
         return audio::set_audio_device_item(path, col, item_key, args, dry_run);

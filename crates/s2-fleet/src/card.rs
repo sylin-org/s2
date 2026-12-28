@@ -1,8 +1,8 @@
 use crate::S2_MDNS_SERVICE_TYPE;
 use crate::advertise;
-use std::net::{IpAddr,Ipv4Addr};
 use mdns_sd::ServiceInfo;
 use s2_spec::MachineCard;
+use std::net::{IpAddr, Ipv4Addr};
 
 pub(crate) fn service_info_to_card(info: &ServiceInfo) -> Option<MachineCard> {
     let instance_id = extract_instance_id(info.get_fullname(), info.get_type());

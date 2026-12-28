@@ -1,9 +1,7 @@
 use crate::cmd::{CMD_TIMEOUT, run_cmd_capture};
 use crate::host::parse_sysctl_kv;
 use s2_engine::S2Error;
-use s2_spec::{
-    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
-};
+use s2_spec::{MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom};
 
 const MEMORY_SYSCTL_ARGS: &[&str] = &[
     "-i",
@@ -128,7 +126,9 @@ pub fn memory_pools_from_sysctl(raw: &FreeBsdMemorySysctl) -> Vec<MemoryPool> {
     let swap_total_mb = raw.swap_total / MIB;
     let swap_reserved_mb = raw.swap_reserved / MIB;
     let commit_total_mb = total_mb.saturating_add(swap_total_mb);
-    let commit_used_mb = used_mb.saturating_add(swap_reserved_mb).min(commit_total_mb);
+    let commit_used_mb = used_mb
+        .saturating_add(swap_reserved_mb)
+        .min(commit_total_mb);
     let commit_available_mb = commit_total_mb.saturating_sub(commit_used_mb);
 
     let commit_pool = MemoryPool::from_measured(

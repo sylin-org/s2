@@ -92,7 +92,7 @@ pub(super) fn query_result_next_line(domain: &str, rows: &[Value]) -> String {
         }
     } else if domain == "system.capability.inventory" {
         format_next(&["s2 describe <resource>", "s2 describe", "s2 this"])
-    } else if !matches!(s2_spec::ResourcePath::resolve(domain),Some(r) if r.node().keyed_watch) {
+    } else if !matches!(s2_spec::ResourcePath::resolve(domain),Some(r) if r.node().keyed_watch()) {
         let desc_cmd = format!("s2 describe {domain}");
         format_next(&[&desc_cmd, "s2 capability.inventory"])
     } else {
@@ -318,6 +318,12 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
             }
         }
         NamespaceValue::Subtree { entries } => {
+            if s2_spec::Catalog::lookup(&report.namespace).is_some_and(|n| !n.ops.is_empty())
+                && let Some(text) =
+                    super::receipt::operation_report(&report.namespace, json!(entries), false)
+            {
+                return text;
+            }
             if entries.is_empty() {
                 let _ = writeln!(out, "  (empty)");
             } else {

@@ -26,8 +26,11 @@ pub fn build_capabilities(probe: &FreeBsdNamespaceProbe) -> Vec<NamespaceDescrip
             if probe.audio == AudioBackend::None {
                 continue;
             }
-            // OSS mixer does not provide real-time PCM spectrum capture yet; omit spectrum stream honestly.
-            if desc.namespace == "system.audio.playback.spectrum" {
+            // The live catalog declares stream boundaries separately from the mixer.
+            if matches!(
+                desc.namespace.as_str(),
+                "system.audio.playback.spectrum" | "system.audio.playback.samples"
+            ) {
                 continue;
             }
             out.push(desc);
@@ -111,5 +114,110 @@ pub(crate) fn capability_unavailable(
 
 pub fn namespace_capabilities(cache: &Mutex<Option<CachedProbe>>) -> Vec<NamespaceDescriptor> {
     let probe = resolve_probe(cache);
-    build_capabilities(&probe)
+    let mut out = build_capabilities(&probe);
+    if cache
+        .lock()
+        .is_ok_and(|c| c.as_ref().is_some_and(|c| c.pinned))
+    {
+        return out;
+    }
+    let input = std::fs::read_to_string("/dev/sndstat")
+        .ok()
+        .map(|text| crate::audio::parse_sndstat(&text).iter().any(|d| d.has_rec));
+    // The catalog otherwise derives these streams from mixer inventory.
+    // A playback mixer is not a monitor and says nothing about microphone inputs.
+    for path in [
+        "system.audio.recording.samples",
+        "system.audio.recording.spectrum",
+        "system.audio.playback.samples",
+        "system.audio.playback.spectrum",
+    ] {
+        let mut d = s2_spec::context::meta::resource_descriptor(path, "freebsd/oss-mixer");
+        if path.starts_with("system.audio.playback.") {
+            d.availability.implemented = false;
+            d.availability.unavailable_reason = Some(
+                "The OSS mixer has no playback monitor. Select a recording input instead.".into(),
+            );
+        } else {
+            d.availability.hardware_present = input;
+            if input == Some(false) {
+                d.availability.unavailable_reason = Some(
+                    "OSS reports no recording input. Check /dev/sndstat for a recording endpoint."
+                        .into(),
+                );
+            } else if input.is_none() || s2_media::ffmpeg::process::executable("ffmpeg").is_none() {
+                d.availability.implemented = false;
+                d.availability.unavailable_reason = Some(if input.is_none() {
+                    "Cannot verify OSS inputs. Check access to /dev/sndstat."
+                } else { "Preview the required codec installation with s2 setup media --enable media-codecs." }.into());
+            }
+        }
+        out.push(d);
+    }
+    let session = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("DISPLAY").is_ok_and(|v| v.starts_with(':'));
+    let unavailable = |d: &mut NamespaceDescriptor| {
+        if !session {
+            d.availability.session_available = Some(false);
+            d.availability.unavailable_reason =
+                Some("Run from the signed-in local graphical session.".into());
+        } else {
+            d.availability.implemented = false;
+            d.availability.unavailable_reason =
+                Some("Check the desktop provider in the signed-in session.".into());
+        }
+    };
+    if crate::clipboard::provider().is_none() {
+        for mut d in wave1_namespace_descriptors("none", "none", "none", crate::clipboard::BACKEND)
+        {
+            if crate::clipboard::owns(&d.namespace) && !d.namespace.ends_with(".clear") {
+                d.access = s2_spec::NamespaceAccess::Ro;
+                unavailable(&mut d);
+                out.push(d);
+            }
+        }
+    }
+    if let Some(tool) = crate::clipboard::provider() {
+        for mut d in wave1_namespace_descriptors("none", "none", "none", tool) {
+            if crate::clipboard::owns(&d.namespace)
+                && !d.namespace.ends_with(".clear")
+                && !(tool == "xsel" && d.namespace.ends_with(".formats"))
+            {
+                d.access = s2_spec::NamespaceAccess::Ro;
+                out.push(d)
+            }
+        }
+    }
+    if std::path::Path::new("/dev/ttyv0").exists() {
+        out.extend(s2_spec::console_descriptors(
+            "freebsd/vt",
+            false,
+            None,
+            Some("vt(4) exposes terminal metadata only."),
+        ));
+    }
+    if let Some(backend) = crate::display::backend() {
+        out.extend(
+            s2_spec::display_namespace_descriptors(backend)
+                .into_iter()
+                .filter(|d| {
+                    backend != "freebsd/grim"
+                        || matches!(
+                            d.namespace.as_str(),
+                            "system.display.capture" | "system.display.preview"
+                        )
+                }),
+        );
+    } else {
+        for mut d in s2_spec::display_namespace_descriptors("freebsd/desktop") {
+            if matches!(
+                d.namespace.as_str(),
+                "system.display.capture" | "system.display.preview" | "system.display.inventory"
+            ) {
+                unavailable(&mut d);
+                out.push(d);
+            }
+        }
+    }
+    out
 }

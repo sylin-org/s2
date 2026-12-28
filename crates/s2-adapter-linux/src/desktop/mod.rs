@@ -17,9 +17,9 @@ pub mod wlroots;
 pub(crate) mod wlroots_seat;
 pub mod x11;
 
-use crate::probe::{AppearanceBackend, CachedProbe, LinuxNamespaceProbe, resolve_probe};
-use crate::command::{CmdOutput, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env};
 use crate::capabilities::capability_unavailable;
+use crate::command::{CmdOutput, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env};
+use crate::probe::{AppearanceBackend, CachedProbe, LinuxNamespaceProbe, resolve_probe};
 use s2_engine::S2Error;
 use s2_engine::display::{EncodedDisplayImage, RawDisplayImage, resize_rgb_aspect, rgb_to_gray};
 use s2_spec::{DisplayCaptureOptions, DisplayColorMode, DisplayMonitorRecord};
@@ -576,10 +576,7 @@ pub(crate) fn run_display_cmd(
     max_stdout_bytes: usize,
 ) -> Result<CmdOutput, String> {
     let owned_env = display_child_env();
-    let env_refs: Vec<(&str, &str)> = owned_env
-        .iter()
-        .map(|(k, v)| (*k, v.as_str()))
-        .collect();
+    let env_refs: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     run_cmd_capture_bounded_with_env(program, args, &env_refs, timeout, max_stdout_bytes)
 }
 
@@ -686,7 +683,10 @@ pub fn probe_drm_display_power(sys_root: &Path) -> DrmDisplayPower {
 
 /// Parses `loginctl show-session <id> -p LockedHint --value` output (`yes`/`true`/`1`).
 pub fn parse_locked_hint(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "yes" | "true" | "1"
+    )
 }
 
 fn is_graphical_session_locked() -> bool {
@@ -698,13 +698,7 @@ fn is_graphical_session_locked() -> bool {
     }
     let Ok(out) = run_cmd_capture_bounded_with_env(
         "loginctl",
-        &[
-            "show-session",
-            &session_id,
-            "-p",
-            "LockedHint",
-            "--value",
-        ],
+        &["show-session", &session_id, "-p", "LockedHint", "--value"],
         &[],
         Duration::from_millis(1_000),
         4 * 1024,
@@ -747,9 +741,7 @@ pub fn diagnose_display_capture_failure(sys_root: &Path, raw_error: &str) -> Str
 fn enrich_capture_error_with_diagnostics(err: S2Error) -> S2Error {
     let sys_root = Path::new("/sys");
     match err {
-        S2Error::Adapter(msg) => {
-            S2Error::Adapter(diagnose_display_capture_failure(sys_root, &msg))
-        }
+        S2Error::Adapter(msg) => S2Error::Adapter(diagnose_display_capture_failure(sys_root, &msg)),
         S2Error::CapabilityUnavailable {
             namespace,
             host,
@@ -878,11 +870,17 @@ pub fn resolve_target_monitor<'a>(
     monitor_key: Option<&str>,
 ) -> Result<Option<&'a DisplayMonitorRecord>, S2Error> {
     let Some(raw_key) = monitor_key.map(str::trim).filter(|k| !k.is_empty()) else {
-        return Ok(monitors.iter().find(|m| m.primary).or_else(|| monitors.first()));
+        return Ok(monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first()));
     };
 
     if raw_key.eq_ignore_ascii_case("primary") {
-        return Ok(monitors.iter().find(|m| m.primary).or_else(|| monitors.first()));
+        return Ok(monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first()));
     }
 
     monitors
@@ -1032,7 +1030,10 @@ pub(crate) fn maybe_crop_to_monitor(
     }
 }
 
-pub(crate) fn read_bounded_file(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_file(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("failed to stat capture file `{}`: {e}", path.display()))?;
     if meta.len() > max_bytes as u64 {
@@ -1313,11 +1314,7 @@ pub fn capture_display_screenshot(
         match adapter.capture_rgb(host, &probe, &monitors, target) {
             Ok(Some((src_w, src_h, raw_rgb))) => {
                 return Ok(finalize_captured_image(
-                    monitor_id,
-                    src_w,
-                    src_h,
-                    raw_rgb,
-                    opts,
+                    monitor_id, src_w, src_h, raw_rgb, opts,
                 ));
             }
             Ok(None) => {}
@@ -1560,7 +1557,10 @@ fn run_cmd_with_stdin_capture_bounded(
 
     if !status.success() {
         let err_text = String::from_utf8_lossy(&stderr);
-        return Err(format!("`{program}` exited with error: {}", err_text.trim()));
+        return Err(format!(
+            "`{program}` exited with error: {}",
+            err_text.trim()
+        ));
     }
 
     Ok(stdout)
@@ -1596,8 +1596,12 @@ fn encode_display_image_with_probe(
         && target_w > 0
         && target_w < img.width
     {
-        let (rw, rh, rgb) =
-            resize_rgb_aspect(&img.rgb[..expected_src_rgb], img.width, img.height, target_w);
+        let (rw, rh, rgb) = resize_rgb_aspect(
+            &img.rgb[..expected_src_rgb],
+            img.width,
+            img.height,
+            target_w,
+        );
         Some(RawDisplayImage {
             monitor_id: img.monitor_id.clone(),
             width: rw,
@@ -2201,8 +2205,12 @@ mod tests {
 
     #[test]
     fn display_session_socket_and_crop_helpers_are_deterministic() {
-        let proc_status = "Name:\ts2\nUmask:\t0022\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
-        assert_eq!(parse_effective_uid_from_proc_status(proc_status), Some(1001));
+        let proc_status =
+            "Name:\ts2\nUmask:\t0022\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(
+            parse_effective_uid_from_proc_status(proc_status),
+            Some(1001)
+        );
         assert_eq!(parse_effective_uid_from_proc_status("Name:\ts2\n"), None);
 
         assert!(is_wayland_socket_name("wayland-0"));
@@ -2317,7 +2325,10 @@ mod tests {
             }
         );
 
-        assert_eq!(parse_proc_environ_desktop_vars(b""), DesktopProcEnv::default());
+        assert_eq!(
+            parse_proc_environ_desktop_vars(b""),
+            DesktopProcEnv::default()
+        );
 
         // Desktop process matching covers both full names and Linux 15-char comm truncations.
         assert!(desktop_process_rank("cosmic-session").is_some());
@@ -2369,16 +2380,15 @@ mod tests {
         );
 
         // `diagnose_display_capture_failure` enriches timeout errors with DPMS sleep hint.
-        let enriched = diagnose_display_capture_failure(
-            &root,
-            "`cosmic-screenshot` timed out after 10000ms",
-        );
+        let enriched =
+            diagnose_display_capture_failure(&root, "`cosmic-screenshot` timed out after 10000ms");
         assert!(
             enriched.contains("`cosmic-screenshot` timed out after 10000ms"),
             "missing raw error: {enriched}"
         );
         assert!(
-            enriched.contains("display output(s) [HDMI-A-2] are in DPMS Off/Standby power-save mode"),
+            enriched
+                .contains("display output(s) [HDMI-A-2] are in DPMS Off/Standby power-save mode"),
             "missing DPMS hint: {enriched}"
         );
 
@@ -2416,7 +2426,10 @@ mod tests {
         let all = probe_virtual_display_runtimes(&["Xvfb", "sway", "cage", "weston"]);
         assert!(all.available);
         assert_eq!(all.backend, "linux/virtual-weston-headless");
-        assert_eq!(all.detected_runtimes, vec!["weston", "cage", "sway", "Xvfb"]);
+        assert_eq!(
+            all.detected_runtimes,
+            vec!["weston", "cage", "sway", "Xvfb"]
+        );
         assert!(all.reason.is_none());
 
         let cage = probe_virtual_display_runtimes(&["Xvfb", "cage", "sway"]);

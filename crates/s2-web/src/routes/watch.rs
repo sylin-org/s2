@@ -92,11 +92,11 @@ pub(crate) fn build_watch_url(spec: &WatchSpec) -> String {
         }
     } else if let Some(ref ns) = spec.namespace {
         parts.push(ns.canonical.clone());
-        let default_iv = if ns.canonical == "system.events" {
-            s2_engine::default_system_events_interval()
-        } else {
-            s2_engine::default_watch_interval()
-        };
+        let default_iv = spec
+            .domain
+            .node()
+            .watch
+            .map_or_else(s2_engine::default_watch_interval, |c| c.interval);
         if spec.interval != default_iv {
             parts.push(format!("every {}ms", spec.interval.as_millis()));
         }

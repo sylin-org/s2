@@ -33,7 +33,7 @@ impl PackagesAdapter for WindowsAdapter {
     }
 
     fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
-        Ok(packages::list_package_updates())
+        packages::list_package_updates()
     }
 
     fn package_action(

@@ -213,6 +213,7 @@ impl SetupReport {
             ..self.clone()
         };
         out.recompute_summary();
+        out.ready_for_fleet = self.ready_for_fleet;
         out
     }
 }
@@ -258,12 +259,11 @@ mod tests {
                     requires_elevation: true,
                     elevation_tool: "sudo".into(),
                     impact_without: "Local CLI and localhost web console work normally.".into(),
-                    unlocks: "LAN mDNS discovery and remote `s2 peer.inventory` fleet queries.".into(),
+                    unlocks: "LAN mDNS discovery and remote `s2 peer.inventory` fleet queries."
+                        .into(),
                     detected_detail: "firewall.service active; 7722/tcp blocked".into(),
                     native_commands: vec!["sudo nixos-rebuild switch".into()],
-                    config_snippet: Some(
-                        "networking.firewall.allowedTCPPorts = [ 7722 ];".into(),
-                    ),
+                    config_snippet: Some("networking.firewall.allowedTCPPorts = [ 7722 ];".into()),
                     auto_applicable: false,
                 },
                 SetupCheckItem {
@@ -292,6 +292,6 @@ mod tests {
 
         let media_only = report.filter_category(SetupCategory::media_desktop);
         assert_eq!(media_only.items.len(), 1);
-        assert!(media_only.ready_for_fleet);
+        assert!(!media_only.ready_for_fleet);
     }
 }

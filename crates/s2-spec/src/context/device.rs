@@ -2,15 +2,16 @@
 mod model;
 pub use model::*;
 
-use crate::catalog::{Access, ContextModule, Shape, node};
+use crate::PolicyVerb::*;
+use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "device",
     nodes: &[
-        node("system.device", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Hardware discovery summary by class and coverage."),
-        node("system.device.inventory", Shape::Inventory, "DeviceRecord", Access::Shared, Some(crate::catalog::bind::<crate::DeviceRecord>()), "Hardware topology including bus, ports, parent, binding state, driver service and observed exports.").with_fields(device_record_field).keyed_watch(),
-        node("system.device/k.exports", Shape::Table, "DeviceExport", Access::Shared, Some(crate::catalog::bind::<crate::DeviceExport>()), "Preserve existential having exports and target references.").with_fields(device_export_field),
+        node("system.device", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Hardware discovery summary by class and coverage."),
+        node("system.device.inventory", Shape::Inventory, &[Read], "DeviceRecord", Access::Shared, Some(crate::catalog::bind::<crate::DeviceRecord>()), "Hardware topology including bus, ports, parent, binding state, driver service and observed exports.").with_fields(device_record_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","class","name","binding","port.connector","link_detail","bus.bottlenecked","parent_id","export_target","driver_service"]),
+        node("system.device/k.exports", Shape::Table, &[Read], "DeviceExport", Access::Shared, Some(crate::catalog::bind::<crate::DeviceExport>()), "Preserve existential having exports and target references.").with_fields(device_export_field),
     ],
     monikers: &[],
 };

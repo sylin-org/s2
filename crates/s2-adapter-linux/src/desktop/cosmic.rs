@@ -11,8 +11,8 @@ use super::{
     finalize_monitors, maybe_crop_to_monitor, run_display_cmd, sanitize_refresh_hz, sanitize_scale,
     strip_file_uri,
 };
-use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use crate::command::{command_in_path, non_empty_env};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 use std::borrow::Cow;
@@ -995,9 +995,9 @@ impl LinuxDesktopAdapter for CosmicDesktopAdapter {
                 Ok(img) => return Ok(Some(img)),
                 Err(portal_err) => {
                     return match primary_err {
-                        Some(prev) => Err(S2Error::Adapter(format!(
-                            "{prev}; fallback {portal_err}"
-                        ))),
+                        Some(prev) => {
+                            Err(S2Error::Adapter(format!("{prev}; fallback {portal_err}")))
+                        }
                         None => Err(portal_err),
                     };
                 }
@@ -1012,7 +1012,8 @@ impl LinuxDesktopAdapter for CosmicDesktopAdapter {
 
     fn read_theme(&self, fallback: &str) -> String {
         let home = current_home_dir();
-        if let Some(raw) = read_cosmic_config_file(home.as_deref(), COSMIC_THEME_MODE_APP, "is_dark")
+        if let Some(raw) =
+            read_cosmic_config_file(home.as_deref(), COSMIC_THEME_MODE_APP, "is_dark")
             && let Some(is_dark) = parse_cosmic_is_dark(&raw)
         {
             return if is_dark {
@@ -1096,8 +1097,7 @@ impl LinuxDesktopAdapter for CosmicDesktopAdapter {
                         .into(),
                 )
             })?;
-            let existing =
-                read_cosmic_config_file(Some(&home_dir), COSMIC_BACKGROUND_APP, "all");
+            let existing = read_cosmic_config_file(Some(&home_dir), COSMIC_BACKGROUND_APP, "all");
             let updated = update_cosmic_background_ron(existing.as_deref(), img_path, fit);
             let target = cosmic_user_config_path(&home_dir, COSMIC_BACKGROUND_APP, "all");
             write_file_atomic(&target, &updated)?;
@@ -1373,19 +1373,21 @@ DP-2 (enabled)
         let bg_stretch = "(output: \"all\", source: Path(\"/tmp/bg.png\"), scaling_mode: Stretch)";
         assert_eq!(
             parse_cosmic_background_ron(bg_stretch),
-            (Some("/tmp/bg.png".to_owned()), Some("fill".to_owned()), None)
+            (
+                Some("/tmp/bg.png".to_owned()),
+                Some("fill".to_owned()),
+                None
+            )
         );
 
         // Solid color background: Color(Single((r, g, b))) and Color(Single([r, g, b])).
-        let bg_color_tuple =
-            "(output: \"all\", source: Color(Single((0.3882353, 0.8156863, 0.8745098))), scaling_mode: Zoom)";
+        let bg_color_tuple = "(output: \"all\", source: Color(Single((0.3882353, 0.8156863, 0.8745098))), scaling_mode: Zoom)";
         assert_eq!(
             parse_cosmic_background_ron(bg_color_tuple),
             (None, Some("cover".to_owned()), Some("#63d0df".to_owned()))
         );
 
-        let bg_color_array =
-            "(output: \"all\", source: Color(Single([0.10588235, 0.10588235, 0.10588235])), scaling_mode: Fit)";
+        let bg_color_array = "(output: \"all\", source: Color(Single([0.10588235, 0.10588235, 0.10588235])), scaling_mode: Fit)";
         assert_eq!(
             parse_cosmic_background_ron(bg_color_array),
             (None, Some("contain".to_owned()), Some("#1b1b1b".to_owned()))
@@ -1462,11 +1464,17 @@ DP-2 (enabled)
         });
         assert_eq!(probe.appearance, AppearanceBackend::CosmicConfig);
         assert_eq!(probe.appearance.label(), "linux/cosmic-config");
-        assert_eq!(display_backend_for_probe(&probe), Some("linux/cosmic-wayland"));
+        assert_eq!(
+            display_backend_for_probe(&probe),
+            Some("linux/cosmic-wayland")
+        );
 
         let desktop = resolve_desktop(&probe);
         assert_eq!(desktop.id(), "cosmic");
-        assert_eq!(desktop.appearance_backend(), AppearanceBackend::CosmicConfig);
+        assert_eq!(
+            desktop.appearance_backend(),
+            AppearanceBackend::CosmicConfig
+        );
     }
 
     #[test]
@@ -1490,9 +1498,7 @@ DP-2 (enabled)
             ))
         );
         assert_eq!(
-            parse_cosmic_screenshot_stdout_path(
-                "file:///tmp/s2-cosmic-1234-1/Screenshot.png\n"
-            ),
+            parse_cosmic_screenshot_stdout_path("file:///tmp/s2-cosmic-1234-1/Screenshot.png\n"),
             Some(PathBuf::from("/tmp/s2-cosmic-1234-1/Screenshot.png"))
         );
         assert_eq!(parse_cosmic_screenshot_stdout_path("   \n"), None);
@@ -1556,10 +1562,7 @@ DP-2 (enabled)
             wp_action.contains("Path(\"/home/user/orion.jpg\")"),
             "got: {wp_action}"
         );
-        assert!(
-            wp_action.contains("scaling_mode: Fit"),
-            "got: {wp_action}"
-        );
+        assert!(wp_action.contains("scaling_mode: Fit"), "got: {wp_action}");
         assert!(
             wp_action.contains("com.system76.CosmicBackground") && wp_action.contains("all"),
             "got: {wp_action}"
@@ -1597,7 +1600,8 @@ DP-2 (enabled)
 
         // Write `CosmicBackground/v1/all` and update it non-destructively.
         let bg_path = cosmic_user_config_path(fake_home, COSMIC_BACKGROUND_APP, "all");
-        let initial_bg = update_cosmic_background_ron(None, "/usr/share/backgrounds/a.jpg", "cover");
+        let initial_bg =
+            update_cosmic_background_ron(None, "/usr/share/backgrounds/a.jpg", "cover");
         write_file_atomic(&bg_path, &initial_bg).unwrap();
         let loaded_bg =
             read_cosmic_config_file(Some(fake_home), COSMIC_BACKGROUND_APP, "all").unwrap();

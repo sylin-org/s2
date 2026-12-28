@@ -5,15 +5,15 @@ fn loginctl_and_who_parsers_distinguish_session_uptime_and_headless_zero() {
     let now_ms = parse_systemd_timestamp_ms("Mon 2026-04-20 12:00:00 UTC").unwrap();
 
     let list_out = "\
-  2 1000 leo   seat0 tty2
-  5 1000 leo         pts/0
+  2 1000 sam   seat0 tty2
+  5 1000 sam         pts/0
   9 1001 bob         pts/1
 ";
     let ids = parse_loginctl_list_sessions(list_out);
     assert_eq!(ids, vec!["2", "5", "9"]);
 
     let show_wayland = "\
-Name=leo
+Name=sam
 Type=wayland
 Seat=seat0
 TTY=tty2
@@ -23,7 +23,7 @@ LockedHint=no
 Remote=no
 ";
     let show_ssh = "\
-Name=leo
+Name=sam
 Type=tty
 Seat=
 TTY=pts/0
@@ -55,7 +55,7 @@ Remote=yes
 
     let ov = build_session_overview(InitSystem::Systemd, vec![s2, s1, s3]);
     assert_eq!(ov.active_count, 2, "closing sessions must be excluded");
-    assert_eq!(ov.primary_user.as_deref(), Some("leo"));
+    assert_eq!(ov.primary_user.as_deref(), Some("sam"));
     assert_eq!(ov.uptime_secs, Some(7_200));
     assert_eq!(ov.locked, Some(false));
     assert!(ov.lock_supported);
@@ -111,7 +111,7 @@ fn session_lock_dry_run_and_headless_refusal_behave_honestly() {
         InitSystem::Systemd,
         vec![SessionEntry {
             id: "42".into(),
-            user: "leo".into(),
+            user: "sam".into(),
             session_type: "wayland".into(),
             seat: Some("seat0".into()),
             tty: Some("tty2".into()),
@@ -140,9 +140,7 @@ fn session_lock_dry_run_and_headless_refusal_behave_honestly() {
         Err(S2Error::CapabilityUnavailable { .. })
     ));
 
-    // Non-systemd refuses honestly
-    assert!(matches!(
-        execute_session_lock_with_overview(InitSystem::OpenRc, &graphical, true),
-        Err(S2Error::CapabilityUnavailable { .. })
-    ));
+    // Non-systemd hosts may provide elogind.
+    let plan = execute_session_lock_with_overview(InitSystem::OpenRc, &graphical, true);
+    assert_eq!(plan.is_ok(), crate::command::command_in_path("loginctl"));
 }

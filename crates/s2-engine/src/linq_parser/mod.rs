@@ -31,16 +31,14 @@ use crate::pipeline::{
 };
 use crate::watch::{
     ConsoleWatchTarget, DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
-    default_console_watch_interval, default_display_watch_interval, default_spectrum_interval,
-    default_system_events_interval, default_watch_interval, serde_domain,
+    default_console_watch_interval, default_watch_interval, serde_domain,
 };
-use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
+use linqr::entity::{ColType, ColumnDef, Schema};
 use linqr_wire::WireQuery;
 use s2_spec::{
     AudioChannelLayout, AudioDirection, AudioSpectrumFrame, DisplayCaptureOptions,
     DisplayColorMode, DisplayCompression, DisplayPreviewFrame, NamespacePath, ResourcePath,
-    SetupCategory, SpectrumOptions, SystemEventRecord, WorkloadProfile, WorkloadSpec,
-    parse_capacity_mb,
+    SetupCategory, SpectrumOptions, WorkloadProfile, WorkloadSpec, parse_capacity_mb,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -458,7 +456,7 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if target_host.is_empty() {
             return Err(S2Error::Parse {
                 message: "`fleet/<target>` requires a peer host name or `all`".into(),
-                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all package.updates`, `s2 fleet/all run update.apply --dry-run`, or `s2 fleet/test-popos get power`.".into(),
+                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all package.updates`, `s2 fleet/all run update.apply --dry-run`, or `s2 fleet/office-laptop get power`.".into(),
             });
         }
         if tail.first().is_some_and(|t| {

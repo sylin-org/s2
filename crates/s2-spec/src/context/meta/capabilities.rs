@@ -301,6 +301,8 @@ pub struct NamespaceDescriptor {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub params: Vec<ParamSpec>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub ops: Vec<crate::catalog::OperationDescriptor>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub item_properties: Vec<ItemPropertySpec>,
 }
 

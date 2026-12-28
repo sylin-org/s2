@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod directories;
 pub use catalog::{Catalog, ResourcePath};
 pub mod context;
 pub mod contract;
@@ -316,7 +317,7 @@ mod tests {
 
     fn sample_machine_card() -> MachineCard {
         MachineCard {
-            id: "leo-desktop-01".into(),
+            id: "workstation-01".into(),
             address: "192.168.1.10".into(),
             port: 7722,
             os: "windows".into(),
@@ -394,7 +395,7 @@ mod tests {
             "expected compact single-UDP mDNS TXT <= 400 bytes, got {encoded_bytes}"
         );
 
-        let decoded = MachineCard::from_mdns_txt("leo-desktop-01", "192.168.1.10", 7722, &txt)
+        let decoded = MachineCard::from_mdns_txt("workstation-01", "192.168.1.10", 7722, &txt)
             .expect("lossless mDNS decode");
         assert_eq!(decoded, card);
 
@@ -406,7 +407,7 @@ mod tests {
             "NVIDIA RTX 6000 Ada Generation Workstation Edition With Extra Labels".into();
         let long_txt = long_card.to_mdns_txt();
         let long_decoded =
-            MachineCard::from_mdns_txt("leo-desktop-01", "192.168.1.10", 7722, &long_txt)
+            MachineCard::from_mdns_txt("workstation-01", "192.168.1.10", 7722, &long_txt)
                 .expect("truncated decode");
         assert!(long_decoded.cpu_brand.chars().count() <= 48);
         assert!(long_decoded.gpu.chars().count() <= 48);
@@ -453,7 +454,7 @@ mod tests {
         // Legacy MachineCard JSON without `trust` or `https_url` deserializes cleanly.
         let legacy_json = serde_json::json!({
             "id": "legacy-node",
-            "address": "192.168.1.44",
+            "address": "192.0.2.44",
             "port": 7722,
             "os": "linux",
             "distro": "Debian 13",
@@ -484,7 +485,7 @@ mod tests {
         // Even if someone encodes a Verified card to mDNS TXT, decoding always yields Ambient.
         let txt = verified_card.to_mdns_txt();
         let decoded =
-            MachineCard::from_mdns_txt("verified-node", "192.168.1.44", 7722, &txt).unwrap();
+            MachineCard::from_mdns_txt("verified-node", "192.0.2.44", 7722, &txt).unwrap();
         assert_eq!(decoded.trust, CardTrust::Ambient);
         assert!(decoded.https_url.is_empty());
 

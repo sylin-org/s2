@@ -117,7 +117,7 @@ impl S2Engine {
                 q,
                 details,
             ),
-            "system.substrate.uptime" => value(path, json!(self.substrate_info().uptime_secs)),
+            "system.substrate.uptime" => self.value(path, json!(self.substrate_info().uptime_secs)),
             "system.session.uptime" | "system.session.locked" => {
                 let s = self.adapter.session_overview()?;
                 let entry = path
@@ -130,7 +130,7 @@ impl S2Engine {
                             .ok_or_else(|| missing(path))
                     })
                     .transpose()?;
-                value(
+                self.value(
                     path,
                     if name.ends_with("uptime") {
                         json!(entry.map(|e| e.uptime_secs).or(s.uptime_secs))
@@ -148,14 +148,6 @@ impl S2Engine {
             .adapter
             .session_overview()
             .map_err(|e| self.enrich_capability_unavailable(e))?;
-
-        let backend = self
-            .adapter
-            .namespace_capabilities()
-            .into_iter()
-            .find(|d| d.namespace == "system.session")
-            .map(|d| d.backend)
-            .unwrap_or_else(|| self.adapter.info().adapter_id);
 
         if path.canonical == "system.session" {
             let mut entries = std::collections::BTreeMap::new();
@@ -185,14 +177,7 @@ impl S2Engine {
                 serde_json::json!(overview.lock_supported),
             );
             entries.insert("sessions".into(), serde_json::json!(overview.sessions));
-            Ok(S2Response::NamespaceRead(NamespaceReadReport {
-                namespace: path.canonical.clone(),
-                kind: NamespaceKind::Subtree,
-                access: NamespaceAccess::Ro,
-                sensitivity: NamespaceSensitivity::Public,
-                backend,
-                value: NamespaceValue::Subtree { entries },
-            }))
+            self.read_report(path, NamespaceValue::Subtree { entries })
         } else {
             let mut entries = std::collections::BTreeMap::new();
             entries.insert(
@@ -217,20 +202,13 @@ impl S2Engine {
                 serde_json::json!(overview.started_at_ms),
             );
             entries.insert("locked".into(), serde_json::json!(overview.locked));
-            Ok(S2Response::NamespaceRead(NamespaceReadReport {
-                namespace: path.canonical.clone(),
-                kind: NamespaceKind::Property,
-                access: NamespaceAccess::Ro,
-                sensitivity: NamespaceSensitivity::Public,
-                backend,
-                value: NamespaceValue::Subtree { entries },
-            }))
+            self.read_report(path, NamespaceValue::Subtree { entries })
         }
     }
 
     fn execute_substrate_get(&self, path: &NamespacePath) -> Result<S2Response, S2Error> {
         let info = self.substrate_info();
-        let backend = self.adapter.info().adapter_id;
+
         if path.canonical == "system.substrate" {
             let mut entries = std::collections::BTreeMap::new();
             entries.insert("version".into(), serde_json::json!(info.version));
@@ -255,14 +233,7 @@ impl S2Engine {
             );
             entries.insert("elevation".into(), serde_json::json!(info.elevation));
             entries.insert("caller_user".into(), serde_json::json!(info.caller_user));
-            Ok(S2Response::NamespaceRead(NamespaceReadReport {
-                namespace: path.canonical.clone(),
-                kind: NamespaceKind::Subtree,
-                access: NamespaceAccess::Ro,
-                sensitivity: NamespaceSensitivity::Public,
-                backend,
-                value: NamespaceValue::Subtree { entries },
-            }))
+            self.read_report(path, NamespaceValue::Subtree { entries })
         } else {
             let mut entries = std::collections::BTreeMap::new();
             entries.insert("uptime_secs".into(), serde_json::json!(info.uptime_secs));
@@ -276,14 +247,7 @@ impl S2Engine {
             );
             entries.insert("pid".into(), serde_json::json!(info.pid));
             entries.insert("version".into(), serde_json::json!(info.version));
-            Ok(S2Response::NamespaceRead(NamespaceReadReport {
-                namespace: path.canonical.clone(),
-                kind: NamespaceKind::Property,
-                access: NamespaceAccess::Ro,
-                sensitivity: NamespaceSensitivity::Public,
-                backend,
-                value: NamespaceValue::Subtree { entries },
-            }))
+            self.read_report(path, NamespaceValue::Subtree { entries })
         }
     }
 

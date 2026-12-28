@@ -56,10 +56,7 @@ pub fn build_metrics(
         let label = if vram_pools.len() == 1 {
             format!("{} dedicated VRAM utilization", vram_pools[0].adapter)
         } else {
-            format!(
-                "Aggregate dedicated VRAM across {} GPUs",
-                vram_pools.len()
-            )
+            format!("Aggregate dedicated VRAM across {} GPUs", vram_pools.len())
         };
         samples.push(MetricSample::new(
             "gpu.vram",

@@ -28,8 +28,8 @@ use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFSourceReader, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformDrainComplete, METransformHaveOutput,
     METransformNeedInput, MF_E_INVALIDSTREAMNUMBER, MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_EVENT_FLAG_NO_WAIT, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
@@ -52,19 +52,19 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READERF_ENDOFSTREAM, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32,
     MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PCWSTR};
 
@@ -96,7 +96,10 @@ impl ThreadComGuard {
                 should_uninit: false,
             })
         } else {
-            Err(format!("CoInitializeEx failed with HRESULT 0x{:08X}", hr.0 as u32))
+            Err(format!(
+                "CoInitializeEx failed with HRESULT 0x{:08X}",
+                hr.0 as u32
+            ))
         }
     }
 }
@@ -224,8 +227,14 @@ fn read_activate_friendly_name(activate: &IMFActivate) -> String {
     }
     let mut buf = vec![0u16; (len as usize) + 1];
     let mut actual_len = 0u32;
-    if unsafe { activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, Some(&mut actual_len)) }
-        .is_ok()
+    if unsafe {
+        activate.GetString(
+            &MFT_FRIENDLY_NAME_Attribute,
+            &mut buf,
+            Some(&mut actual_len),
+        )
+    }
+    .is_ok()
     {
         from_wide_slice(&buf)
     } else {
@@ -342,8 +351,9 @@ fn create_sample_from_bytes(
             dst[..data.len()].copy_from_slice(data);
         }
         // SAFETY: `byte_len` bytes were written into `buffer`.
-        unsafe { buffer.SetCurrentLength(byte_len) }
-            .map_err(|e| S2Error::Adapter(format!("IMFMediaBuffer::SetCurrentLength failed: {e}")))?;
+        unsafe { buffer.SetCurrentLength(byte_len) }.map_err(|e| {
+            S2Error::Adapter(format!("IMFMediaBuffer::SetCurrentLength failed: {e}"))
+        })?;
     }
 
     // SAFETY: `buffer` is valid and owned by `sample` after `AddBuffer`.
@@ -369,27 +379,28 @@ fn create_empty_output_sample(capacity: u32) -> Result<IMFSample, S2Error> {
 
 fn read_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, S2Error> {
     // SAFETY: `sample` is a valid output `IMFSample` produced by `IMFTransform::ProcessOutput`.
-    let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-        .map_err(|e| S2Error::Adapter(format!("IMFSample::ConvertToContiguousBuffer failed: {e}")))?;
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|e| {
+        S2Error::Adapter(format!("IMFSample::ConvertToContiguousBuffer failed: {e}"))
+    })?;
     let locked = MfBufferLock::lock(&buffer)?;
     Ok(locked.as_slice().to_vec())
 }
 
-fn query_output_stream_mode(mft: &IMFTransform, min_buf_bytes: u32) -> Result<(bool, u32), S2Error> {
+fn query_output_stream_mode(
+    mft: &IMFTransform,
+    min_buf_bytes: u32,
+) -> Result<(bool, u32), S2Error> {
     // SAFETY: `mft` has both input and output media types configured on stream 0.
     let info = unsafe { mft.GetOutputStreamInfo(0) }
         .map_err(|e| S2Error::Adapter(format!("IMFTransform::GetOutputStreamInfo failed: {e}")))?;
-    let provides_flags = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+    let provides_flags =
+        (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
     let mft_provides_samples = (info.dwFlags & provides_flags) != 0;
     let buf_size = info.cbSize.max(min_buf_bytes);
     Ok((mft_provides_samples, buf_size))
 }
 
-fn read_blob_attribute(
-    media_type: &IMFMediaType,
-    key: &windows::core::GUID,
-) -> Option<Vec<u8>> {
+fn read_blob_attribute(media_type: &IMFMediaType, key: &windows::core::GUID) -> Option<Vec<u8>> {
     // SAFETY: `media_type` inherits `IMFAttributes`; `GetBlobSize` + `GetBlob` copy the attribute bytes.
     let size = unsafe { media_type.GetBlobSize(key) }.ok()? as usize;
     if size == 0 {
@@ -628,10 +639,19 @@ impl MfH264Encoder {
 
         // SAFETY: COM + MF are initialized; `CMSH264EncoderMFT` is built into Windows 10/11.
         let mft: IMFTransform =
-            unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| S2Error::Adapter(format!("CoCreateInstance(CMSH264EncoderMFT) failed: {e}")))?;
+            unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| S2Error::Adapter(format!("CoCreateInstance(CMSH264EncoderMFT) failed: {e}")),
+            )?;
 
-        Self::configure_mft(mft, "windows/mf-h264", false, width, height, fps, bitrate_kbps)
+        Self::configure_mft(
+            mft,
+            "windows/mf-h264",
+            false,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+        )
     }
 
     fn configure_mft(
@@ -875,11 +895,8 @@ impl MfH264Encoder {
         let max_bootstrap_frames = if self.is_async() { 4_i64 } else { 8_i64 };
 
         for idx in 0..max_bootstrap_frames {
-            let sample = create_sample_from_bytes(
-                &blank_nv12,
-                idx * frame_dur_100ns,
-                frame_dur_100ns,
-            )?;
+            let sample =
+                create_sample_from_bytes(&blank_nv12, idx * frame_dur_100ns, frame_dur_100ns)?;
 
             if self.is_async() {
                 self.wait_async_need_input_collecting(&mut found_sps, &mut found_pps)?;
@@ -1340,8 +1357,9 @@ impl MfAacEncoder {
 
         // SAFETY: COM + MF are initialized; `AACMFTEncoder` is built into Windows 10/11.
         let mft: IMFTransform =
-            unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| S2Error::Adapter(format!("CoCreateInstance(AACMFTEncoder) failed: {e}")))?;
+            unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| S2Error::Adapter(format!("CoCreateInstance(AACMFTEncoder) failed: {e}")),
+            )?;
 
         let block_align = u32::from(mft_channels) * 2;
         let pcm_avg_bytes_per_sec = mft_sample_rate.saturating_mul(block_align);
@@ -1378,7 +1396,10 @@ impl MfAacEncoder {
                 out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
                 out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, mft_sample_rate)?;
                 out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(mft_channels))?;
-                out_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_DEFAULT_AVG_BYTES_PER_SEC)?;
+                out_type.SetUINT32(
+                    &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                    AAC_DEFAULT_AVG_BYTES_PER_SEC,
+                )?;
                 out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
                 out_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
                 mft.SetOutputType(0, &out_type, 0)?;
@@ -1398,7 +1419,9 @@ impl MfAacEncoder {
             .and_then(|t| read_blob_attribute(&t, &MF_MT_USER_DATA))
             .and_then(|blob| (blob.len() > 12).then(|| blob[12..].to_vec()))
             .filter(|asc| !asc.is_empty())
-            .unwrap_or_else(|| aac_lc_audio_specific_config(mft_sample_rate, mft_channels).to_vec());
+            .unwrap_or_else(|| {
+                aac_lc_audio_specific_config(mft_sample_rate, mft_channels).to_vec()
+            });
 
         // 4. Start streaming.
         (|| -> windows::core::Result<()> {
@@ -1580,8 +1603,7 @@ impl AudioEncoderSession for MfAacEncoder {
         self.pcm_fifo.extend_from_slice(&pcm_bytes);
 
         let mut chunks = Vec::new();
-        let dur_100ns =
-            ((AAC_FRAME_SAMPLES as i64) * 10_000_000) / i64::from(self.mft_sample_rate);
+        let dur_100ns = ((AAC_FRAME_SAMPLES as i64) * 10_000_000) / i64::from(self.mft_sample_rate);
 
         let mut offset = 0usize;
         while self.pcm_fifo.len().saturating_sub(offset) >= self.frame_bytes {
@@ -1834,9 +1856,8 @@ fn create_mf_source_reader(normalized_path: &str) -> Result<IMFSourceReader, S2E
     // SAFETY: Standard Media Foundation attribute store creation.
     unsafe { MFCreateAttributes(&mut attrs, 1) }
         .map_err(|e| S2Error::Adapter(format!("MFCreateAttributes(SourceReader) failed: {e}")))?;
-    let attrs = attrs.ok_or_else(|| {
-        S2Error::Adapter("MFCreateAttributes returned null IMFAttributes".into())
-    })?;
+    let attrs = attrs
+        .ok_or_else(|| S2Error::Adapter("MFCreateAttributes returned null IMFAttributes".into()))?;
 
     // Enable inbox Color Converter DSP so decoded YUV video streams (H.264/HEVC/WMV)
     // can be delivered directly as uncompressed `MFVideoFormat_RGB32`.
@@ -2084,9 +2105,7 @@ impl MfSourceReaderSession {
 
         // Deselect all streams first so unwanted tracks (subtitles, secondary audio) are ignored.
         // SAFETY: `reader` is a valid `IMFSourceReader`.
-        let _ = unsafe {
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-        };
+        let _ = unsafe { reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false) };
 
         let mut video_width = probe.width.unwrap_or(0);
         let mut video_height = probe.height.unwrap_or(0);
@@ -2095,7 +2114,9 @@ impl MfSourceReaderSession {
         let video_stream_idx = if want_video {
             let vidx = discovered_v.unwrap();
             unsafe { reader.SetStreamSelection(vidx, true) }.map_err(|e| {
-                S2Error::Adapter(format!("IMFSourceReader select video stream {vidx} failed: {e}"))
+                S2Error::Adapter(format!(
+                    "IMFSourceReader select video stream {vidx} failed: {e}"
+                ))
             })?;
 
             let rgb32_type = unsafe { MFCreateMediaType() }.map_err(|e| {
@@ -2137,7 +2158,9 @@ impl MfSourceReaderSession {
         let audio_stream_idx = if want_audio {
             let aidx = discovered_a.unwrap();
             unsafe { reader.SetStreamSelection(aidx, true) }.map_err(|e| {
-                S2Error::Adapter(format!("IMFSourceReader select audio stream {aidx} failed: {e}"))
+                S2Error::Adapter(format!(
+                    "IMFSourceReader select audio stream {aidx} failed: {e}"
+                ))
             })?;
 
             // First try configuring 48 kHz stereo 32-bit float directly; if the decoder does
@@ -2151,7 +2174,8 @@ impl MfSourceReaderSession {
                     target_float.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
                     target_float.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
                     target_float.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, TARGET_AUDIO_SR)?;
-                    target_float.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(TARGET_AUDIO_CH))?;
+                    target_float
+                        .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(TARGET_AUDIO_CH))?;
                     let block_align = u32::from(TARGET_AUDIO_CH) * 4;
                     target_float.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
                     target_float.SetUINT32(
@@ -2369,7 +2393,8 @@ impl MediaFileReaderSession for MfSourceReaderSession {
                 if self.video_width == 0 || self.video_height == 0 || raw.is_empty() {
                     continue;
                 }
-                let rgb = bgrx_to_rgb24(&raw, self.video_width, self.video_height, self.video_stride);
+                let rgb =
+                    bgrx_to_rgb24(&raw, self.video_width, self.video_height, self.video_stride);
                 let image = apply_video_transforms(
                     &self.label,
                     rgb,
@@ -2561,8 +2586,8 @@ fn probe_media_file_ffmpeg(normalized_path: &str) -> Result<MediaFileProbe, S2Er
     }
 
     // Minimal `ffmpeg -i` fallback if `ffprobe` is absent next to `ffmpeg`.
-    let ffmpeg = find_ffmpeg_on_path()
-        .ok_or_else(|| S2Error::Adapter("ffmpeg not found on PATH".into()))?;
+    let ffmpeg =
+        find_ffmpeg_on_path().ok_or_else(|| S2Error::Adapter("ffmpeg not found on PATH".into()))?;
     let output = Command::new(&ffmpeg)
         .args(["-hide_banner", "-i", normalized_path])
         .stdin(Stdio::null())
@@ -2775,16 +2800,7 @@ impl FfmpegMediaFileReader {
                 cmd.args(["-stream_loop", "-1", "-re"]);
             }
             cmd.args([
-                "-i",
-                &opts.path,
-                "-vn",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-f",
-                "f32le",
-                "pipe:1",
+                "-i", &opts.path, "-vn", "-ar", "48000", "-ac", "2", "-f", "f32le", "pipe:1",
             ]);
 
             let mut child = cmd
@@ -2927,11 +2943,11 @@ pub fn probe_media_file(path: &str) -> Result<MediaFileProbe, S2Error> {
         return probe_wav_file(&normalized);
     }
 
-    let mf_err = match create_mf_source_reader(&normalized).and_then(|r| inspect_mf_source_reader(&r))
-    {
-        Ok((probe, _, _)) => return Ok(probe),
-        Err(err) => err,
-    };
+    let mf_err =
+        match create_mf_source_reader(&normalized).and_then(|r| inspect_mf_source_reader(&r)) {
+            Ok((probe, _, _)) => return Ok(probe),
+            Err(err) => err,
+        };
 
     if is_ffmpeg_available()
         && let Ok(probe) = probe_media_file_ffmpeg(&normalized)
@@ -3068,8 +3084,8 @@ mod tests {
             vcfg.pps.len()
         );
 
-        let mut aac = MfAacEncoder::new(sample_rate, channels)
-            .expect("open real MfAacEncoder(48000, 2)");
+        let mut aac =
+            MfAacEncoder::new(sample_rate, channels).expect("open real MfAacEncoder(48000, 2)");
         assert_eq!(aac.encoder_name(), "windows/mf-aac");
         let acfg = aac.track_config();
         assert_eq!(acfg.sample_rate, sample_rate);
@@ -3141,8 +3157,14 @@ mod tests {
         let mut muxer =
             Fmp4Muxer::new(Some(vcfg.clone()), Some(acfg.clone())).expect("Fmp4Muxer::new");
         let init_seg = muxer.init_segment();
-        assert!(contains_fourcc(&init_seg, b"avcC"), "init segment missing avcC");
-        assert!(contains_fourcc(&init_seg, b"esds"), "init segment missing esds");
+        assert!(
+            contains_fourcc(&init_seg, b"avcC"),
+            "init segment missing avcC"
+        );
+        assert!(
+            contains_fourcc(&init_seg, b"esds"),
+            "init segment missing esds"
+        );
 
         let video_samples: Vec<Fmp4Sample> = video_chunks
             .iter()
@@ -3226,7 +3248,11 @@ mod tests {
             let rgb = vec![120u8; 128 * 96 * 3];
             let mut v = 0usize;
             for _ in 0..4 {
-                if h264.encode_rgb(&rgb, 128, 96, 3000, false).unwrap().is_some() {
+                if h264
+                    .encode_rgb(&rgb, 128, 96, 3000, false)
+                    .unwrap()
+                    .is_some()
+                {
                     v += 1;
                 }
             }
@@ -3322,9 +3348,7 @@ mod tests {
         let adapter = WindowsAdapter::new();
         let hw_probed = probe_windows_hw_h264_mfts();
         let codecs = adapter.media_codecs();
-        eprintln!(
-            "[MF HW probe] detected hw_mfts={hw_probed:?} | media_codecs={codecs:?}"
-        );
+        eprintln!("[MF HW probe] detected hw_mfts={hw_probed:?} | media_codecs={codecs:?}");
 
         // If any hardware H.264 MFT was detected, it must be advertised ahead of `windows/mf-h264`.
         if let Some(first_hw) = hw_probed.first() {
@@ -3499,8 +3523,7 @@ mod tests {
         }
         assert!(!audio_chunks.is_empty());
 
-        let mut muxer =
-            Fmp4Muxer::new(Some(vcfg), Some(acfg)).expect("Fmp4Muxer::new");
+        let mut muxer = Fmp4Muxer::new(Some(vcfg), Some(acfg)).expect("Fmp4Muxer::new");
         let init_seg = muxer.init_segment();
         let video_samples: Vec<Fmp4Sample> = video_chunks
             .iter()

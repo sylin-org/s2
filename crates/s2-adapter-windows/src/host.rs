@@ -182,13 +182,12 @@ fn read_os_version_and_build() -> (String, String) {
         product = product.replacen("Windows 10", "Windows 11", 1);
     }
 
-    let os_version = if !display_version.trim().is_empty()
-        && !product.contains(display_version.trim())
-    {
-        format!("{} {}", product, display_version.trim())
-    } else {
-        product
-    };
+    let os_version =
+        if !display_version.trim().is_empty() && !product.contains(display_version.trim()) {
+            format!("{} {}", product, display_version.trim())
+        } else {
+            product
+        };
 
     let kernel_build = match ubr {
         Some(rev) if !build_str.trim().is_empty() => format!("{}.{}", build_str.trim(), rev),
@@ -218,9 +217,7 @@ fn read_logical_cpu_count() -> u32 {
 
 fn read_physical_core_count() -> Option<u32> {
     let mut byte_len: u32 = 0;
-    let _ = unsafe {
-        GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut byte_len)
-    };
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut byte_len) };
     if byte_len == 0 {
         return None;
     }
@@ -229,7 +226,10 @@ fn read_physical_core_count() -> Option<u32> {
     let ok = unsafe {
         GetLogicalProcessorInformationEx(
             RelationProcessorCore,
-            Some(buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()),
+            Some(
+                buf.as_mut_ptr()
+                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            ),
             &mut byte_len,
         )
     };

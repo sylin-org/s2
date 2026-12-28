@@ -49,3 +49,58 @@ pub(crate) fn emit_osc_color(code: u8, hex_color: &str) {
         let _ = out.flush();
     }
 }
+
+pub(crate) fn inventory(host: &str) -> Result<Vec<s2_spec::ConsoleVtRecord>, s2_engine::S2Error> {
+    use crate::cmd::{PROBE_TIMEOUT, run_cmd_capture};
+    let unavailable = || {
+        s2_engine::S2Error::CapabilityUnavailable{
+        namespace:"system.console.inventory".into(),host:host.into(),
+        reason:"FreeBSD vt(4) requires access to ttyv devices and vidcontrol for active terminal metadata.".into(),siblings:vec![]}
+    };
+    let active = run_cmd_capture(
+        "/bin/sh",
+        &["-c", "exec /usr/sbin/vidcontrol -i active </dev/ttyv0"],
+        PROBE_TIMEOUT,
+    )
+    .ok()
+    .filter(|out| out.success)
+    .and_then(|out| out.stdout_string().trim().parse::<u32>().ok())
+    .ok_or_else(unavailable)?;
+    let mut rows = Vec::new();
+    for index in 1..=32 {
+        let id = format!("ttyv{:x}", index - 1);
+        let path = format!("/dev/{id}");
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let Some(size) = run_cmd_capture("/bin/stty", &["-f", &path, "size"], PROBE_TIMEOUT)
+            .ok()
+            .filter(|o| o.success)
+        else {
+            continue;
+        };
+        let dims = size.stdout_string();
+        let mut dims = dims
+            .split_whitespace()
+            .filter_map(|v| v.parse::<u32>().ok());
+        if let (Some(height), Some(width)) = (dims.next(), dims.next()) {
+            // As on Linux, unreadable screen buffers carry no cursor coordinates.
+            rows.push(s2_spec::ConsoleVtRecord {
+                id,
+                index,
+                active: index == active,
+                cols: width,
+                rows: height,
+                cursor_x: 0,
+                cursor_y: 0,
+                unicode: false,
+                readable: false,
+                device_path: path,
+            });
+        }
+    }
+    if rows.is_empty() {
+        return Err(unavailable());
+    }
+    Ok(rows)
+}

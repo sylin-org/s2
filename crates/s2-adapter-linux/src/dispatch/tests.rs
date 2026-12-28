@@ -56,7 +56,7 @@ fn clipboard_mime_parsers_and_kind_classifier() {
 
 #[test]
 fn honest_capability_lattice_headless_vs_desktop() {
-    // 1. Headless Stone (e.g. stone-topaz-butte): NO GUI, NO audio, NO clipboard.
+    // 1. Headless host: NO GUI, NO audio, NO clipboard.
     let headless_probe = LinuxNamespaceProbe::headless_stone();
     assert!(!headless_probe.graphical);
     assert_eq!(headless_probe.audio, AudioBackend::None);
@@ -244,7 +244,7 @@ fn dry_run_receipts_cover_audio_appearance_clock_and_clipboard() {
     let wp_r = adapter
         .namespace_set(
             &NamespacePath::parse("appearance.background.image").unwrap(),
-            &["/home/leo/wall.png".into(), "contain".into()],
+            &["/home/sam/wall.png".into(), "contain".into()],
             None,
             true,
         )
@@ -252,7 +252,7 @@ fn dry_run_receipts_cover_audio_appearance_clock_and_clipboard() {
     assert_eq!(wp_r.outcome, "planned_dry_run");
     assert_eq!(
         wp_r.current,
-        Some(json!({"value": "/home/leo/wall.png", "fit": "contain"}))
+        Some(json!({"value": "/home/sam/wall.png", "fit": "contain"}))
     );
 
     let headless = LinuxAdapter::with_namespace_probe(

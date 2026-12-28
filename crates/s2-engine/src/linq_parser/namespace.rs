@@ -300,6 +300,7 @@ pub(super) fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error>
             hint: format!("Inspect parameters with `s2 describe {}`.", path.canonical),
         });
     }
+    dry_run = commit_preview(&path, s2_spec::PolicyVerb::Write, &args, dry_run)?;
     Ok(S2Command::NamespaceSet {
         path,
         args,
@@ -324,11 +325,31 @@ pub(super) fn parse_namespace_run(tail: &[String]) -> Result<S2Command, S2Error>
             args.push(tok.clone());
         }
     }
+    dry_run = commit_preview(&path, s2_spec::PolicyVerb::Run, &args, dry_run)?;
     Ok(S2Command::NamespaceRun {
         path,
         args,
         dry_run,
     })
+}
+
+fn commit_preview(
+    path: &NamespacePath,
+    verb: s2_spec::PolicyVerb,
+    args: &[String],
+    dry: bool,
+) -> Result<bool, S2Error> {
+    if !Catalog::resolve(path).is_some_and(|n| n.requires_apply(verb, args)) {
+        return Ok(dry);
+    }
+    let apply = args.iter().any(|s| s == "--apply");
+    if dry && apply {
+        return Err(S2Error::Parse {
+            message: "Choose either preview or --apply".into(),
+            hint: format!("s2 describe {}", path.canonical),
+        });
+    }
+    Ok(!apply)
 }
 
 fn parse_schema_query_clauses(

@@ -10,11 +10,11 @@ fn parse_audio_pipeline_source_token(tok: &str) -> Option<(Option<String>, Audio
     if let Ok(path) = NamespacePath::parse(tok)
         && let Some(n) = Catalog::resolve(&path)
     {
-        match n.path {
-            "system.audio.playback.samples" => {
+        match n.watch?.kind {
+            s2_spec::catalog::WatchKind::PlaybackSamples => {
                 return Some((path.item_key, AudioDirection::Playback));
             }
-            "system.audio.recording.samples" => {
+            s2_spec::catalog::WatchKind::RecordingSamples => {
                 return Some((path.item_key, AudioDirection::Recording));
             }
             _ => {}
@@ -115,8 +115,12 @@ pub(super) fn should_parse_as_media_pipeline(tail: &[String]) -> bool {
     if explicit_fmt.is_some_and(S2OutputFormat::is_media_stream) {
         return true;
     }
-    if parse_screen_pipeline_source_token(first).is_some() && (has_pipeline_encode_clause(tail)
-        || tail.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "gate" | "preroll" | "duck"))) {
+    if parse_screen_pipeline_source_token(first).is_some()
+        && (has_pipeline_encode_clause(tail)
+            || tail
+                .iter()
+                .any(|t| matches!(t.to_ascii_lowercase().as_str(), "gate" | "preroll" | "duck")))
+    {
         return true;
     }
     parse_audio_pipeline_source_token(first).is_some()
@@ -554,21 +558,27 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
             let low = tok.to_ascii_lowercase();
             if matches!(low.as_str(), "duck" | "gate" | "preroll") {
                 if current_track.is_empty() || passes.len() >= 8 {
-                    return Err(media_pass::error("expected a source followed by up to eight passes"));
+                    return Err(media_pass::error(
+                        "expected a source followed by up to eight passes",
+                    ));
                 }
                 passes.push(media_pass::parse(tokens, &mut i)?);
                 continue;
             }
             if matches!(low.as_str(), "mix" | "override") {
                 if mode.is_some() || !passes.is_empty() {
-                    return Err(media_pass::error("choose mix or override once before other passes"));
+                    return Err(media_pass::error(
+                        "choose mix or override once before other passes",
+                    ));
                 }
                 mode = Some(low);
                 i += 1;
                 continue;
             }
             if !passes.is_empty() && (tok == "+" || low == "and") {
-                return Err(media_pass::error("place all source tracks before the passes"));
+                return Err(media_pass::error(
+                    "place all source tracks before the passes",
+                ));
             }
             if tok == "+" {
                 if current_track.is_empty() {

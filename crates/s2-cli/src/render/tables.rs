@@ -5,130 +5,11 @@ use super::*;
 // ============================================================================
 
 fn default_columns_for_domain(domain: &str) -> Option<&'static [&'static str]> {
-    match domain {
-        "system.condition.inventory" => Some(&["id", "state", "severity", "confidence", "evidence"]),
-        "system.peer.inventory" => Some(&[
-            "id",
-            "trust",
-            "os",
-            "arch",
-            "cpu_cores",
-            "dram_mb",
-            "vram_mb",
-            "storage_gb",
-            "health",
-            "anomalies",
-            "address",
-            "port",
-            "mode",
-        ]),
-        "system.compute.memory.inventory" => Some(&[
-            "id",
-            "medium",
-            "adapter",
-            "used_mb",
-            "available_mb",
-            "total_mb",
-            "usage_ratio",
-            "pressure",
-        ]),
-        "system.storage.volume.inventory" => Some(&[
-            "id",
-            "mount",
-            "label",
-            "filesystem",
-            "bus",
-            "available_mb",
-            "total_mb",
-            "usage_ratio",
-            "pressure",
-            "vss_capable",
-        ]),
-        "system.device.inventory" => Some(&[
-            "id",
-            "class",
-            "name",
-            "binding",
-            "port.connector",
-            "link_detail",
-            "bus.bottlenecked",
-            "parent_id",
-            "export_target",
-            "driver_service",
-        ]),
-        "system.service.inventory" => Some(&[
-            "id",
-            "status",
-            "category",
-            "pid",
-            "working_set_mb",
-            "exposure",
-            "dependents_running",
-            "description",
-        ]),
-        "system.process.inventory" => Some(&[
-            "id",
-            "name",
-            "working_set_mb",
-            "private_mb",
-            "threads",
-            "memory_share",
-            "parent_pid",
-        ]),
-        "system.network.socket.inventory" => Some(&[
-            "protocol",
-            "local_addr",
-            "port",
-            "state",
-            "exposure",
-            "pid",
-            "process_name",
-        ]),
-        "system.metric.inventory" => Some(&[
-            "id",
-            "subsystem",
-            "utilization_ratio",
-            "pressure",
-            "current_value",
-            "capacity_value",
-            "unit",
-            "detail",
-        ]),
-        "system.capability.inventory" => Some(&[
-            "namespace",
-            "monikers",
-            "kind",
-            "access",
-            "status",
-            "exposure",
-            "value_type",
-            "backend",
-            "summary",
-        ]),
-        "system.audio.inventory"
-        | "system.audio.playback.inventory"
-        | "system.audio.recording.inventory" => Some(&[
-            "id",
-            "name",
-            "direction",
-            "is_default",
-            "connected",
-            "volume",
-            "muted",
-        ]),
-        "system.clipboard.formats" => Some(&["mime", "kind", "bytes"]),
-        "system.console.inventory" => Some(&[
-            "id",
-            "index",
-            "active",
-            "cols",
-            "rows",
-            "unicode",
-            "readable",
-            "device_path",
-        ]),
-        _ => None,
-    }
+    let cols = ResourcePath::resolve(domain)?
+        .node()
+        .presentation
+        .default_columns;
+    (!cols.is_empty()).then_some(cols)
 }
 
 fn schema_column_order(domain: &str) -> Vec<String> {
@@ -161,9 +42,7 @@ pub(super) fn choose_table_columns(
     }
 
     // 2. Default concise summary columns when `!details`.
-    if !details
-        && let Some(defaults) = default_columns_for_domain(domain)
-    {
+    if !details && let Some(defaults) = default_columns_for_domain(domain) {
         let matched: Vec<String> = defaults
             .iter()
             .filter(|col| present.contains(**col))
@@ -182,10 +61,7 @@ pub(super) fn choose_table_columns(
             cols.push(col);
         }
     }
-    let mut extras: Vec<String> = present
-        .into_iter()
-        .filter(|k| !seen.contains(k))
-        .collect();
+    let mut extras: Vec<String> = present.into_iter().filter(|k| !seen.contains(k)).collect();
     extras.sort();
     cols.extend(extras);
     cols
@@ -222,11 +98,7 @@ pub(super) fn flatten_object_ordered(
         }
     }
 
-    let mut extras: Vec<String> = map
-        .keys()
-        .filter(|k| !seen.contains(*k))
-        .cloned()
-        .collect();
+    let mut extras: Vec<String> = map.keys().filter(|k| !seen.contains(*k)).cloned().collect();
     extras.sort();
     for k in extras {
         if let Some(v) = map.get(&k) {
@@ -237,7 +109,11 @@ pub(super) fn flatten_object_ordered(
     out
 }
 
-pub(super) fn collect_flat_map(val: &Value, prefix: Option<&str>, out: &mut HashMap<String, Value>) {
+pub(super) fn collect_flat_map(
+    val: &Value,
+    prefix: Option<&str>,
+    out: &mut HashMap<String, Value>,
+) {
     match val {
         Value::Object(map) => {
             if map.is_empty() {
@@ -267,10 +143,7 @@ pub(super) fn collect_flat_map(val: &Value, prefix: Option<&str>, out: &mut Hash
 }
 
 fn is_ratio_column(col: &str) -> bool {
-    matches!(
-        col,
-        "usage_ratio" | "memory_share" | "utilization_ratio"
-    )
+    matches!(col, "usage_ratio" | "memory_share" | "utilization_ratio")
 }
 
 pub(super) fn is_numeric_column(col: &str, rows: &[HashMap<String, Value>]) -> bool {
@@ -419,7 +292,11 @@ pub(super) fn format_next(items: &[&str]) -> String {
     format!("next: {}", items.join("  |  "))
 }
 
-pub(super) fn format_blast_radius_preview(total_count: usize, services: &[String], max_items: usize) -> String {
+pub(super) fn format_blast_radius_preview(
+    total_count: usize,
+    services: &[String],
+    max_items: usize,
+) -> String {
     if services.is_empty() || max_items == 0 {
         return String::new();
     }

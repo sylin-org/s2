@@ -35,3 +35,21 @@ test("install only verified bytes and reuse the installed binary", async t => {
   assert.equal(await fs.readFile(file, "utf8"), data);
   assert.equal(await ensureBinary(dir, null, manifest), file);
 });
+
+test("read-only npm install falls back only on filesystem permission errors", async () => {
+  const { installWithFallback, cacheDirectory } = require("../bin/install");
+  for (const code of ["EROFS", "EACCES"]) {
+    const calls = [];
+    const dir = await installWithFallback(dest => {
+      calls.push(dest);
+      if (calls.length === 1) throw Object.assign(new Error(code), {code});
+      return dest;
+    });
+    assert.equal(dir, cacheDirectory());
+    assert.equal(calls.length, 2);
+    assert.ok(dir.endsWith(require("node:path").join("sylin","s2",pkg.version)));
+  }
+  await assert.rejects(() => installWithFallback(() => { throw new Error("checksum"); }), /checksum/);
+});
+
+test("ia32 selects static Linux", () => assert.equal(target("linux","ia32"),"s2-linux-i686-musl"));

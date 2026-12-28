@@ -82,7 +82,10 @@ pub fn build_router_with_options(engine: Arc<S2Engine>, opts: ServeOptions) -> a
         .route("/ui/app.js", get(app_js_handler))
         .route("/ui/assets/s2-mascot.png", get(mascot_png_handler))
         .route("/api/v1/s2", get(s2_get_handler).post(s2_post_handler))
-        .route("/api/v1/policy", get(policy_get_handler).put(policy_put_handler))
+        .route(
+            "/api/v1/policy",
+            get(policy_get_handler).put(policy_put_handler),
+        )
         .route("/api/v1/tile/{target}", get(lan_tile_handler))
         .route("/api/v1/koi", get(koi_handler))
         .route("/api/v1/codec", get(describe_codec_handler))
@@ -162,7 +165,7 @@ pub async fn serve_observed(
         info.elevation,
     );
 
-    let reload=auth::follow_policy(engine.clone());
+    let reload = auth::follow_policy(engine.clone());
     let app = build_router_with_options(engine, opts);
     let app = if let Some(observe) = observer {
         app.layer(axum::middleware::map_response(move |response: Response| {
@@ -173,16 +176,24 @@ pub async fn serve_observed(
                 response
             }
         }))
-    } else { app };
+    } else {
+        app
+    };
     let mut local = app.clone();
     if proxy.is_some() && lookup.is_some() {
         local = local.route("/api/v1/member/{name}/{resource}", get(member::relay));
         #[cfg(windows)]
         {
-            local = local.route("/api/v1/member/{name}/metrics/{pin}", axum::routing::post(member::metrics));
+            local = local.route(
+                "/api/v1/member/{name}/metrics/{pin}",
+                axum::routing::post(member::metrics).layer(axum::Extension(bound.port())),
+            );
         }
     }
-    let direct = axum::serve(listener,local.into_make_service_with_connect_info::<SocketAddr>());
+    let direct = axum::serve(
+        listener,
+        local.into_make_service_with_connect_info::<SocketAddr>(),
+    );
     if let Some(proxy) = proxy {
         let member = member::run(app.clone(), lookup);
         let unverified = app.layer(axum::Extension(Ingress(TrustRing::Lan)));
@@ -258,9 +269,10 @@ impl ApiError {
 
     fn from_s2(err: S2Error) -> Self {
         match err {
-            S2Error::Parse { message, hint } => {
-                Self::new(StatusCode::BAD_REQUEST, ErrorBody::simple("parse", message, hint))
-            }
+            S2Error::Parse { message, hint } => Self::new(
+                StatusCode::BAD_REQUEST,
+                ErrorBody::simple("parse", message, hint),
+            ),
             S2Error::Query {
                 domain,
                 message,
@@ -340,7 +352,10 @@ impl ApiError {
     }
 
     fn bad_request(kind: &'static str, error: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, ErrorBody::simple(kind, error, hint))
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            ErrorBody::simple(kind, error, hint),
+        )
     }
 
     fn method_not_allowed(error: impl Into<String>, hint: impl Into<String>) -> Self {

@@ -173,10 +173,7 @@ impl History {
     }
 
     fn default_path() -> Result<std::path::PathBuf, S2Error> {
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| failure("no home directory"))?;
-        Ok(Path::new(&home).join(".s2").join("history.db"))
+        Ok(s2_spec::directories::state().join("history.db"))
     }
 
     pub fn open_default() -> Result<Self, S2Error> {

@@ -2,16 +2,17 @@
 mod model;
 pub use model::*;
 
-use crate::catalog::{Access, ContextModule, Shape, node};
+use crate::PolicyVerb::*;
+use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "storage",
     nodes: &[
-        node("system.storage", Shape::Root, "object", Access::Shared, None, "Volume totals with existing deduplication. Physical drive count is a separate fact."),
-        node("system.storage.volume", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Mounted volume coverage."),
-        node("system.storage.volume.inventory", Shape::Inventory, "StorageVolume", Access::Shared, Some(crate::catalog::bind::<crate::StorageVolume>()), "Volume ID, filesystem, capacity, snapshot capability and provenance.").with_fields(storage_volume_field).keyed_watch(),
-        node("system.storage.drive.health", Shape::Table, "DiagnosticReading", Access::Shared, Some(crate::catalog::bind::<crate::DiagnosticReading>()), "Only observed drive-health facts. Never invent drive identities from volume labels."),
+        node("system.storage", Shape::Root, &[Read], "object", Access::Shared, None, "Volume totals with existing deduplication. Physical drive count is a separate fact."),
+        node("system.storage.volume", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Mounted volume coverage."),
+        node("system.storage.volume.inventory", Shape::Inventory, &[Read], "StorageVolume", Access::Shared, Some(crate::catalog::bind::<crate::StorageVolume>()), "Volume ID, filesystem, capacity, snapshot capability and provenance.").with_fields(storage_volume_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","mount","label","filesystem","bus","available_mb","total_mb","usage_ratio","pressure","vss_capable"]),
+        node("system.storage.drive.health", Shape::Table, &[Read], "DiagnosticReading", Access::Shared, Some(crate::catalog::bind::<crate::DiagnosticReading>()), "Only observed drive-health facts. Never invent drive identities from volume labels."),
     ],
     monikers: &[],
 };

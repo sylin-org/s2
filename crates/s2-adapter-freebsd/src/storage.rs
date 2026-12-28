@@ -346,16 +346,14 @@ pub fn build_storage_volumes(
 
     // 1. Emit ONE deduplicated volume per ZFS pool.
     for (pool_name, group) in zfs_groups {
-        let primary = group
-            .iter()
-            .copied()
-            .find(|r| r.mount == "/")
-            .or_else(|| {
-                group
-                    .iter()
-                    .copied()
-                    .min_by(|a, b| a.mount.len().cmp(&b.mount.len()).then_with(|| a.mount.cmp(&b.mount)))
-            });
+        let primary = group.iter().copied().find(|r| r.mount == "/").or_else(|| {
+            group.iter().copied().min_by(|a, b| {
+                a.mount
+                    .len()
+                    .cmp(&b.mount.len())
+                    .then_with(|| a.mount.cmp(&b.mount))
+            })
+        });
         let Some(rep) = primary else {
             continue;
         };
@@ -533,7 +531,10 @@ Providers:
         assert_eq!(root.filesystem, "zfs");
         assert_eq!(root.bus, BusFamily::sata);
         assert_eq!(root.label, "64GB SATA Flash Drive (zfs: 12 datasets)");
-        assert!(root.vss_capable, "ZFS pools must advertise vss_capable=true");
+        assert!(
+            root.vss_capable,
+            "ZFS pools must advertise vss_capable=true"
+        );
         // Exact zpool size/free in MiB: 55834574848 / MiB = 53248, 51011125248 / MiB = 48648
         assert_eq!(root.total_mb, 53_248);
         assert_eq!(root.available_mb, 48_648);
@@ -548,10 +549,19 @@ Providers:
 
     #[test]
     fn infers_geom_buses_for_nvme_sata_usb_and_virtual() {
-        assert_eq!(infer_geom_bus("nda0", "Samsung SSD 980 PRO"), BusFamily::nvme);
+        assert_eq!(
+            infer_geom_bus("nda0", "Samsung SSD 980 PRO"),
+            BusFamily::nvme
+        );
         assert_eq!(infer_geom_bus("nvd0", "NVMe Namespace"), BusFamily::nvme);
-        assert_eq!(infer_geom_bus("ada0", "64GB SATA Flash Drive"), BusFamily::sata);
+        assert_eq!(
+            infer_geom_bus("ada0", "64GB SATA Flash Drive"),
+            BusFamily::sata
+        );
         assert_eq!(infer_geom_bus("da0", "SanDisk Cruzer"), BusFamily::usb);
-        assert_eq!(infer_geom_bus("vtbd0", "VirtIO Block Device"), BusFamily::virtual_bus);
+        assert_eq!(
+            infer_geom_bus("vtbd0", "VirtIO Block Device"),
+            BusFamily::virtual_bus
+        );
     }
 }

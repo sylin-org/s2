@@ -14,7 +14,7 @@ impl S2Engine {
             "system.host" => Ok(S2Response::HostRollup(assemble_this_rollup(
                 self.adapter.as_ref(),
             )?)),
-            "system.host.uptime" => value(path, json!(self.adapter.host_facts()?.uptime_secs)),
+            "system.host.uptime" => self.value(path, json!(self.adapter.host_facts()?.uptime_secs)),
             "system.host.card" => {
                 let policy = self.policy();
                 let mut card = assemble_machine_card_with_policy(
@@ -37,7 +37,7 @@ impl S2Engine {
             _ => self
                 .adapter
                 .namespace_get(path, None)
-                .map(S2Response::NamespaceRead),
+                .and_then(|r| self.read_report(path, r.value)),
         }
     }
 }

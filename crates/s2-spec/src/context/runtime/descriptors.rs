@@ -11,10 +11,7 @@ pub fn session_namespace_descriptors(
     ];
 
     if lock_supported {
-        out.push(NamespaceDescriptor {
-            value_type: "receipt".into(),
-            ..resource_descriptor("system.session.lock", backend)
-        });
+        out.push(resource_descriptor("system.session.lock", backend));
     }
 
     out
@@ -31,11 +28,7 @@ pub fn substrate_namespace_descriptors(
     ];
 
     if restart_supported {
-        out.push(NamespaceDescriptor {
-            value_type: "receipt".into(),
-            elevation_required: true,
-            ..resource_descriptor("system.substrate.restart", backend)
-        });
+        out.push(resource_descriptor("system.substrate.restart", backend));
     }
 
     out

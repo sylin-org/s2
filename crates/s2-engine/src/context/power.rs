@@ -1,6 +1,43 @@
 use super::*;
 
 impl S2Engine {
+    pub(super) fn set_power_policy(
+        &self,
+        path: &NamespacePath,
+        args: &[String],
+        dry: bool,
+    ) -> Result<S2Response, S2Error> {
+        use crate::power_policy::Request;
+        let start = std::time::Instant::now();
+        // Revalidate the explicit commit marker even for a deserialized command.
+        let request = Request::parse(args, dry)?;
+        self.check_policy(
+            &path.canonical,
+            PolicyVerb::Read,
+            self.caller_ring,
+            self.caller_read_only,
+        )?;
+        let report = self.adapter.power_policy(request)?;
+        Ok(S2Response::NamespaceReceipt(s2_spec::NamespaceReceipt {
+            namespace: path.canonical.clone(),
+            verb: "set".into(),
+            dry_run: dry,
+            outcome: if dry { "preview" } else { "verified" }.into(),
+            backend: report.provider.clone(),
+            elevation_required: true,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            previous: None,
+            current: Some(json!(report)),
+            message: format!(
+                "Power policy {} {}",
+                report.operation,
+                if dry { "preview" } else { "verified" }
+            ),
+            native_action: None,
+            inspect_cmd: Some("s2 power.policy".into()),
+        }))
+    }
+
     pub(super) fn run_power(
         &self,
         path: &NamespacePath,
@@ -43,6 +80,13 @@ impl S2Engine {
         } = read;
         let name = node.path;
         match name {
+            "system.power.policy" => self.value(
+                path,
+                json!(
+                    self.adapter
+                        .power_policy(crate::power_policy::Request::Inspect)?
+                ),
+            ),
             "system.power.wake_on_lan.inventory" => rows(
                 self.caller_ring,
                 path,
@@ -56,7 +100,7 @@ impl S2Engine {
             "system.thermal" | "system.thermal.pressure" => {
                 let signals = conditions::observe(self.adapter.as_ref());
                 let pressure = signals.iter().find(|r| r.id == "thermal.pressure");
-                value(
+                self.value(
                     path,
                     if name == "system.thermal" {
                         json!({"pressure":pressure.map(|r|&r.state),"evidence":pressure})
@@ -77,14 +121,14 @@ impl S2Engine {
                     .unwrap()
                     .extend(json!(summary).as_object().unwrap().clone());
                 data["pending"] = data["pending_action"].clone();
-                value(path, data)
+                self.value(path, data)
             }
             "system.power.reboot_required"
             | "system.power.reboot_reasons"
             | "system.power.pending"
             | "system.power.sleep.supported" => {
                 let p = self.adapter.power_status()?;
-                value(
+                self.value(
                     path,
                     match name {
                         "system.power.pending" => json!(p.pending_action),
@@ -108,7 +152,7 @@ impl S2Engine {
                     .next()
                     .ok_or_else(|| err(path, "No power signal"))?;
                 if name == "system.power.source" {
-                    return value(path, json!(source(&t)));
+                    return self.value(path, json!(source(&t)));
                 }
                 let k = match name {
                     "system.power.external.online" => "external_online",
@@ -117,7 +161,7 @@ impl S2Engine {
                     "system.power.hibernate.available" => "hibernate_available",
                     _ => name.trim_start_matches("system.power."),
                 };
-                value(path, json!(t)[k].clone())
+                self.value(path, json!(t)[k].clone())
             }
 
             _ if name.starts_with(BAT) => self.battery_read(path, q, details),
@@ -212,7 +256,7 @@ impl S2Engine {
                 .next()
                 .filter(|_| found.next().is_none())
                 .ok_or_else(|| missing(path))?;
-            return leaf(path, BAT, json!(p));
+            return self.leaf(path, BAT, json!(p));
         }
         let key = path
             .canonical
@@ -259,7 +303,7 @@ impl S2Engine {
         } else if key.is_empty() && q.is_some() {
             rows(self.caller_ring, path, &[summary], q, details)?
         } else if details && !key.is_empty() {
-            value(
+            self.value(
                 path,
                 json!({"value":data[key],"reason":basis,"backend":t.backend,"complete":complete,
                 "support_basis":t.support_basis(),"firmware_nodes":t.battery_firmware_nodes,"bound_drivers":t.battery_bound_drivers}),
@@ -267,7 +311,7 @@ impl S2Engine {
         } else {
             data["inventory"] = json!(list);
             data["complete"] = json!(complete);
-            leaf(path, BAT, data)?
+            self.leaf(path, BAT, data)?
         };
         Ok(self.annotate(path, result, details, Some(signal)))
     }
@@ -284,7 +328,7 @@ impl S2Engine {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| S2Error::Parse {
                 message: "missing target for `system.power.wake`".into(),
-                hint: "Pass a MAC address (`aa:bb:cc:dd:ee:ff`) or cached fleet hostname (e.g. `s2 run power.wake test-popos --dry-run`).".into(),
+                hint: "Pass a MAC address (`aa:bb:cc:dd:ee:ff`) or cached fleet hostname (e.g. `s2 run power.wake office-laptop --dry-run`).".into(),
             })?;
 
         let raw_target = raw_target

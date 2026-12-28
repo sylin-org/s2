@@ -9,7 +9,7 @@ impl HostAdapter for FixtureAdapter {
             adapter_id: "fixture/windows-sim".into(),
             os_family: "windows".into(),
             arch: "x86_64".into(),
-            caller_user: "leo".into(),
+            caller_user: "sam".into(),
             elevation: ElevationLevel::standard,
             capabilities: vec![
                 "dxgi_vram".into(),
@@ -229,7 +229,9 @@ impl RuntimeAdapter for FixtureAdapter {
             ServiceRecord::from_atom(RawServiceAtom {
                 id: "RpcSs".into(),
                 display_name: "Remote Procedure Call (RPC)".into(),
-                description: "The RPCSS service is the Service Control Manager for COM and DCOM servers.".into(),
+                description:
+                    "The RPCSS service is the Service Control Manager for COM and DCOM servers."
+                        .into(),
                 status: ServiceStatus::up,
                 start_mode: ServiceStartMode::auto,
                 service_kind: ServiceKind::shared_process,
@@ -266,14 +268,16 @@ impl RuntimeAdapter for FixtureAdapter {
                 working_set_mb: 34,
                 listening_ports: 0,
                 exposure: ServiceExposure::none,
-                binary_path: "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted".into(),
+                binary_path: "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted"
+                    .into(),
                 account: "NT AUTHORITY\\LocalService".into(),
                 caller_elevated: false,
             }),
             ServiceRecord::from_atom(RawServiceAtom {
                 id: "Dhcp".into(),
                 display_name: "DHCP Client".into(),
-                description: "Registers and updates IP addresses and DNS records for this host.".into(),
+                description: "Registers and updates IP addresses and DNS records for this host."
+                    .into(),
                 status: ServiceStatus::up,
                 start_mode: ServiceStartMode::auto,
                 service_kind: ServiceKind::shared_process,
@@ -288,7 +292,8 @@ impl RuntimeAdapter for FixtureAdapter {
                 working_set_mb: 18,
                 listening_ports: 1,
                 exposure: ServiceExposure::lan,
-                binary_path: "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted".into(),
+                binary_path: "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted"
+                    .into(),
                 account: "NT AUTHORITY\\LocalService".into(),
                 caller_elevated: false,
             }),
@@ -302,7 +307,8 @@ impl RuntimeAdapter for FixtureAdapter {
                 pid: None,
                 can_stop: false,
                 exit_code: 1067,
-                exit_code_meaning: "ERROR_PROCESS_ABORTED: The process terminated unexpectedly".into(),
+                exit_code_meaning: "ERROR_PROCESS_ABORTED: The process terminated unexpectedly"
+                    .into(),
                 trigger_started: false,
                 recovery_action: ServiceRecoveryAction::restart,
                 depends_on_count: 1,
@@ -571,11 +577,18 @@ impl NetworkAdapter for FixtureAdapter {
 
 impl PowerAdapter for FixtureAdapter {
     fn power_inhibitors(&self) -> Result<Vec<s2_spec::PowerInhibitor>, S2Error> {
-        Ok(vec![s2_spec::PowerInhibitor::new("sleep", "delay", "network", "fixture")])
+        Ok(vec![s2_spec::PowerInhibitor::new(
+            "sleep", "delay", "network", "fixture",
+        )])
     }
 
     fn power_history(&self) -> Result<Vec<s2_spec::PowerEvent>, S2Error> {
-        Ok(vec![s2_spec::PowerEvent::new("boot", "2001-01-01T00:00:00Z", "recorded", "fixture")])
+        Ok(vec![s2_spec::PowerEvent::new(
+            "boot",
+            "2001-01-01T00:00:00Z",
+            "recorded",
+            "fixture",
+        )])
     }
 
     fn power_telemetry(&self) -> Result<Vec<s2_spec::PowerTelemetry>, S2Error> {
@@ -588,7 +601,14 @@ impl PowerAdapter for FixtureAdapter {
     }
 
     fn diagnostics(&self) -> Result<Vec<s2_spec::DiagnosticReading>, S2Error> {
-        Ok(vec![s2_spec::DiagnosticReading::reading("sensors", "cpu", "temperature", 42.0, "°C", "fixture")])
+        Ok(vec![s2_spec::DiagnosticReading::reading(
+            "sensors",
+            "cpu",
+            "temperature",
+            42.0,
+            "°C",
+            "fixture",
+        )])
     }
 
     fn power_status(&self) -> Result<PowerStatus, S2Error> {
@@ -726,10 +746,12 @@ impl PackagesAdapter for FixtureAdapter {
         let pkg_arg = match action {
             "install" | "remove" => {
                 let raw = args.first().map(String::as_str).unwrap_or("");
-                Some(validate_package_name(raw).map_err(|message| S2Error::Parse {
-                    message,
-                    hint: format!("Example: `s2 run package.{action} ripgrep --dry-run`."),
-                })?)
+                Some(
+                    validate_package_name(raw).map_err(|message| S2Error::Parse {
+                        message,
+                        hint: format!("Example: `s2 run package.{action} ripgrep --dry-run`."),
+                    })?,
+                )
             }
             "refresh" | "upgrade" => None,
             other => {
@@ -780,7 +802,7 @@ impl PackagesAdapter for FixtureAdapter {
             last_run_at_ms: Some(1_700_000_000_000),
             last_outcome: "ok".into(),
             tracks: vec!["os".into(), "packages".into(), "firmware".into()],
-            pending_software_count: 1,
+            pending_software_count: Some(1),
             pending_security_count: 1,
             pending_firmware_count: 0,
             firmware_updates: Vec::new(),
@@ -1079,9 +1101,7 @@ impl DesktopAdapter for FixtureAdapter {
         if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
             && matches!(
                 col.as_str(),
-                "system.audio.inventory"
-                    | "system.audio.playback"
-                    | "system.audio.recording"
+                "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
             )
         {
             let devices = self.namespace_audio_devices()?;
@@ -1090,9 +1110,7 @@ impl DesktopAdapter for FixtureAdapter {
                 .find(|d| {
                     let dir_ok = match col.as_str() {
                         "system.audio.playback" => d.direction == AudioDirection::Playback,
-                        "system.audio.recording" => {
-                            d.direction == AudioDirection::Recording
-                        }
+                        "system.audio.recording" => d.direction == AudioDirection::Recording,
                         _ => true,
                     };
                     dir_ok && d.id.eq_ignore_ascii_case(item_key)
@@ -1256,7 +1274,7 @@ impl DesktopAdapter for FixtureAdapter {
                 entries.insert("theme".into(), serde_json::json!("dark"));
                 entries.insert(
                     "background.image".into(),
-                    serde_json::json!({"value": "C:\\Users\\leo\\Pictures\\wallpaper.jpg", "fit": "cover"}),
+                    serde_json::json!({"value": "C:\\Users\\sam\\Pictures\\wallpaper.jpg", "fit": "cover"}),
                 );
                 entries.insert("background.color".into(), serde_json::json!("#1e1e2e"));
                 entries.insert("foreground.color".into(), serde_json::json!("#cdd6f4"));
@@ -1286,7 +1304,7 @@ impl DesktopAdapter for FixtureAdapter {
                 sensitivity: NamespaceSensitivity::Control,
                 backend: "fixture/win32-dwm".into(),
                 value: NamespaceValue::Path {
-                    value: "C:\\Users\\leo\\Pictures\\wallpaper.jpg".into(),
+                    value: "C:\\Users\\sam\\Pictures\\wallpaper.jpg".into(),
                     fit: Some("cover".into()),
                 },
             }),
@@ -1397,7 +1415,8 @@ impl DesktopAdapter for FixtureAdapter {
                         },
                     })
                 } else if low == "text/html" {
-                    let html = "<p><strong>S2 Semantic Substrate</strong> fixture clipboard payload</p>";
+                    let html =
+                        "<p><strong>S2 Semantic Substrate</strong> fixture clipboard payload</p>";
                     Ok(NamespaceReadReport {
                         namespace: "system.clipboard".into(),
                         kind: NamespaceKind::Property,
@@ -1471,9 +1490,7 @@ impl DesktopAdapter for FixtureAdapter {
         if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)
             && matches!(
                 col.as_str(),
-                "system.audio.inventory"
-                    | "system.audio.playback"
-                    | "system.audio.recording"
+                "system.audio.inventory" | "system.audio.playback" | "system.audio.recording"
             )
         {
             let devices = self.namespace_audio_devices()?;
@@ -1482,9 +1499,7 @@ impl DesktopAdapter for FixtureAdapter {
                 .find(|d| {
                     let dir_ok = match col.as_str() {
                         "system.audio.playback" => d.direction == AudioDirection::Playback,
-                        "system.audio.recording" => {
-                            d.direction == AudioDirection::Recording
-                        }
+                        "system.audio.recording" => d.direction == AudioDirection::Recording,
                         _ => true,
                     };
                     dir_ok && d.id.eq_ignore_ascii_case(item_key)
@@ -1514,7 +1529,11 @@ impl DesktopAdapter for FixtureAdapter {
                         current: Some(serde_json::json!(level)),
                         message: format!(
                             "{} volume for `{}` ({}) -> {:.2}",
-                            if dry_run { "Dry-run plan: would set" } else { "Set" },
+                            if dry_run {
+                                "Dry-run plan: would set"
+                            } else {
+                                "Set"
+                            },
                             dev.id,
                             dev.name,
                             level
@@ -1540,7 +1559,11 @@ impl DesktopAdapter for FixtureAdapter {
                         current: Some(serde_json::json!(muted)),
                         message: format!(
                             "{} mute state for `{}` ({}) -> {muted}",
-                            if dry_run { "Dry-run plan: would set" } else { "Set" },
+                            if dry_run {
+                                "Dry-run plan: would set"
+                            } else {
+                                "Set"
+                            },
                             dev.id,
                             dev.name
                         ),
@@ -1645,7 +1668,11 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(level)),
                     message: format!(
                         "{} master audio volume -> {:.2}",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" },
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        },
                         level
                     ),
                     native_action: Some(format!(
@@ -1672,7 +1699,11 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(muted)),
                     message: format!(
                         "{} master audio mute -> {muted}",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
                     native_action: Some(format!("IAudioEndpointVolume::SetMute(default, {muted})")),
                     inspect_cmd: Some("s2 get system.audio.playback.muted".into()),
@@ -1695,9 +1726,15 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(target)),
                     message: format!(
                         "{} default playback device -> `{target}`",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
-                    native_action: Some(format!("IPolicyConfig::SetDefaultEndpoint({target}, eConsole)")),
+                    native_action: Some(format!(
+                        "IPolicyConfig::SetDefaultEndpoint({target}, eConsole)"
+                    )),
                     inspect_cmd: Some("s2 get system.audio.playback.default".into()),
                 })
             }
@@ -1718,9 +1755,15 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(target)),
                     message: format!(
                         "{} default recording device -> `{target}`",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
-                    native_action: Some(format!("IPolicyConfig::SetDefaultEndpoint({target}, eCommunications)")),
+                    native_action: Some(format!(
+                        "IPolicyConfig::SetDefaultEndpoint({target}, eCommunications)"
+                    )),
                     inspect_cmd: Some("s2 get system.audio.recording.default".into()),
                 })
             }
@@ -1749,16 +1792,24 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(theme)),
                     message: format!(
                         "{} desktop theme -> `{theme}`",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
-                    native_action: Some(format!("HKCU\\...\\Personalize AppsUseLightTheme={}", if theme == "light" { 1 } else { 0 })),
+                    native_action: Some(format!(
+                        "HKCU\\...\\Personalize AppsUseLightTheme={}",
+                        if theme == "light" { 1 } else { 0 }
+                    )),
                     inspect_cmd: Some("s2 get system.appearance.theme".into()),
                 })
             }
             "system.appearance.background.image" => {
                 let img_path = args.first().ok_or_else(|| S2Error::Parse {
                     message: "missing image path for `system.appearance.background.image`".into(),
-                    hint: "Example: `s2 set appearance.background.image wallpaper.jpg cover`".into(),
+                    hint: "Example: `s2 set appearance.background.image wallpaper.jpg cover`"
+                        .into(),
                 })?;
                 let fit = args
                     .get(1)
@@ -1784,7 +1835,7 @@ impl DesktopAdapter for FixtureAdapter {
                     elevation_required: false,
                     elapsed_ms: 2,
                     previous: Some(serde_json::json!({
-                        "value": "C:\\Users\\leo\\Pictures\\wallpaper.jpg",
+                        "value": "C:\\Users\\sam\\Pictures\\wallpaper.jpg",
                         "fit": "cover"
                     })),
                     current: Some(serde_json::json!({
@@ -1793,7 +1844,11 @@ impl DesktopAdapter for FixtureAdapter {
                     })),
                     message: format!(
                         "{} wallpaper image -> `{img_path}` (fit={fit})",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
                     native_action: Some(format!(
                         "SystemParametersInfoW(SPI_SETDESKWALLPAPER, `{img_path}`, fit={fit})"
@@ -1823,7 +1878,11 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(hex)),
                     message: format!(
                         "{} desktop background color -> `{hex}`",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
                     native_action: Some(format!("SetSysColors(COLOR_DESKTOP, {hex})")),
                     inspect_cmd: Some("s2 get system.appearance.background.color".into()),
@@ -1851,7 +1910,11 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(hex)),
                     message: format!(
                         "{} desktop foreground color -> `{hex}`",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
                     native_action: Some(format!("DWM AccentColor={hex}")),
                     inspect_cmd: Some("s2 get system.appearance.foreground.color".into()),
@@ -1874,7 +1937,11 @@ impl DesktopAdapter for FixtureAdapter {
                     current: Some(serde_json::json!(tz)),
                     message: format!(
                         "{} host timezone -> `{tz}` (requires elevation)",
-                        if dry_run { "Dry-run plan: would set" } else { "Set" }
+                        if dry_run {
+                            "Dry-run plan: would set"
+                        } else {
+                            "Set"
+                        }
                     ),
                     native_action: Some(format!("SetDynamicTimeZoneInformation({tz})")),
                     inspect_cmd: Some("s2 get system.clock.timezone".into()),
@@ -1918,7 +1985,11 @@ impl DesktopAdapter for FixtureAdapter {
                     })),
                     message: format!(
                         "{} clipboard payload ({mime}, {byte_len} bytes)",
-                        if dry_run { "Dry-run plan: would write" } else { "Wrote" }
+                        if dry_run {
+                            "Dry-run plan: would write"
+                        } else {
+                            "Wrote"
+                        }
                     ),
                     native_action: Some(format!("SetClipboardData({mime}, {byte_len} bytes)")),
                     inspect_cmd: Some("s2 clipboard.mime".into()),
@@ -2019,7 +2090,9 @@ impl DesktopAdapter for FixtureAdapter {
                 {
                     Err(S2Error::Query {
                         domain: other.to_owned(),
-                        message: format!("capability `{other}` is not an executable action (`access=exec`)"),
+                        message: format!(
+                            "capability `{other}` is not an executable action (`access=exec`)"
+                        ),
                         hint: format!("Inspect it with `s2 describe {other}`."),
                     })
                 } else {
@@ -2038,7 +2111,15 @@ impl DesktopAdapter for FixtureAdapter {
 impl MetaAdapter for FixtureAdapter {
     fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
         Ok(vec![
-            MetricSample::new("cpu.total", "compute", 0.14, 14.0, 100.0, "%", "16C/32T active compute load"),
+            MetricSample::new(
+                "cpu.total",
+                "compute",
+                0.14,
+                14.0,
+                100.0,
+                "%",
+                "16C/32T active compute load",
+            ),
             MetricSample::new(
                 "memory.dram",
                 "memory",
@@ -2073,7 +2154,11 @@ impl MetaAdapter for FixtureAdapter {
         caps.extend(power_namespace_descriptors("fixture/power", true));
         caps.extend(session_namespace_descriptors("fixture/session", true));
         caps.extend(substrate_namespace_descriptors("fixture/substrate", true));
-        caps.extend(packages_namespace_descriptors("fixture/packages", true, true));
+        caps.extend(packages_namespace_descriptors(
+            "fixture/packages",
+            true,
+            true,
+        ));
         caps.extend(update_namespace_descriptors("fixture/update", true));
         caps.push(system_events_descriptor("fixture/events"));
         caps
@@ -2082,7 +2167,9 @@ impl MetaAdapter for FixtureAdapter {
 
 #[cfg(feature = "media")]
 impl crate::adapter::MediaAdapter for FixtureAdapter {
-    fn media_host(&self) -> String { self.info().adapter_id }
+    fn media_host(&self) -> String {
+        self.info().adapter_id
+    }
     fn capture_display_screenshot(
         &self,
         monitor_key: Option<&str>,

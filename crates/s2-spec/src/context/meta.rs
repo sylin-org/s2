@@ -8,21 +8,22 @@ pub use conditions::*;
 mod projection;
 pub use projection::*;
 
-use crate::catalog::{Access, ContextModule, Shape, node};
+use crate::PolicyVerb::*;
+use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "meta",
     nodes: &[
-        node("system.capability", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Catalog revision and coverage for this caller."),
-        node("system.capability.inventory", Shape::Inventory, "NamespaceCapabilityRow", Access::Shared, Some(crate::catalog::bind::<crate::NamespaceCapabilityRow>()), "Key by canonical namespace. Distinguish implementation, hardware, session, permission and setup.").with_fields(namespace_capability_row_field).keyed_watch(),
-        node("system.capability.transitions", Shape::Stream, "CapabilityTransition", Access::Shared, Some(crate::catalog::bind::<crate::CapabilityTransition>()), "Watch changes in authorized resource evidence, setup, power and condition states. One baseline per subscription."),
-        node("system.condition", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Counts by assessed severity and evidence coverage."),
-        node("system.condition.inventory", Shape::Inventory, "Condition", Access::Shared, Some(crate::catalog::bind::<crate::Condition>()), "Key by stable condition ID. condition[thermal.pressure] selects one row."),
-        node("system.metric", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Coverage of available metric families."),
-        node("system.metric.inventory", Shape::Inventory, "MetricSample", Access::Shared, Some(crate::catalog::bind::<crate::MetricSample>()), "Key by metric ID, e.g. metric[cpu.total]. Keep unit, utilization ratio and pressure.").with_fields(metric_sample_field).keyed_watch(),
-        node("system.diagnostics", Shape::Table, "DiagnosticReading", Access::Shared, Some(crate::catalog::bind::<crate::DiagnosticReading>()), "Combined diagnostic view over observed sensors, drive health, energy and video profiles. No implied key."),
-        node("system.events", Shape::Stream, "SystemEventRecord", Access::Shared, Some(crate::catalog::bind::<crate::SystemEventRecord>()), "Authorized OS changes. Category, target and event are data. No watch side effect on a host read."),
+        node("system.capability", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Catalog revision and coverage for this caller.").key("namespace"),
+        node("system.capability.inventory", Shape::Inventory, &[Read], "NamespaceCapabilityRow", Access::Shared, Some(crate::catalog::bind::<crate::NamespaceCapabilityRow>()), "Key by canonical namespace. Distinguish implementation, hardware, session, permission and setup.").with_fields(namespace_capability_row_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["namespace","monikers","kind","access","status","exposure","value_type","backend","summary"]).key("namespace"),
+        node("system.capability.transitions", Shape::Stream, &[Stream], "CapabilityTransition", Access::Shared, Some(crate::catalog::bind::<crate::CapabilityTransition>()), "Watch changes in authorized resource evidence, setup, power and condition states. One baseline per subscription.").watch(WatchContract::new(WatchKind::Events).every(10000)),
+        node("system.condition", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Counts by assessed severity and evidence coverage.").inherit("system.condition.inventory"),
+        node("system.condition.inventory", Shape::Inventory, &[Read], "Condition", Access::Shared, Some(crate::catalog::bind::<crate::Condition>()), "Key by stable condition ID. condition[thermal.pressure] selects one row.").watch(WatchContract::new(WatchKind::State).every(5000)).columns(&["id","state","severity","confidence","evidence"]),
+        node("system.metric", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Coverage of available metric families."),
+        node("system.metric.inventory", Shape::Inventory, &[Read], "MetricSample", Access::Shared, Some(crate::catalog::bind::<crate::MetricSample>()), "Key by metric ID, e.g. metric[cpu.total]. Keep unit, utilization ratio and pressure.").with_fields(metric_sample_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","subsystem","utilization_ratio","pressure","current_value","capacity_value","unit","detail"]),
+        node("system.diagnostics", Shape::Table, &[Read], "DiagnosticReading", Access::Shared, Some(crate::catalog::bind::<crate::DiagnosticReading>()), "Combined diagnostic view over observed sensors, drive health, energy and video profiles. No implied key.").watch(WatchContract::new(WatchKind::State)),
+        node("system.events", Shape::Stream, &[Stream], "stream<SystemEventRecord>", Access::Shared, Some(crate::catalog::bind::<crate::SystemEventRecord>()), "Authorized OS changes. Category, target and event are data. No watch side effect on a host read.").native().watch(WatchContract::new(WatchKind::Events).every(1000)),
     ],
     monikers: &[],
 };

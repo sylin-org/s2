@@ -22,9 +22,7 @@ pub(super) fn media_format_from_accept(accept_header: Option<&str>) -> Option<S2
         let mut q = 1.0f32;
         for param in segments {
             let p = param.trim();
-            if let Some(val) = p
-                .strip_prefix("q=")
-                .or_else(|| p.strip_prefix("Q="))
+            if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
                 && let Ok(parsed) = val.trim().parse::<f32>()
             {
                 q = parsed;
@@ -66,9 +64,8 @@ pub(super) fn build_multipart_display_response(
     }
 
     let raw_stream = engine.subscribe_display_raw(spec);
-    let byte_stream = futures_util::stream::unfold(
-        (raw_stream, 0u64),
-        |(mut raw_stream, mut seq)| async move {
+    let byte_stream =
+        futures_util::stream::unfold((raw_stream, 0u64), |(mut raw_stream, mut seq)| async move {
             let item = raw_stream.next().await?;
             match item {
                 Ok(packet) => {
@@ -111,12 +108,14 @@ pub(super) fn build_multipart_display_response(
                     chunk.extend_from_slice(header_block.as_bytes());
                     chunk.extend_from_slice(&packet.raw_bytes);
                     chunk.extend_from_slice(b"\r\n");
-                    Some((Ok::<Bytes, Infallible>(Bytes::from(chunk)), (raw_stream, seq)))
+                    Some((
+                        Ok::<Bytes, Infallible>(Bytes::from(chunk)),
+                        (raw_stream, seq),
+                    ))
                 }
                 Err(_) => None,
             }
-        },
-    );
+        });
 
     Ok(streaming_response_with_headers(
         "multipart/x-mixed-replace; boundary=s2-frame",
@@ -229,7 +228,9 @@ pub(super) async fn dispatch_media_pipeline_response(
         state.is_effective_read_only(),
     )?;
 
-    if pipeline.passes.is_empty() && pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace) {
+    if pipeline.passes.is_empty()
+        && pipeline.output == S2OutputFormat::Wire(WireFormat::MultipartMixedReplace)
+    {
         if pipeline.single_file_image().is_some() || pipeline.single_file_media_visual().is_some() {
             return build_multipart_display_response(
                 Arc::clone(&state.engine),
@@ -265,6 +266,8 @@ pub(super) async fn dispatch_media_pipeline_response(
         }
     }
 
-    let scoped = state.engine.for_caller(caller_ring, state.is_effective_read_only());
+    let scoped = state
+        .engine
+        .for_caller(caller_ring, state.is_effective_read_only());
     stream_media_pipeline_response(Arc::new(scoped), pipeline).await
 }

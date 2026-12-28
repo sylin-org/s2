@@ -119,10 +119,10 @@ fn prepare_inventory(
     read_only: bool,
 ) -> Result<Prepared, S2Error> {
     let policy = engine.policy();
-    let domain=spec.domain;
+    let domain = spec.domain;
     if spec.namespace.is_none() {
-        for verb in [s2_spec::PolicyVerb::Read,s2_spec::PolicyVerb::Stream]{
-            engine.check_policy(domain.name(),verb,ring,read_only)?;
+        for verb in [s2_spec::PolicyVerb::Read, s2_spec::PolicyVerb::Stream] {
+            engine.check_policy(domain.name(), verb, ring, read_only)?;
         }
     }
     let q = &spec.wire_query;
@@ -143,7 +143,8 @@ fn prepare_inventory(
     use s2_spec::*;
     if let Some(target) = spec.namespace.clone() {
         let name = target.fetch_canonical();
-        let domain=ResourcePath::resolve(name).ok_or_else(||query_error(name,"Unknown watch target"))?;
+        let domain =
+            ResourcePath::resolve(name).ok_or_else(|| query_error(name, "Unknown watch target"))?;
 
         for source in [target.policy_namespace(), name] {
             for verb in [PolicyVerb::Read, PolicyVerb::Stream] {
@@ -194,7 +195,11 @@ fn prepare_inventory(
             // Source grants are per caller, even for the same inventory query.
             "system.media.pipeline.inventory" => {
                 let scoped = engine.for_caller(ring, read_only);
-                inventory!(s2_spec::context::desktop::MediaPipelineRecord, scoped.media_inventory(), |r| matches(&r.id))
+                inventory!(
+                    s2_spec::context::desktop::MediaPipelineRecord,
+                    scoped.media_inventory(),
+                    |r| matches(&r.id)
+                )
             }
             "system.display.inventory" => {
                 shared_inventory_reader!(monitors, adapter.namespace_display_monitors()?, |r| r
@@ -236,16 +241,32 @@ fn prepare_inventory(
             }
             "system.power.battery.inventory" => shared_inventory_reader!(
                 batteries,
-                adapter.batteries().ok_or_else(|| S2Error::CapabilityUnavailable{
-                    namespace:"system.power.battery.inventory".into(), host:adapter.info().adapter_id,
-                    reason:"System battery inventory is unavailable.".into(),siblings:vec!["system.power".into()]
-                })?.iter().map(s2_spec::context::power::Battery::pack).collect::<Vec<_>>(),
-                |r| r.id.clone().expect("battery packs carry their source id"), &["id"]
+                adapter
+                    .batteries()
+                    .ok_or_else(|| S2Error::CapabilityUnavailable {
+                        namespace: "system.power.battery.inventory".into(),
+                        host: adapter.info().adapter_id,
+                        reason: "System battery inventory is unavailable.".into(),
+                        siblings: vec!["system.power".into()]
+                    })?
+                    .iter()
+                    .map(s2_spec::context::power::Battery::pack)
+                    .collect::<Vec<_>>(),
+                |r| r.id.clone().expect("battery packs carry their source id"),
+                &["id"]
             ),
-            "system.power" => table!(telemetry, {
-                let(t,packs)=adapter.power_snapshot()?;
-                vec![s2_spec::context::power::Power::new(&t,packs.as_deref(),&adapter.power_status()?)]
-            }, backend),
+            "system.power" => table!(
+                telemetry,
+                {
+                    let (t, packs) = adapter.power_snapshot()?;
+                    vec![s2_spec::context::power::Power::new(
+                        &t,
+                        packs.as_deref(),
+                        &adapter.power_status()?,
+                    )]
+                },
+                backend
+            ),
             "system.thermal.readings" => table!(
                 thermal,
                 adapter.thermal_readings(),
@@ -766,12 +787,7 @@ fn shared_inventory(
     let policy = engine.policy();
     for verb in [PolicyVerb::Read, PolicyVerb::Stream] {
         policy
-            .check(
-                d.name(),
-                verb,
-                ring,
-                read_only,
-            )
+            .check(d.name(), verb, ring, read_only)
             .map_err(|e| S2Error::PolicyDenied(Box::new(e)))?;
     }
     let adapter = engine.adapter().clone();
@@ -882,7 +898,9 @@ pub(crate) fn inventory_stream(
     if spec.namespace.is_none()
         && matches!(
             spec.domain,
-            ResourcePath::SERVICE_INVENTORY | ResourcePath::PROCESS_INVENTORY | ResourcePath::NETWORK_SOCKET_INVENTORY
+            ResourcePath::SERVICE_INVENTORY
+                | ResourcePath::PROCESS_INVENTORY
+                | ResourcePath::NETWORK_SOCKET_INVENTORY
         )
     {
         return shared_inventory(&engine, &spec, ring, read_only).unwrap_or_else(watch_error);

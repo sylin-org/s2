@@ -1,6 +1,18 @@
 use super::*;
 
 pub trait PowerAdapter: HostAdapter {
+    fn power_policy(
+        &self,
+        _request: crate::power_policy::Request,
+    ) -> Result<s2_spec::context::power::PowerPolicyReport, S2Error> {
+        Err(S2Error::CapabilityUnavailable {
+            namespace: "system.power.policy".into(),
+            host: self.info().adapter_id,
+            reason: "No native unattended power policy provider".into(),
+            siblings: vec![],
+        })
+    }
+
     /// Sensor-only collection. Never launch storage or media probes for placement.
     fn thermal_readings(&self) -> Vec<s2_spec::ThermalReading> {
         Vec::new()

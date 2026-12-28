@@ -49,7 +49,7 @@ impl PeerSignals {
             addr.to_owned()
         };
 
-        let key = card.id.trim().to_ascii_lowercase();
+        let key = super::label(&card.id);
         let trust_expired = koi_ctx.is_some_and(|ctx| {
             ctx.expired_or_revoked_set.contains(&key)
                 || (ctx.roster_stale && card.trust == CardTrust::Verified)

@@ -11,7 +11,6 @@ fn koi_republishes_both_offers_on_restart_and_retries_interrupted_replacements()
                 200,
                 serde_json::json!({"version":"2.1","api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"instance_id":id.to_string()}).to_string(),
             ),
-            ("PUT", "/v1/routes") => (200, "{}".into()),
             ("GET", "/v1/certmesh/https-info") if id == 1 => (
                 200,
                 r#"{"active":false,"machine_name":null,"space_name":null,"suffix":null}"#
@@ -56,7 +55,7 @@ fn koi_republishes_both_offers_on_restart_and_retries_interrupted_replacements()
     assert!(reg.refresh(&card, None).unwrap());
     assert_eq!(reg.s2_https_url(), Some("https://s2.node.lab.internal"));
     let before = server.requests();
-    assert_eq!(before.iter().filter(|r| r.path == "/v1/routes").count(), 1);
+    assert_eq!(before.iter().filter(|r| r.path == "/v1/routes").count(), 0);
     let puts: Vec<_> = before.iter().filter(|r| r.path == "/v1/offers").collect();
     assert_eq!(puts.len(), 6);
     for (i, req) in puts.iter().enumerate() {
@@ -67,8 +66,10 @@ fn koi_republishes_both_offers_on_restart_and_retries_interrupted_replacements()
             let row = &body["offers"][index];
             assert_eq!(row["stable_id"], *stable_id);
             assert_eq!(row["port"], 17722);
-            assert_eq!(row["generation"], "node:17722");
-            assert_eq!(row["lifetime"], "session");
+            // Offer traffic uses the restricted proxy. The generation identifies the operator listener.
+            assert_eq!(row["generation"], "node:7722");
+            assert_eq!(row["lifetime"], "lease");
+            assert_eq!(row["lease_ttl_ms"], KOI_READINESS_TTL_MS);
             assert_eq!(
                 row["exposure"],
                 if i == 0 { "local_only" } else { "mesh_https" }
@@ -103,22 +104,18 @@ fn koi_registrar_register_update_health_and_shutdown_lifecycle() {
     let server = MockKoiServer::start(|req| {
         match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/status") => (200, r#"{"api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"version":"0.1.0-dev.0","instance_id":"running"}"#.to_owned()),
-        ("PUT", "/v1/routes") => (
-            200,
-            r#"{"ok":true,"url":"https://s2.leo-desktop-01.internal"}"#.to_owned(),
-        ),
         ("GET", "/v1/certmesh/https-info") => (
             200,
             r#"{
                 "active": true,
                 "space_name": "home",
                 "suffix": "internal",
-                "machine_name": "LEO-DESKTOP-01",
+                "machine_name": "WORKSTATION-01",
                 "routes": [
                     {
                         "prefix": "s2",
-                        "fqdn": "s2.leo-desktop-01.internal",
-                        "url": "https://s2.leo-desktop-01.internal",
+                        "fqdn": "s2.workstation-01.internal",
+                        "url": "https://s2.workstation-01.internal",
                         "upstream": "127.0.0.1:17722",
                         "source": "api",
                         "loopback_only": false
@@ -130,22 +127,21 @@ fn koi_registrar_register_update_health_and_shutdown_lifecycle() {
         ),
         ("PUT", "/v1/offers") => (200, r#"{"revision":1}"#.to_owned()),
         ("POST", "/v1/evidence/readiness") => (200, r#"{"revision":1}"#.to_owned()),
-        ("DELETE", "/v1/routes/s2") => (204, String::new()),
         _ => (404, r#"{"error":"not found"}"#.to_owned()),
     }
     });
 
-    let healthy_card = sample_card("LEO-DESKTOP-01", 0);
+    let healthy_card = sample_card("WORKSTATION-01", 0);
     let mut registrar = KoiRegistrar::register(Some(&server.url), &healthy_card, 7722, 17722)
         .expect("registrar should connect to mock Koi");
 
     assert_eq!(registrar.space_name(), "home");
     assert_eq!(
         registrar.s2_https_url(),
-        Some("https://s2.leo-desktop-01.internal")
+        Some("https://s2.workstation-01.internal")
     );
 
-    let attention_card = sample_card("LEO-DESKTOP-01", 2);
+    let attention_card = sample_card("WORKSTATION-01", 2);
     registrar.update_health(&attention_card);
 
     // Explicit shutdown + subsequent Drop must only clean up once.
@@ -153,15 +149,7 @@ fn koi_registrar_register_update_health_and_shutdown_lifecycle() {
     drop(registrar);
 
     let reqs = server.requests();
-    let put_route = reqs
-        .iter()
-        .find(|r| r.method == "PUT" && r.path == "/v1/routes")
-        .expect("PUT /v1/routes recorded");
-    let put_route_json: Value = serde_json::from_str(&put_route.body).unwrap();
-    assert_eq!(put_route_json["prefix"], "s2");
-    assert_eq!(put_route_json["upstream"], "127.0.0.1:17722");
-    assert_eq!(put_route_json["path"], "");
-    assert_eq!(put_route_json["loopback_only"], false);
+    assert!(reqs.iter().all(|r| !r.path.starts_with("/v1/routes")));
 
     let put_offers: Vec<&RecordedRequest> = reqs
         .iter()
@@ -178,7 +166,7 @@ fn koi_registrar_register_update_health_and_shutdown_lifecycle() {
     assert_eq!(offers_arr.len(), 2);
     assert_eq!(offers_arr[0]["stable_id"], "s2-web");
     assert_eq!(offers_arr[0]["kind"], "_http._tcp");
-    assert_eq!(offers_arr[0]["generation"], "leo-desktop-01:17722");
+    assert_eq!(offers_arr[0]["generation"], "workstation-01:7722");
     assert_eq!(offers_arr[0]["exposure"], "mesh_https");
     assert_eq!(offers_arr[0]["readiness"]["mode"], "reported");
     assert_eq!(offers_arr[1]["stable_id"], "s2-mcp");
@@ -211,7 +199,7 @@ fn koi_registrar_register_update_health_and_shutdown_lifecycle() {
 
     // 1. Register: endpoint ready + doctor ok
     assert_eq!(parsed_evs[0]["endpoint_id"], "ep:s2:s2-web:127.0.0.1:17722");
-    assert_eq!(parsed_evs[0]["generation"], "leo-desktop-01:17722");
+    assert_eq!(parsed_evs[0]["generation"], "workstation-01:7722");
     assert_eq!(parsed_evs[0]["observer"], "s2.endpoint");
     assert_eq!(parsed_evs[0]["kind"], "http");
     assert_eq!(parsed_evs[0]["ok"], true);
@@ -250,16 +238,6 @@ fn koi_registrar_register_update_health_and_shutdown_lifecycle() {
     assert_eq!(parsed_evs[4]["kind"], "http");
     assert_eq!(parsed_evs[4]["ok"], false);
 
-    let delete_routes: Vec<&RecordedRequest> = reqs
-        .iter()
-        .filter(|r| r.method == "DELETE" && r.path == "/v1/routes/s2")
-        .collect();
-    assert_eq!(
-        delete_routes.len(),
-        1,
-        "DELETE /v1/routes/s2 must execute exactly once across shutdown + Drop"
-    );
-
     // Silent None when Koi is unreachable.
     assert!(
         KoiRegistrar::register(Some("http://127.0.0.1:1"), &healthy_card, 7722, 17722).is_none()
@@ -271,11 +249,9 @@ fn koi_registrar_decouples_endpoint_readiness_from_attention_and_indeterminate_h
     let server = MockKoiServer::start(|req| {
         match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/status") => (200, r#"{"api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"version":"0.1.0-dev.0"}"#.to_owned()),
-        ("PUT", "/v1/routes") => (200, r#"{"ok":true}"#.to_owned()),
         ("GET", "/v1/certmesh/https-info") => (200, r#"{"active":false}"#.to_owned()),
         ("PUT", "/v1/offers") => (200, r#"{"revision":1}"#.to_owned()),
         ("POST", "/v1/evidence/readiness") => (200, r#"{"revision":1}"#.to_owned()),
-        ("DELETE", "/v1/routes/s2") => (204, String::new()),
         _ => (404, r#"{"error":"not found"}"#.to_owned()),
     }
     });

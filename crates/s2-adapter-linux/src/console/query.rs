@@ -19,7 +19,7 @@ pub(crate) fn get_console_namespace_from(
     if (path.canonical == "system.console.screen" && path.item_key.is_none())
         || (path.collection.as_deref() == Some("system.console")
             && path.item_key.is_some()
-            && path.member.as_deref()==Some("screen"))
+            && path.member.as_deref() == Some("screen"))
     {
         let screen =
             crate::console::read_console_screen_from(dev_root, sys_root, path.item_key.as_deref())

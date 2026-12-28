@@ -110,11 +110,7 @@ mod tests {
                 "network",
             ),
             ("power.history take 1 select event", "event", "boot"),
-            (
-                "power select source,battery.charge",
-                "source",
-                "external",
-            ),
+            ("power select source,battery.charge", "source", "external"),
         ] {
             let S2Response::QueryResult { rows, .. } = engine.execute_str(query).unwrap() else {
                 panic!()

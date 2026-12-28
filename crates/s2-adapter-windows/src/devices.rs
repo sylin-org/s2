@@ -2,22 +2,20 @@ use crate::memory::enumerate_dxgi_gpus;
 use crate::storage::{probe_handle_bus_type, volume_disk_extents_map};
 use crate::win32_util::{OwnedDevInfo, OwnedHandle, from_wide_slice, to_wide};
 use s2_engine::S2Error;
-use s2_spec::{
-    BusFamily, DeviceClass, DeviceExport, DeviceRecord, PortForm, RawDeviceAtom,
-};
+use s2_spec::{BusFamily, DeviceClass, DeviceExport, DeviceRecord, PortForm, RawDeviceAtom};
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_Get_Device_IDW, CM_Get_Parent, CM_PROB,
     CR_SUCCESS, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_CLASS,
-    SPDRP_DEVICEDESC, SPDRP_ENUMERATOR_NAME, SPDRP_FRIENDLYNAME, SPDRP_MFG, SPDRP_SERVICE,
-    SETUP_DI_REGISTRY_PROPERTY, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+    SETUP_DI_REGISTRY_PROPERTY, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SP_DEVINFO_DATA, SPDRP_CLASS, SPDRP_DEVICEDESC, SPDRP_ENUMERATOR_NAME, SPDRP_FRIENDLYNAME,
+    SPDRP_MFG, SPDRP_SERVICE, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
     SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
     SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32, DEVPROPTYPE,
-    DEVPKEY_Device_DriverDate, DEVPKEY_Device_DriverVersion,
+    DEVPKEY_Device_DriverDate, DEVPKEY_Device_DriverVersion, DEVPROP_TYPE_FILETIME,
+    DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32, DEVPROPTYPE,
 };
 use windows::Win32::Devices::Usb::{
     DeviceConnected, GUID_DEVINTERFACE_USB_HUB, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
@@ -149,8 +147,7 @@ struct PcieLinkInfo {
 /// Used to suppress phantom WDDM Indirect Display (e.g. DisplayLink) DXGI mirror adapters
 /// while preserving every real physical GPU on multi-GPU hosts.
 pub(crate) fn count_present_pci_display_adapters() -> HashMap<String, usize> {
-    const GUID_DEVCLASS_DISPLAY: GUID =
-        GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
+    const GUID_DEVCLASS_DISPLAY: GUID = GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     let dev_info = match unsafe {
@@ -284,18 +281,12 @@ pub fn collect_devices() -> Result<(Vec<DeviceRecord>, Vec<DeviceExport>), S2Err
 
     resolve_parent_links(&mut all_atoms, &inst_to_devinst);
 
-    let records: Vec<DeviceRecord> = all_atoms
-        .into_iter()
-        .map(DeviceRecord::from_atom)
-        .collect();
+    let records: Vec<DeviceRecord> = all_atoms.into_iter().map(DeviceRecord::from_atom).collect();
 
     Ok((records, exports))
 }
 
-fn resolve_parent_links(
-    atoms: &mut [RawDeviceAtom],
-    inst_to_devinst: &HashMap<String, u32>,
-) {
+fn resolve_parent_links(atoms: &mut [RawDeviceAtom], inst_to_devinst: &HashMap<String, u32>) {
     let inst_to_id: HashMap<String, String> = atoms
         .iter()
         .map(|a| (a.native_instance_id.to_ascii_uppercase(), a.id.clone()))
@@ -351,7 +342,9 @@ fn collect_nic_link_speeds() -> HashMap<String, u64> {
     let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
 
     for row in rows {
-        let desc = from_wide_slice(&row.Description).trim().to_ascii_lowercase();
+        let desc = from_wide_slice(&row.Description)
+            .trim()
+            .to_ascii_lowercase();
         if desc.is_empty() {
             continue;
         }
@@ -388,10 +381,7 @@ pub(crate) fn infer_nic_rated_mbps(name: &str) -> Option<u64> {
         || lower.contains("10-gigabit")
     {
         Some(10_000)
-    } else if lower.contains("2.5gbe")
-        || lower.contains("2.5g")
-        || lower.contains("2.5 gigabit")
-    {
+    } else if lower.contains("2.5gbe") || lower.contains("2.5g") || lower.contains("2.5 gigabit") {
         Some(2_500)
     } else if lower.contains("5gbe") || lower.contains("5 gigabit") || lower.contains("5gbase") {
         Some(5_000)
@@ -524,8 +514,7 @@ fn collect_usb_link_speeds() -> HashMap<(u16, u16), UsbLinkInfo> {
         }
         index += 1;
 
-        let Some((hub_path, _)) =
-            read_interface_detail_and_devinfo(dev_info.raw(), &iface_data)
+        let Some((hub_path, _)) = read_interface_detail_and_devinfo(dev_info.raw(), &iface_data)
         else {
             continue;
         };
@@ -656,7 +645,8 @@ fn read_interface_detail_and_devinfo(
     let _ = unsafe {
         SetupDiGetDeviceInterfaceDetailW(dev_info, iface_data, None, 0, Some(&mut required), None)
     };
-    if required == 0 || (required as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()
+    if required == 0
+        || (required as usize) < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()
     {
         return None;
     }
@@ -711,12 +701,11 @@ fn enumerate_pnp_devices(
     inst_to_devinst: &mut HashMap<String, u32>,
     exports: &mut Vec<DeviceExport>,
 ) -> Vec<RawDeviceAtom> {
-    let dev_info = match unsafe {
-        SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
-    } {
-        Ok(h) if !h.is_invalid() => OwnedDevInfo(h),
-        _ => return Vec::new(),
-    };
+    let dev_info =
+        match unsafe { SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES) } {
+            Ok(h) if !h.is_invalid() => OwnedDevInfo(h),
+            _ => return Vec::new(),
+        };
 
     let mut degraded_candidates: Vec<RawDeviceAtom> = Vec::new();
     let mut normal_candidates: Vec<(u8, RawDeviceAtom)> = Vec::new();
@@ -738,8 +727,8 @@ fn enumerate_pnp_devices(
         index += 1;
 
         let problem_code = query_problem_code(dev_data.DevInst);
-        let setup_class = read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_CLASS)
-            .unwrap_or_default();
+        let setup_class =
+            read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_CLASS).unwrap_or_default();
 
         if problem_code == 0 && !is_interesting_setup_class(&setup_class) {
             continue;
@@ -753,10 +742,10 @@ fn enumerate_pnp_devices(
 
         let enumerator = read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_ENUMERATOR_NAME)
             .unwrap_or_default();
-        let friendly = read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_FRIENDLYNAME)
-            .unwrap_or_default();
-        let desc = read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_DEVICEDESC)
-            .unwrap_or_default();
+        let friendly =
+            read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_FRIENDLYNAME).unwrap_or_default();
+        let desc =
+            read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_DEVICEDESC).unwrap_or_default();
         let name = if !friendly.trim().is_empty() {
             friendly.trim().to_owned()
         } else {
@@ -773,8 +762,10 @@ fn enumerate_pnp_devices(
         let driver_service = read_dev_prop_string(dev_info.raw(), &dev_data, SPDRP_SERVICE)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let driver_version = read_devprop_string(dev_info.raw(), &dev_data, &DEVPKEY_Device_DriverVersion);
-        let driver_date = read_devprop_filetime_date(dev_info.raw(), &dev_data, &DEVPKEY_Device_DriverDate);
+        let driver_version =
+            read_devprop_string(dev_info.raw(), &dev_data, &DEVPKEY_Device_DriverVersion);
+        let driver_date =
+            read_devprop_filetime_date(dev_info.raw(), &dev_data, &DEVPKEY_Device_DriverDate);
 
         // Enrich DXGI GPU records from matching Display PnP devnodes 1:1 instead of duplicating them.
         if setup_class.eq_ignore_ascii_case("Display") {
@@ -784,12 +775,15 @@ fn enumerate_pnp_devices(
                 .enumerate()
                 .find(|&(idx, (pci_key, _))| !gpu_matched[idx] && inst_upper.contains(pci_key))
                 .or_else(|| {
-                    gpu_match_keys.iter().enumerate().find(|&(idx, (_, gpu_name_lower))| {
-                        !gpu_matched[idx]
-                            && !gpu_name_lower.is_empty()
-                            && (name_lower.contains(gpu_name_lower)
-                                || gpu_name_lower.contains(&name_lower))
-                    })
+                    gpu_match_keys
+                        .iter()
+                        .enumerate()
+                        .find(|&(idx, (_, gpu_name_lower))| {
+                            !gpu_matched[idx]
+                                && !gpu_name_lower.is_empty()
+                                && (name_lower.contains(gpu_name_lower)
+                                    || gpu_name_lower.contains(&name_lower))
+                        })
                 })
                 .map(|(idx, _)| idx);
 
@@ -868,7 +862,8 @@ fn enumerate_pnp_devices(
 
         if link_detail.is_none()
             && enumerator.eq_ignore_ascii_case("PCI")
-            && let Some(pcie) = read_pcie_link_info(dev_info.raw(), &dev_data, class == DeviceClass::gpu)
+            && let Some(pcie) =
+                read_pcie_link_info(dev_info.raw(), &dev_data, class == DeviceClass::gpu)
         {
             speed_mbps = Some(pcie.speed_mbps);
             max_mbps = pcie.max_mbps;
@@ -985,10 +980,10 @@ fn read_pcie_link_info(
         return None;
     }
 
-    let max_gen = read_devprop_u32(dev_info, dev_data, &DEVPKEY_PCI_MAX_LINK_SPEED)
-        .filter(|&v| v > 0);
-    let max_width = read_devprop_u32(dev_info, dev_data, &DEVPKEY_PCI_MAX_LINK_WIDTH)
-        .filter(|&v| v > 0);
+    let max_gen =
+        read_devprop_u32(dev_info, dev_data, &DEVPKEY_PCI_MAX_LINK_SPEED).filter(|&v| v > 0);
+    let max_width =
+        read_devprop_u32(dev_info, dev_data, &DEVPKEY_PCI_MAX_LINK_WIDTH).filter(|&v| v > 0);
 
     let cur_lane = pcie_gen_lane_mbps(cur_gen)?;
     let cur_mbps = cur_lane.saturating_mul(cur_width as u64);
@@ -1240,9 +1235,7 @@ fn is_virtual_noise(setup_class: &str, enumerator: &str, name: &str) -> bool {
     {
         return true;
     }
-    if setup_class.eq_ignore_ascii_case("Display")
-        && name_l.contains("microsoft basic display")
-    {
+    if setup_class.eq_ignore_ascii_case("Display") && name_l.contains("microsoft basic display") {
         return true;
     }
     false

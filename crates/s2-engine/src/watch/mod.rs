@@ -41,23 +41,25 @@ use tokio::sync::broadcast;
 const MAX_WATCH_ROWS: usize = 5_000;
 
 pub fn default_watch_interval() -> Duration {
-    Duration::from_millis(500)
+    s2_spec::catalog::WatchContract::DEFAULT
 }
-
+fn interval(path: &str) -> Duration {
+    s2_spec::Catalog::lookup(path)
+        .and_then(|n| n.watch)
+        .expect("declared watch contract")
+        .interval
+}
 pub fn default_spectrum_interval() -> Duration {
-    Duration::from_millis(33)
+    interval("system.audio.playback.spectrum")
 }
-
 pub fn default_display_watch_interval() -> Duration {
-    Duration::from_millis(500)
+    interval("system.display.capture")
 }
-
-pub fn default_system_events_interval() -> Duration {
-    Duration::from_secs(1)
-}
-
 pub fn default_console_watch_interval() -> Duration {
-    Duration::from_millis(500)
+    interval("system.console.screen")
+}
+pub fn default_system_events_interval() -> Duration {
+    interval("system.events")
 }
 
 pub(crate) mod serde_domain {
@@ -185,23 +187,16 @@ impl NamespaceWatchTarget {
     /// Returns the canonical OS event-bus namespace key passed to
     /// [`crate::adapter::DesktopAdapter::wait_namespace_event`].
     pub fn event_bus_namespace(&self) -> &str {
-        match self.canonical.as_str() {
-            "system.audio.inventory"
-            | "system.audio.playback.inventory"
-            | "system.audio.recording.inventory" => "system.audio.inventory",
-            "system.display.inventory" => "system.display.inventory",
-            "system.appearance" => "system.appearance",
-            "system.clipboard" | "system.clipboard.formats" => "system.clipboard",
-            other => other,
-        }
+        s2_spec::Catalog::lookup(&self.canonical)
+            .and_then(|n| n.watch?.stream_source)
+            .unwrap_or(&self.canonical)
     }
 
     /// Returns the canonical namespace path used to fetch snapshot rows via `NamespaceGet`.
     pub fn fetch_canonical(&self) -> &str {
-        match self.canonical.as_str() {
-            "system.clipboard" => "system.clipboard.formats",
-            other => other,
-        }
+        s2_spec::Catalog::lookup(&self.canonical)
+            .and_then(|n| n.watch?.snapshot)
+            .unwrap_or(&self.canonical)
     }
 
     /// Returns the registered `s2_codec()` entity name if this namespace exposes a typed schema.
@@ -266,7 +261,10 @@ impl WatchSpec {
             wire_query: WireQuery::default(),
             take: None,
             within: None,
-            interval: default_watch_interval(),
+            interval: domain
+                .node()
+                .watch
+                .map_or_else(default_watch_interval, |w| w.interval),
             no_initial: false,
             spectrum: None,
             display: None,
@@ -284,7 +282,6 @@ impl WatchSpec {
             AudioDirection::Recording => "system.audio.recording.spectrum",
         };
         Self {
-            interval: default_spectrum_interval(),
             spectrum: Some(target),
             ..Self::new(ResourcePath::resolve(path).expect("spectrum resource"))
         }
@@ -297,7 +294,6 @@ impl WatchSpec {
             "system.display.capture"
         };
         Self {
-            interval: default_display_watch_interval(),
             display: Some(target),
             ..Self::new(ResourcePath::resolve(path).expect("display resource"))
         }
@@ -305,7 +301,6 @@ impl WatchSpec {
 
     pub fn for_console(target: ConsoleWatchTarget) -> Self {
         Self {
-            interval: default_console_watch_interval(),
             console: Some(target),
             ..Self::new(ResourcePath::resolve("system.console.screen").expect("console resource"))
         }

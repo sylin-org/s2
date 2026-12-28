@@ -1,4 +1,6 @@
-use crate::command::{PROBE_TIMEOUT, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env};
+use crate::command::{
+    PROBE_TIMEOUT, command_in_path, non_empty_env, run_cmd_capture_bounded_with_env,
+};
 use s2_engine::HostFacts;
 use s2_spec::{AdapterInfo, SetupCategory, SetupCheckItem, SetupItemStatus, SetupReport};
 use std::fs;
@@ -119,11 +121,7 @@ pub fn synthesize_linux_setup(probe: &LinuxSetupProbe) -> SetupReport {
 }
 
 /// Runs bounded, non-blocking, read-only probes on a live Linux host and synthesizes a [`SetupReport`].
-pub fn collect_linux_setup(
-    info: &AdapterInfo,
-    facts: &HostFacts,
-    init_name: &str,
-) -> SetupReport {
+pub fn collect_linux_setup(info: &AdapterInfo, facts: &HostFacts, init_name: &str) -> SetupReport {
     let os_release_raw = fs::read_to_string("/etc/os-release")
         .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
         .unwrap_or_default();
@@ -196,6 +194,19 @@ pub fn collect_linux_setup(
             let (nft_7722, nft_5353) = parse_nft_ruleset_ports(&ruleset);
             nixos_allow_7722 |= nft_7722;
             nixos_allow_5353 |= nft_5353;
+        }
+        // Imported modules are resolved in the active NixOS chain.
+        if caller_elevated
+            && let Some(rules) = run_probe_cmd("iptables-save", &["-t", "filter"])
+            && rules.lines().any(|line| line.starts_with(":nixos-fw "))
+        {
+            let accepts = |proto: &str, port: u16| {
+                let expected =
+                    format!("-A nixos-fw -p {proto} -m {proto} --dport {port} -j nixos-fw-accept");
+                rules.lines().any(|line| line.trim() == expected)
+            };
+            nixos_allow_7722 = accepts("tcp", FLEET_TCP_PORT);
+            nixos_allow_5353 = accepts("udp", FLEET_MDNS_UDP_PORT);
         }
     }
 
@@ -327,7 +338,9 @@ pub fn collect_linux_setup(
 
 fn build_firewall_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
     let impact_without = "Local CLI and localhost web console work normally.".to_owned();
-    let unlocks = "LAN mDNS discovery (5353/udp) and remote `s2 peer.inventory` fleet queries (7722/tcp).".to_owned();
+    let unlocks =
+        "LAN mDNS discovery (5353/udp) and remote `s2 peer.inventory` fleet queries (7722/tcp)."
+            .to_owned();
 
     // Priority 1: NixOS declarative firewall
     let is_nixos_host = probe.is_nixos
@@ -345,8 +358,8 @@ fn build_firewall_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
                 elevation_tool: String::new(),
                 impact_without,
                 unlocks,
-                detected_detail: "NixOS firewall is disabled (`networking.firewall.enable = false`)."
-                    .to_owned(),
+                detected_detail:
+                    "NixOS firewall is disabled (`networking.firewall.enable = false`).".to_owned(),
                 native_commands: Vec::new(),
                 config_snippet: None,
                 auto_applicable: false,
@@ -374,9 +387,13 @@ fn build_firewall_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
 
         let missing = format_missing_ports(probe.nixos_allow_7722, probe.nixos_allow_5353);
         let detail = if probe.nixos_firewall_active {
-            format!("NixOS `firewall.service` is active; missing allowed port(s): {missing}.")
+            format!(
+                "NixOS `firewall.service` is active. Cannot confirm {missing}. Inspect the effective rules with elevated access before editing imported modules."
+            )
         } else {
-            format!("NixOS configuration detected; missing allowed port(s) in `/etc/nixos/configuration.nix`: {missing}.")
+            format!(
+                "NixOS configuration detected; missing allowed port(s) in `/etc/nixos/configuration.nix`: {missing}."
+            )
         };
 
         let snippet = "\
@@ -470,9 +487,7 @@ networking.firewall.allowedUDPPorts = [ 5353 ];"
 
         let missing = format_missing_ports(probe.firewalld_allow_7722, probe.firewalld_allow_5353);
         let add_cmd = match (probe.firewalld_allow_7722, probe.firewalld_allow_5353) {
-            (false, false) => {
-                "firewall-cmd --permanent --add-port=7722/tcp --add-port=5353/udp"
-            }
+            (false, false) => "firewall-cmd --permanent --add-port=7722/tcp --add-port=5353/udp",
             (false, true) => "firewall-cmd --permanent --add-port=7722/tcp",
             (true, false) => "firewall-cmd --permanent --add-port=5353/udp",
             (true, true) => unreachable!(),
@@ -516,7 +531,8 @@ networking.firewall.allowedUDPPorts = [ 5353 ];"
 
 fn build_service_control_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
     let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 service.inventory`, `--dry-run` mutation plans) works unprivileged.".to_owned();
-    let unlocks = "Live service lifecycle mutations (`start`/`stop`/`restart`/`enable`/`disable`).".to_owned();
+    let unlocks = "Live service lifecycle mutations (`start`/`stop`/`restart`/`enable`/`disable`)."
+        .to_owned();
 
     if probe.caller_elevated {
         SetupCheckItem {
@@ -564,7 +580,9 @@ fn build_service_control_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheck
 
 fn build_socket_pids_item(probe: &LinuxSetupProbe, elev: &str, exe_path: &str) -> SetupCheckItem {
     let impact_without = "Listening ports, addresses, and exposure scope work unprivileged; root-owned sockets show `unprivileged` instead of PID.".to_owned();
-    let unlocks = "Exact PID and process attribution for root-owned sockets without running as root.".to_owned();
+    let unlocks =
+        "Exact PID and process attribution for root-owned sockets without running as root."
+            .to_owned();
 
     if probe.caller_elevated || probe.has_cap_dac_read_search {
         let detail = if probe.has_cap_dac_read_search {
@@ -780,7 +798,9 @@ fn build_clipboard_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
 
     let satisfied = (probe.wayland && probe.has_wl_clipboard)
         || (probe.x11 && (probe.has_xclip || probe.has_xsel))
-        || (!probe.wayland && !probe.x11 && (probe.has_wl_clipboard || probe.has_xclip || probe.has_xsel));
+        || (!probe.wayland
+            && !probe.x11
+            && (probe.has_wl_clipboard || probe.has_xclip || probe.has_xsel));
 
     if satisfied {
         let tool = if probe.wayland && probe.has_wl_clipboard {
@@ -909,7 +929,7 @@ environment.systemPackages = [ pkgs.weston ]; # lightweight headless Wayland (or
     }
 }
 
-fn build_daemon_item(probe: &LinuxSetupProbe, elev: &str, exe_path: &str) -> SetupCheckItem {
+fn build_daemon_item(probe: &LinuxSetupProbe, elev: &str, _exe_path: &str) -> SetupCheckItem {
     let impact_without =
         "On-demand CLI queries and foreground `s2 serve` sessions work without a background service."
             .to_owned();
@@ -934,118 +954,22 @@ fn build_daemon_item(probe: &LinuxSetupProbe, elev: &str, exe_path: &str) -> Set
         };
     }
 
-    match probe.init_system.to_ascii_lowercase().as_str() {
-        "openrc" => {
-            let snippet = format!(
-                "\
-# /etc/init.d/s2
-#!/sbin/openrc-run
-name=\"s2\"
-description=\"S2 Semantic Substrate daemon\"
-supervisor=\"supervise-daemon\"
-command=\"{exe_path}\"
-command_args=\"serve --bind 0.0.0.0:7722\"
-
-depend() {{
-    need net
-    after firewall
-}}"
-            );
-            SetupCheckItem {
-                id: "daemon.service".to_owned(),
-                category: SetupCategory::daemon,
-                title: "Install OpenRC service for persistent S² daemon".to_owned(),
-                status: SetupItemStatus::optional,
-                requires_elevation: true,
-                elevation_tool: elev.to_owned(),
-                impact_without,
-                unlocks,
-                detected_detail: "No `/etc/init.d/s2` OpenRC service script installed.".to_owned(),
-                native_commands: vec![
-                    elevated_cmd(elev, "chmod +x /etc/init.d/s2"),
-                    elevated_cmd(elev, "rc-update add s2 default"),
-                    elevated_cmd(elev, "rc-service s2 start"),
-                ],
-                config_snippet: Some(snippet),
-                auto_applicable: false,
-            }
-        }
-        "runit" => {
-            let snippet = format!(
-                "\
-# /etc/sv/s2/run
-#!/bin/sh
-exec 2>&1
-exec {exe_path} serve --bind 0.0.0.0:7722"
-            );
-            SetupCheckItem {
-                id: "daemon.service".to_owned(),
-                category: SetupCategory::daemon,
-                title: "Install runit service for persistent S² daemon".to_owned(),
-                status: SetupItemStatus::optional,
-                requires_elevation: true,
-                elevation_tool: elev.to_owned(),
-                impact_without,
-                unlocks,
-                detected_detail: "No `/var/service/s2` or `/etc/sv/s2/run` runit service installed."
-                    .to_owned(),
-                native_commands: vec![
-                    elevated_cmd(elev, "chmod +x /etc/sv/s2/run"),
-                    elevated_cmd(elev, "ln -s /etc/sv/s2 /var/service/s2"),
-                ],
-                config_snippet: Some(snippet),
-                auto_applicable: false,
-            }
-        }
-        "systemd" => {
-            let snippet = format!(
-                "\
-# ~/.config/systemd/user/s2.service
-[Unit]
-Description=S2 Semantic Substrate Daemon
-After=network-online.target
-
-[Service]
-ExecStart={exe_path} serve --bind 0.0.0.0:7722
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target"
-            );
-            SetupCheckItem {
-                id: "daemon.service".to_owned(),
-                category: SetupCategory::daemon,
-                title: "Install systemd user unit for persistent S² daemon".to_owned(),
-                status: SetupItemStatus::optional,
-                requires_elevation: false,
-                elevation_tool: String::new(),
-                impact_without,
-                unlocks,
-                detected_detail: "No systemd service unit found at `/etc/systemd/system/s2.service` or `~/.config/systemd/user/s2.service`.".to_owned(),
-                native_commands: vec![
-                    "systemctl --user daemon-reload".to_owned(),
-                    "systemctl --user enable --now s2.service".to_owned(),
-                ],
-                config_snippet: Some(snippet),
-                auto_applicable: false,
-            }
-        }
-        _ => SetupCheckItem {
-            id: "daemon.service".to_owned(),
-            category: SetupCategory::daemon,
-            title: "Configure persistent S² background service".to_owned(),
-            status: SetupItemStatus::optional,
-            requires_elevation: false,
-            elevation_tool: String::new(),
-            impact_without,
-            unlocks,
-            detected_detail: "No systemd, OpenRC, or runit service unit installed for S²."
-                .to_owned(),
-            native_commands: Vec::new(),
-            config_snippet: Some(format!("{exe_path} serve --bind 0.0.0.0:7722")),
-            auto_applicable: false,
-        },
+    SetupCheckItem {
+        id: "daemon.service".into(),
+        category: SetupCategory::daemon,
+        title: "Preview a managed S² service".into(),
+        status: SetupItemStatus::optional,
+        requires_elevation: true,
+        elevation_tool: elev.to_owned(),
+        impact_without,
+        unlocks,
+        detected_detail: format!(
+            "No service found. Review the {} plan, then add --apply to install.",
+            probe.init_system
+        ),
+        native_commands: vec!["s2 install --machine".into()],
+        config_snippet: None,
+        auto_applicable: false,
     }
 }
 
@@ -1128,10 +1052,7 @@ fn classify_distro(probe: &LinuxSetupProbe) -> DistroFamily {
     {
         return DistroFamily::FedoraRhel;
     }
-    if id_low.contains("suse")
-        || distro_low.contains("suse")
-        || like_low.contains("suse")
-    {
+    if id_low.contains("suse") || distro_low.contains("suse") || like_low.contains("suse") {
         return DistroFamily::OpenSuse;
     }
 
@@ -1152,7 +1073,11 @@ fn distro_package_install(
                 "# /etc/nixos/configuration.nix\nenvironment.systemPackages = [ {nix_pkg} ];"
             )),
         ),
-        DistroFamily::Alpine => (true, vec![elevated_cmd(elev, &format!("apk add {pkg}"))], None),
+        DistroFamily::Alpine => (
+            true,
+            vec![elevated_cmd(elev, &format!("apk add {pkg}"))],
+            None,
+        ),
         DistroFamily::DebianUbuntu => (
             true,
             vec![elevated_cmd(elev, &format!("apt install -y {pkg}"))],
@@ -1526,7 +1451,10 @@ fn detect_daemon_service_path() -> Option<String> {
 
 fn user_systemd_unit_path() -> Option<String> {
     if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
-        return Some(format!("{}/systemd/user/s2.service", xdg.trim_end_matches('/')));
+        return Some(format!(
+            "{}/systemd/user/s2.service",
+            xdg.trim_end_matches('/')
+        ));
     }
     let home = non_empty_env("HOME")?;
     Some(format!(
@@ -1795,10 +1723,8 @@ mod tests {
             .expect("daemon.service");
         assert_eq!(daemon.status, SetupItemStatus::optional);
         assert!(!daemon.auto_applicable);
-        let snippet = daemon.config_snippet.as_deref().expect("openrc snippet");
-        assert!(snippet.contains("#!/sbin/openrc-run"));
-        assert!(snippet.contains("supervise-daemon"));
-        assert!(daemon.native_commands.iter().any(|c| c.contains("doas rc-update add s2 default")));
+        assert!(daemon.config_snippet.is_none());
+        assert_eq!(daemon.native_commands, ["s2 install --machine"]);
     }
 
     #[test]
@@ -1820,11 +1746,16 @@ mod tests {
         assert_eq!(report.action_needed_count, 0);
         assert_eq!(report.manual_declarative_count, 0);
         assert_eq!(report.optional_count, 0);
-        assert!(report.items.iter().all(|i| i.status == SetupItemStatus::satisfied));
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| i.status == SetupItemStatus::satisfied)
+        );
 
         // Unprivileged user with CAP_DAC_READ_SEARCH still satisfies socket_pids
         let cap_only_probe = LinuxSetupProbe {
-            caller: "leo".to_owned(),
+            caller: "sam".to_owned(),
             caller_elevated: false,
             has_cap_dac_read_search: true,
             ..base_probe()
@@ -1937,9 +1868,8 @@ To                         Action      From
             .find(|i| i.id == "daemon.service")
             .expect("daemon");
         assert_eq!(daemon.status, SetupItemStatus::optional);
-        let snippet = daemon.config_snippet.as_deref().expect("systemd snippet");
-        assert!(snippet.contains("[Unit]"));
-        assert!(snippet.contains("ExecStart=/usr/local/bin/s2 serve --bind 0.0.0.0:7722"));
+        assert!(daemon.config_snippet.is_none());
+        assert_eq!(daemon.native_commands, ["s2 install --machine"]);
 
         let fedora = LinuxSetupProbe {
             distro: "Fedora Linux 41 (Workstation Edition)".to_owned(),
@@ -1961,7 +1891,7 @@ To                         Action      From
     }
 
     #[test]
-    fn void_linux_runit_daemon_snippet_and_xbps_commands() {
+    fn void_linux_runit_daemon_plan_and_xbps_commands() {
         let probe = LinuxSetupProbe {
             host: "void-box".to_owned(),
             distro: "Void Linux".to_owned(),
@@ -1969,7 +1899,7 @@ To                         Action      From
             os_release_id_like: String::new(),
             init_system: "runit".to_owned(),
             adapter_id: "linux/procfs+sysfs+runit".to_owned(),
-            caller: "leo".to_owned(),
+            caller: "sam".to_owned(),
             caller_elevated: false,
             elevation_tool: "sudo".to_owned(),
             has_ffmpeg: false,
@@ -1988,10 +1918,7 @@ To                         Action      From
             .iter()
             .find(|i| i.id == "media.ffmpeg")
             .expect("media.ffmpeg");
-        assert_eq!(
-            ffmpeg.native_commands,
-            vec!["sudo xbps-install -Sy ffmpeg"]
-        );
+        assert_eq!(ffmpeg.native_commands, vec!["sudo xbps-install -Sy ffmpeg"]);
 
         let daemon = report
             .items
@@ -2002,15 +1929,8 @@ To                         Action      From
         assert!(daemon.requires_elevation);
         assert_eq!(daemon.elevation_tool, "sudo");
         assert!(!daemon.auto_applicable);
-        assert_eq!(
-            daemon.native_commands,
-            vec![
-                "sudo chmod +x /etc/sv/s2/run",
-                "sudo ln -s /etc/sv/s2 /var/service/s2",
-            ]
-        );
-        let snippet = daemon.config_snippet.as_deref().expect("runit snippet");
-        assert!(snippet.contains("#!/bin/sh\nexec 2>&1\nexec /usr/local/bin/s2 serve --bind 0.0.0.0:7722"));
+        assert!(daemon.config_snippet.is_none());
+        assert_eq!(daemon.native_commands, ["s2 install --machine"]);
 
         // When /var/service/s2 exists, daemon.service is satisfied
         let installed_probe = LinuxSetupProbe {
@@ -2119,7 +2039,7 @@ To                         Action      From
             os_release_id: "nixos".to_owned(),
             os_release_id_like: String::new(),
             is_nixos: true,
-            caller: "leo".to_owned(),
+            caller: "sam".to_owned(),
             elevation_tool: "sudo".to_owned(),
             console_vcsa_present: true,
             console_vcsa_readable: false,
@@ -2142,10 +2062,10 @@ To                         Action      From
             .config_snippet
             .as_deref()
             .expect("nixos tty extraGroups snippet");
-        assert!(snippet.contains("users.users.leo.extraGroups = [ \"tty\" ];"));
+        assert!(snippet.contains("users.users.sam.extraGroups = [ \"tty\" ];"));
 
         // Pure `/proc/self/status` + `/etc/group` tty membership parser.
-        let etc_group = "root:x:0:\ntty:x:5:\nwheel:x:10:leo\n";
+        let etc_group = "root:x:0:\ntty:x:5:\nwheel:x:10:sam\n";
         let status_in_tty = "Name:\ts2\nGid:\t1000\t1000\t1000\t1000\nGroups:\t5 10 1000 \n";
         let status_not_in_tty = "Name:\ts2\nGid:\t1000\t1000\t1000\t1000\nGroups:\t10 1000 \n";
         assert!(parse_tty_group_membership(status_in_tty, etc_group));

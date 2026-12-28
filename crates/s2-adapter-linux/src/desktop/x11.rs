@@ -9,8 +9,8 @@ use super::{
     MONITOR_QUERY_TIMEOUT, detect_display_env, emit_tty_osc_color, finalize_monitors, parse_ppm_p6,
     run_display_cmd,
 };
-use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use crate::command::command_in_path;
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 
@@ -139,7 +139,10 @@ pub fn build_imagemagick_import_args(monitor: Option<&DisplayMonitorRecord>) -> 
     let mut args = vec!["-window".to_owned(), "root".to_owned()];
     if let Some(mon) = monitor {
         args.push("-crop".to_owned());
-        args.push(format!("{}x{}{:+}{:+}", mon.width, mon.height, mon.x, mon.y));
+        args.push(format!(
+            "{}x{}{:+}{:+}",
+            mon.width, mon.height, mon.x, mon.y
+        ));
     }
     args.push("ppm:-".to_owned());
     args
@@ -300,9 +303,7 @@ impl LinuxDesktopAdapter for X11Desktop {
                 Ok(img) => Ok(Some(img)),
                 Err(import_err) if has_ffmpeg => capture_x11_ffmpeg(&display_env, target)
                     .map(Some)
-                    .map_err(|ff_err| {
-                        S2Error::Adapter(format!("{import_err}; fallback {ff_err}"))
-                    }),
+                    .map_err(|ff_err| S2Error::Adapter(format!("{import_err}; fallback {ff_err}"))),
                 Err(import_err) => Err(S2Error::Adapter(import_err)),
             }
         } else {

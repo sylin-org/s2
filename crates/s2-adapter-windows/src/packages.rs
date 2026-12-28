@@ -166,10 +166,7 @@ pub(crate) fn parse_wu_timestamp_ms(raw: &str) -> Option<u64> {
     let mut millis: u64 = 0;
 
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if frac_len == 0 {
             return None;
         }
@@ -196,10 +193,7 @@ pub(crate) fn parse_wu_timestamp_ms(raw: &str) -> Option<u64> {
             }
             (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
         } else if tz.len() == 4 {
-            (
-                tz[0..2].parse::<u32>().ok()?,
-                tz[2..4].parse::<u32>().ok()?,
-            )
+            (tz[0..2].parse::<u32>().ok()?, tz[2..4].parse::<u32>().ok()?)
         } else {
             return None;
         };
@@ -323,8 +317,8 @@ fn parse_winget_header_columns(header: &str) -> Option<Vec<usize>> {
 }
 
 fn parse_winget_row(line: &str, cols: &[usize]) -> Option<PackageRecord> {
-    let (name, id, version, available, source) =
-        extract_winget_columns_aligned(line, cols).or_else(|| extract_winget_columns_spaced(line))?;
+    let (name, id, version, available, source) = extract_winget_columns_aligned(line, cols)
+        .or_else(|| extract_winget_columns_spaced(line))?;
 
     let name = name.trim();
     let id = id.trim();
@@ -539,8 +533,9 @@ pub(crate) fn build_package_action_plan(
             let pkg = validate_package_name(raw_name).map_err(|msg| S2Error::Query {
                 domain: "system.package.install".into(),
                 message: msg,
-                hint: "Provide a valid winget package ID (e.g. `Microsoft.PowerToys` or `Git.Git`)."
-                    .into(),
+                hint:
+                    "Provide a valid winget package ID (e.g. `Microsoft.PowerToys` or `Git.Git`)."
+                        .into(),
             })?;
             let winget_args = vec![
                 "install".into(),
@@ -574,8 +569,9 @@ pub(crate) fn build_package_action_plan(
             let pkg = validate_package_name(raw_name).map_err(|msg| S2Error::Query {
                 domain: "system.package.remove".into(),
                 message: msg,
-                hint: "Provide a valid winget package ID (e.g. `Microsoft.PowerToys` or `Git.Git`)."
-                    .into(),
+                hint:
+                    "Provide a valid winget package ID (e.g. `Microsoft.PowerToys` or `Git.Git`)."
+                        .into(),
             })?;
             let winget_args = vec![
                 "uninstall".into(),
@@ -675,7 +671,30 @@ pub fn find_winget_exe() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    None
+    let root = PathBuf::from(
+        std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()),
+    )
+    .join("WindowsApps");
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let version = name
+                .strip_prefix("Microsoft.DesktopAppInstaller_")?
+                .strip_suffix("_x64__8wekyb3d8bbwe")?;
+            let key: [u32; 4] = version
+                .split('.')
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+                .try_into()
+                .ok()?;
+            let exe = e.path().join("winget.exe");
+            exe.is_file().then_some((key, exe))
+        })
+        .max()
+        .map(|(_, p)| p)
 }
 
 fn is_executable_candidate(path: &Path) -> bool {
@@ -799,11 +818,12 @@ pub fn list_installed_packages() -> Vec<PackageRecord> {
 
 /// Checks for pending software updates via bounded `winget upgrade` (8s timeout, `CREATE_NO_WINDOW`).
 ///
-/// Gracefully returns an empty `Vec` if `winget.exe` is unavailable, fails to launch, or times out.
-pub fn list_package_updates() -> Vec<PackageRecord> {
-    let Some(winget) = find_winget_exe() else {
-        return Vec::new();
-    };
+/// Missing or failed WinGet checks cannot prove the machine is up to date.
+pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
+    CACHED_PENDING_WINGET_KNOWN.store(false, Ordering::Release);
+    let winget = find_winget_exe().ok_or_else(|| {
+        S2Error::Adapter("WinGet unavailable. Check App Installer in this user's session.".into())
+    })?;
     let output = run_bounded_output(
         &winget,
         &[
@@ -813,11 +833,17 @@ pub fn list_package_updates() -> Vec<PackageRecord> {
         ],
         WINGET_UPDATES_TIMEOUT,
     );
-    let Some(res) = output else {
-        return Vec::new();
-    };
-    if res.timed_out {
-        return Vec::new();
+    let res = output.ok_or_else(|| S2Error::Adapter("Cannot start winget upgrade.".into()))?;
+    if res.timed_out
+        || !(res.success
+            || matches!(
+                res.exit_code,
+                Some(WINGET_EXIT_UPDATE_NOT_APPLICABLE | WINGET_EXIT_NO_APPLICATIONS_FOUND)
+            ))
+    {
+        return Err(S2Error::Adapter(
+            "WinGet check failed or timed out. Check sources with winget upgrade.".into(),
+        ));
     }
     let updates = parse_winget_upgrade_table(&res.stdout);
     CACHED_PENDING_WINGET_COUNT.store(
@@ -825,7 +851,7 @@ pub fn list_package_updates() -> Vec<PackageRecord> {
         Ordering::Release,
     );
     CACHED_PENDING_WINGET_KNOWN.store(true, Ordering::Release);
-    updates
+    Ok(updates)
 }
 
 // WinGet accepts one exact ID per invocation. Validate the entire selection
@@ -835,11 +861,20 @@ fn install_batch(
     dry_run: bool,
     mut run: impl FnMut(PackageActionPlan) -> Result<NamespaceReceipt, S2Error>,
 ) -> Result<NamespaceReceipt, S2Error> {
-    let plans = args.iter().map(|arg| build_package_action_plan("install", std::slice::from_ref(arg)))
+    let plans = args
+        .iter()
+        .map(|arg| build_package_action_plan("install", std::slice::from_ref(arg)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut receipt = dry_run_package_receipt(&plans[0]);
-    receipt.native_action = Some(plans.iter().map(|p| p.native_action.as_str()).collect::<Vec<_>>().join("\n"));
-    receipt.current = Some(serde_json::json!({"action":"install", "manager":"winget", "packages":args}));
+    receipt.native_action = Some(
+        plans
+            .iter()
+            .map(|p| p.native_action.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    receipt.current =
+        Some(serde_json::json!({"action":"install", "manager":"winget", "packages":args}));
     receipt.message = format!("Planned {} sequential WinGet installs.", plans.len());
     if !dry_run {
         let started = Instant::now();
@@ -924,8 +959,7 @@ fn execute_plan(plan: PackageActionPlan, dry_run: bool) -> Result<NamespaceRecei
     }
 
     if plan.action == "upgrade" {
-        CACHED_PENDING_WINGET_COUNT.store(0, Ordering::Release);
-        CACHED_PENDING_WINGET_KNOWN.store(true, Ordering::Release);
+        CACHED_PENDING_WINGET_KNOWN.store(false, Ordering::Release);
     }
 
     let outcome = if is_no_op { "no_op" } else { "applied" };
@@ -982,11 +1016,7 @@ pub fn read_system_update_status(
     .and_then(|s| parse_wu_timestamp_ms(&s));
 
     let has_winget = find_winget_exe().is_some();
-    let mut tracks = vec![
-        "windows-update".into(),
-        "drivers".into(),
-        "firmware".into(),
-    ];
+    let mut tracks = vec!["windows-update".into(), "drivers".into(), "firmware".into()];
     if has_winget {
         tracks.push("winget".into());
     }
@@ -995,9 +1025,9 @@ pub fn read_system_update_status(
     let active_job = job_mgr.snapshot();
 
     let pending_software_count = if CACHED_PENDING_WINGET_KNOWN.load(Ordering::Acquire) {
-        CACHED_PENDING_WINGET_COUNT.load(Ordering::Acquire)
+        Some(CACHED_PENDING_WINGET_COUNT.load(Ordering::Acquire))
     } else {
-        0
+        None
     };
 
     let reboot_required =
@@ -1015,7 +1045,7 @@ pub fn read_system_update_status(
             ("failed".into(), merged_last_run, "failed".into())
         } else if reboot_required {
             ("reboot_required".into(), merged_last_run, "ok".into())
-        } else if pending_software_count > 0 {
+        } else if pending_software_count.is_some_and(|count| count > 0) {
             ("updates_available".into(), merged_last_run, "ok".into())
         } else {
             ("up_to_date".into(), merged_last_run, "ok".into())
@@ -1023,7 +1053,7 @@ pub fn read_system_update_status(
     } else {
         let state = if reboot_required {
             "reboot_required".into()
-        } else if pending_software_count > 0 {
+        } else if pending_software_count.is_some_and(|count| count > 0) {
             "updates_available".into()
         } else {
             "idle".into()
@@ -1038,7 +1068,9 @@ pub fn read_system_update_status(
 
     let detail = if !power.reboot_reasons.is_empty() {
         Some(power.reboot_reasons.join("; "))
-    } else if has_winget && !CACHED_PENDING_WINGET_KNOWN.load(Ordering::Acquire) {
+    } else if !has_winget {
+        Some("Software count unknown. Check App Installer in your user session.".into())
+    } else if pending_software_count.is_none() {
         Some(
             "Windows Update (OS/drivers/firmware) + winget detected; run `system.update.check` to refresh pending winget count."
                 .into(),
@@ -1109,7 +1141,11 @@ pub fn execute_system_update_check(
         });
     }
 
-    let winget_updates = list_package_updates();
+    let winget_updates = if has_winget {
+        list_package_updates()?
+    } else {
+        Vec::new()
+    };
     let pending_winget_count = winget_updates.len();
 
     let uso_scan_triggered = if elevated && Path::new(USO_CLIENT_EXE).exists() {
@@ -1144,13 +1180,18 @@ pub fn execute_system_update_check(
         namespace: "system.update.check".into(),
         verb: "run".into(),
         dry_run: false,
-        outcome: "applied".into(),
+        outcome: if uso_scan_triggered {
+            "started"
+        } else {
+            "incomplete"
+        }
+        .into(),
         backend: UPDATE_BACKEND.into(),
         elevation_required: false,
         elapsed_ms: elapsed_ms(t0),
         previous: None,
         current: Some(serde_json::json!({
-            "pending_winget_count": pending_winget_count,
+            "pending_winget_count": has_winget.then_some(pending_winget_count),
             "uso_scan_triggered": uso_scan_triggered,
             "winget_available": has_winget,
             "elevated": elevated,
@@ -1225,17 +1266,29 @@ pub fn execute_system_update_run(
             namespace: "system.update.apply".into(),
             verb: "run".into(),
             dry_run: false,
-            outcome: "started".into(),
+            outcome: if snap.error.is_some() {
+                "failed"
+            } else if snap.finished_at_ms.is_some() {
+                "applied"
+            } else {
+                "started"
+            }
+            .into(),
             backend: UPDATE_BACKEND.into(),
             elevation_required: true,
             elapsed_ms: elapsed_ms(t0),
             previous: None,
             current: Some(serde_json::json!(snap)),
-            message: format!(
-                "Started asynchronous Windows update job `{}` (scope={}); monitor progress via `s2 watch update`.",
-                snap.job_id,
-                scope.as_str()
-            ),
+            message: if let Some(error) = &snap.error {
+                format!("Update {} failed. {error}", snap.job_id)
+            } else if snap.finished_at_ms.is_some() {
+                snap.phase.clone()
+            } else {
+                format!(
+                    "Started update {}. Follow it on this service with watch update.",
+                    snap.job_id
+                )
+            },
             native_action: Some(native_action),
             inspect_cmd: Some("s2 get update".into()),
         }),
@@ -1352,8 +1405,7 @@ fn run_windows_update_worker(
                     || code == WINGET_EXIT_NO_APPLICATIONS_FOUND
                 {
                     any_step_succeeded = true;
-                    CACHED_PENDING_WINGET_COUNT.store(0, Ordering::Release);
-                    CACHED_PENDING_WINGET_KNOWN.store(true, Ordering::Release);
+                    CACHED_PENDING_WINGET_KNOWN.store(false, Ordering::Release);
                     handle.push_log("winget upgrade completed");
                 } else {
                     let msg = format!(
@@ -1389,11 +1441,16 @@ fn run_windows_update_worker(
     let reboot_required = power.reboot_required;
     if reboot_required && auto_reboot {
         handle.push_log("Reboot required and reboot=if_needed set; scheduling reboot in 5s.");
-        let _ = run_bounded_output(
+        if !run_bounded_output(
             Path::new(SHUTDOWN_EXE),
             &["/r", "/t", "5", "/d", "p:0:0"],
             Duration::from_secs(5),
-        );
+        )
+        .is_some_and(|out| out.success && !out.timed_out)
+        {
+            handle.finish_err("Update completed but reboot request failed");
+            return;
+        }
     }
 
     let final_phase = if reboot_required {
@@ -1423,9 +1480,15 @@ pub(crate) fn power_output(name: &str, args: &[&str]) -> Option<String> {
     (out.success && !out.timed_out && out.stdout.len() <= 262144).then_some(out.stdout)
 }
 
-pub(crate) fn smart_json(program: &Path, args: &[&str], timeout: Duration) -> Option<serde_json::Value> {
+pub(crate) fn smart_json(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<serde_json::Value> {
     let out = run_bounded_output(program, args, timeout)?;
-    if out.timed_out || out.stdout.len() > 262144 { return None; }
+    if out.timed_out || out.stdout.len() > 262144 {
+        return None;
+    }
     serde_json::from_str(&out.stdout).ok()
 }
 
@@ -1758,9 +1821,7 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             parse_winget_upgrade_table("No installed package found matching input criteria.\r\n")
                 .is_empty()
         );
-        assert!(
-            parse_winget_upgrade_table("No applicable upgrade found.\r\n").is_empty()
-        );
+        assert!(parse_winget_upgrade_table("No applicable upgrade found.\r\n").is_empty());
     }
 
     #[test]
@@ -1843,7 +1904,8 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             let mut item = dry_run_package_receipt(&plan);
             item.outcome = "applied".into();
             Ok(item)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(seen, args);
         assert_eq!(result.outcome, "applied");
     }
@@ -1894,9 +1956,8 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
         assert_eq!(check_plan.outcome, "planned_dry_run");
         assert_eq!(check_plan.namespace, "system.update.check");
 
-        let run_plan =
-            execute_system_update_run(false, &job_mgr, UpdateScope::All, false, true)
-                .expect("update.run dry-run");
+        let run_plan = execute_system_update_run(false, &job_mgr, UpdateScope::All, false, true)
+            .expect("update.run dry-run");
         assert!(run_plan.dry_run);
         assert_eq!(run_plan.outcome, "planned_dry_run");
         assert!(run_plan.elevation_required);
@@ -1975,7 +2036,9 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             );
         }
 
-        let managers = adapter.package_managers().expect("adapter.package_managers");
+        let managers = adapter
+            .package_managers()
+            .expect("adapter.package_managers");
         assert!(!managers.is_empty());
 
         let pkgs = adapter
@@ -1988,10 +2051,13 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             .expect("adapter.system_update_status");
         assert!(upd.supports_run);
 
-        let engine = s2_engine::S2Engine::isolated(std::sync::Arc::new(crate::WindowsAdapter::new()));
+        let engine =
+            s2_engine::S2Engine::isolated(std::sync::Arc::new(crate::WindowsAdapter::new()));
         assert!(matches!(
-            engine.execute_str("get package.manager.inventory").expect("get package.manager.inventory"),
-            s2_engine::S2Response::QueryResult{..}
+            engine
+                .execute_str("get package.manager.inventory")
+                .expect("get package.manager.inventory"),
+            s2_engine::S2Response::QueryResult { .. }
         ));
         assert!(matches!(
             engine.execute_str("get update").expect("get update"),

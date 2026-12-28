@@ -266,7 +266,10 @@ mod tests {
         // Verify honest unprivileged attribution when inode is hidden from /proc/<pid>/fd/*
         let unpriv_entries = parse_proc_net_table(tcp_fixture, SocketProto::tcp, false);
         let unpriv_bindings = bind_sockets_with_inodes(unpriv_entries, &HashMap::new());
-        let unpriv_ssh = unpriv_bindings.iter().find(|b| b.port == 22).expect("unpriv ssh");
+        let unpriv_ssh = unpriv_bindings
+            .iter()
+            .find(|b| b.port == 22)
+            .expect("unpriv ssh");
         assert_eq!(unpriv_ssh.pid, None);
         assert_eq!(unpriv_ssh.process_name, "unprivileged");
         assert!(unpriv_ssh.id.ends_with("-unpriv"));

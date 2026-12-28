@@ -1,4 +1,6 @@
-use windows::Win32::Devices::DeviceAndDriverInstallation::{HDEVINFO, SetupDiDestroyDeviceInfoList};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    HDEVINFO, SetupDiDestroyDeviceInfoList,
+};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Registry::{
     HKEY, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,

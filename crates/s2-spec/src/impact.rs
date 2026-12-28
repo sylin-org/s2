@@ -1,6 +1,6 @@
-use crate::{ServiceDependency, ServiceRecord, ServiceStatus};
 use crate::observation::CoverageState;
 use crate::receipt::ServiceVerb;
+use crate::{ServiceDependency, ServiceRecord, ServiceStatus};
 use linqr::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -84,7 +84,11 @@ pub struct ServiceImpactPlan {
 
 impl ServiceImpactPlan {
     /// Constructs an honest unavailable impact plan when dependency enumeration failed or was denied.
-    pub fn unavailable(target_id: impl Into<String>, verb: ServiceVerb, reason: impl Into<String>) -> Self {
+    pub fn unavailable(
+        target_id: impl Into<String>,
+        verb: ServiceVerb,
+        reason: impl Into<String>,
+    ) -> Self {
         Self {
             target_id: target_id.into(),
             verb,
@@ -388,7 +392,12 @@ mod tests {
         })
     }
 
-    fn edge(id: &str, service_id: &str, target_id: &str, relation: DependencyRelation) -> ServiceDependency {
+    fn edge(
+        id: &str,
+        service_id: &str,
+        target_id: &str,
+        relation: DependencyRelation,
+    ) -> ServiceDependency {
         ServiceDependency {
             id: id.into(),
             service_id: service_id.into(),

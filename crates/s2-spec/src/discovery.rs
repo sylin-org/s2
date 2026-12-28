@@ -44,6 +44,12 @@ pub struct ExampleDescriptor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DomainDescriptor {
     pub domain: String,
+    pub node_kind: crate::NamespaceKind,
+    pub sensitivity: crate::NamespaceSensitivity,
+    pub access: crate::NamespaceAccess,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<crate::catalog::OperationDescriptor>,
     pub aliases: Vec<String>,
     pub archetype: String,
     pub summary: String,
@@ -230,8 +236,14 @@ pub fn describe_domain(resource: ResourcePath, adapter: &AdapterInfo) -> DomainD
             })
         })
         .collect();
+    let resource = crate::context::meta::resource_descriptor(path, &adapter.adapter_id);
     DomainDescriptor {
         domain: path.into(),
+        node_kind: resource.kind,
+        sensitivity: resource.sensitivity,
+        access: resource.access,
+        backend: resource.backend,
+        ops: resource.ops,
         aliases,
         archetype: format!("{:?}", n.shape),
         summary: n.summary.into(),

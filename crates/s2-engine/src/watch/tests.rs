@@ -1,6 +1,6 @@
-use s2_spec::CapabilityPolicy;
 use super::*;
 use crate::{FixtureAdapter, RuntimeAdapter, parse_domain_query_str};
+use s2_spec::CapabilityPolicy;
 use s2_spec::ServiceRecord;
 
 mod window {
@@ -194,8 +194,8 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Counter(AtomicUsize);
     use crate::adapter::{
-        HostAdapter, ComputeAdapter, StorageAdapter, DeviceAdapter, RuntimeAdapter,
-        NetworkAdapter, PowerAdapter, PackagesAdapter, DesktopAdapter, MetaAdapter,
+        ComputeAdapter, DesktopAdapter, DeviceAdapter, HostAdapter, MetaAdapter, NetworkAdapter,
+        PackagesAdapter, PowerAdapter, RuntimeAdapter, StorageAdapter,
     };
     impl HostAdapter for Counter {
         fn info(&self) -> AdapterInfo {
@@ -251,7 +251,9 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
     }
 
     impl PowerAdapter for Counter {
-        fn power_status(&self)->Result<s2_spec::PowerStatus,S2Error>{FixtureAdapter.power_status()}
+        fn power_status(&self) -> Result<s2_spec::PowerStatus, S2Error> {
+            FixtureAdapter.power_status()
+        }
         fn power_telemetry(&self) -> Result<Vec<PowerTelemetry>, S2Error> {
             self.0.fetch_add(1, Ordering::SeqCst);
             FixtureAdapter.power_telemetry()
@@ -270,8 +272,9 @@ async fn typed_tier0_namespace_watch_uses_shared_router_and_ring_permit() {
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for Counter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
     let adapter = Arc::new(Counter(AtomicUsize::new(0)));
     let engine = Arc::new(S2Engine::isolated(adapter.clone()));

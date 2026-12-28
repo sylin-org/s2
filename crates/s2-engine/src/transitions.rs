@@ -3,9 +3,9 @@
 //! never another caller's baseline, cursor, policy generation or filtered output.
 use crate::{S2Engine, S2Error, WatchSpec, watch::Selection};
 use futures_core::Stream;
-use linqr::ir::Delta;
-use linqr_stream::{CompleteSnapshot,KeyedView,KeyedChange};
 use futures_util::stream;
+use linqr::ir::Delta;
+use linqr_stream::{CompleteSnapshot, KeyedChange, KeyedView};
 use s2_spec::{
     CapabilityTransition, NamespaceCapabilityRow, PolicyVerb, PowerTelemetry, S2StreamEvent,
     StreamEventKind, TrustRing,
@@ -22,7 +22,7 @@ use std::{
 use tokio::{sync::Mutex, time::Instant};
 
 pub(super) const DOMAIN: &str = "system.capability.transitions";
-pub(super) const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -347,7 +347,7 @@ struct Subscription {
     ring: TrustRing,
     read_only: bool,
     generation: u64,
-    view: KeyedView<String,Signal>,
+    view: KeyedView<String, Signal>,
     selection: Selection<CapabilityTransition>,
     pending: VecDeque<S2StreamEvent>,
     seq: u64,
@@ -404,49 +404,72 @@ impl Subscription {
             let sample = self.sample().await?;
             self.authorize()?;
             let initial = !self.view.has_baseline();
-            let snapshot=CompleteSnapshot::new(sample.signals.iter().map(|(k,v)|(k.clone(),v.clone())).collect());
-            let Some(change)=self.view.refresh(snapshot).map_err(|e|S2Error::Adapter(e.to_string()))? else{continue};
-            let rows=match change {
-                KeyedChange::Baseline(_) if !self.spec.no_initial=>vec![sample.ready()],
-                KeyedChange::Baseline(_)=>continue,
-                KeyedChange::Batch(batch)=>batch.into_iter().filter_map(|delta|{
-                    // A withdrawn permission or a newly visible resource never exposes an old value.
-                    let Delta::Modified{before:(_,old),after:(key,current)}=delta else{return None};
-                    Some(sample.change(&key,current.difference(&old)?,Some(&old),&current))
-                }).collect(),
+            let snapshot = CompleteSnapshot::new(
+                sample
+                    .signals
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+            let Some(change) = self
+                .view
+                .refresh(snapshot)
+                .map_err(|e| S2Error::Adapter(e.to_string()))?
+            else {
+                continue;
+            };
+            let rows = match change {
+                KeyedChange::Baseline(_) if !self.spec.no_initial => vec![sample.ready()],
+                KeyedChange::Baseline(_) => continue,
+                KeyedChange::Batch(batch) => batch
+                    .into_iter()
+                    .filter_map(|delta| {
+                        // A withdrawn permission or a newly visible resource never exposes an old value.
+                        let Delta::Modified {
+                            before: (_, old),
+                            after: (key, current),
+                        } = delta
+                        else {
+                            return None;
+                        };
+                        Some(sample.change(&key, current.difference(&old)?, Some(&old), &current))
+                    })
+                    .collect(),
             };
             for r in rows {
-                let Some((key,row))=self.selection.event(&r)? else {continue};
-                    let mut fields = Vec::new();
-                    if !initial {
-                        for (key, changed) in [
-                            ("current", r.previous.as_ref() != Some(&r.current)),
-                            ("gap", r.previous_gap != r.gap),
-                            ("severity", r.previous_severity != r.severity),
-                            (
-                                "confidence",
-                                r.previous_confidence.as_ref() != Some(&r.confidence),
-                            ),
-                            ("source", r.previous_source.as_ref() != Some(&r.source)),
-                            (
-                                "suggestion_ids",
-                                r.previous_suggestion_ids != r.suggestion_ids,
-                            ),
-                            (
-                                "hardware_present",
-                                r.previous_hardware_present != r.hardware_present,
-                            ),
-                            (
-                                "session_available",
-                                r.previous_session_available != r.session_available,
-                            ),
-                            ("setup_item_id", r.previous_setup_item_id != r.setup_item_id),
-                        ] {
-                            if changed {
-                                fields.push(key.to_owned());
-                            }
+                let Some((key, row)) = self.selection.event(&r)? else {
+                    continue;
+                };
+                let mut fields = Vec::new();
+                if !initial {
+                    for (key, changed) in [
+                        ("current", r.previous.as_ref() != Some(&r.current)),
+                        ("gap", r.previous_gap != r.gap),
+                        ("severity", r.previous_severity != r.severity),
+                        (
+                            "confidence",
+                            r.previous_confidence.as_ref() != Some(&r.confidence),
+                        ),
+                        ("source", r.previous_source.as_ref() != Some(&r.source)),
+                        (
+                            "suggestion_ids",
+                            r.previous_suggestion_ids != r.suggestion_ids,
+                        ),
+                        (
+                            "hardware_present",
+                            r.previous_hardware_present != r.hardware_present,
+                        ),
+                        (
+                            "session_available",
+                            r.previous_session_available != r.session_available,
+                        ),
+                        ("setup_item_id", r.previous_setup_item_id != r.setup_item_id),
+                    ] {
+                        if changed {
+                            fields.push(key.to_owned());
                         }
                     }
+                }
                 self.pending.push_back(S2StreamEvent {
                     seq: 0,
                     timestamp_ms: sample.ts_ms,
@@ -473,8 +496,9 @@ pub(super) fn subscribe(
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
     let deadline = spec.within.map(|d| Instant::now() + d);
     let generation = engine.transition_samples.epoch();
-    let selection=match Selection::new(&spec.wire_query){
-        Ok(p)=>p, Err(e)=>return Box::pin(stream::once(async move{Err(e)})),
+    let selection = match Selection::new(&spec.wire_query) {
+        Ok(p) => p,
+        Err(e) => return Box::pin(stream::once(async move { Err(e) })),
     };
     let state = Subscription {
         engine,
@@ -506,9 +530,9 @@ pub(super) fn subscribe(
 mod tests {
     use super::*;
     use crate::{
-        AdapterInfo, FixtureAdapter, HostFacts, HostAdapter, ComputeAdapter, StorageAdapter,
-        DeviceAdapter, RuntimeAdapter, NetworkAdapter, PowerAdapter, PackagesAdapter,
-        DesktopAdapter, MetaAdapter, S2Command, parse_command_str,
+        AdapterInfo, ComputeAdapter, DesktopAdapter, DeviceAdapter, FixtureAdapter, HostAdapter,
+        HostFacts, MetaAdapter, NetworkAdapter, PackagesAdapter, PowerAdapter, RuntimeAdapter,
+        S2Command, StorageAdapter, parse_command_str,
     };
     use futures_util::StreamExt;
     use s2_spec::{MutationReceipt, NamespaceDescriptor, NamespaceRule};
@@ -601,8 +625,9 @@ mod tests {
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for SwitchingPower {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     fn watch(text: &str) -> WatchSpec {

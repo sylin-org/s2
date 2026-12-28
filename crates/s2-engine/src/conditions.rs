@@ -1,6 +1,6 @@
 //! Interpret evidence first. Readiness and placement project only relevant findings.
 use crate::{
-    SystemAdapter, S2Engine,
+    S2Engine, SystemAdapter,
     readiness::{History, PlacementFacts},
 };
 use s2_spec::{
@@ -359,8 +359,10 @@ mod tests {
         );
         assert!(engine.execute_str("condition[unknown.missing]").is_err());
         assert!(
-            crate::parse_command_str("watch system.condition.inventory where severity=critical select id,state")
-                .is_ok()
+            crate::parse_command_str(
+                "watch system.condition.inventory where severity=critical select id,state"
+            )
+            .is_ok()
         );
     }
     #[test]

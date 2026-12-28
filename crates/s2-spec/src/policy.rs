@@ -638,14 +638,7 @@ impl CapabilityPolicy {
 
     /// Resolves the default user policy file path (`~/.s2/policy.json`) via `USERPROFILE` or `HOME`.
     pub fn default_policy_path() -> Option<PathBuf> {
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-        if home.is_empty() {
-            return None;
-        }
-        let mut path = PathBuf::from(home);
-        path.push(".s2");
-        path.push("policy.json");
-        Some(path)
+        Some(crate::directories::state().join("policy.json"))
     }
 
     /// Parses a persisted policy JSON payload.

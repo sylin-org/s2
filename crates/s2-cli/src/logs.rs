@@ -34,6 +34,7 @@ pub fn parse(args: &[String]) -> ParseResult<Options> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--log-dir" => options.dir = Some(option_value(args.next(), flag)?.into()),
+            f if f.starts_with("--log-dir=") && f.len() > 10 => options.dir = Some(f[10..].into()),
             "--tail" => {
                 options.tail = option_value(args.next(), flag)?
                     .parse()
@@ -79,7 +80,7 @@ impl Log {
         if files.disabled {
             return Ok(None);
         }
-        let dir = files.dir.clone().map_or_else(state_dir, Ok)?;
+        let dir = files.dir.clone().unwrap_or_else(s2_spec::directories::logs);
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -184,8 +185,37 @@ fn tail(bytes: &[u8], n: usize) -> &[u8] {
     &bytes[start..]
 }
 
-pub async fn show(opts: Options) -> io::Result<()> {
-    let path = opts.dir.map_or_else(state_dir, Ok)?.join("s2.log");
+pub async fn show(opts: Options, json: bool) -> io::Result<()> {
+    let mut path = opts
+        .dir
+        .clone()
+        .unwrap_or_else(s2_spec::directories::logs)
+        .join("s2.log");
+    if opts.dir.is_none()
+        && ["S2_LOG_DIR", "LOGS_DIRECTORY"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+        && !path.try_exists()?
+    {
+        let machine = if cfg!(windows) {
+            PathBuf::from(
+                std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
+            )
+            .join("s2")
+        } else {
+            PathBuf::from("/var/log/s2")
+        }
+        .join("s2.log");
+        if machine.try_exists()? {
+            path = machine;
+        }
+    }
+    if !opts.follow && !path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No S² service log found. Check the service scope or specify --log-dir.",
+        ));
+    }
     let mut signals = if opts.follow {
         Some(linqr_fs::fs.file_signals(&path).map_err(io::Error::other)?)
     } else {
@@ -194,7 +224,16 @@ pub async fn show(opts: Options) -> io::Result<()> {
     let mut cursor = Cursor::default();
     let mut out = io::stdout();
     let initial = cursor.drain(&path)?;
-    out.write_all(tail(&initial, opts.tail))?;
+    let selected = tail(&initial, opts.tail);
+    if json && !opts.follow {
+        let entries = serde_json::Deserializer::from_slice(selected)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()?;
+        writeln!(out, "{}", serde_json::to_string(&entries)?)?;
+    } else {
+        // Follow is a stream of complete newline-delimited JSON events.
+        out.write_all(selected)?;
+    }
     out.flush()?;
     if let Some(ref mut signals) = signals {
         while signals.next().await.is_some() {
@@ -203,6 +242,15 @@ pub async fn show(opts: Options) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn inaccessible_log_destination_is_reported_to_serve() {
+    let files = Files {
+        dir: Some(std::env::current_exe().unwrap()),
+        ..Files::default()
+    };
+    assert!(Log::start(&files).is_err());
 }
 
 #[cfg(test)]

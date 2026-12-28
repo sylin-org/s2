@@ -4,17 +4,7 @@
 //! Annex-B/AVCC H.264 NAL utilities, BT.709 RGB24-to-NV12 color converter,
 //! AAC-LC `AudioSpecificConfig` builder, and streaming RIFF/WAV encoder.
 
-const IDENTITY_MATRIX: [u32; 9] = [
-    0x0001_0000,
-    0,
-    0,
-    0,
-    0x0001_0000,
-    0,
-    0,
-    0,
-    0x4000_0000,
-];
+const IDENTITY_MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
 const TFHD_FLAG_DEFAULT_BASE_IS_MOOF: u32 = 0x020000;
 const TRUN_FLAGS: u32 = 0x000701; // data-offset | sample-duration | sample-size | sample-flags
@@ -121,7 +111,11 @@ pub fn rgb24_to_nv12(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
         let sy = y.min(src_h - 1);
         let idx = (sy * src_w + sx) * 3;
         if idx + 2 < rgb.len() {
-            (i32::from(rgb[idx]), i32::from(rgb[idx + 1]), i32::from(rgb[idx + 2]))
+            (
+                i32::from(rgb[idx]),
+                i32::from(rgb[idx + 1]),
+                i32::from(rgb[idx + 2]),
+            )
         } else {
             (0, 0, 0)
         }
@@ -195,10 +189,7 @@ pub fn split_annex_b_nals(bitstream: &[u8]) -> Vec<H264Nal<'_>> {
             && bitstream[i + 3] == 1
         {
             4
-        } else if i + 2 < len
-            && bitstream[i] == 0
-            && bitstream[i + 1] == 0
-            && bitstream[i + 2] == 1
+        } else if i + 2 < len && bitstream[i] == 0 && bitstream[i + 1] == 0 && bitstream[i + 2] == 1
         {
             3
         } else {
@@ -382,7 +373,9 @@ impl Fmp4Muxer {
                 return Err("video timescale must be non-zero".into());
             }
             if v.sps.len() < 4 {
-                return Err("H.264 SPS must be at least 4 bytes (header + profile/compat/level)".into());
+                return Err(
+                    "H.264 SPS must be at least 4 bytes (header + profile/compat/level)".into(),
+                );
             }
             if v.sps.len() > usize::from(u16::MAX) {
                 return Err("H.264 SPS exceeds u16 length".into());
@@ -624,12 +617,22 @@ impl Fmp4Muxer {
         write_box(&mut frag, b"moof", |moof| {
             write_mfhd(moof, self.sequence_number);
             if let Some(tid) = video_track_id {
-                video_offset_pos =
-                    Some(write_traf(moof, tid, self.video_decode_time, video_samples, false));
+                video_offset_pos = Some(write_traf(
+                    moof,
+                    tid,
+                    self.video_decode_time,
+                    video_samples,
+                    false,
+                ));
             }
             if let Some(tid) = audio_track_id {
-                audio_offset_pos =
-                    Some(write_traf(moof, tid, self.audio_decode_time, audio_samples, true));
+                audio_offset_pos = Some(write_traf(
+                    moof,
+                    tid,
+                    self.audio_decode_time,
+                    audio_samples,
+                    true,
+                ));
             }
         });
 
@@ -814,7 +817,11 @@ fn write_audio_trak(out: &mut Vec<u8>, track_id: u32, cfg: &AacTrackConfig) {
                             mp4a.extend_from_slice(&sr_fixed.to_be_bytes());
 
                             write_full_box(mp4a, b"esds", 0, 0, |esds| {
-                                write_esds_payload(esds, track_id as u16, &cfg.audio_specific_config);
+                                write_esds_payload(
+                                    esds,
+                                    track_id as u16,
+                                    &cfg.audio_specific_config,
+                                );
                             });
                         });
                     });
@@ -907,13 +914,19 @@ fn write_dinf(out: &mut Vec<u8>) {
 }
 
 fn write_empty_sample_tables(stbl: &mut Vec<u8>) {
-    write_full_box(stbl, b"stts", 0, 0, |b| b.extend_from_slice(&0u32.to_be_bytes()));
-    write_full_box(stbl, b"stsc", 0, 0, |b| b.extend_from_slice(&0u32.to_be_bytes()));
+    write_full_box(stbl, b"stts", 0, 0, |b| {
+        b.extend_from_slice(&0u32.to_be_bytes())
+    });
+    write_full_box(stbl, b"stsc", 0, 0, |b| {
+        b.extend_from_slice(&0u32.to_be_bytes())
+    });
     write_full_box(stbl, b"stsz", 0, 0, |b| {
         b.extend_from_slice(&0u32.to_be_bytes()); // sample_size
         b.extend_from_slice(&0u32.to_be_bytes()); // sample_count
     });
-    write_full_box(stbl, b"stco", 0, 0, |b| b.extend_from_slice(&0u32.to_be_bytes()));
+    write_full_box(stbl, b"stco", 0, 0, |b| {
+        b.extend_from_slice(&0u32.to_be_bytes())
+    });
 }
 
 fn write_trex(out: &mut Vec<u8>, track_id: u32, default_sample_flags: u32) {
@@ -1084,7 +1097,10 @@ mod tests {
         let mut wav = wav_streaming_header(48_000, 2);
         assert_eq!(wav.len(), 44);
         assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 0xFFFF_FFFF);
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
@@ -1095,7 +1111,10 @@ mod tests {
         assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 4);
         assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
         assert_eq!(&wav[36..40], b"data");
-        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 0xFFFF_FFFF);
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
 
         // Append 100 bytes of PCM data and patch sizes for finite clip.
         wav.extend_from_slice(&[0x55; 100]);
@@ -1186,10 +1205,7 @@ mod tests {
         assert_eq!(nals[2].nal_type, 8);
         assert_eq!(nals[2].payload, &[0x68, 0xCE, 0x3C, 0x80]);
         assert_eq!(nals[3].nal_type, 5);
-        assert_eq!(
-            nals[3].payload,
-            &[0x65, 0x88, 0x84, 0x00, 0x00, 0x03, 0x01]
-        );
+        assert_eq!(nals[3].payload, &[0x65, 0x88, 0x84, 0x00, 0x00, 0x03, 0x01]);
 
         let (sps, pps) = extract_sps_pps(&bs);
         assert_eq!(sps.as_deref(), Some(&[0x67, 0x42, 0xC0, 0x1F][..]));
@@ -1298,7 +1314,10 @@ mod tests {
         let moov = walk_boxes(top[1].body);
         let mvhd = find_box(&moov, b"mvhd");
         assert_eq!(mvhd.size, 108);
-        assert_eq!(u32::from_be_bytes(mvhd.body[96..100].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_be_bytes(mvhd.body[96..100].try_into().unwrap()),
+            2
+        );
 
         let traks: Vec<&BoxView<'_>> = moov.iter().filter(|b| &b.fourcc == b"trak").collect();
         assert_eq!(traks.len(), 1);
@@ -1334,7 +1353,12 @@ mod tests {
 
         for (frag, expected_seq, expected_tfdt, expected_first_bytes) in [
             (&frag1, 1u32, 0u64, &s1.data[..]),
-            (&frag2, 2u32, 7_500u64, &[0x00, 0x00, 0x00, 0x02, 0x41, 0xDD][..]),
+            (
+                &frag2,
+                2u32,
+                7_500u64,
+                &[0x00, 0x00, 0x00, 0x02, 0x41, 0xDD][..],
+            ),
         ] {
             let boxes = walk_boxes(frag);
             assert_eq!(boxes.len(), 2);
@@ -1343,20 +1367,32 @@ mod tests {
 
             let moof = walk_boxes(boxes[0].body);
             let mfhd = find_box(&moof, b"mfhd");
-            assert_eq!(u32::from_be_bytes(mfhd.body[4..8].try_into().unwrap()), expected_seq);
+            assert_eq!(
+                u32::from_be_bytes(mfhd.body[4..8].try_into().unwrap()),
+                expected_seq
+            );
 
             let traf = find_box(&moof, b"traf");
             let traf_children = walk_boxes(traf.body);
             let tfhd = find_box(&traf_children, b"tfhd");
-            assert_eq!(u32::from_be_bytes(tfhd.body[0..4].try_into().unwrap()), 0x0002_0000);
+            assert_eq!(
+                u32::from_be_bytes(tfhd.body[0..4].try_into().unwrap()),
+                0x0002_0000
+            );
             assert_eq!(u32::from_be_bytes(tfhd.body[4..8].try_into().unwrap()), 1);
 
             let tfdt = find_box(&traf_children, b"tfdt");
             assert_eq!(tfdt.body[0], 1); // version 1
-            assert_eq!(u64::from_be_bytes(tfdt.body[4..12].try_into().unwrap()), expected_tfdt);
+            assert_eq!(
+                u64::from_be_bytes(tfdt.body[4..12].try_into().unwrap()),
+                expected_tfdt
+            );
 
             let trun = find_box(&traf_children, b"trun");
-            assert_eq!(u32::from_be_bytes(trun.body[0..4].try_into().unwrap()), 0x0000_0701);
+            assert_eq!(
+                u32::from_be_bytes(trun.body[0..4].try_into().unwrap()),
+                0x0000_0701
+            );
             let data_offset = i32::from_be_bytes(trun.body[8..12].try_into().unwrap()) as usize;
             assert_eq!(data_offset, boxes[0].size + 8);
             assert_eq!(
@@ -1370,8 +1406,14 @@ mod tests {
         let moof1 = walk_boxes(frag1_boxes[0].body);
         let traf1 = walk_boxes(find_box(&moof1, b"traf").body);
         let trun1 = find_box(&traf1, b"trun");
-        assert_eq!(u32::from_be_bytes(trun1.body[20..24].try_into().unwrap()), SAMPLE_FLAG_SYNC);
-        assert_eq!(u32::from_be_bytes(trun1.body[32..36].try_into().unwrap()), SAMPLE_FLAG_NON_SYNC);
+        assert_eq!(
+            u32::from_be_bytes(trun1.body[20..24].try_into().unwrap()),
+            SAMPLE_FLAG_SYNC
+        );
+        assert_eq!(
+            u32::from_be_bytes(trun1.body[32..36].try_into().unwrap()),
+            SAMPLE_FLAG_NON_SYNC
+        );
     }
 
     #[test]
@@ -1406,13 +1448,22 @@ mod tests {
         let trun = find_box(&traf, b"trun");
         let data_offset = i32::from_be_bytes(trun.body[8..12].try_into().unwrap()) as usize;
         assert_eq!(data_offset, boxes[0].size + 8);
-        assert_eq!(&frag[data_offset..data_offset + a1.data.len()], &a1.data[..]);
+        assert_eq!(
+            &frag[data_offset..data_offset + a1.data.len()],
+            &a1.data[..]
+        );
         assert_eq!(
             &frag[data_offset + a1.data.len()..data_offset + a1.data.len() + a2.data.len()],
             &a2.data[..]
         );
-        assert_eq!(u32::from_be_bytes(trun.body[20..24].try_into().unwrap()), SAMPLE_FLAG_SYNC);
-        assert_eq!(u32::from_be_bytes(trun.body[32..36].try_into().unwrap()), SAMPLE_FLAG_SYNC);
+        assert_eq!(
+            u32::from_be_bytes(trun.body[20..24].try_into().unwrap()),
+            SAMPLE_FLAG_SYNC
+        );
+        assert_eq!(
+            u32::from_be_bytes(trun.body[32..36].try_into().unwrap()),
+            SAMPLE_FLAG_SYNC
+        );
         assert_eq!(muxer.audio_decode_time(), 2048);
     }
 
@@ -1427,7 +1478,10 @@ mod tests {
         let top = walk_boxes(&init);
         let moov = walk_boxes(top[1].body);
         let mvhd = find_box(&moov, b"mvhd");
-        assert_eq!(u32::from_be_bytes(mvhd.body[96..100].try_into().unwrap()), 3);
+        assert_eq!(
+            u32::from_be_bytes(mvhd.body[96..100].try_into().unwrap()),
+            3
+        );
 
         let traks: Vec<&BoxView<'_>> = moov.iter().filter(|b| &b.fourcc == b"trak").collect();
         assert_eq!(traks.len(), 2);
@@ -1437,8 +1491,14 @@ mod tests {
         let mvex = find_box(&moov, b"mvex");
         let trexs = walk_boxes(mvex.body);
         assert_eq!(trexs.len(), 2);
-        assert_eq!(u32::from_be_bytes(trexs[0].body[4..8].try_into().unwrap()), 1);
-        assert_eq!(u32::from_be_bytes(trexs[1].body[4..8].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_be_bytes(trexs[0].body[4..8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes(trexs[1].body[4..8].try_into().unwrap()),
+            2
+        );
 
         let v_samples = [Fmp4Sample {
             data: vec![0x00, 0x00, 0x00, 0x04, 0x65, 0x11, 0x22, 0x33],
@@ -1508,8 +1568,14 @@ mod tests {
         let trafs2: Vec<&BoxView<'_>> = m2.iter().filter(|b| &b.fourcc == b"traf").collect();
         let v_tfdt2 = find_box(&walk_boxes(trafs2[0].body), b"tfdt");
         let a_tfdt2 = find_box(&walk_boxes(trafs2[1].body), b"tfdt");
-        assert_eq!(u64::from_be_bytes(v_tfdt2.body[4..12].try_into().unwrap()), 3_000);
-        assert_eq!(u64::from_be_bytes(a_tfdt2.body[4..12].try_into().unwrap()), 2_048);
+        assert_eq!(
+            u64::from_be_bytes(v_tfdt2.body[4..12].try_into().unwrap()),
+            3_000
+        );
+        assert_eq!(
+            u64::from_be_bytes(a_tfdt2.body[4..12].try_into().unwrap()),
+            2_048
+        );
     }
 
     #[test]

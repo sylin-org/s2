@@ -173,10 +173,12 @@ pub fn collect_service_dependencies() -> Result<Vec<ServiceDependency>, S2Error>
             continue;
         }
         let name_w = to_wide(&id);
-        let svc = match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) } {
-            Ok(h) if !h.is_invalid() => OwnedScHandle(h),
-            _ => continue,
-        };
+        let svc =
+            match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) }
+            {
+                Ok(h) if !h.is_invalid() => OwnedScHandle(h),
+                _ => continue,
+            };
         for target_id in query_service_dependencies_only(svc.raw()) {
             deps.push(ServiceDependency {
                 id: format!("dep-{seq}"),
@@ -412,7 +414,12 @@ pub fn execute_service_verb(
         ServiceVerb::stop => {
             let mut ctrl_status = SERVICE_STATUS::default();
             unsafe { ControlService(svc_handle.raw(), SERVICE_CONTROL_STOP, &mut ctrl_status) }
-                .map_err(|e| (ReceiptOutcome::failed, format!("ControlService(STOP) failed: {e}")))?;
+                .map_err(|e| {
+                    (
+                        ReceiptOutcome::failed,
+                        format!("ControlService(STOP) failed: {e}"),
+                    )
+                })?;
             let _ = wait_for_service_state(
                 svc_handle.raw(),
                 ServiceStatus::down,
@@ -468,22 +475,20 @@ pub fn execute_service_verb(
             );
             Ok(())
         }
-        ServiceVerb::enable => {
-            change_service_start_type(svc_handle.raw(), SERVICE_AUTO_START).map_err(|e| {
+        ServiceVerb::enable => change_service_start_type(svc_handle.raw(), SERVICE_AUTO_START)
+            .map_err(|e| {
                 (
                     ReceiptOutcome::failed,
                     format!("ChangeServiceConfigW(AUTO_START) failed: {e}"),
                 )
-            })
-        }
-        ServiceVerb::disable => {
-            change_service_start_type(svc_handle.raw(), SERVICE_DISABLED).map_err(|e| {
+            }),
+        ServiceVerb::disable => change_service_start_type(svc_handle.raw(), SERVICE_DISABLED)
+            .map_err(|e| {
                 (
                     ReceiptOutcome::failed,
                     format!("ChangeServiceConfigW(DISABLED) failed: {e}"),
                 )
-            })
-        }
+            }),
     })();
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -654,7 +659,9 @@ fn open_scm(desired_access: u32) -> Result<OwnedScHandle, S2Error> {
     let handle = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), desired_access) }
         .map_err(|e| S2Error::Adapter(format!("OpenSCManagerW failed: {e}")))?;
     if handle.is_invalid() {
-        return Err(S2Error::Adapter("OpenSCManagerW returned invalid handle".into()));
+        return Err(S2Error::Adapter(
+            "OpenSCManagerW returned invalid handle".into(),
+        ));
     }
     Ok(OwnedScHandle(handle))
 }
@@ -681,10 +688,12 @@ fn query_single_service_o1(
             )
         } {
             Ok(h) if !h.is_invalid() => (OwnedScHandle(h), true, false),
-            _ => match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) } {
-                Ok(h) if !h.is_invalid() => (OwnedScHandle(h), false, false),
-                _ => return None,
-            },
+            _ => {
+                match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) } {
+                    Ok(h) if !h.is_invalid() => (OwnedScHandle(h), false, false),
+                    _ => return None,
+                }
+            }
         },
     };
 
@@ -805,7 +814,9 @@ fn enum_win32_service_buffer(scm: SC_HANDLE) -> Result<(Vec<u8>, usize), S2Error
                 resume_handle = 0;
             }
             Err(e) => {
-                return Err(S2Error::Adapter(format!("EnumServicesStatusExW failed: {e}")));
+                return Err(S2Error::Adapter(format!(
+                    "EnumServicesStatusExW failed: {e}"
+                )));
             }
         }
     }
@@ -816,10 +827,7 @@ fn enum_win32_service_buffer(scm: SC_HANDLE) -> Result<(Vec<u8>, usize), S2Error
 fn slice_service_entries(raw: &(Vec<u8>, usize)) -> (&[ENUM_SERVICE_STATUS_PROCESSW], usize) {
     let count = raw.1;
     let entries = unsafe {
-        std::slice::from_raw_parts(
-            raw.0.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
-            count,
-        )
+        std::slice::from_raw_parts(raw.0.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count)
     };
     (entries, count)
 }
@@ -866,21 +874,25 @@ fn enumerate_all_services(
                 let svc = OwnedScHandle(h);
                 let cfg = query_service_config_details(svc.raw());
                 let deps_up = if is_running {
-                    query_active_dependents(svc.raw()).ok().map(|v| v.len() as u32)
+                    query_active_dependents(svc.raw())
+                        .ok()
+                        .map(|v| v.len() as u32)
                 } else {
                     Some(0)
                 };
                 (cfg, deps_up)
             }
-            _ => match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) } {
-                Ok(h) if !h.is_invalid() => {
-                    let svc = OwnedScHandle(h);
-                    let cfg = query_service_config_details(svc.raw());
-                    let deps_up = (!is_running).then_some(0);
-                    (cfg, deps_up)
+            _ => {
+                match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) } {
+                    Ok(h) if !h.is_invalid() => {
+                        let svc = OwnedScHandle(h);
+                        let cfg = query_service_config_details(svc.raw());
+                        let deps_up = (!is_running).then_some(0);
+                        (cfg, deps_up)
+                    }
+                    _ => (ServiceConfigDetails::default(), (!is_running).then_some(0)),
                 }
-                _ => (ServiceConfigDetails::default(), (!is_running).then_some(0)),
-            },
+            }
         };
 
         if is_running {
@@ -987,9 +999,8 @@ fn query_service_config_details(svc: SC_HANDLE) -> ServiceConfigDetails {
 
     // 2. QueryServiceConfig2W(SERVICE_CONFIG_DESCRIPTION)
     let mut desc_needed: u32 = 0;
-    let _ = unsafe {
-        QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, None, &mut desc_needed)
-    };
+    let _ =
+        unsafe { QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, None, &mut desc_needed) };
     if desc_needed > 0 {
         let mut buf = vec![0u8; desc_needed as usize];
         let ok = unsafe {
@@ -1096,9 +1107,7 @@ unsafe fn parse_multi_sz_dependencies(ptr: PWSTR) -> Vec<String> {
 
 fn query_trigger_started(svc: SC_HANDLE) -> bool {
     let mut needed: u32 = 0;
-    let _ = unsafe {
-        QueryServiceConfig2W(svc, SERVICE_CONFIG_TRIGGER_INFO, None, &mut needed)
-    };
+    let _ = unsafe { QueryServiceConfig2W(svc, SERVICE_CONFIG_TRIGGER_INFO, None, &mut needed) };
     if (needed as usize) < std::mem::size_of::<SERVICE_TRIGGER_INFO>() {
         return false;
     }
@@ -1120,9 +1129,7 @@ fn query_trigger_started(svc: SC_HANDLE) -> bool {
 
 fn query_recovery_action(svc: SC_HANDLE) -> ServiceRecoveryAction {
     let mut needed: u32 = 0;
-    let _ = unsafe {
-        QueryServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, None, &mut needed)
-    };
+    let _ = unsafe { QueryServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, None, &mut needed) };
     if (needed as usize) < std::mem::size_of::<SERVICE_FAILURE_ACTIONSW>() {
         return ServiceRecoveryAction::unknown;
     }
@@ -1236,27 +1243,25 @@ fn plan_windows_service_impact(
                 }
             }
         }
-        ServiceVerb::disable => {
-            match collect_scm_graph_for_impact(scm.raw(), caller_elevated) {
-                Ok((all_services, mut deps)) => {
-                    if let Ok(all_dep_names) =
-                        query_dependents_by_name(scm.raw(), &svc.id, SERVICE_STATE_ALL)
-                    {
-                        let base_seq = deps.len();
-                        for (idx, dep_name) in all_dep_names.into_iter().enumerate() {
-                            deps.push(ServiceDependency {
-                                id: format!("scm-all-dep-{}", base_seq + idx),
-                                service_id: dep_name,
-                                target_id: svc.id.clone(),
-                                relation: DependencyRelation::Required,
-                            });
-                        }
+        ServiceVerb::disable => match collect_scm_graph_for_impact(scm.raw(), caller_elevated) {
+            Ok((all_services, mut deps)) => {
+                if let Ok(all_dep_names) =
+                    query_dependents_by_name(scm.raw(), &svc.id, SERVICE_STATE_ALL)
+                {
+                    let base_seq = deps.len();
+                    for (idx, dep_name) in all_dep_names.into_iter().enumerate() {
+                        deps.push(ServiceDependency {
+                            id: format!("scm-all-dep-{}", base_seq + idx),
+                            service_id: dep_name,
+                            target_id: svc.id.clone(),
+                            relation: DependencyRelation::Required,
+                        });
                     }
-                    plan_service_impact(&svc.id, verb, &all_services, Ok(&deps))
                 }
-                Err(err) => plan_service_impact(&svc.id, verb, &[], Err(err)),
+                plan_service_impact(&svc.id, verb, &all_services, Ok(&deps))
             }
-        }
+            Err(err) => plan_service_impact(&svc.id, verb, &[], Err(err)),
+        },
         ServiceVerb::start | ServiceVerb::enable => {
             plan_service_impact(&svc.id, verb, &[], Ok(&[]))
         }
@@ -1364,21 +1369,20 @@ fn collect_scm_graph_for_impact(
         let ssp = entry.ServiceStatusProcess;
 
         let name_w = to_wide(&id);
-        let (start_mode, depends_on) = match unsafe {
-            OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG)
-        } {
-            Ok(h) if !h.is_invalid() => {
-                config_opened += 1;
-                let svc = OwnedScHandle(h);
-                let mode = query_start_mode_only(svc.raw()).unwrap_or(ServiceStartMode::manual);
-                let d = query_service_dependencies_only(svc.raw());
-                (mode, d)
-            }
-            _ => {
-                config_denied += 1;
-                (ServiceStartMode::manual, Vec::new())
-            }
-        };
+        let (start_mode, depends_on) =
+            match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) } {
+                Ok(h) if !h.is_invalid() => {
+                    config_opened += 1;
+                    let svc = OwnedScHandle(h);
+                    let mode = query_start_mode_only(svc.raw()).unwrap_or(ServiceStartMode::manual);
+                    let d = query_service_dependencies_only(svc.raw());
+                    (mode, d)
+                }
+                _ => {
+                    config_denied += 1;
+                    (ServiceStartMode::manual, Vec::new())
+                }
+            };
 
         for target_id in &depends_on {
             deps.push(ServiceDependency {
@@ -1439,7 +1443,8 @@ fn compute_running_dependents_from_scm(scm: SC_HANDLE, target_id: &str) -> Vec<S
             continue;
         }
         let name_w = to_wide(&id);
-        let svc = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) } {
+        let svc = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) }
+        {
             Ok(h) if !h.is_invalid() => OwnedScHandle(h),
             _ => continue,
         };

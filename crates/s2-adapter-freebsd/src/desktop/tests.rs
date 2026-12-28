@@ -40,11 +40,9 @@ fn honest_capability_catalog_omits_audio_when_sndstat_empty_and_omits_desktop_th
     );
 
     let with_audio = build_capabilities(&FreeBsdNamespaceProbe::with_oss_audio());
-    assert!(
-        with_audio
-            .iter()
-            .any(|d| { d.namespace == "system.audio.playback.volume" && d.backend == "freebsd/oss-mixer" })
-    );
+    assert!(with_audio.iter().any(|d| {
+        d.namespace == "system.audio.playback.volume" && d.backend == "freebsd/oss-mixer"
+    }));
 }
 
 #[test]
@@ -140,7 +138,10 @@ fn system_name_capability_dry_run_planning_and_validation() {
         planned.native_action.as_deref(),
         Some("hostname bsd-node-02 && sysrc hostname=\"bsd-node-02\"")
     );
-    assert_eq!(planned.inspect_cmd.as_deref(), Some("s2 get system.host.name"));
+    assert_eq!(
+        planned.inspect_cmd.as_deref(),
+        Some("s2 get system.host.name")
+    );
     assert!(planned.message.contains("mDNS"));
 
     // 3. Dry-run through `namespace_set` (zero subprocesses, both canonical and `hostname` moniker)

@@ -21,17 +21,38 @@ pub(super) fn dirs(root: impl AsRef<Path>) -> Vec<PathBuf> {
     paths
 }
 pub(crate) fn tool(name: &str) -> Option<PathBuf> {
-    [
-        "/usr/bin",
-        "/usr/sbin",
-        "/bin",
-        "/sbin",
-        "/run/current-system/sw/bin",
-        "/nix/var/nix/profiles/default/bin",
-    ]
-    .iter()
-    .map(|p| Path::new(p).join(name))
-    .find(|p| p.is_file())
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .chain(
+            [
+                "/usr/local/bin",
+                "/usr/local/sbin",
+                "/run/current-system/profile/bin",
+                "/run/current-system/profile/sbin",
+                "/usr/bin",
+                "/usr/sbin",
+                "/bin",
+                "/sbin",
+                "/run/current-system/sw/bin",
+                "/nix/var/nix/profiles/default/bin",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        )
+        .map(|p| p.join(name))
+        .find(|p| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                p.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                p.is_file()
+            }
+        })
 }
 pub(super) fn command(name: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let program = tool(name)?;

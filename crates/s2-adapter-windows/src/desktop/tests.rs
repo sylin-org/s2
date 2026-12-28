@@ -168,9 +168,9 @@ fn bmp_header_wrap_and_strip_roundtrip() {
 
 #[test]
 fn file_uri_roundtrip() {
-    let path = r"C:\Users\Leo\My Pictures\shot 1.png";
+    let path = r"C:\Users\Example\My Pictures\shot 1.png";
     let uri = clipboard::path_to_file_uri(path);
-    assert_eq!(uri, "file:///C:/Users/Leo/My%20Pictures/shot%201.png");
+    assert_eq!(uri, "file:///C:/Users/Example/My%20Pictures/shot%201.png");
     assert_eq!(clipboard::file_uri_to_path(&uri), path);
 }
 
@@ -455,8 +455,8 @@ fn system_name_get_dry_run_set_and_rfc1123_validation() {
 
     // 3. Dry-run set plans cleanly with zero mutation and reboot notice
     let path = NamespacePath::parse("system.host.name").unwrap();
-    let receipt =
-        namespace_set(&path, &["win-node-99".into()], None, true).expect("dry-run set system.host.name");
+    let receipt = namespace_set(&path, &["win-node-99".into()], None, true)
+        .expect("dry-run set system.host.name");
     assert_eq!(receipt.namespace, "system.host.name");
     assert_eq!(receipt.verb, "set");
     assert!(receipt.dry_run);
@@ -468,7 +468,10 @@ fn system_name_get_dry_run_set_and_rfc1123_validation() {
         receipt.native_action.as_deref(),
         Some("SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"win-node-99\")")
     );
-    assert_eq!(receipt.inspect_cmd.as_deref(), Some("s2 get system.host.name"));
+    assert_eq!(
+        receipt.inspect_cmd.as_deref(),
+        Some("s2 get system.host.name")
+    );
     assert!(
         receipt.message.to_ascii_lowercase().contains("reboot"),
         "expected reboot notice in message: {}",

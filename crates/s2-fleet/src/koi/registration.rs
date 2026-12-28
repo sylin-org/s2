@@ -1,16 +1,18 @@
 use super::*;
+use std::time::Instant;
+
 /// Opportunistic lifecycle registrar for `s2 serve` against a local Koi daemon.
 ///
-/// Registers the `s2` MeshHttps reverse-proxy route, `s2-web` + `s2-mcp` service offers,
-/// and periodic `s2.doctor` readiness evidence. Dropping or calling [`KoiRegistrar::shutdown`]
-/// cleans up the route and session offers exactly once.
+/// Koi projects HTTPS routes from the leased web and MCP offers. The proxy
+/// binds an ephemeral port, so it must never create a durable operator mapping.
 pub struct KoiRegistrar {
     bridge: KoiBridge,
     host: String,
     port: u16,
+    operator_port: u16,
     space_name: String,
     s2_https_url: Option<String>,
-    route_registered: bool,
+    renewed: Option<(Instant, bool)>,
     pub(super) published_instance: Option<String>,
     shut_down: AtomicBool,
 }
@@ -45,21 +47,50 @@ impl KoiRegistrar {
             bridge,
             host: String::new(),
             port,
+            operator_port,
             space_name: String::new(),
             s2_https_url: None,
-            route_registered: false,
+            renewed: None,
             published_instance: None,
             shut_down: AtomicBool::new(false),
         })
     }
 
-    /// Reconcile both session offers before refreshing readiness. Return true
+    /// Reconcile both leased offers before refreshing readiness. Return true
     /// only when an offer replacement was acknowledged. The lifecycle event
     /// is a wakeup, never authority to publish to a different Koi instance.
     pub fn refresh(
         &mut self,
         card: &MachineCard,
         ready_instance: Option<&str>,
+    ) -> Result<bool, S2Error> {
+        let changed = self.reconcile(&card.id, ready_instance, true)?;
+        if !self.shut_down.load(Ordering::Acquire) {
+            self.report_health(card)?;
+        }
+        Ok(changed)
+    }
+
+    /// Invalidation only. Never refresh health from stale observations or
+    /// extend the regular renewal deadline due to unrelated DNS activity.
+    pub fn refresh_projection(&mut self) -> Result<bool, S2Error> {
+        let changed = self.reconcile("", None, false)?;
+        if changed {
+            self.post_endpoint_readiness(true, "s2 endpoint ready")?;
+        }
+        Ok(changed)
+    }
+
+    /// A just-published mesh lease may precede its HTTPS route.
+    pub fn awaiting_projection(&self) -> bool {
+        self.renewed.is_some_and(|(_, mesh)| mesh) && self.s2_https_url.is_none()
+    }
+
+    fn reconcile(
+        &mut self,
+        card_id: &str,
+        ready_instance: Option<&str>,
+        health: bool,
     ) -> Result<bool, S2Error> {
         if self.shut_down.load(Ordering::Acquire) {
             return Ok(false);
@@ -75,72 +106,61 @@ impl KoiRegistrar {
         }
         let port = self.port;
         let upstream = format!("127.0.0.1:{port}");
-        // Koi persists operator mappings. Reconnecting must never overwrite
-        // an operator edit or point the route at the Local console.
-        let initial_route = if !self.route_registered {
-            let req = KoiRoutePutRequest {
-                prefix: KOI_ROUTE_PREFIX,
-                upstream: upstream.clone(),
-                path: "",
-                loopback_only: false,
-            };
-            let payload = serde_json::to_vec(&req)
-                .map_err(|_| S2Error::Adapter("Invalid Koi route".into()))?;
-            let bytes = self
-                .bridge
-                .call(|c| async move {
-                    c.request_bytes("PUT", "/v1/routes", Some(payload), None)
-                        .await
-                })
-                .map_err(api_error)?;
-            let row = serde_json::from_slice(&bytes)
-                .map_err(|_| S2Error::Adapter("Invalid Koi route response".into()))?;
-            self.route_registered = true;
-            extract_route_url(Some(&row))
-        } else {
-            None
-        };
         let info = self
             .bridge
             .get_https_info()
             .ok_or_else(|| S2Error::Adapter("Koi HTTPS state unavailable".into()))?;
         if self.host.is_empty() {
-            self.host = [card.id.as_str(), &info.machine_name, "localhost"]
-                .into_iter()
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-                .unwrap_or("localhost")
-                .to_ascii_lowercase();
+            self.host = koi_wire::sanitize_dns_label(
+                [info.machine_name.as_str(), card_id, "localhost"]
+                    .into_iter()
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or("localhost"),
+            );
         }
         self.space_name = info.space_name.trim().to_owned();
         let route = info
             .routes
             .iter()
             .find(|r| r.prefix.eq_ignore_ascii_case(KOI_ROUTE_PREFIX));
-        if route.is_some_and(|r| r.upstream != upstream) {
+        // Our own projection can still refer to the previous process until
+        // its lease expires. Only the s2 offer owner may be superseded.
+        if route.is_some_and(|r| r.source != "offer:s2" && r.upstream != upstream) {
+            self.s2_https_url = None;
             return Err(S2Error::Adapter(
-                "Koi route belongs to another listener".into(),
+                "Koi s2 route belongs to another listener. Inspect koi routes before removing an obsolete mapping with koi unmap s2".into(),
             ));
         }
-        let url = if !info.active {
-            None
-        } else {
-            match route {
-                Some(row) if !row.loopback_only => Some(row.url.trim().to_owned()),
-                Some(_) => None,
-                None => initial_route,
-            }
-            .filter(|s| s.starts_with("https://") && !s.contains(['<', '>']))
-        };
+        let mesh = info.active && !route.is_some_and(|r| r.source != "offer:s2" && r.loopback_only);
+        let url = route
+            .filter(|r| mesh && !r.loopback_only && r.upstream == upstream)
+            .map(|r| r.url.trim().to_owned())
+            .filter(|s| s.starts_with("https://") && !s.contains(['<', '>']));
         // Without an instance ID, periodic owner replacement is the only
         // reliable way to recover a restart between two successful probes.
         let replace = ready_instance.is_some()
-            || status.instance_id.is_empty()
+            || self
+                .renewed
+                .is_some_and(|(_, previous_mesh)| previous_mesh != mesh)
+            || (health && status.instance_id.is_empty())
             || self.published_instance.as_deref() != Some(status.instance_id.as_str())
             || self.s2_https_url != url;
-        if replace {
+        // The normal 60 s health wake renews the 90 s lease. Koi renews
+        // identical offers in place, without generating a store revision.
+        let renew = health
+            && self.renewed.is_none_or(|(t, _)| {
+                t.elapsed() >= Duration::from_millis(KOI_READINESS_TTL_MS / 2)
+            });
+        if replace || renew {
             self.published_instance = None;
-            self.publish(url.as_deref())?;
+            self.publish(url.as_deref(), mesh)?;
+            // A projection-only PUT must not postpone the next scheduled
+            // lease renewal (it might be just before the health tick).
+            let renewed = match self.renewed {
+                Some((last, _)) if !health => last,
+                _ => Instant::now(),
+            };
+            self.renewed = Some((renewed, mesh));
             // A restart can race the PUT. Confirm the same instance accepted
             // the pair before reporting readiness.
             if !self
@@ -155,19 +175,24 @@ impl KoiRegistrar {
             self.s2_https_url = url;
             self.published_instance = Some(status.instance_id);
         }
-        self.report_health(card)?;
         Ok(replace)
     }
 
-    fn publish(&self, url: Option<&str>) -> Result<(), S2Error> {
+    fn publish(&self, url: Option<&str>, mesh: bool) -> Result<(), S2Error> {
         let host = &self.host;
         let port = self.port;
-        let generation = format!("{host}:{port}");
-        let web_project = url
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-        let mcp_project = format!("{}/mcp", web_project.trim_end_matches('/'));
-        let exposure = if url.is_some() {
+        let generation = format!("{host}:{}", self.operator_port);
+        // On first publication Koi may not have materialized the route yet.
+        // Never advertise a previous proxy URL or a loopback URL to peers.
+        let (web_project, mcp_project) = match url {
+            Some(url) => (url.to_owned(), format!("{}/mcp", url.trim_end_matches('/'))),
+            None if mesh => (String::new(), String::new()),
+            None => (
+                format!("http://127.0.0.1:{port}"),
+                format!("http://127.0.0.1:{port}/mcp"),
+            ),
+        };
+        let exposure = if mesh {
             ExposurePolicy::MeshHttps
         } else {
             ExposurePolicy::LocalOnly
@@ -185,8 +210,8 @@ impl KoiRegistrar {
             scheme: "http".into(),
             project,
             exposure,
-            lifetime: Lifetime::Session,
-            lease_ttl_ms: None,
+            lifetime: Lifetime::Lease,
+            lease_ttl_ms: Some(KOI_READINESS_TTL_MS),
             readiness: ReadinessMode::Reported,
             origin: "app".into(),
         };
@@ -236,7 +261,7 @@ impl KoiRegistrar {
             .into_iter()
             .map(|id| ReadinessReport {
                 endpoint_id: koi_wire::endpoint_id_for(KOI_OFFER_OWNER, id, "127.0.0.1", self.port),
-                generation: format!("{}:{}", self.host, self.port),
+                generation: format!("{}:{}", self.host, self.operator_port),
                 observer: "s2.endpoint".into(),
                 kind: "http".into(),
                 ok: ready,
@@ -314,10 +339,10 @@ impl KoiRegistrar {
         self.report(reports)
     }
 
-    /// Marks the S² endpoint unavailable, removes the `s2` route, and clears session offers on Koi
-    /// (idempotent; also invoked on `Drop`).
+    /// Withdraw only this listener’s offers. If Koi is unavailable, their
+    /// lease bounds the lifetime of an abandoned endpoint.
     pub fn shutdown(&self) {
-        if self.shut_down.swap(true, Ordering::AcqRel) || !self.route_registered {
+        if self.shut_down.swap(true, Ordering::AcqRel) || self.renewed.is_none() {
             return;
         }
         let Some(info) = self.bridge.get_https_info() else {
@@ -330,9 +355,6 @@ impl KoiRegistrar {
         }
         let _ = self
             .post_endpoint_readiness(false, &format!("{} s2 endpoint shutting down", self.host));
-        let _ = self
-            .bridge
-            .call(|c| async move { c.request_bytes("DELETE", "/v1/routes/s2", None, None).await });
         let _ = self.replace(Vec::new());
     }
 }

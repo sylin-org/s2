@@ -16,30 +16,6 @@ const IPFW_RULES_SNIPPET: &str = "\
 ipfw add allow tcp from any to me dst-port 7722
 ipfw add allow udp from any to any dst-port 5353";
 
-const FREEBSD_RCD_S2_SNIPPET: &str = "\
-#!/bin/sh
-# /usr/local/etc/rc.d/s2 (chmod +x)
-#
-# PROVIDE: s2
-# REQUIRE: NETWORKING
-# KEYWORD: shutdown
-
-. /etc/rc.subr
-
-name=\"s2\"
-rcvar=\"s2_enable\"
-
-load_rc_config $name
-: ${s2_enable:=\"NO\"}
-: ${s2_bin:=\"/usr/local/bin/s2\"}
-: ${s2_flags:=\"serve --port 7722\"}
-
-pidfile=\"/var/run/${name}.pid\"
-command=\"/usr/sbin/daemon\"
-command_args=\"-P ${pidfile} -r -f -T ${name} ${s2_bin} ${s2_flags}\"
-
-run_rc_command \"$1\"";
-
 /// Detected FreeBSD privilege elevation helper preference order:
 /// already root (`""`) > `doas` > `sudo` > `su -m root -c`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,8 +368,7 @@ fn build_service_control_item(
     elev_tool: &str,
 ) -> SetupCheckItem {
     let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 network.socket.inventory` with real root PIDs via `sockstat`, and `--dry-run` plans) works unprivileged.";
-    let unlocks =
-        "Live `rc.d` mutations (`service <name> start|stop|restart` and `sysrc <name>_enable=YES|NO`).";
+    let unlocks = "Live `rc.d` mutations (`service <name> start|stop|restart` and `sysrc <name>_enable=YES|NO`).";
 
     if probe.caller_elevated {
         SetupCheckItem {
@@ -478,7 +453,7 @@ fn build_ffmpeg_item(
 
 fn build_rcd_daemon_item(
     probe: &FreeBsdSetupProbe,
-    elev: FreeBsdElevation,
+    _elev: FreeBsdElevation,
     elev_tool: &str,
 ) -> SetupCheckItem {
     let impact_without =
@@ -525,11 +500,8 @@ fn build_rcd_daemon_item(
             impact_without: impact_without.to_owned(),
             unlocks: unlocks.to_owned(),
             detected_detail: detected_detail.to_owned(),
-            native_commands: vec![
-                elev.wrap("sysrc s2_enable=YES"),
-                elev.wrap("service s2 start"),
-            ],
-            config_snippet: Some(FREEBSD_RCD_S2_SNIPPET.to_owned()),
+            native_commands: vec!["s2 install --machine".into()],
+            config_snippet: None,
             auto_applicable: false,
         }
     }
@@ -604,7 +576,7 @@ pub fn collect_freebsd_setup(info: &AdapterInfo, facts: &HostFacts) -> SetupRepo
         caller_elevated: info.elevation.is_privileged(),
         has_doas: command_in_path("doas"),
         has_sudo: command_in_path("sudo"),
-        has_ffmpeg: command_in_path("ffmpeg"),
+        has_ffmpeg: s2_media::ffmpeg::process::executable("ffmpeg").is_some(),
         pf_enabled_in_rc_conf,
         pf_service_running,
         pf_conf_content,
@@ -676,9 +648,15 @@ pass in proto udp to port 5353 # mDNS
 
     #[test]
     fn onestatus_parsers_distinguish_enabled_and_disabled() {
-        assert!(parse_pf_onestatus("Status: Enabled for 0 days 02:14:09\n", true));
+        assert!(parse_pf_onestatus(
+            "Status: Enabled for 0 days 02:14:09\n",
+            true
+        ));
         assert!(!parse_pf_onestatus("Status: Disabled\n", true));
-        assert!(!parse_pf_onestatus("pfctl: /dev/pf: Permission denied\n", false));
+        assert!(!parse_pf_onestatus(
+            "pfctl: /dev/pf: Permission denied\n",
+            false
+        ));
 
         assert!(parse_ipfw_onestatus("ipfw is enabled\n", true));
         assert!(!parse_ipfw_onestatus("ipfw is not enabled\n", false));
@@ -687,14 +665,35 @@ pass in proto udp to port 5353 # mDNS
 
     #[test]
     fn elevation_helper_preference_order_is_root_doas_sudo_su() {
-        assert_eq!(FreeBsdElevation::detect(true, true, true), FreeBsdElevation::Root);
-        assert_eq!(FreeBsdElevation::detect(false, true, true), FreeBsdElevation::Doas);
-        assert_eq!(FreeBsdElevation::detect(false, false, true), FreeBsdElevation::Sudo);
-        assert_eq!(FreeBsdElevation::detect(false, false, false), FreeBsdElevation::Su);
+        assert_eq!(
+            FreeBsdElevation::detect(true, true, true),
+            FreeBsdElevation::Root
+        );
+        assert_eq!(
+            FreeBsdElevation::detect(false, true, true),
+            FreeBsdElevation::Doas
+        );
+        assert_eq!(
+            FreeBsdElevation::detect(false, false, true),
+            FreeBsdElevation::Sudo
+        );
+        assert_eq!(
+            FreeBsdElevation::detect(false, false, false),
+            FreeBsdElevation::Su
+        );
 
-        assert_eq!(FreeBsdElevation::Root.wrap("service pf reload"), "service pf reload");
-        assert_eq!(FreeBsdElevation::Doas.wrap("service pf reload"), "doas service pf reload");
-        assert_eq!(FreeBsdElevation::Sudo.wrap("service pf reload"), "sudo service pf reload");
+        assert_eq!(
+            FreeBsdElevation::Root.wrap("service pf reload"),
+            "service pf reload"
+        );
+        assert_eq!(
+            FreeBsdElevation::Doas.wrap("service pf reload"),
+            "doas service pf reload"
+        );
+        assert_eq!(
+            FreeBsdElevation::Sudo.wrap("service pf reload"),
+            "sudo service pf reload"
+        );
         assert_eq!(
             FreeBsdElevation::Su.wrap("service pf reload"),
             "su -m root -c 'service pf reload'"
@@ -880,20 +879,14 @@ pass in proto udp to port 5353 # mDNS
         assert_eq!(ffmpeg.native_commands, vec!["doas pkg install -y ffmpeg"]);
         assert!(ffmpeg.impact_without.contains("/dev/sndstat"));
 
-        // Missing rc.d script -> optional with daemon(8) snippet & doas commands
+        // Missing rc.d script -> preview the managed installer
         let daemon = find_item(&report, "daemon.rcd");
         assert_eq!(daemon.status, SetupItemStatus::optional);
         assert!(daemon.requires_elevation);
         assert!(!daemon.auto_applicable);
         assert_eq!(daemon.elevation_tool, "doas");
-        assert_eq!(
-            daemon.native_commands,
-            vec!["doas sysrc s2_enable=YES", "doas service s2 start"]
-        );
-        let rc_snippet = daemon.config_snippet.as_deref().expect("rc.d snippet");
-        assert!(rc_snippet.contains("# /usr/local/etc/rc.d/s2"));
-        assert!(rc_snippet.contains("/usr/sbin/daemon"));
-        assert!(rc_snippet.contains("rcvar=\"s2_enable\""));
+        assert_eq!(daemon.native_commands, ["s2 install --machine"]);
+        assert!(daemon.config_snippet.is_none());
     }
 
     #[test]

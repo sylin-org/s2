@@ -2,17 +2,24 @@
 mod model;
 pub use model::*;
 
-use crate::catalog::{Access, ContextModule, Shape, moniker, node};
-
+use crate::PolicyVerb::*;
+use crate::catalog::*;
+const HOST_NAME_PARAMS: &[StaticParam] = &[StaticParam {
+    name: "hostname",
+    value_type: ParamType::Host,
+    required: true,
+    default: None,
+    description: "RFC-1123 hostname label (1..=63 ASCII letters, digits, and hyphens)",
+}];
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "host",
     nodes: &[
-        node("system.host", Shape::Root, "ThisRollup", Access::Shared, None, "Host facts, coverage, totals, exposure, health and findings. A leading this stays a scope."),
-        node("system.host.name", Shape::Control, "string", Access::Privileged, None, "Host label with existing privilege and reboot semantics."),
-        node("system.host.uptime", Shape::Read, "seconds", Access::Shared, None, "Kernel uptime. Keep login and daemon clocks distinct."),
-        node("system.host.card", Shape::Root, "MachineCard", Access::Shared, Some(crate::catalog::bind::<crate::MachineCard>()), "Current host’s compact discovery projection.").with_fields(machine_card_field),
-        node("system.host.audit", Shape::Root, "DoctorReport", Access::Shared, None, "Preserve finding IDs, severities, evidence and recommendations."),
+        node("system.host", Shape::Root, &[Read], "ThisRollup", Access::Shared, None, "Host facts, coverage, totals, exposure, health and findings. A leading this stays a scope."),
+        node("system.host.name", Shape::Control, &[Read,Write], "string", Access::Privileged, None, "Host label with existing privilege and reboot semantics.").params(HOST_NAME_PARAMS).admin().native(),
+        node("system.host.uptime", Shape::Read, &[Read], "seconds", Access::Shared, None, "Kernel uptime. Keep login and daemon clocks distinct.").inherit("system.session"),
+        node("system.host.card", Shape::Root, &[Read], "MachineCard", Access::Shared, Some(crate::catalog::bind::<crate::MachineCard>()), "Current host’s compact discovery projection.").with_fields(machine_card_field),
+        node("system.host.audit", Shape::Root, &[Read], "DoctorReport", Access::Shared, None, "Preserve finding IDs, severities, evidence and recommendations."),
     ],
     monikers: &[
         moniker("hostname", "system.host.name"),

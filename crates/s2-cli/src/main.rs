@@ -2,10 +2,10 @@
 
 mod args;
 use args::{CliAction, CliOptions, parse_cli_args};
+mod journal;
+mod logs;
 mod serve_cli;
 mod startup;
-mod logs;
-mod journal;
 use serve_cli::{run_launch, run_serve};
 mod exec;
 use exec::{emit_proto_schema, execute_and_emit_with_tty, media_output_extension};
@@ -21,14 +21,14 @@ mod setup;
 
 use futures_util::StreamExt;
 use s2_engine::{
-    PipelineSpec, SystemAdapter, S2Command, S2Engine, S2OutputFormat, S2Response, WatchSpec,
+    PipelineSpec, S2Command, S2Engine, S2OutputFormat, S2Response, SystemAdapter, WatchSpec,
     WireFormat, assemble_machine_card, parse_tokens,
 };
 use s2_fleet::http_client;
 use s2_fleet::{MdnsAdvertiser, MdnsFleetProvider};
 use s2_spec::{
-    ResourcePath, CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue,
-    PolicyPosture,
+    CapabilityPolicy, CardMode, KoiSpaceSummary, NamespacePath, NamespaceValue, PolicyPosture,
+    ResourcePath,
 };
 use s2_web::ServeOptions;
 use serde_json::json;
@@ -56,18 +56,38 @@ fn ensure_supported_os() -> Result<(), String> {
     }
 }
 
-fn native_adapter() -> Arc<dyn SystemAdapter> {
+fn native_adapter(foreground: bool) -> Arc<dyn SystemAdapter> {
+    #[cfg(any(windows, target_os = "linux", target_os = "freebsd"))]
+    fn owner<T>(adapter: T, foreground: bool, configure: impl FnOnce(T) -> T) -> Arc<T> {
+        Arc::new(if foreground {
+            configure(adapter)
+        } else {
+            adapter
+        })
+    }
     #[cfg(windows)]
     {
-        Arc::new(s2_adapter_windows::WindowsAdapter::new())
+        owner(
+            s2_adapter_windows::WindowsAdapter::new(),
+            foreground,
+            s2_adapter_windows::WindowsAdapter::with_foreground_actions,
+        )
     }
     #[cfg(target_os = "linux")]
     {
-        Arc::new(s2_adapter_linux::LinuxAdapter::new())
+        owner(
+            s2_adapter_linux::LinuxAdapter::new(),
+            foreground,
+            s2_adapter_linux::LinuxAdapter::with_foreground_actions,
+        )
     }
     #[cfg(target_os = "freebsd")]
     {
-        Arc::new(s2_adapter_freebsd::FreeBsdAdapter::new())
+        owner(
+            s2_adapter_freebsd::FreeBsdAdapter::new(),
+            foreground,
+            s2_adapter_freebsd::FreeBsdAdapter::with_foreground_actions,
+        )
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
     {
@@ -95,7 +115,7 @@ fn native_engine_with_koi(enable_koi: bool, posture: Option<PolicyPosture>) -> S
         MdnsFleetProvider::new().with_koi_url(None)
     };
     let policy = build_policy_with_posture_override(posture);
-    S2Engine::with_fleet_and_policy(native_adapter(), Arc::new(fleet), policy)
+    S2Engine::with_fleet_and_policy(native_adapter(false), Arc::new(fleet), policy)
 }
 
 fn native_engine() -> S2Engine {
@@ -112,12 +132,25 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli(raw_args: &[String]) -> ExitCode {
-    if matches!(raw_args, [arg] if arg == "--version" || arg == "-V") {
-        println!("s2 {}", env!("CARGO_PKG_VERSION"));
+    let json_errors = raw_args.iter().any(|a| a == "--json");
+    let compact = raw_args.iter().any(|a| a == "--compact");
+    let mut args = raw_args
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "--json" | "--compact"));
+    if matches!(args.next().map(String::as_str), Some("--version" | "-V")) && args.next().is_none()
+    {
+        if json_errors {
+            println!(
+                "{}",
+                json!({"name":"s2","version":env!("CARGO_PKG_VERSION")})
+            );
+        } else {
+            println!("s2 {}", env!("CARGO_PKG_VERSION"));
+        }
         return ExitCode::SUCCESS;
     }
     if let Err(msg) = ensure_supported_os() {
-        let formatted = render::render_cli_error(&msg, None, false, false);
+        let formatted = render::render_cli_error(&msg, None, json_errors, compact);
         let _ = writeln!(io::stderr(), "{formatted}");
         return ExitCode::FAILURE;
     }
@@ -125,21 +158,24 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
     let (opts, action) = match parse_cli_args(raw_args) {
         Ok(parsed) => parsed,
         Err((msg, hint)) => {
-            let formatted = render::render_cli_error(&msg, hint.as_deref(), false, false);
+            let formatted = render::render_cli_error(&msg, hint.as_deref(), json_errors, compact);
             let _ = writeln!(io::stderr(), "{formatted}");
             return ExitCode::FAILURE;
         }
     };
 
     match action {
-        CliAction::Usage(text) => { println!("{text}"); ExitCode::SUCCESS }
-        CliAction::Startup(plan) => report_result(startup::run(plan), &opts),
-        CliAction::Logs(config) => report_result(logs::show(config).await, &opts),
+        CliAction::Usage(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        CliAction::Startup(plan) => report_result(startup::run(plan, opts.json), &opts),
+        CliAction::Logs(config) => report_result(logs::show(config, opts.json).await, &opts),
         CliAction::History(query) => report_result(journal::show(query, opts.json), &opts),
         CliAction::ServeHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi]\n\n\
+                "Usage: s2 serve [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi] [--log-dir DIR | --no-log-file] [--history PATH]\n\n\
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
@@ -147,7 +183,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
-                   --log-dir <dir>    Write bounded server logs here (default ~/.s2)\n  \
+                   --log-dir <dir>    Write bounded server logs here (default: platform log directory)\n  \
                    --no-log-file      Disable server log files\n  \
                    --history <path>   Record snapshots every five minutes (requires --features history)\n  \
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration\n\n\
@@ -175,7 +211,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         CliAction::LaunchHelp => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi] [--foreground] [--no-open]\n\n\
+                "Usage: s2 launch [--bind <host:port>] [--port <port>] [--read-only] [--locked] [--posture <local_only|trusted_mesh|mesh_ops|open_lan_read>] [--no-mdns] [--no-koi] [--log-dir DIR | --no-log-file] [--history PATH] [--foreground] [--no-open]\n\n\
                  Starts the S² web console (or reuses an already-running instance on the target port)\n\
                  and opens it in your default browser.\n\n\
                  Options:\n  \
@@ -186,12 +222,16 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --posture <name>    Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
                    --no-koi            Disable opportunistic Koi route/offer/readiness integration\n  \
+                   --log-dir <dir>    Write bounded server logs here (default: platform log directory)\n  \
+                   --no-log-file      Disable server log files\n  \
+                   --history <path>   Record snapshots every five minutes (requires --features history)\n  \
                    --foreground, -f    Keep server attached in the foreground instead of detaching\n  \
                    --no-open           Start/check the server without opening a browser tab"
             );
             ExitCode::SUCCESS
         }
         CliAction::Launch {
+            files,
             addr,
             read_only,
             locked,
@@ -206,7 +246,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                 initial_locked: locked,
             };
             run_launch(
-                addr, serve_opts, posture, no_mdns, no_koi, foreground, no_open, opts,
+                addr, serve_opts, posture, no_mdns, no_koi, foreground, no_open, opts, files,
             )
             .await
         }
@@ -248,8 +288,9 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
         }
         CliAction::Execute { tokens } => {
             let fleet = MdnsFleetProvider::new();
+            let adapter = native_adapter(true);
             let engine = Arc::new(S2Engine::with_fleet_and_policy(
-                native_adapter(),
+                adapter,
                 Arc::new(fleet),
                 build_policy_with_posture_override(None),
             ));
@@ -274,17 +315,14 @@ mod tests;
 
 fn report_result(result: io::Result<()>, opts: &CliOptions) -> ExitCode {
     if let Err(error) = result {
-        eprintln!("{}", render::render_cli_error(&error.to_string(), None, opts.json, opts.compact));
+        eprintln!(
+            "{}",
+            render::render_cli_error(&error.to_string(), None, opts.json, opts.compact)
+        );
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
-}
-
-fn state_dir() -> io::Result<std::path::PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|v| !v.is_empty()).map(|v| Path::new(&v).join(".s2"))
-        .ok_or_else(|| io::Error::other("No home directory available"))
 }
 
 #[cfg(test)]

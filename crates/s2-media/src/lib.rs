@@ -3,6 +3,8 @@
 pub mod adapter;
 pub mod display;
 pub mod dsp;
+#[cfg(feature = "ffmpeg")]
+pub mod ffmpeg;
 pub mod filter;
 pub mod fixture;
 pub mod fmp4;

@@ -99,11 +99,7 @@ pub fn parse_pcie_speed_token(raw: &str) -> Option<(&'static str, u64)> {
 
 fn parse_pcie_width(raw: Option<&str>) -> Option<u64> {
     let w = raw?.trim().parse::<u64>().ok()?;
-    if w == 0 || w >= 255 {
-        None
-    } else {
-        Some(w)
-    }
+    if w == 0 || w >= 255 { None } else { Some(w) }
 }
 
 /// Parses PCIe sysfs `current_link_speed`, `max_link_speed`, `current_link_width`, `max_link_width`
@@ -541,7 +537,8 @@ pub fn scan_sysfs_devices_with_nvidia(
                 let entries = fs::read_dir(&drm_sub).ok()?;
                 for e in entries.flatten() {
                     let n = e.file_name().to_string_lossy().into_owned();
-                    if let Some(idx) = n.strip_prefix("card").and_then(|s| s.parse::<usize>().ok()) {
+                    if let Some(idx) = n.strip_prefix("card").and_then(|s| s.parse::<usize>().ok())
+                    {
                         let vram = read_u64(&dev_dir.join("mem_info_vram_total"))
                             .or_else(|| read_u64(&dev_dir.join("lmem_total_bytes")))
                             .map(|b| b / (1024 * 1024));
@@ -552,30 +549,33 @@ pub fn scan_sysfs_devices_with_nvidia(
             });
 
             // Detect net interface from /sys/class/net map or local `net/<iface>` subdir.
-            let net_info = net_by_pci.get(&addr).map(|m| (m.name.clone(), m.operstate.clone(), m.speed_mbps)).or_else(|| {
-                let net_sub = dev_dir.join("net");
-                let entries = fs::read_dir(&net_sub).ok()?;
-                for e in entries.flatten() {
-                    let iface = e.file_name().to_string_lossy().into_owned();
-                    if iface == "lo" {
-                        continue;
+            let net_info = net_by_pci
+                .get(&addr)
+                .map(|m| (m.name.clone(), m.operstate.clone(), m.speed_mbps))
+                .or_else(|| {
+                    let net_sub = dev_dir.join("net");
+                    let entries = fs::read_dir(&net_sub).ok()?;
+                    for e in entries.flatten() {
+                        let iface = e.file_name().to_string_lossy().into_owned();
+                        if iface == "lo" {
+                            continue;
+                        }
+                        let operstate = read_trimmed(&e.path().join("operstate"))
+                            .unwrap_or_else(|| "unknown".into());
+                        let speed = read_trimmed(&e.path().join("speed"))
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|&v| v > 0)
+                            .map(|v| v as u64);
+                        return Some((iface, operstate, speed));
                     }
-                    let operstate = read_trimmed(&e.path().join("operstate"))
-                        .unwrap_or_else(|| "unknown".into());
-                    let speed = read_trimmed(&e.path().join("speed"))
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .filter(|&v| v > 0)
-                        .map(|v| v as u64);
-                    return Some((iface, operstate, speed));
-                }
-                None
-            });
+                    None
+                });
 
             let class_lower = class_hex.to_ascii_lowercase();
-            let is_nvme = class_lower.starts_with("0x0108")
-                || driver_service.as_deref() == Some("nvme");
-            let is_sata = class_lower.starts_with("0x0106")
-                || driver_service.as_deref() == Some("ahci");
+            let is_nvme =
+                class_lower.starts_with("0x0108") || driver_service.as_deref() == Some("nvme");
+            let is_sata =
+                class_lower.starts_with("0x0106") || driver_service.as_deref() == Some("ahci");
 
             let bus_family = if is_nvme {
                 BusFamily::nvme
@@ -828,7 +828,8 @@ pub fn scan_sysfs_devices_with_nvidia(
                     extract_usb_dev_addr(p)
                         .and_then(|u| usb_addr_to_id.get(&u).cloned())
                         .or_else(|| {
-                            extract_last_pci_addr(p).and_then(|pci| pci_addr_to_id.get(&pci).cloned())
+                            extract_last_pci_addr(p)
+                                .and_then(|pci| pci_addr_to_id.get(&pci).cloned())
                         })
                 } else {
                     extract_last_pci_addr(p).and_then(|pci| pci_addr_to_id.get(&pci).cloned())
@@ -1064,8 +1065,10 @@ mod tests {
             Some("0000:03:00.0")
         );
         assert_eq!(
-            extract_usb_dev_addr("/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1.3/2-1.3:1.0/block/sdb")
-                .as_deref(),
+            extract_usb_dev_addr(
+                "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1.3/2-1.3:1.0/block/sdb"
+            )
+            .as_deref(),
             Some("2-1.3")
         );
     }

@@ -4,6 +4,7 @@ pub mod appearance;
 pub mod audio;
 pub mod battery;
 pub mod capabilities;
+mod capture;
 mod clipboard;
 pub mod clock;
 mod cmd;
@@ -54,6 +55,7 @@ use std::time::Instant;
 /// Native `#![forbid(unsafe_code)]` FreeBSD adapter backed by `sysctl`, ZFS ARC & pool dedup,
 /// `geom`, `pciconf`, `ifconfig`, `rc.d`, `ps`, `sockstat`, and OSS `/dev/sndstat` + `mixer`.
 pub struct FreeBsdAdapter {
+    media: Mutex<std::sync::Arc<std::sync::OnceLock<s2_media::ffmpeg::MediaProbe>>>,
     cpu_sample: Mutex<Option<CpuTimeSample>>,
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
@@ -62,9 +64,16 @@ pub struct FreeBsdAdapter {
 }
 
 impl FreeBsdAdapter {
+    pub fn with_foreground_actions(mut self) -> Self {
+        self.power_scheduler = PowerActionScheduler::foreground();
+        self.update_jobs = UpdateJobManager::foreground();
+        self
+    }
+
     /// Creates a live FreeBSD adapter with passive, on-demand capability probing.
     pub fn new() -> Self {
         Self {
+            media: Default::default(),
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
@@ -77,6 +86,7 @@ impl FreeBsdAdapter {
     /// (useful in cross-platform unit tests and deterministic fixtures).
     pub fn with_namespace_probe(probe: FreeBsdNamespaceProbe) -> Self {
         Self {
+            media: Default::default(),
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(Some(CachedProbe {
                 probe,
@@ -154,12 +164,6 @@ impl NetworkAdapter for FreeBsdAdapter {
     }
 }
 
-impl s2_engine::MediaAdapter for FreeBsdAdapter {
-    fn media_host(&self) -> String {
-        self.info().adapter_id
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,7 +181,10 @@ mod tests {
         assert!(info.capabilities.iter().any(|c| c == "oss_mixer"));
 
         let caps = dyn_ref.namespace_capabilities();
-        assert!(caps.iter().any(|c| c.namespace == "system.audio.playback.volume"));
+        assert!(
+            caps.iter()
+                .any(|c| c.namespace == "system.audio.playback.volume")
+        );
         assert!(caps.iter().any(|c| c.namespace == "system.clock"));
         assert!(caps.iter().any(|c| c.namespace == "system.events"));
         assert!(caps.iter().any(|c| c.namespace == "system.power"));

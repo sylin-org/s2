@@ -88,15 +88,11 @@ fn parse_wav_header<R: Read + Seek>(
             }
         }
         let chunk_id = &chunk_hdr[0..4];
-        let chunk_size = u32::from_le_bytes([
-            chunk_hdr[4],
-            chunk_hdr[5],
-            chunk_hdr[6],
-            chunk_hdr[7],
-        ]);
-        let payload_pos = reader
-            .stream_position()
-            .map_err(|e| S2Error::Adapter(format!("failed to get WAV position in `{label}`: {e}")))?;
+        let chunk_size =
+            u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]);
+        let payload_pos = reader.stream_position().map_err(|e| {
+            S2Error::Adapter(format!("failed to get WAV position in `{label}`: {e}"))
+        })?;
 
         if chunk_id == b"fmt " {
             if chunk_size < 16 {
@@ -106,9 +102,9 @@ fn parse_wav_header<R: Read + Seek>(
             }
             let to_read = (chunk_size as usize).min(64);
             let mut fmt_buf = vec![0u8; to_read];
-            reader
-                .read_exact(&mut fmt_buf)
-                .map_err(|e| S2Error::Adapter(format!("truncated WAV `fmt ` chunk in `{label}`: {e}")))?;
+            reader.read_exact(&mut fmt_buf).map_err(|e| {
+                S2Error::Adapter(format!("truncated WAV `fmt ` chunk in `{label}`: {e}"))
+            })?;
 
             let format_tag = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
             let channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
@@ -165,11 +161,13 @@ fn parse_wav_header<R: Read + Seek>(
             fmt_info = Some((sample_rate_hz, channels, block_align, sample_format));
 
             let pad = u64::from(chunk_size & 1);
-            let next_pos = payload_pos.saturating_add(u64::from(chunk_size)).saturating_add(pad);
+            let next_pos = payload_pos
+                .saturating_add(u64::from(chunk_size))
+                .saturating_add(pad);
             if next_pos <= file_len {
-                reader
-                    .seek(SeekFrom::Start(next_pos))
-                    .map_err(|e| S2Error::Adapter(format!("failed seeking WAV in `{label}`: {e}")))?;
+                reader.seek(SeekFrom::Start(next_pos)).map_err(|e| {
+                    S2Error::Adapter(format!("failed seeking WAV in `{label}`: {e}"))
+                })?;
             } else {
                 break;
             }
@@ -187,21 +185,23 @@ fn parse_wav_header<R: Read + Seek>(
             let pad = u64::from(chunk_size & 1);
             let next_pos = payload_pos.saturating_add(data_size).saturating_add(pad);
             if next_pos <= file_len {
-                reader
-                    .seek(SeekFrom::Start(next_pos))
-                    .map_err(|e| S2Error::Adapter(format!("failed seeking WAV in `{label}`: {e}")))?;
+                reader.seek(SeekFrom::Start(next_pos)).map_err(|e| {
+                    S2Error::Adapter(format!("failed seeking WAV in `{label}`: {e}"))
+                })?;
             } else {
                 break;
             }
         } else {
             let pad = u64::from(chunk_size & 1);
-            let next_pos = payload_pos.saturating_add(u64::from(chunk_size)).saturating_add(pad);
+            let next_pos = payload_pos
+                .saturating_add(u64::from(chunk_size))
+                .saturating_add(pad);
             if next_pos > file_len {
                 break;
             }
-            reader
-                .seek(SeekFrom::Start(next_pos))
-                .map_err(|e| S2Error::Adapter(format!("failed skipping WAV chunk in `{label}`: {e}")))?;
+            reader.seek(SeekFrom::Start(next_pos)).map_err(|e| {
+                S2Error::Adapter(format!("failed skipping WAV chunk in `{label}`: {e}"))
+            })?;
         }
     }
 

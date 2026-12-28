@@ -1,7 +1,7 @@
 use super::*;
 use linqr::prelude::*;
 use serde::Serialize;
-#[derive(Clone,PartialEq,Debug, Queryable, Serialize, Default)]
+#[derive(Clone, PartialEq, Debug, Queryable, Serialize, Default)]
 pub struct Battery {
     pub id: Option<String>,
     pub support_basis: String,
@@ -112,26 +112,26 @@ impl Battery {
     }
 }
 
-#[derive(Clone,PartialEq,Debug, Queryable, Serialize)]
+#[derive(Clone, PartialEq, Debug, Queryable, Serialize)]
 pub struct External {
     pub online: Option<bool>,
 }
 
-#[derive(Clone,PartialEq,Debug, Queryable, Serialize)]
+#[derive(Clone, PartialEq, Debug, Queryable, Serialize)]
 pub struct Sleep {
     pub available: Option<bool>,
     pub supported: bool,
     pub states: Option<String>,
 }
 
-#[derive(Clone,PartialEq,Debug, Queryable, Serialize)]
+#[derive(Clone, PartialEq, Debug, Queryable, Serialize)]
 pub struct Hibernate {
     pub available: Option<bool>,
 }
 
-#[derive(Clone,PartialEq,Debug, Queryable, Serialize)]
+#[derive(Clone, PartialEq, Debug, Queryable, Serialize)]
 pub struct Power {
-    pub backend:String,
+    pub backend: String,
     pub source: Option<String>,
     pub plan: Option<String>,
     pub governor: Option<String>,
@@ -157,7 +157,7 @@ impl Power {
         p: &crate::PowerStatus,
     ) -> Self {
         Self {
-            backend:t.backend.clone(),
+            backend: t.backend.clone(),
             source: source(t),
             plan: t.plan.clone(),
             governor: t.governor.clone(),

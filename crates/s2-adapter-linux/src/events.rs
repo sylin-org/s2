@@ -20,11 +20,7 @@ static GLOBAL_EVENT_HUB: OnceLock<Arc<LinuxEventHub>> = OnceLock::new();
 ///
 /// Noisy internal stream/client/module events (`sink-input`, `source-output`, `client`, `module`,
 /// etc.) and malformed lines return `None`.
-pub fn parse_pactl_subscribe_line(
-    line: &str,
-    seq: u64,
-    ts_ms: u64,
-) -> Option<SystemEventRecord> {
+pub fn parse_pactl_subscribe_line(line: &str, seq: u64, ts_ms: u64) -> Option<SystemEventRecord> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("Event '")?;
     let (action, obj_and_id) = rest.split_once("' on ")?;
@@ -41,9 +37,10 @@ pub fn parse_pactl_subscribe_line(
         ("new", "sink" | "source" | "card") => {
             ("connect", format!("Audio {object} #{id_str} connected"))
         }
-        ("remove", "sink" | "source" | "card") => {
-            ("disconnect", format!("Audio {object} #{id_str} disconnected"))
-        }
+        ("remove", "sink" | "source" | "card") => (
+            "disconnect",
+            format!("Audio {object} #{id_str} disconnected"),
+        ),
         ("change", "server") => (
             "default_changed",
             "Audio server state or default device changed".to_owned(),
@@ -82,6 +79,8 @@ pub struct LinuxEventHub {
     tx: broadcast::Sender<SystemEventRecord>,
     audio_wake: (Mutex<u64>, Condvar),
     seq: AtomicU64,
+    #[cfg(target_os = "linux")]
+    listening: Option<Mutex<bool>>,
 }
 
 impl LinuxEventHub {
@@ -93,26 +92,38 @@ impl LinuxEventHub {
 
     /// Creates an isolated event hub without spawning any OS background thread (useful in tests).
     pub fn new_detached() -> Arc<Self> {
+        Self::new(false)
+    }
+
+    fn new(_listen: bool) -> Arc<Self> {
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Arc::new(Self {
             tx,
             audio_wake: (Mutex::new(0), Condvar::new()),
             seq: AtomicU64::new(1),
+            #[cfg(target_os = "linux")]
+            listening: _listen.then(|| Mutex::new(false)),
         })
     }
 
-    /// Creates an event hub and, on Linux when `pactl` is installed, spawns a single lightweight
-    /// background thread streaming `pactl subscribe` output.
     pub fn start() -> Arc<Self> {
-        let hub = Self::new_detached();
-        #[cfg(target_os = "linux")]
-        spawn_pactl_listener(Arc::clone(&hub));
-        hub
+        Self::new(true)
     }
 
-    /// Subscribes a new broadcast receiver to OS-pushed [`SystemEventRecord`] events.
-    pub fn subscribe(&self) -> broadcast::Receiver<SystemEventRecord> {
-        self.tx.subscribe()
+    pub fn subscribe(self: &Arc<Self>) -> broadcast::Receiver<SystemEventRecord> {
+        let rx = self.tx.subscribe();
+        #[cfg(target_os = "linux")]
+        if let Some(listening) = &self.listening {
+            let mut active = listening.lock().unwrap_or_else(|e| e.into_inner());
+            if !*active {
+                let hub = self.clone();
+                *active = std::thread::Builder::new()
+                    .name("s2-linux-pactl".into())
+                    .spawn(move || listen(hub))
+                    .is_ok();
+            }
+        }
+        rx
     }
 
     /// Publishes an event to all subscribers and wakes any threads waiting on audio namespaces.
@@ -137,12 +148,13 @@ impl LinuxEventHub {
     /// Blocks up to `timeout` waiting for an audio device change notification on `namespace`.
     ///
     /// Returns `true` if woken early by a native event, or `false` if `timeout` elapsed.
-    pub fn wait_namespace_event(&self, namespace: &str, timeout: Duration) -> bool {
+    pub fn wait_namespace_event(self: &Arc<Self>, namespace: &str, timeout: Duration) -> bool {
         if !is_audio_namespace(namespace) {
             std::thread::sleep(timeout);
             return false;
         }
 
+        let _demand = self.subscribe();
         let (lock, cvar) = &self.audio_wake;
         let mut counter = match lock.lock() {
             Ok(g) => g,
@@ -184,45 +196,66 @@ impl LinuxEventHub {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_pactl_listener(hub: Arc<LinuxEventHub>) {
+fn listen(hub: Arc<LinuxEventHub>) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    if !crate::command::command_in_path("pactl") {
-        return;
-    }
-
-    let _ = std::thread::Builder::new()
-        .name("s2-linux-pactl-events".into())
-        .spawn(move || {
-            let Ok(mut child) = Command::new("pactl")
+    let mut delay = Duration::from_millis(250);
+    let poll = Duration::from_millis(100);
+    loop {
+        {
+            let mut active = hub
+                .listening
+                .as_ref()
+                .expect("active listener")
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if hub.tx.receiver_count() == 0 {
+                *active = false;
+                return;
+            }
+        }
+        let started = Instant::now();
+        if let Some(path) = crate::sysfs::tool("pactl")
+            && let Ok(mut child) = Command::new(path)
                 .arg("subscribe")
+                .envs(crate::desktop::display_child_env())
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
-            else {
-                return;
-            };
-
-            let Some(stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            };
-
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let ts_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                hub.publish_pactl_line(&line, ts_ms);
+        {
+            let stdout = child.stdout.take().expect("piped");
+            let target = hub.clone();
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    target.publish_pactl_line(&line, ts);
+                }
+            });
+            while hub.tx.receiver_count() > 0
+                && !reader.is_finished()
+                && matches!(child.try_wait(), Ok(None))
+            {
+                std::thread::sleep(poll)
             }
-
+            let _ = child.kill();
             let _ = child.wait();
-        });
+            let _ = reader.join();
+        }
+        if started.elapsed() >= Duration::from_secs(15) {
+            delay = Duration::from_millis(250)
+        }
+        let until = Instant::now() + delay;
+        while hub.tx.receiver_count() > 0 && Instant::now() < until {
+            std::thread::sleep(poll)
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
 }
 
 #[cfg(test)]
@@ -348,7 +381,10 @@ mod tests {
         let mut rx2 = hub.subscribe();
 
         // Publish noisy line -> ignored, no broadcast and seq not consumed.
-        assert!(hub.publish_pactl_line("Event 'new' on client #7", 100).is_none());
+        assert!(
+            hub.publish_pactl_line("Event 'new' on client #7", 100)
+                .is_none()
+        );
         assert!(rx1.try_recv().is_err());
 
         // Publish real line -> delivered to all subscribers with contiguous seq=1.
@@ -371,10 +407,8 @@ mod tests {
                 *flag = true;
                 cvar.notify_one();
             }
-            let woke = waiter_hub.wait_namespace_event(
-                "system.audio.inventory",
-                Duration::from_millis(500),
-            );
+            let woke = waiter_hub
+                .wait_namespace_event("system.audio.inventory", Duration::from_millis(500));
             (woke, Instant::now())
         });
 

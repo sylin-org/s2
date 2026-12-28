@@ -7,7 +7,7 @@ impl FixtureFleetProvider {
     pub fn sample_cards() -> Vec<MachineCard> {
         vec![
             MachineCard {
-                id: "leo-desktop-01".into(),
+                id: "workstation-01".into(),
                 address: "192.168.1.10".into(),
                 port: 7722,
                 os: "windows".into(),
@@ -23,12 +23,16 @@ impl FixtureFleetProvider {
                 vram_mb: 24_576,
                 storage_gb: 2_048,
                 storage_buses: vec!["nvme".into(), "sata".into()],
-                caps: vec!["dxgi_vram".into(), "win32_scm".into(), "nt_process_info".into()],
+                caps: vec![
+                    "dxgi_vram".into(),
+                    "win32_scm".into(),
+                    "nt_process_info".into(),
+                ],
                 health: CardHealth::Ok,
                 anomalies: 0,
                 coverage: CoverageState::Available,
                 trust: CardTrust::Verified,
-                https_url: "https://s2.leo-desktop-01.internal".into(),
+                https_url: "https://s2.workstation-01.internal".into(),
             },
             MachineCard {
                 id: "test-01".into(),
@@ -47,7 +51,13 @@ impl FixtureFleetProvider {
                 vram_mb: 8_192,
                 storage_gb: 1_024,
                 storage_buses: vec!["nvme".into()],
-                caps: vec!["procfs".into(), "sysfs_pci_usb".into(), "drm_vram".into(), "nvidia_vram".into(), "systemd".into()],
+                caps: vec![
+                    "procfs".into(),
+                    "sysfs_pci_usb".into(),
+                    "drm_vram".into(),
+                    "nvidia_vram".into(),
+                    "systemd".into(),
+                ],
                 health: CardHealth::Attention,
                 anomalies: 1,
                 coverage: CoverageState::Available,
@@ -55,7 +65,7 @@ impl FixtureFleetProvider {
                 https_url: "https://s2.test-01.internal".into(),
             },
             MachineCard {
-                id: "stone-topaz-butte".into(),
+                id: "node-small".into(),
                 address: "192.168.1.30".into(),
                 port: 7722,
                 os: "linux".into(),
@@ -404,8 +414,9 @@ impl MetaAdapter for PeerFixtureAdapter {
 
 #[cfg(feature = "media")]
 impl crate::adapter::MediaAdapter for PeerFixtureAdapter {
-    fn media_host(&self) -> String { self.info().adapter_id }
-
+    fn media_host(&self) -> String {
+        self.info().adapter_id
+    }
 }
 
 impl FleetProvider for FixtureFleetProvider {
@@ -417,7 +428,8 @@ impl FleetProvider for FixtureFleetProvider {
         if cmd.trim().eq_ignore_ascii_case("card") || cmd.trim().eq_ignore_ascii_case("this card") {
             return Ok(S2Response::Card(peer.clone()));
         }
-        let peer_engine = crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
+        let peer_engine =
+            crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
         peer_engine.execute_str(cmd)
     }
 
@@ -430,9 +442,11 @@ impl FleetProvider for FixtureFleetProvider {
         peer: &MachineCard,
         req: &ResourceWireQuery,
     ) -> Result<S2Response, (FleetFailureKind, String)> {
-        let peer_engine = crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
+        let peer_engine =
+            crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
         peer_engine
-            .for_caller(s2_spec::TrustRing::Mesh,true).execute_wire_query_with_details(
+            .for_caller(s2_spec::TrustRing::Mesh, true)
+            .execute_wire_query_with_details(
                 req.resource,
                 req.wire_query.clone(),
                 req.point_key.as_deref(),

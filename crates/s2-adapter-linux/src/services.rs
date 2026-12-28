@@ -71,9 +71,7 @@ pub fn parse_systemd_list_units(output: &str) -> Vec<SystemdUnitRow> {
             continue;
         }
         // Strip leading failed-unit bullet marker (`●`, `*`, `×`) if present.
-        let line = trimmed
-            .trim_start_matches(['●', '*', '×'])
-            .trim_start();
+        let line = trimmed.trim_start_matches(['●', '*', '×']).trim_start();
         let mut parts = line.split_whitespace();
         let (Some(unit), Some(load), Some(active), Some(sub)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -110,16 +108,10 @@ fn extract_exec_start_path(raw: &str) -> String {
     // Format from `systemctl show`: `{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ... }`
     if let Some(idx) = trimmed.find("path=") {
         let rest = &trimmed[idx + 5..];
-        let end = rest
-            .find([';', '}', ' '])
-            .unwrap_or(rest.len());
+        let end = rest.find([';', '}', ' ']).unwrap_or(rest.len());
         return rest[..end].trim().to_owned();
     }
-    trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_owned()
+    trimmed.split_whitespace().next().unwrap_or("").to_owned()
 }
 
 /// Parses one or more `systemctl show` property blocks (separated by blank lines).
@@ -128,16 +120,15 @@ pub fn parse_systemd_show(output: &str) -> Vec<SystemdShowProps> {
     let mut current = SystemdShowProps::default();
     let mut has_data = false;
 
-    let flush = |cur: &mut SystemdShowProps,
-                 has_data: &mut bool,
-                 results: &mut Vec<SystemdShowProps>| {
-        if *has_data && !cur.id.is_empty() {
-            results.push(std::mem::take(cur));
-        } else {
-            *cur = SystemdShowProps::default();
-        }
-        *has_data = false;
-    };
+    let flush =
+        |cur: &mut SystemdShowProps, has_data: &mut bool, results: &mut Vec<SystemdShowProps>| {
+            if *has_data && !cur.id.is_empty() {
+                results.push(std::mem::take(cur));
+            } else {
+                *cur = SystemdShowProps::default();
+            }
+            *has_data = false;
+        };
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -500,12 +491,14 @@ pub fn openrc_rows_to_records(
         merged.insert(row.name.clone(), row.clone());
     }
     for script in init_d_scripts {
-        merged.entry(script.clone()).or_insert_with(|| OpenRcStatusRow {
-            name: script.clone(),
-            status: ServiceStatus::down,
-            crashed: false,
-            runlevel: String::new(),
-        });
+        merged
+            .entry(script.clone())
+            .or_insert_with(|| OpenRcStatusRow {
+                name: script.clone(),
+                status: ServiceStatus::down,
+                crashed: false,
+                runlevel: String::new(),
+            });
     }
 
     let mut deps = Vec::new();
@@ -805,10 +798,7 @@ fn extract_runit_sv_deps(tokens: &[&str], deps: &mut Vec<String>) {
     let Some(first) = tokens.first() else {
         return;
     };
-    let first_base = strip_shell_quotes(first)
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
+    let first_base = strip_shell_quotes(first).rsplit('/').next().unwrap_or("");
     if first_base != "sv" {
         return;
     }
@@ -1087,10 +1077,11 @@ pub fn runit_records_from_data(
 
     let mut records = Vec::with_capacity(all_names.len());
     for svc_id in all_names {
-        let (status, pid, working_set_mb) = resolved_state
-            .get(&svc_id)
-            .copied()
-            .unwrap_or((ServiceStatus::down, None, 0));
+        let (status, pid, working_set_mb) =
+            resolved_state
+                .get(&svc_id)
+                .copied()
+                .unwrap_or((ServiceStatus::down, None, 0));
         let is_enabled = enabled.contains(&svc_id);
         let start_mode = if is_enabled {
             ServiceStartMode::auto
@@ -1191,7 +1182,11 @@ pub fn scan_runit_proc_entries(proc_root: &Path) -> Vec<RunitProcEntry> {
 // SERVICE VERB PLANS & RECEIPTS (SYSTEMD + OPENRC + RUNIT)
 // ============================================================================
 
-pub fn native_service_commands(init: InitSystem, id: &str, verb: ServiceVerb) -> (String, String, &'static str) {
+pub fn native_service_commands(
+    init: InitSystem,
+    id: &str,
+    verb: ServiceVerb,
+) -> (String, String, &'static str) {
     match init {
         InitSystem::Systemd => {
             let action = format!("systemctl {} {id}", verb.as_str());
@@ -1220,7 +1215,7 @@ pub fn native_service_commands(init: InitSystem, id: &str, verb: ServiceVerb) ->
             let inspect = format!("sv status {id}");
             (action, inspect, "linux/runit")
         }
-        InitSystem::Unknown => (
+        InitSystem::S6 | InitSystem::Unknown => (
             format!("service {id} {}", verb.as_str()),
             format!("service {id} status"),
             "linux/unknown",
@@ -1250,7 +1245,7 @@ pub fn build_service_verb_plan(
         .map(|clause| format!("; {clause}"))
         .unwrap_or_default();
 
-    let outcome = if init == InitSystem::Unknown {
+    let outcome = if matches!(init, InitSystem::Unknown | InitSystem::S6) {
         ReceiptOutcome::unsupported_backend
     } else {
         ReceiptOutcome::planned_dry_run
@@ -1318,9 +1313,7 @@ fn build_pid_socket_summary() -> HashMap<u64, (u32, ServiceExposure)> {
         let Some(pid) = sock.pid else {
             continue;
         };
-        if pid == 0
-            || !matches!(sock.state, SocketState::listen | SocketState::bound)
-        {
+        if pid == 0 || !matches!(sock.state, SocketState::listen | SocketState::bound) {
             continue;
         }
         let exp = scope_to_service_exposure(sock.exposure);
@@ -1346,7 +1339,12 @@ fn query_systemd_services_and_deps(
     if let Some(key) = point_key {
         let unit = ensure_service_suffix(key);
         let out = Command::new("systemctl")
-            .args(["show", &unit, "--no-pager", &format!("--property={SYSTEMD_SHOW_PROPS}")])
+            .args([
+                "show",
+                &unit,
+                "--no-pager",
+                &format!("--property={SYSTEMD_SHOW_PROPS}"),
+            ])
             .output()
             .map_err(|e| S2Error::Adapter(format!("failed to invoke systemctl show: {e}")))?;
         if !out.status.success() {
@@ -1477,7 +1475,9 @@ fn query_openrc_services_and_deps(
             }
             None
         }
-        Err(e) => Some(format!("failed to read /etc/init.d for OpenRC dependencies: {e}")),
+        Err(e) => Some(format!(
+            "failed to read /etc/init.d for OpenRC dependencies: {e}"
+        )),
     };
 
     let (mut records, deps) = openrc_rows_to_records(
@@ -1603,7 +1603,12 @@ pub fn read_services(
             let (svcs, _) = query_runit_services_and_deps(point_key, caller_elevated)?;
             Ok(svcs)
         }
-        InitSystem::Unknown => Ok(Vec::new()),
+        InitSystem::S6 | InitSystem::Unknown => Err(S2Error::CapabilityUnavailable {
+            namespace: "system.service.inventory".into(),
+            host: "linux".into(),
+            reason: format!("No service inventory provider for {} init", init.as_str()),
+            siblings: vec!["system.process.inventory".into()],
+        }),
     }
 }
 
@@ -1624,7 +1629,12 @@ pub fn read_service_dependencies(
             let (_, deps) = query_runit_services_and_deps(None, caller_elevated)?;
             deps.map_err(S2Error::Adapter)
         }
-        InitSystem::Unknown => Ok(Vec::new()),
+        InitSystem::S6 | InitSystem::Unknown => Err(S2Error::CapabilityUnavailable {
+            namespace: "system.service.inventory".into(),
+            host: "linux".into(),
+            reason: format!("No service inventory provider for {} init", init.as_str()),
+            siblings: vec!["system.process.inventory".into()],
+        }),
     }
 }
 
@@ -1645,7 +1655,7 @@ fn compute_service_impact(
         InitSystem::Systemd => query_systemd_services_and_deps(None, caller_elevated),
         InitSystem::OpenRc => query_openrc_services_and_deps(None, caller_elevated),
         InitSystem::Runit => query_runit_services_and_deps(None, caller_elevated),
-        InitSystem::Unknown => {
+        InitSystem::S6 | InitSystem::Unknown => {
             return ServiceImpactPlan::unavailable(
                 target_id,
                 verb,
@@ -1741,7 +1751,7 @@ fn run_native_linux_service_cmd(
                 .args(["-f", &format!("/var/service/{svc_id}")])
                 .output(),
         },
-        InitSystem::Unknown => unreachable!(),
+        InitSystem::S6 | InitSystem::Unknown => unreachable!(),
     }
 }
 
@@ -1759,7 +1769,7 @@ where
     FRead: FnMut(&str) -> Result<Vec<ServiceRecord>, S2Error>,
 {
     let plan = build_service_verb_plan(init, svc, verb, impact);
-    if dry_run || init == InitSystem::Unknown {
+    if dry_run || matches!(init, InitSystem::Unknown | InitSystem::S6) {
         return Ok(plan);
     }
 
@@ -2045,8 +2055,7 @@ depend() {
             vec![("sshd".to_owned(), DependencyRelation::Required)],
         );
 
-        let (records, deps) =
-            openrc_rows_to_records(&rows, &autostart, &init_d, &deps_map, true);
+        let (records, deps) = openrc_rows_to_records(&rows, &autostart, &init_d, &deps_map, true);
         assert_eq!(records.len(), 5);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].relation, DependencyRelation::Required);
@@ -2060,17 +2069,26 @@ depend() {
         assert_eq!(docker.status, ServiceStatus::down);
         assert!(!docker.autostart);
 
-        let restart_impact = plan_service_impact("nginx", ServiceVerb::restart, &records, Ok(&deps));
-        let restart_plan =
-            build_service_verb_plan(InitSystem::OpenRc, nginx, ServiceVerb::restart, restart_impact);
+        let restart_impact =
+            plan_service_impact("nginx", ServiceVerb::restart, &records, Ok(&deps));
+        let restart_plan = build_service_verb_plan(
+            InitSystem::OpenRc,
+            nginx,
+            ServiceVerb::restart,
+            restart_impact,
+        );
         assert_eq!(restart_plan.backend, "linux/openrc");
         assert_eq!(restart_plan.native_action, "rc-service nginx restart");
         assert_eq!(restart_plan.inspect_native, "rc-service nginx status");
         assert_eq!(restart_plan.outcome, ReceiptOutcome::planned_dry_run);
 
         let enable_impact = plan_service_impact("docker", ServiceVerb::enable, &records, Ok(&deps));
-        let enable_plan =
-            build_service_verb_plan(InitSystem::OpenRc, docker, ServiceVerb::enable, enable_impact);
+        let enable_plan = build_service_verb_plan(
+            InitSystem::OpenRc,
+            docker,
+            ServiceVerb::enable,
+            enable_impact,
+        );
         assert_eq!(enable_plan.native_action, "rc-update add docker default");
     }
 
@@ -2441,10 +2459,17 @@ warning: /var/service/unreadable: unable to open supervise/ok: access denied
         assert_eq!(rows[5].status, ServiceStatus::stopping);
         assert_eq!(rows[5].pid, Some(890));
 
-        let installed: Vec<String> = vec!["sshd", "dbus", "NetworkManager", "vpn-agent", "foo", "docker"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let installed: Vec<String> = vec![
+            "sshd",
+            "dbus",
+            "NetworkManager",
+            "vpn-agent",
+            "foo",
+            "docker",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         let enabled: HashSet<String> = vec!["sshd", "dbus", "NetworkManager", "vpn-agent", "foo"]
             .into_iter()
             .map(str::to_owned)
@@ -2535,7 +2560,8 @@ warning: /var/service/unreadable: unable to open supervise/ok: access denied
     }
 
     #[test]
-    fn systemd_requires_bindsto_partof_confirmed_vs_wants_potential_cycles_inactive_and_unavailable() {
+    fn systemd_requires_bindsto_partof_confirmed_vs_wants_potential_cycles_inactive_and_unavailable()
+     {
         use s2_spec::CoverageState;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2622,7 +2648,9 @@ Requires=cyc-a.service
 
         // Verify Requires/BindsTo/PartOf -> Required, Wants -> Advisory (and Requires dominates Wants on api->db)
         assert!(deps.iter().any(|d| {
-            d.service_id == "api" && d.target_id == "db" && d.relation == DependencyRelation::Required
+            d.service_id == "api"
+                && d.target_id == "db"
+                && d.relation == DependencyRelation::Required
         }));
         assert!(deps.iter().any(|d| {
             d.service_id == "worker"
@@ -2653,14 +2681,19 @@ Requires=cyc-a.service
         assert_eq!(stop_impact.immediate_potential, vec!["metrics"]);
         assert!(stop_impact.next_boot_confirmed.is_empty());
 
-        let stop_receipt = build_service_verb_plan(InitSystem::Systemd, db, ServiceVerb::stop, stop_impact);
+        let stop_receipt =
+            build_service_verb_plan(InitSystem::Systemd, db, ServiceVerb::stop, stop_impact);
         assert_eq!(stop_receipt.blast_radius_count, 5);
         assert_eq!(
             stop_receipt.blast_radius,
             vec!["api", "cache", "cyc-a", "cyc-b", "worker"]
         );
         assert!(stop_receipt.message.contains("immediate confirmed: 5"));
-        assert!(stop_receipt.message.contains("immediate potential: 1 [metrics]"));
+        assert!(
+            stop_receipt
+                .message
+                .contains("immediate potential: 1 [metrics]")
+        );
 
         // 2. Disable: next-boot impact includes autostart `dormant`, excludes disabled `worker`,
         //    and leaves immediate lists empty.
@@ -2673,8 +2706,12 @@ Requires=cyc-a.service
         );
         assert_eq!(disable_impact.next_boot_potential, vec!["metrics"]);
 
-        let disable_receipt =
-            build_service_verb_plan(InitSystem::Systemd, db, ServiceVerb::disable, disable_impact);
+        let disable_receipt = build_service_verb_plan(
+            InitSystem::Systemd,
+            db,
+            ServiceVerb::disable,
+            disable_impact,
+        );
         assert_eq!(disable_receipt.blast_radius_count, 5);
         assert_eq!(
             disable_receipt.blast_radius,
@@ -2761,8 +2798,7 @@ Runlevel: default
             parse_openrc_init_script_deps("depend() {\n need net\n}\n"),
         );
 
-        let (records, deps) =
-            openrc_rows_to_records(&rows, &autostart, &init_d, &deps_map, true);
+        let (records, deps) = openrc_rows_to_records(&rows, &autostart, &init_d, &deps_map, true);
 
         let stop_plan = plan_service_impact("net", ServiceVerb::stop, &records, Ok(&deps));
         assert_eq!(stop_plan.coverage, CoverageState::Available);
@@ -2804,7 +2840,10 @@ Type=simple
         let (records, _deps) = systemd_props_to_records(&props, false, &HashMap::new());
         let snapd = records.iter().find(|r| r.id == "snapd").expect("snapd");
         assert_eq!(snapd.status, ServiceStatus::down);
-        assert_eq!(snapd.exit_code, 0, "Result=success must clear SuccessExitStatus=42");
+        assert_eq!(
+            snapd.exit_code, 0,
+            "Result=success must clear SuccessExitStatus=42"
+        );
         assert!(!snapd.crashed);
 
         let broken = records.iter().find(|r| r.id == "broken").expect("broken");

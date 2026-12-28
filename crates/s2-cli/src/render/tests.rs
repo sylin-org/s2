@@ -10,7 +10,13 @@ fn fixture_engine() -> Arc<S2Engine> {
 fn renders_all_cold_discovery_responses_without_ansi() {
     let engine = fixture_engine();
 
-    for cmd in ["help", "describe", "describe system.device.inventory", "describe system.service.inventory", r#"ask "gpu vram""#] {
+    for cmd in [
+        "help",
+        "describe",
+        "describe system.device.inventory",
+        "describe system.service.inventory",
+        r#"ask "gpu vram""#,
+    ] {
         let resp = engine.execute_str(cmd).expect(cmd);
         let text = render_response(&resp);
         assert!(!text.is_empty(), "empty render for `{cmd}`");
@@ -23,8 +29,19 @@ fn renders_all_cold_discovery_responses_without_ansi() {
     let help = render_response(&engine.execute_str("help").unwrap());
     assert!(help.contains("s2 card"));
     assert!(help.contains("s2 doctor"));
-    for command in ["fleet/all doctor", "snapshot <file>", "diff <snapshot>", "serve", "launch",
-                    "explain", "install", "logs", "history", "setup", "mcp"] {
+    for command in [
+        "fleet/all doctor",
+        "snapshot <file>",
+        "diff <snapshot>",
+        "serve",
+        "launch",
+        "explain",
+        "install",
+        "logs",
+        "history",
+        "setup",
+        "mcp",
+    ] {
         assert!(help.contains(&format!("s2 {command}")));
     }
     assert!(help.contains("--json"));
@@ -35,7 +52,11 @@ fn renders_all_cold_discovery_responses_without_ansi() {
     assert!(ov.contains("SHAPE"));
     assert!(ov.contains("system.service.inventory"));
 
-    let dev = render_response(&engine.execute_str("describe system.device.inventory").unwrap());
+    let dev = render_response(
+        &engine
+            .execute_str("describe system.device.inventory")
+            .unwrap(),
+    );
     assert!(dev.contains("[synthetic]"));
     assert!(dev.contains("port.connector"));
     assert!(dev.contains("SUB-COLLECTIONS (having):"));
@@ -72,10 +93,22 @@ fn renders_host_rollup_and_doctor_cards() {
 fn renders_aggregate_columns_and_page_cursor() {
     let engine = S2Engine::isolated(std::sync::Arc::new(s2_engine::FixtureAdapter));
     let groups = engine.execute_str(r#"system.service.inventory group_by status aggregate '{"service_total":{"op":"count"}}'"#).unwrap();
-    assert!(render_response(&groups).to_lowercase().contains("service_total"));
-    let page = engine.execute_str("system.service.inventory orderby id take 1 page").unwrap();
+    assert!(
+        render_response(&groups)
+            .to_lowercase()
+            .contains("service_total")
+    );
+    let page = engine
+        .execute_str("system.service.inventory orderby id take 1 page")
+        .unwrap();
     let rendered = render_response(&page);
-    let S2Response::QueryPage {next_cursor: Some(cursor), ..} = page else {panic!("expected another page")};
+    let S2Response::QueryPage {
+        next_cursor: Some(cursor),
+        ..
+    } = page
+    else {
+        panic!("expected another page")
+    };
     assert!(rendered.contains(&cursor));
 }
 
@@ -95,13 +128,21 @@ fn renders_query_table_and_single_row_vertical_card() {
     assert!(!multi.contains("binary_path"));
 
     // `details` includes all columns.
-    let detailed = render_response(&engine.execute_str("this system.service.inventory --details").unwrap());
+    let detailed = render_response(
+        &engine
+            .execute_str("this system.service.inventory --details")
+            .unwrap(),
+    );
     assert!(detailed.contains("binary_path"));
     assert!(detailed.contains("exit_code_meaning"));
     assert!(detailed.contains("recovery_action"));
 
     // Single-row point lookup renders as a vertical key-value card with every field untruncated.
-    let one = render_response(&engine.execute_str("service.inventory where id=Spooler --details").unwrap());
+    let one = render_response(
+        &engine
+            .execute_str("service.inventory where id=Spooler --details")
+            .unwrap(),
+    );
     assert!(one.contains("id                 : Spooler"));
     assert!(one.contains("description        :"));
     assert!(one.contains("exit_code_meaning  : ERROR_PROCESS_ABORTED"));
@@ -114,7 +155,11 @@ fn renders_query_table_and_single_row_vertical_card() {
     assert!(one.contains("rows: 1 (of 4 total)"));
 
     // Single-row device point lookup shows full enriched hardware/driver metadata untruncated.
-    let dev_one = render_response(&engine.execute_str("device.inventory where id=gpu-0 --details").unwrap());
+    let dev_one = render_response(
+        &engine
+            .execute_str("device.inventory where id=gpu-0 --details")
+            .unwrap(),
+    );
     assert!(dev_one.contains("link_detail        : PCIe Gen4 x16"));
     assert!(dev_one.contains("problem_reason     : OK"));
     assert!(dev_one.contains("driver_version     : 32.0.15.6636"));
@@ -128,8 +173,11 @@ fn renders_query_table_and_single_row_vertical_card() {
 fn renders_scalars_mutations_batches_and_json_errors() {
     let engine = fixture_engine();
 
-    let count_text =
-        render_response(&engine.execute_str("this system.service.inventory where status=up count").unwrap());
+    let count_text = render_response(
+        &engine
+            .execute_str("this system.service.inventory where status=up count")
+            .unwrap(),
+    );
     assert_eq!(count_text, "COUNT (system.service.inventory): 3");
 
     let exists_text = render_response(
@@ -159,7 +207,13 @@ fn renders_scalars_mutations_batches_and_json_errors() {
     assert!(blast_text.contains("RECEIPT: service[RpcSs] stop [DRY-RUN]"));
     assert!(blast_text.contains("blast_radius  : 1 running dependent service [Dhcp]"));
 
-    let batch_text = render_response(&engine.execute_str("this system.compute.memory.inventory also system.storage.volume.inventory").unwrap());
+    let batch_text = render_response(
+        &engine
+            .execute_str(
+                "this system.compute.memory.inventory also system.storage.volume.inventory",
+            )
+            .unwrap(),
+    );
     assert!(batch_text.contains("BATCH (concurrent, 2 steps)"));
     assert!(batch_text.contains("--- step 1/2 ---"));
     assert!(batch_text.contains("--- step 2/2 ---"));
@@ -250,9 +304,10 @@ fn mutation_receipt_renders_unavailable_and_structured_service_impact_plans() {
         inspect_native: "sc.exe qc RpcSs".into(),
     };
     let unavail_text = render_response(&S2Response::Mutation(unavailable));
-    assert!(unavail_text.contains(
-        "  impact        : UNKNOWN (coverage=unavailable: SCM ERROR_ACCESS_DENIED)"
-    ));
+    assert!(
+        unavail_text
+            .contains("  impact        : UNKNOWN (coverage=unavailable: SCM ERROR_ACCESS_DENIED)")
+    );
     assert!(!unavail_text.contains("0 dependents"));
 
     let structured = MutationReceipt {
@@ -286,8 +341,13 @@ fn mutation_receipt_renders_unavailable_and_structured_service_impact_plans() {
         inspect_native: "systemctl status db".into(),
     };
     let structured_text = render_response(&S2Response::Mutation(structured));
-    assert!(structured_text.contains("blast_radius  : 2 autostart dependent services [api, dormant]"));
-    assert!(structured_text.contains("impact (boot) : 2 confirmed [api, dormant] | 1 potential [metrics]"));
+    assert!(
+        structured_text.contains("blast_radius  : 2 autostart dependent services [api, dormant]")
+    );
+    assert!(
+        structured_text
+            .contains("impact (boot) : 2 confirmed [api, dormant] | 1 potential [metrics]")
+    );
     assert!(!structured_text.contains("impact (now)"));
 }
 
@@ -315,9 +375,14 @@ fn renders_machine_card_and_lan_summary_table() {
     assert!(card_text.contains("capabilities :"));
     assert!(!card_text.contains('\x1b'));
 
-    let lan_resp = engine.execute_str("peer.inventory").expect("peer.inventory");
+    let lan_resp = engine
+        .execute_str("peer.inventory")
+        .expect("peer.inventory");
     let lan_text = render_response(&lan_resp);
-    assert!(lan_text.starts_with("SYSTEM.PEER.INVENTORY ("), "unexpected lan header:\n{lan_text}");
+    assert!(
+        lan_text.starts_with("SYSTEM.PEER.INVENTORY ("),
+        "unexpected lan header:\n{lan_text}"
+    );
     for col in [
         "id",
         "trust",
@@ -333,9 +398,15 @@ fn renders_machine_card_and_lan_summary_table() {
         "port",
         "mode",
     ] {
-        assert!(lan_text.contains(col), "missing lan column `{col}`:\n{lan_text}");
+        assert!(
+            lan_text.contains(col),
+            "missing lan column `{col}`:\n{lan_text}"
+        );
     }
-    assert!(lan_text.contains("rows: "), "expected row footer:\n{lan_text}");
+    assert!(
+        lan_text.contains("rows: "),
+        "expected row footer:\n{lan_text}"
+    );
 }
 
 #[test]
@@ -510,7 +581,9 @@ fn render_ask_clearly_marks_cold_catalog_and_avoids_ambiguous_ok() {
     let text = render_response(&S2Response::Ask(ask));
     assert!(text.contains("ASK CATALOG: \"audit os issues\""));
     assert!(
-        text.contains("Command directions only — run one of the commands below for live host data.")
+        text.contains(
+            "Command directions only — run one of the commands below for live host data."
+        )
     );
     assert!(text.contains("  run    : s2 system.host.audit"));
     assert!(text.contains("(permissions: ready)"));
@@ -518,10 +591,8 @@ fn render_ask_clearly_marks_cold_catalog_and_avoids_ambiguous_ok() {
     assert_eq!(
         text.lines().last(),
         Some(
-            format!(
-                "next: run a command above  |  s2 doctor  |  s2 describe {first_domain}"
-            )
-            .as_str()
+            format!("next: run a command above  |  s2 doctor  |  s2 describe {first_domain}")
+                .as_str()
         )
     );
     assert!(!text.contains('\x1b'));
@@ -580,7 +651,11 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     // 3. describe domain variants: lan, this, card, doctor, devices
     assert_footer(
         "describe system.peer.inventory",
-        &render_response(&engine.execute_str("describe system.peer.inventory").unwrap()),
+        &render_response(
+            &engine
+                .execute_str("describe system.peer.inventory")
+                .unwrap(),
+        ),
         "next: s2 peer.inventory  |  s2 fleet/all doctor  |  s2 watch system.peer.inventory",
     );
     assert_footer(
@@ -600,7 +675,11 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     );
     assert_footer(
         "describe system.device.inventory",
-        &render_response(&engine.execute_str("describe system.device.inventory").unwrap()),
+        &render_response(
+            &engine
+                .execute_str("describe system.device.inventory")
+                .unwrap(),
+        ),
         "next: s2 system.device.inventory  |  s2 watch system.device.inventory  |  s2 doctor",
     );
 
@@ -662,30 +741,42 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     );
     assert_footer(
         "devices (single)",
-        &render_response(&engine.execute_str("device.inventory where id=gpu-0 --details").unwrap()),
+        &render_response(
+            &engine
+                .execute_str("device.inventory where id=gpu-0 --details")
+                .unwrap(),
+        ),
         "next: s2 describe system.device.inventory  |  s2 watch system.device.inventory  |  s2 doctor",
     );
     assert_footer(
         "devices (empty)",
-        &render_response(&engine.execute_str("this system.device.inventory where id = nope").unwrap()),
+        &render_response(
+            &engine
+                .execute_str("this system.device.inventory where id = nope")
+                .unwrap(),
+        ),
         "next: s2 describe system.device.inventory  |  s2 watch system.device.inventory  |  s2 doctor",
     );
 
     let lan_resp = engine.execute_str("peer.inventory").unwrap();
     let first_lan_id = match &lan_resp {
-        S2Response::QueryResult { rows, .. } => {
-            rows[0]["id"].as_str().unwrap().to_owned()
-        }
+        S2Response::QueryResult { rows, .. } => rows[0]["id"].as_str().unwrap().to_owned(),
         other => panic!("expected QueryResult for peer.inventory, got {other:?}"),
     };
     assert_footer(
         "lan (non-empty)",
         &render_response(&lan_resp),
-        &format!("next: s2 fleet/{first_lan_id} doctor  |  s2 fleet/all doctor  |  s2 watch system.peer.inventory"),
+        &format!(
+            "next: s2 fleet/{first_lan_id} doctor  |  s2 fleet/all doctor  |  s2 watch system.peer.inventory"
+        ),
     );
     assert_footer(
         "lan (empty)",
-        &render_response(&engine.execute_str("peer.inventory where id = nonexistent").unwrap()),
+        &render_response(
+            &engine
+                .execute_str("peer.inventory where id = nonexistent")
+                .unwrap(),
+        ),
         "next: s2 fleet/all doctor  |  s2 watch system.peer.inventory",
     );
 
@@ -805,7 +896,11 @@ fn renders_namespace_blobs_subtrees_receipts_descriptors_and_unavailable_errors(
     );
 
     // 2. Binary blob (`s2 get clipboard.content image/png`)
-    let bin_clip = render_response(&engine.execute_str("get clipboard.content image/png").unwrap());
+    let bin_clip = render_response(
+        &engine
+            .execute_str("get clipboard.content image/png")
+            .unwrap(),
+    );
     assert!(bin_clip.contains("image/png (4.0 KiB) — use --out <file> or --raw"));
     assert!(bin_clip.contains("bytes   : 4096"));
     assert!(bin_clip.contains("preview : <image/png, 4096 bytes>"));
@@ -825,18 +920,30 @@ fn renders_namespace_blobs_subtrees_receipts_descriptors_and_unavailable_errors(
     );
 
     // 4. Namespace receipt (`s2 set audio.playback.volume 0.5 --dry-run`)
-    let receipt = render_response(&engine.execute_str("set audio.playback.volume 0.5 --dry-run").unwrap());
+    let receipt = render_response(
+        &engine
+            .execute_str("set audio.playback.volume 0.5 --dry-run")
+            .unwrap(),
+    );
     assert!(receipt.contains("RECEIPT: system.audio.playback.volume set [DRY-RUN]"));
     assert!(receipt.contains("planned_dry_run"));
     assert!(!receipt.contains('\x1b'));
     assert_eq!(
         receipt.lines().last(),
-        Some("next: drop --dry-run to apply  |  s2 get system.audio.playback.volume  |  s2 describe system.audio.playback.volume")
+        Some(
+            "next: drop --dry-run to apply  |  s2 get system.audio.playback.volume  |  s2 describe system.audio.playback.volume"
+        )
     );
 
     // 5. Describe namespace (`s2 describe audio.playback.inventory`)
-    let desc = render_response(&engine.execute_str("describe audio.playback.inventory").unwrap());
-    assert!(desc.contains("RESOURCE: playback.inventory (canonical: system.audio.playback.inventory)"));
+    let desc = render_response(
+        &engine
+            .execute_str("describe audio.playback.inventory")
+            .unwrap(),
+    );
+    assert!(
+        desc.contains("RESOURCE: playback.inventory (canonical: system.audio.playback.inventory)")
+    );
     assert!(desc.contains("FIELDS ("));
     assert!(desc.contains("volume"));
     assert!(!desc.contains('\x1b'));
@@ -853,8 +960,14 @@ fn renders_namespace_blobs_subtrees_receipts_descriptors_and_unavailable_errors(
         ],
     };
     let rendered_err = render_error(&unavail, false, false);
-    assert!(rendered_err.contains("error: capability `system.audio.eq` unavailable on `node-zero`"));
-    assert!(rendered_err.contains("available siblings: system.audio.playback.volume, system.audio.playback.muted"));
+    assert!(
+        rendered_err.contains("error: capability `system.audio.eq` unavailable on `node-zero`")
+    );
+    assert!(
+        rendered_err.contains(
+            "available siblings: system.audio.playback.volume, system.audio.playback.muted"
+        )
+    );
     assert!(rendered_err.contains("hint : inspect a sibling with `s2 describe system.audio.playback.volume` or run `s2 capability.inventory`"));
     assert!(!rendered_err.contains('\x1b'));
 }
@@ -884,7 +997,9 @@ fn renders_display_blob_encoder_and_binary_wire_summary() {
     assert!(!rendered.ends_with('\n'));
     assert_eq!(
         rendered.lines().last(),
-        Some("next: s2 get system.display.preview --out preview.jpg  |  s2 get system.display.preview --raw  |  s2 describe system.display.preview")
+        Some(
+            "next: s2 get system.display.preview --out preview.jpg  |  s2 get system.display.preview --raw  |  s2 describe system.display.preview"
+        )
     );
 
     let cap_report = NamespaceReadReport {
@@ -904,15 +1019,25 @@ fn renders_display_blob_encoder_and_binary_wire_summary() {
     let cap_rendered = render_response(&S2Response::NamespaceRead(cap_report));
     assert!(cap_rendered.contains("--out capture-mon-2.png"));
 
-    let summary = render_binary_wire_summary("system.process.inventory", "application/x-protobuf", 5, 412, "pb");
-    assert!(summary.contains("BINARY WIRE OUTPUT: system.process.inventory (application/x-protobuf)"));
+    let summary = render_binary_wire_summary(
+        "system.process.inventory",
+        "application/x-protobuf",
+        5,
+        412,
+        "pb",
+    );
+    assert!(
+        summary.contains("BINARY WIRE OUTPUT: system.process.inventory (application/x-protobuf)")
+    );
     assert!(summary.contains("rows  : 5"));
     assert!(summary.contains("bytes : 412 B (412 B)"));
     assert!(!summary.contains('\x1b'));
     assert!(!summary.ends_with('\n'));
     assert_eq!(
         summary.lines().last(),
-        Some("next: s2 system.process.inventory ... --out system_process_inventory.pb  |  s2 system.process.inventory ... --raw")
+        Some(
+            "next: s2 system.process.inventory ... --out system_process_inventory.pb  |  s2 system.process.inventory ... --raw"
+        )
     );
 }
 
@@ -923,9 +1048,14 @@ fn renders_help_and_watch_summary_for_media_pipelines() {
     let help = render_response(&engine.execute_str("help").unwrap());
     assert!(help.contains("as wav"), "help missing `as wav`:\n{help}");
     assert!(help.contains("as mp4"), "help missing `as mp4`:\n{help}");
-    assert!(help.contains("display.capture + playback.samples as mp4"), "help:\n{help}");
+    assert!(
+        help.contains("display.capture + playback.samples as mp4"),
+        "help:\n{help}"
+    );
 
-    let wav_resp = engine.execute_str("watch playback.samples take 2 within 1s as wav").unwrap();
+    let wav_resp = engine
+        .execute_str("watch playback.samples take 2 within 1s as wav")
+        .unwrap();
     let wav_summary = render_response(&wav_resp);
     assert_eq!(
         wav_summary,
@@ -999,18 +1129,38 @@ fn s2_04_renders_fleet_failure_kind_skip_reason_and_global_aggregation() {
 
     let text = render_response(&resp);
     assert!(text.contains("scope   : global"), "text:\n{text}");
-    assert!(text.contains("- cpu-only: confirmed no dedicated VRAM"), "text:\n{text}");
-    assert!(text.contains("GLOBAL AGGREGATION (scope=global"), "text:\n{text}");
+    assert!(
+        text.contains("- cpu-only: confirmed no dedicated VRAM"),
+        "text:\n{text}"
+    );
+    assert!(
+        text.contains("GLOBAL AGGREGATION (scope=global"),
+        "text:\n{text}"
+    );
     assert!(text.contains("count  : 2"), "text:\n{text}");
-    assert!(text.contains("- timeout-box: read timed out [timeout]"), "text:\n{text}");
+    assert!(
+        text.contains("- timeout-box: read timed out [timeout]"),
+        "text:\n{text}"
+    );
 }
 
 #[test]
 fn descriptions_show_the_catalog_spelling_and_canonical_path() {
-    let engine=fixture_engine();
-    for name in ["playback.volume","battery.inventory","memory.inventory","socket.inventory","recording.inventory","hostname"] {
-        let path=s2_spec::Catalog::resolve_path(name).unwrap().path;
-        let description=render_response(&engine.execute_str(&format!("describe {name}")).unwrap());
-        assert!(description.contains(&format!("{name} (canonical: {path})")),"{description}");
+    let engine = fixture_engine();
+    for name in [
+        "playback.volume",
+        "battery.inventory",
+        "memory.inventory",
+        "socket.inventory",
+        "recording.inventory",
+        "hostname",
+    ] {
+        let path = s2_spec::Catalog::resolve_path(name).unwrap().path;
+        let description =
+            render_response(&engine.execute_str(&format!("describe {name}")).unwrap());
+        assert!(
+            description.contains(&format!("{name} (canonical: {path})")),
+            "{description}"
+        );
     }
 }

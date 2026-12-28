@@ -1,4 +1,7 @@
-use s2_engine::{S2Engine, mcp::{McpSafetyState, handle_mcp_jsonrpc}};
+use s2_engine::{
+    S2Engine,
+    mcp::{McpSafetyState, handle_mcp_jsonrpc},
+};
 use s2_spec::TrustRing;
 use std::io::{self, BufRead, ErrorKind, Write};
 
@@ -85,13 +88,22 @@ mod tests {
             }
         });
         let mut output = Vec::new();
-        run_mcp_io(engine, Cursor::new(req.to_string()), &mut output, McpOptions::default()).unwrap();
+        run_mcp_io(
+            engine,
+            Cursor::new(req.to_string()),
+            &mut output,
+            McpOptions::default(),
+        )
+        .unwrap();
         serde_json::from_slice(&output).unwrap()
     }
 
     fn extract_tool_json(resp: &Value) -> Value {
         assert_eq!(resp["jsonrpc"], "2.0");
-        assert_eq!(resp["result"]["isError"], false, "unexpected tool error: {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
         let text = resp["result"]["content"][0]["text"]
             .as_str()
             .expect("expected text content");
@@ -101,7 +113,10 @@ mod tests {
     #[test]
     fn stdio_and_http_mcp_share_identical_tools_list_and_discover_payloads() {
         let engine = fixture_engine();
-        let safety = McpSafetyState { read_only_clamp: true, effective_read_only: true };
+        let safety = McpSafetyState {
+            read_only_clamp: true,
+            effective_read_only: true,
+        };
         for request in [
             json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
@@ -114,8 +129,14 @@ mod tests {
             let raw = request.to_string();
             let http = handle_mcp_jsonrpc(&engine, safety, TrustRing::Local, &raw).unwrap();
             let mut output = Vec::new();
-            run_mcp_io(&engine, Cursor::new(raw), &mut output, McpOptions { read_only: true }).unwrap();
-            assert_ne!(http["result"]["isError"],true,"{http}");
+            run_mcp_io(
+                &engine,
+                Cursor::new(raw),
+                &mut output,
+                McpOptions { read_only: true },
+            )
+            .unwrap();
+            assert_ne!(http["result"]["isError"], true, "{http}");
             assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), http);
         }
     }
@@ -142,11 +163,18 @@ mod tests {
 
         let rendered = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = rendered.lines().collect();
-        assert_eq!(lines.len(), 2, "expected exactly 2 response lines: {rendered}");
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected exactly 2 response lines: {rendered}"
+        );
 
         let first: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(first["id"], 1);
-        assert_eq!(first["result"]["serverInfo"]["name"], "s2-semantic-substrate");
+        assert_eq!(
+            first["result"]["serverInfo"]["name"],
+            "s2-semantic-substrate"
+        );
 
         let second: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(second["id"], 2);
@@ -162,8 +190,8 @@ mod tests {
             AnomalyFinding, AnomalySeverity, BusFamily, CardHealth, CardMode, CardTrust,
             CoverageState, DoctorReport, FleetFailureKind, MachineCard, MemoryEvidence,
             MemoryMeasurementKind, MemoryMedium, MemoryPool, ObservationCoverage,
-            RawMemoryPoolAtom, RawStorageVolumeAtom, SourceObservation, StorageVolume,
-            ResourceWireQuery,
+            RawMemoryPoolAtom, RawStorageVolumeAtom, ResourceWireQuery, SourceObservation,
+            StorageVolume,
         };
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -317,7 +345,8 @@ mod tests {
                 if peer.id == "peer-d" {
                     self.peer_d_queries.fetch_add(1, Ordering::SeqCst);
                 }
-                if domain.contains("service ") || domain.contains("set ") || domain.contains("run ") {
+                if domain.contains("service ") || domain.contains("set ") || domain.contains("run ")
+                {
                     self.mutation_attempts.fetch_add(1, Ordering::SeqCst);
                 }
 
@@ -334,12 +363,20 @@ mod tests {
                                 Self::dram(32, 24),
                                 Self::vram(0, "RTX 4090", 24, 18),
                             ])),
-                            "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(120)])),
+                            "system.storage.volume.inventory" => {
+                                Ok(Self::storage_response(vec![Self::storage(120)]))
+                            }
                             "doctor" => Ok(S2Response::Doctor(DoctorReport {
                                 hostname: "peer-a".into(),
                                 health: CardHealth::Attention,
                                 coverage: ObservationCoverage::from_sources(vec![
-                                    SourceObservation::available("audio", "pipewire", 1, Self::now_ms(), None),
+                                    SourceObservation::available(
+                                        "audio",
+                                        "pipewire",
+                                        1,
+                                        Self::now_ms(),
+                                        None,
+                                    ),
                                 ]),
                                 total_checks_evaluated: 1,
                                 anomaly_count: 1,
@@ -352,7 +389,10 @@ mod tests {
                                     inspect_cmd: "s2 audio.recording.inventory".into(),
                                 }],
                             })),
-                            other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
+                            other => Err((
+                                FleetFailureKind::QueryError,
+                                format!("unexpected domain `{other}`"),
+                            )),
                         }
                     }
                     "peer-b" => match domain {
@@ -360,8 +400,13 @@ mod tests {
                             Self::dram(32, 24),
                             Self::vram(0, "RTX 4090", 24, 6),
                         ])),
-                        "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(80)])),
-                        other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
+                        "system.storage.volume.inventory" => {
+                            Ok(Self::storage_response(vec![Self::storage(80)]))
+                        }
+                        other => Err((
+                            FleetFailureKind::QueryError,
+                            format!("unexpected domain `{other}`"),
+                        )),
                     },
                     "peer-c" => match domain {
                         "system.compute.memory.inventory" => Ok(Self::memory_response(vec![
@@ -369,13 +414,25 @@ mod tests {
                             Self::vram(0, "RTX 3070 #0", 8, 8),
                             Self::vram(1, "RTX 3070 #1", 8, 8),
                         ])),
-                        "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(90)])),
-                        other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
+                        "system.storage.volume.inventory" => {
+                            Ok(Self::storage_response(vec![Self::storage(90)]))
+                        }
+                        other => Err((
+                            FleetFailureKind::QueryError,
+                            format!("unexpected domain `{other}`"),
+                        )),
                     },
                     "peer-d" => match domain {
-                        "system.compute.memory.inventory" => Ok(Self::memory_response(vec![Self::dram(32, 24)])),
-                        "system.storage.volume.inventory" => Ok(Self::storage_response(vec![Self::storage(200)])),
-                        other => Err((FleetFailureKind::QueryError, format!("unexpected domain `{other}`"))),
+                        "system.compute.memory.inventory" => {
+                            Ok(Self::memory_response(vec![Self::dram(32, 24)]))
+                        }
+                        "system.storage.volume.inventory" => {
+                            Ok(Self::storage_response(vec![Self::storage(200)]))
+                        }
+                        other => Err((
+                            FleetFailureKind::QueryError,
+                            format!("unexpected domain `{other}`"),
+                        )),
                     },
                     "peer-e" => Err((
                         FleetFailureKind::Timeout,
@@ -385,7 +442,10 @@ mod tests {
                         Self::dram(32, 24),
                         Self::vram(0, "RTX 4090", 24, 22),
                     ])),
-                    other => Err((FleetFailureKind::Unreachable, format!("unknown peer `{other}`"))),
+                    other => Err((
+                        FleetFailureKind::Unreachable,
+                        format!("unknown peer `{other}`"),
+                    )),
                 }
             }
         }
@@ -393,12 +453,47 @@ mod tests {
         impl FleetProvider for SixPeerSyntheticFleet {
             fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
                 Ok(vec![
-                    Self::card("peer-a", CardTrust::Verified, "RTX 4090", 24 * 1024, 8, CardHealth::Attention),
-                    Self::card("peer-b", CardTrust::Verified, "RTX 4090", 24 * 1024, 8, CardHealth::Ok),
-                    Self::card("peer-c", CardTrust::Verified, "Dual RTX 3070", 16 * 1024, 8, CardHealth::Ok),
+                    Self::card(
+                        "peer-a",
+                        CardTrust::Verified,
+                        "RTX 4090",
+                        24 * 1024,
+                        8,
+                        CardHealth::Attention,
+                    ),
+                    Self::card(
+                        "peer-b",
+                        CardTrust::Verified,
+                        "RTX 4090",
+                        24 * 1024,
+                        8,
+                        CardHealth::Ok,
+                    ),
+                    Self::card(
+                        "peer-c",
+                        CardTrust::Verified,
+                        "Dual RTX 3070",
+                        16 * 1024,
+                        8,
+                        CardHealth::Ok,
+                    ),
                     Self::card("peer-d", CardTrust::Verified, "none", 0, 16, CardHealth::Ok),
-                    Self::card("peer-e", CardTrust::Verified, "RTX 4090", 24 * 1024, 8, CardHealth::Ok),
-                    Self::card("peer-f", CardTrust::Ambient, "RTX 4090", 24 * 1024, 16, CardHealth::Ok),
+                    Self::card(
+                        "peer-e",
+                        CardTrust::Verified,
+                        "RTX 4090",
+                        24 * 1024,
+                        8,
+                        CardHealth::Ok,
+                    ),
+                    Self::card(
+                        "peer-f",
+                        CardTrust::Ambient,
+                        "RTX 4090",
+                        24 * 1024,
+                        16,
+                        CardHealth::Ok,
+                    ),
                 ])
             }
 
@@ -491,7 +586,10 @@ mod tests {
                 .find(|c| c.host == h)
                 .unwrap_or_else(|| panic!("missing peer {h}"))
         }
-        assert_eq!(by_host(&cli_report, "peer-a").decision, WorkloadDecision::Recommend);
+        assert_eq!(
+            by_host(&cli_report, "peer-a").decision,
+            WorkloadDecision::Recommend
+        );
         assert_eq!(
             by_host(&cli_report, "peer-a").reason_codes,
             vec![
@@ -500,7 +598,10 @@ mod tests {
                 WorkloadReasonCode::UnrelatedHealthWarningNoted,
             ]
         );
-        assert_eq!(by_host(&cli_report, "peer-b").decision, WorkloadDecision::Busy);
+        assert_eq!(
+            by_host(&cli_report, "peer-b").decision,
+            WorkloadDecision::Busy
+        );
         assert_eq!(
             by_host(&cli_report, "peer-b").reason_codes,
             vec![WorkloadReasonCode::VramCurrentlyBusy]
@@ -513,17 +614,26 @@ mod tests {
             by_host(&cli_report, "peer-c").reason_codes,
             vec![WorkloadReasonCode::InsufficientPerDeviceVram]
         );
-        assert_eq!(by_host(&cli_report, "peer-d").decision, WorkloadDecision::Unsupported);
+        assert_eq!(
+            by_host(&cli_report, "peer-d").decision,
+            WorkloadDecision::Unsupported
+        );
         assert_eq!(
             by_host(&cli_report, "peer-d").reason_codes,
             vec![WorkloadReasonCode::NoCompatibleAccelerator]
         );
-        assert_eq!(by_host(&cli_report, "peer-e").decision, WorkloadDecision::Unknown);
+        assert_eq!(
+            by_host(&cli_report, "peer-e").decision,
+            WorkloadDecision::Unknown
+        );
         assert_eq!(
             by_host(&cli_report, "peer-e").reason_codes,
             vec![WorkloadReasonCode::EvidenceStaleRefreshTimedOut]
         );
-        assert_eq!(by_host(&cli_report, "peer-f").decision, WorkloadDecision::Excluded);
+        assert_eq!(
+            by_host(&cli_report, "peer-f").decision,
+            WorkloadDecision::Excluded
+        );
         assert_eq!(
             by_host(&cli_report, "peer-f").reason_codes,
             vec![WorkloadReasonCode::TrustPolicyUnverified]
@@ -546,7 +656,8 @@ mod tests {
         };
 
         let mcp_off_env = call_tool(&engine, 102, "s2_exec", json!({ "cmd": cmd }));
-        let mcp_off_resp: S2Response = serde_json::from_value(extract_tool_json(&mcp_off_env)).unwrap();
+        let mcp_off_resp: S2Response =
+            serde_json::from_value(extract_tool_json(&mcp_off_env)).unwrap();
         let mcp_off_report = match mcp_off_resp {
             S2Response::WorkloadRecommendation(r) => r,
             other => panic!("expected WorkloadRecommendation, got {other:?}"),
@@ -554,8 +665,14 @@ mod tests {
 
         assert_eq!(cli_off_report.recommended_host, None);
         assert_eq!(mcp_off_report.recommended_host, None);
-        assert_eq!(extract_matrix(&cli_off_report), extract_matrix(&mcp_off_report));
-        assert_eq!(by_host(&cli_off_report, "peer-a").decision, WorkloadDecision::Unknown);
+        assert_eq!(
+            extract_matrix(&cli_off_report),
+            extract_matrix(&mcp_off_report)
+        );
+        assert_eq!(
+            by_host(&cli_off_report, "peer-a").decision,
+            WorkloadDecision::Unknown
+        );
         assert_eq!(
             by_host(&cli_off_report, "peer-a").reason_codes,
             vec![WorkloadReasonCode::EvidenceStaleRefreshTimedOut]
@@ -573,10 +690,22 @@ mod tests {
             other => panic!("expected WorkloadRecommendation, got {other:?}"),
         };
         assert_eq!(enc_report.recommended_host.as_deref(), Some("peer-c"));
-        assert_eq!(by_host(&enc_report, "peer-c").decision, WorkloadDecision::Recommend);
-        assert_eq!(by_host(&enc_report, "peer-b").decision, WorkloadDecision::Eligible);
-        assert_eq!(by_host(&enc_report, "peer-d").decision, WorkloadDecision::Unsupported);
-        assert_eq!(by_host(&enc_report, "peer-f").decision, WorkloadDecision::Excluded);
+        assert_eq!(
+            by_host(&enc_report, "peer-c").decision,
+            WorkloadDecision::Recommend
+        );
+        assert_eq!(
+            by_host(&enc_report, "peer-b").decision,
+            WorkloadDecision::Eligible
+        );
+        assert_eq!(
+            by_host(&enc_report, "peer-d").decision,
+            WorkloadDecision::Unsupported
+        );
+        assert_eq!(
+            by_host(&enc_report, "peer-f").decision,
+            WorkloadDecision::Excluded
+        );
 
         // Build with cores=8 ram=16GiB disk=20GiB: Peer D (no GPU, 16 cores, 200 GiB disk) wins!
         let build_resp = engine
@@ -587,8 +716,14 @@ mod tests {
             other => panic!("expected WorkloadRecommendation, got {other:?}"),
         };
         assert_eq!(build_report.recommended_host.as_deref(), Some("peer-d"));
-        assert_eq!(by_host(&build_report, "peer-d").decision, WorkloadDecision::Recommend);
-        assert_eq!(by_host(&build_report, "peer-f").decision, WorkloadDecision::Excluded);
+        assert_eq!(
+            by_host(&build_report, "peer-d").decision,
+            WorkloadDecision::Recommend
+        );
+        assert_eq!(
+            by_host(&build_report, "peer-f").decision,
+            WorkloadDecision::Excluded
+        );
         assert_eq!(peer_f_queries.load(Ordering::SeqCst), 0);
         assert!(peer_d_queries.load(Ordering::SeqCst) > 0);
         assert_eq!(mutation_attempts.load(Ordering::SeqCst), 0);

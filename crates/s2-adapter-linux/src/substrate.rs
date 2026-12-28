@@ -15,7 +15,7 @@ pub fn substrate_backend_for(init: InitSystem) -> &'static str {
         InitSystem::Systemd => "linux/systemd-unit",
         InitSystem::OpenRc => "linux/openrc-service",
         InitSystem::Runit => "linux/runit-sv",
-        InitSystem::Unknown => "linux/foreground",
+        InitSystem::S6 | InitSystem::Unknown => "linux/foreground",
     }
 }
 
@@ -39,6 +39,15 @@ pub fn detect_substrate_supervisor_from(
 
 /// Detects the OS supervisor managing S² on the live Linux host.
 pub fn detect_substrate_supervisor(init: InitSystem) -> (String, bool) {
+    if init == InitSystem::Systemd
+        && std::env::var_os("HOME").is_some_and(|home| {
+            Path::new(&home)
+                .join(".config/systemd/user/s2.service")
+                .is_file()
+        })
+    {
+        return ("systemd --user (s2.service)".into(), true);
+    }
     detect_substrate_supervisor_from(
         init,
         Path::new("/etc/systemd/system/s2.service"),
@@ -54,7 +63,7 @@ pub fn native_substrate_restart_command(init: InitSystem) -> Option<&'static str
         InitSystem::Systemd => Some("systemctl restart s2.service"),
         InitSystem::Runit => Some("sv restart s2"),
         InitSystem::OpenRc => Some("rc-service s2 restart"),
-        InitSystem::Unknown => None,
+        InitSystem::S6 | InitSystem::Unknown => None,
     }
 }
 
@@ -76,6 +85,12 @@ pub fn execute_substrate_restart_with_supervisor(
         });
     };
 
+    let user = init == InitSystem::Systemd && supervisor == "systemd --user (s2.service)";
+    let native_cmd = if user {
+        "systemctl --user restart s2.service"
+    } else {
+        native_cmd
+    };
     let backend = substrate_backend_for(init).to_owned();
 
     if dry_run {
@@ -85,7 +100,7 @@ pub fn execute_substrate_restart_with_supervisor(
             dry_run: true,
             outcome: "planned_dry_run".into(),
             backend,
-            elevation_required: true,
+            elevation_required: !user,
             elapsed_ms: 0,
             previous: None,
             current: Some(json!({ "supervisor": supervisor, "delay_ms": 500 })),
@@ -97,7 +112,7 @@ pub fn execute_substrate_restart_with_supervisor(
         });
     }
 
-    if !elevated {
+    if !elevated && !user {
         return Err(S2Error::Adapter(
             "elevation required: `system.substrate.restart` requires root/sudo privileges to restart the OS supervisor unit".into(),
         ));
@@ -133,7 +148,7 @@ pub fn execute_substrate_restart_with_supervisor(
             dry_run: false,
             outcome: "applied".into(),
             backend,
-            elevation_required: true,
+            elevation_required: !user,
             elapsed_ms: 0,
             previous: None,
             current: Some(json!({ "supervisor": supervisor, "delay_ms": 500 })),

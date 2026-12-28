@@ -75,8 +75,7 @@ fn live_wave1_audio_reads_and_dry_run_plans() {
 
         // Keyed item read by slug, native_id, and exact name
         let item_path =
-            NamespacePath::parse(&format!("system.audio.playback/{}", first_pb.id))
-                .unwrap();
+            NamespacePath::parse(&format!("system.audio.playback/{}", first_pb.id)).unwrap();
         let item = adapter
             .namespace_get(&item_path, None)
             .expect("audio device item read");
@@ -85,11 +84,8 @@ fn live_wave1_audio_reads_and_dry_run_plans() {
             s2_spec::NamespaceValue::Subtree { .. }
         ));
 
-        let vol_path = NamespacePath::parse(&format!(
-            "system.audio.playback/{}.volume",
-            first_pb.id
-        ))
-        .unwrap();
+        let vol_path =
+            NamespacePath::parse(&format!("system.audio.playback/{}.volume", first_pb.id)).unwrap();
         let vol = adapter
             .namespace_get(&vol_path, None)
             .expect("audio device volume read");
@@ -399,8 +395,12 @@ fn live_wave1_probe_diagnostic_and_engine_integration() {
         // Lookup by native_id (via bracket selector, since native_id contains dots)
         let by_native = adapter
             .namespace_get(
-                &NamespacePath::parse(&format!("system.audio.{}[{}].muted", dev.direction.as_str(),dev.native_id))
-                    .unwrap(),
+                &NamespacePath::parse(&format!(
+                    "system.audio.{}[{}].muted",
+                    dev.direction.as_str(),
+                    dev.native_id
+                ))
+                .unwrap(),
                 None,
             )
             .expect("lookup by native_id");
@@ -426,7 +426,9 @@ fn live_wave1_probe_diagnostic_and_engine_integration() {
     }
 
     // Verify S2Engine query integration
-    let caps_resp = engine.execute_str("capability.inventory").expect("s2 capability.inventory");
+    let caps_resp = engine
+        .execute_str("capability.inventory")
+        .expect("s2 capability.inventory");
     assert!(matches!(caps_resp, s2_engine::S2Response::QueryResult { count, .. } if count >= 18));
 
     let audio_resp = engine.execute_str("audio").expect("s2 audio");
@@ -523,18 +525,23 @@ fn live_wasapi_loopback_tap_opens_and_stops_cleanly() {
         .build()
         .expect("tokio runtime");
 
-    let chunk = rt
-        .block_on(async { tokio::time::timeout(Duration::from_secs(3), rx.recv()).await });
+    let chunk =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), rx.recv()).await });
 
     // Shared-mode and Bluetooth endpoints can take several device periods to release.
     // Signal before checking the received data so even a timeout requests teardown.
     stop.store(true, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !join_handle.is_finished() {
-        assert!(std::time::Instant::now() < deadline, "WASAPI worker still running after 3s");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "WASAPI worker still running after 3s"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    join_handle.join().expect("s2-wasapi-tap thread should exit cleanly");
+    join_handle
+        .join()
+        .expect("s2-wasapi-tap thread should exit cleanly");
 
     println!(
         "=== LIVE WASAPI LOOPBACK TAP ===\ndefault_device: {:?}\ncapture_info: {:?}",
@@ -558,7 +565,9 @@ fn live_wasapi_loopback_tap_opens_and_stops_cleanly() {
     assert!(chunk.samples.iter().all(|s| s.is_finite()));
 
     // 2. End-to-end S2Engine `watch playback.spectrum bins=8 take 2 every 30ms within 2s`.
-    let engine = Arc::new(s2_engine::S2Engine::isolated(Arc::new(WindowsAdapter::new())));
+    let engine = Arc::new(s2_engine::S2Engine::isolated(Arc::new(
+        WindowsAdapter::new(),
+    )));
     let spec = match engine
         .execute_str("watch playback.spectrum bins=8 take 2 every 30ms within 2s")
         .expect("parse watch playback.spectrum")

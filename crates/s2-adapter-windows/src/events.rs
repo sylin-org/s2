@@ -12,9 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-use windows::Win32::Foundation::{
-    E_NOINTERFACE, E_POINTER, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK,
-};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT,
     DEVICE_STATE_UNPLUGGED, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
@@ -541,9 +539,9 @@ fn spawn_audio_event_thread(hub: Arc<WindowsEventHub>) {
                 return;
             };
             // SAFETY: COM MTA is initialized on this thread.
-            let Ok(enumerator) =
-                (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) })
-            else {
+            let Ok(enumerator) = (unsafe {
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            }) else {
                 return;
             };
             let client = AudioNotificationClientImpl::into_com_interface(hub);
@@ -589,13 +587,7 @@ fn spawn_appearance_event_thread(hub: Arc<WindowsEventHub>) {
                 // SAFETY: `hkey` is open with `KEY_NOTIFY`; synchronous call blocks in kernel
                 // at 0% CPU until any value under `Personalize` changes.
                 let wait_status = unsafe {
-                    RegNotifyChangeKeyValue(
-                        hkey,
-                        false,
-                        REG_NOTIFY_CHANGE_LAST_SET,
-                        None,
-                        false,
-                    )
+                    RegNotifyChangeKeyValue(hkey, false, REG_NOTIFY_CHANGE_LAST_SET, None, false)
                 };
                 if wait_status.is_err() {
                     break;
@@ -618,7 +610,10 @@ mod tests {
 
     #[test]
     fn unit_map_device_state_to_event() {
-        assert_eq!(map_device_state_to_event(DEVICE_STATE_ACTIVE), Some("connect"));
+        assert_eq!(
+            map_device_state_to_event(DEVICE_STATE_ACTIVE),
+            Some("connect")
+        );
         assert_eq!(
             map_device_state_to_event(DEVICE_STATE_UNPLUGGED),
             Some("disconnect")
@@ -784,7 +779,9 @@ mod tests {
         assert_eq!(ev3.event, "disconnect");
         assert_eq!(ev3.detail, "Audio endpoint removed");
 
-        let ev4 = rx.try_recv().expect("OnDefaultDeviceChanged eConsole event");
+        let ev4 = rx
+            .try_recv()
+            .expect("OnDefaultDeviceChanged eConsole event");
         assert_eq!(ev4.event, "default_changed");
         assert_eq!(ev4.target, "{0.0.0.00000000}.{test-bt-headset}");
 

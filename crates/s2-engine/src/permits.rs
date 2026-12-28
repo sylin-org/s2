@@ -3,11 +3,11 @@ pub use s2_spec::permits::permit_for_ring;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use s2_spec::{ResourcePath, CapabilityPolicy, TrustRing};
     use crate::{FixtureAdapter, S2Engine, S2Response, WatchSpec};
     use futures_util::StreamExt;
     use linqr_wire::WireQuery;
     use s2_spec::PolicyPosture;
+    use s2_spec::{CapabilityPolicy, ResourcePath, TrustRing};
     use serde_json::{Value, json};
     use std::sync::Arc;
 
@@ -77,8 +77,14 @@ mod tests {
                 .iter()
                 .all(|r| r["account"].is_null() || r["account"] == "[redacted]")
         );
-        assert!(mesh.execute_str("system.service.inventory where account = probe").is_err());
-        assert!(mesh.execute_str("system.service.inventory select id,status").is_ok());
+        assert!(
+            mesh.execute_str("system.service.inventory where account = probe")
+                .is_err()
+        );
+        assert!(
+            mesh.execute_str("system.service.inventory select id,status")
+                .is_ok()
+        );
     }
 
     #[test]

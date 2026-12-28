@@ -500,7 +500,9 @@ fn finish_mcp_exec_response(resp: S2Response) -> Value {
     if let Some(spec) = find_mcp_watch_spec(&resp) {
         return mcp_tool_error(&mcp_watch_guidance_message(spec));
     }
-    mcp_tool_response(&resp)
+    let mut result = mcp_tool_response(&resp);
+    result["isError"] = Value::Bool(resp.action_failed());
+    result
 }
 
 fn find_mcp_watch_spec(resp: &S2Response) -> Option<&WatchSpec> {
@@ -669,6 +671,29 @@ mod tests {
         S2Engine::isolated(Arc::new(FixtureAdapter))
     }
 
+    #[test]
+    fn discovery_includes_declared_operations_for_both_descriptor_shapes() {
+        let engine = fixture_engine();
+        for node in s2_spec::Catalog::nodes().filter(|n| !n.ops.is_empty()) {
+            let result = extract_tool_json(&call_tool(
+                &engine,
+                1,
+                "s2_discover",
+                json!({"mode":"describe","resource":node.path}),
+            ));
+            assert_eq!(
+                result["ops"],
+                json!(
+                    node.ops
+                        .iter()
+                        .map(|op| op.descriptor())
+                        .collect::<Vec<_>>()
+                ),
+                "{}",
+                node.path
+            );
+        }
+    }
     #[test]
     fn reject_legacy_and_ambiguous_arguments() {
         let engine = fixture_engine();

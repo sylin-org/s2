@@ -1,8 +1,6 @@
 use crate::win32_util::{bytes_to_mb, from_pwstr, from_wide_slice, to_wide};
 use s2_engine::S2Error;
-use s2_spec::{
-    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
-};
+use s2_spec::{MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom};
 use std::collections::HashMap;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Dxgi::{
@@ -216,8 +214,8 @@ pub fn synthesize_gpu_memory_pools(
         let pdh_usage = pdh_gpu_mem.get(&(gpu.luid_low, gpu.luid_high)).copied();
 
         if gpu.dedicated_vram_mb > 0 {
-            let os_budget_mb =
-                (gpu.local_budget_queried && gpu.local_budget_mb > 0).then_some(gpu.local_budget_mb);
+            let os_budget_mb = (gpu.local_budget_queried && gpu.local_budget_mb > 0)
+                .then_some(gpu.local_budget_mb);
             let (vram_used_mb, vram_avail_mb, evidence) = if let Some((pdh_ded_mb, _)) = pdh_usage {
                 let used = pdh_ded_mb.min(gpu.dedicated_vram_mb);
                 let avail = gpu.dedicated_vram_mb.saturating_sub(used);

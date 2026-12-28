@@ -53,8 +53,7 @@ fn looks_like_mime(s: &str) -> bool {
     if ty.is_empty() || sub.is_empty() || sub.contains('/') {
         return false;
     }
-    ty.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    ty.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && sub
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
@@ -98,7 +97,7 @@ fn parse_clipboard_set_tokens(tokens: &[String]) -> Option<(NamespacePath, Vec<S
         return None;
     }
     let path = NamespacePath::parse(&slice[1]).ok()?;
-    if path.canonical!="system.clipboard.content" {
+    if path.canonical != "system.clipboard.content" {
         return None;
     }
     let mut dry_run = false;
@@ -141,7 +140,10 @@ fn try_execute_clipboard_set(
             Err(err) => {
                 return Some(Err((
                     format!("failed to read input `{in_path}`: {err}"),
-                    Some("Verify the file exists and is readable, or pass `--in -` for stdin.".into()),
+                    Some(
+                        "Verify the file exists and is readable, or pass `--in -` for stdin."
+                            .into(),
+                    ),
                 )));
             }
         };
@@ -192,7 +194,13 @@ fn try_execute_clipboard_set(
             let uri = path_to_file_uri(first);
             return Some(
                 engine
-                    .execute_namespace_set_blob(&path, &[], "text/uri-list", uri.as_bytes(), dry_run)
+                    .execute_namespace_set_blob(
+                        &path,
+                        &[],
+                        "text/uri-list",
+                        uri.as_bytes(),
+                        dry_run,
+                    )
                     .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
             );
         }
@@ -314,9 +322,12 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
 ) -> ExitCode {
     if let Some(intercepted) = try_execute_clipboard_set(engine.as_ref(), tokens, &opts) {
         return match intercepted {
-            Ok(resp) => emit_response(engine, resp, None, &opts, stdout, stderr, stdout_is_tty).await,
+            Ok(resp) => {
+                emit_response(engine, resp, None, &opts, stdout, stderr, stdout_is_tty).await
+            }
             Err((msg, Some(hint))) => {
-                let formatted = render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
+                let formatted =
+                    render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
                 let _ = writeln!(stderr, "{formatted}");
                 ExitCode::FAILURE
             }
@@ -335,7 +346,8 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
     if let [head, tail @ ..] = tokens
         && head.eq_ignore_ascii_case("history")
     {
-        return history_cli::execute_history(engine, tail, &opts, stdout, stderr, stdout_is_tty).await;
+        return history_cli::execute_history(engine, tail, &opts, stdout, stderr, stdout_is_tty)
+            .await;
     }
 
     let parsed = match parse_tokens(tokens) {
@@ -367,7 +379,7 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
         _ => None,
     };
 
-    let response = match engine.execute_command(parsed) {
+    let response = match engine.execute_command(parsed).and_then(resolve_runtime) {
         Ok(resp) => resp,
         Err(err) => {
             let formatted = render::render_error(&err, opts.json, opts.compact);
@@ -617,13 +629,55 @@ fn emit_query_wire_format<W: Write, E: Write>(
             ExitCode::SUCCESS
         }
         WireFormat::MultipartMixedReplace => {
-            let err = engine
-                .encode_rows_for(domain, rows, wire_fmt)
-                .unwrap_err();
+            let err = engine.encode_rows_for(domain, rows, wire_fmt).unwrap_err();
             let formatted = render::render_error(&err, opts.json, opts.compact);
             let _ = writeln!(stderr, "{formatted}");
             ExitCode::FAILURE
         }
+    }
+}
+
+// Only after local policy authorized the read. Fetch a fixed read-only namespace,
+// never forward a command, credentials, mutation or caller-controlled path.
+fn resolve_runtime(response: S2Response) -> Result<S2Response, s2_engine::S2Error> {
+    match response {
+        S2Response::Batch { mode, results } => Ok(S2Response::Batch {
+            mode,
+            results: results
+                .into_iter()
+                .map(resolve_runtime)
+                .collect::<Result<_, _>>()?,
+        }),
+        S2Response::NamespaceRead(ref r)
+            if matches!(
+                r.namespace.as_str(),
+                "system.substrate" | "system.substrate.uptime"
+            ) =>
+        {
+            let unavailable = || {
+                s2_engine::S2Error::Adapter("Cannot confirm S² runtime on loopback port 7722. Check the managed service or query get substrate on its configured listener.".into())
+            };
+            let path = if r.namespace == "system.substrate" {
+                "/api/v1/s2?c=get%20substrate"
+            } else {
+                "/api/v1/s2?c=get%20substrate.uptime"
+            };
+            let reply = s2_fleet::http_client::http_get_json::<S2Response>(
+                "127.0.0.1",
+                7722,
+                path,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(3),
+            )
+            .map_err(|_| unavailable())?;
+            match reply {
+                S2Response::NamespaceRead(ref runtime) if runtime.namespace == r.namespace => {
+                    Ok(reply)
+                }
+                _ => Err(unavailable()),
+            }
+        }
+        other => Ok(other),
     }
 }
 
@@ -658,7 +712,11 @@ pub(super) async fn emit_response<W: Write, E: Write>(
                         } else {
                             render::render_response(&other)
                         };
-                        if !write_and_flush(stdout, &line) {
+                        let written = write_and_flush(stdout, &line);
+                        if other.action_failed() {
+                            return ExitCode::FAILURE;
+                        }
+                        if !written {
                             return ExitCode::SUCCESS;
                         }
                     }
@@ -742,13 +800,18 @@ pub(super) async fn emit_response<W: Write, E: Write>(
             ExitCode::SUCCESS
         }
         other => {
-            let rendered = if opts.json || requested_format == Some(S2OutputFormat::Wire(WireFormat::Json)) {
-                render::render_json(&other, opts.compact)
-            } else {
-                render::render_response(&other)
-            };
+            let rendered =
+                if opts.json || requested_format == Some(S2OutputFormat::Wire(WireFormat::Json)) {
+                    render::render_json(&other, opts.compact)
+                } else {
+                    render::render_response(&other)
+                };
             let _ = write_and_flush(stdout, &rendered);
-            ExitCode::SUCCESS
+            if other.action_failed() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ pub fn parse_namespace_watch_query_str(
         return Err(S2Error::Query {
             domain: ns_path.canonical,
             message: "target namespace is not a watchable state/topology namespace".into(),
-            hint: "Watchable namespaces: `capability.transitions`, `events` (`system.events`), `audio.inventory`, `playback.inventory`, `recording.inventory`, `display.inventory`, `appearance`, `clipboard` (`clipboard.formats`).".into(),
+            hint: "Inspect supported operations with s2 describe <resource>.".into(),
         });
     };
     let tokens = tokenize_command_str(query_str)?;
@@ -25,40 +25,14 @@ pub(super) fn resolve_namespace_watch_target(path: &NamespacePath) -> Option<Nam
     if path.item_key.is_some() {
         return None;
     }
-    let canonical = Catalog::lookup(&path.canonical)?.path;
+    let n = Catalog::resolve(path)?;
     if !matches!(
-        canonical,
-        "system.power"
-            | "system.capability.transitions"
-            | "system.condition.inventory"
-            | "system.events"
-            | "system.audio.inventory"
-            | "system.audio.playback.inventory"
-            | "system.audio.recording.inventory"
-            | "system.media.pipeline.inventory"
-            | "system.display.inventory"
-            | "system.console.inventory"
-            | "system.appearance"
-            | "system.clipboard"
-            | "system.clipboard.formats"
-            | "system.update"
-            | "system.package.inventory"
-            | "system.package.updates"
-            | "system.package.suggestion.inventory"
-            | "system.power.battery.inventory"
-            | "system.thermal.readings"
-            | "system.power.coverage"
-            | "system.power.inhibitors"
-            | "system.power.readiness"
-            | "system.power.history"
-            | "system.diagnostics"
-            | "system.session.inventory"
-            | "system.package.manager.inventory"
-            | "system.power.wake_on_lan.inventory"
-            | "system.power.wake_on_lan.cache"
+        n.watch?.kind,
+        s2_spec::catalog::WatchKind::State | s2_spec::catalog::WatchKind::Events
     ) {
         return None;
     }
+    let canonical = n.path;
     Some(NamespaceWatchTarget {
         canonical: canonical.to_owned(),
     })
@@ -68,18 +42,17 @@ pub(super) fn parse_namespace_watch_clauses(
     target: NamespaceWatchTarget,
     tokens: &[String],
 ) -> Result<WatchSpec, S2Error> {
-    let watch_schema = if target.canonical == "system.events" {
-        Some(SystemEventRecord::schema())
-    } else {
-        target
-            .codec_entity()
-            .and_then(|name| crate::codec::s2_codec().codec().schema(name))
-    };
+    let contract = Catalog::lookup(&target.canonical)
+        .and_then(|n| n.watch)
+        .ok_or_else(|| S2Error::Parse {
+            message: "Missing watch contract".into(),
+            hint: "Use a watchable resource".into(),
+        })?;
+    let watch_schema = target
+        .codec_entity()
+        .and_then(|name| crate::codec::s2_codec().codec().schema(name));
     if let (Some(codec_entity), Some(schema)) = (target.codec_entity(), watch_schema) {
-        let (rest, temporal) = if matches!(
-            target.canonical.as_str(),
-            "system.events" | crate::transitions::DOMAIN
-        ) {
+        let (rest, temporal) = if contract.kind == s2_spec::catalog::WatchKind::Events {
             temporal_clauses(tokens, false)?
         } else {
             (tokens.to_vec(), None)
@@ -89,14 +62,7 @@ pub(super) fn parse_namespace_watch_clauses(
 
         let interval = match decoded.clauses.value("every") {
             Some(raw) => parse_duration(raw)?,
-            None if target.canonical == "system.capability.transitions" => {
-                crate::transitions::DEFAULT_INTERVAL
-            }
-            None if target.canonical == "system.condition.inventory" => {
-                std::time::Duration::from_secs(5)
-            }
-            None if target.canonical == "system.events" => default_system_events_interval(),
-            None => default_watch_interval(),
+            None => contract.interval,
         };
         let within = match decoded.clauses.value("within") {
             Some(raw) => Some(parse_duration(raw)?),
@@ -128,7 +94,7 @@ pub(super) fn parse_namespace_watch_clauses(
 
     // Schema-less subtree namespace (e.g. `system.appearance`): parse watch control clauses
     // and optional `select`, keeping `WireQuery` empty when no projection is requested.
-    let mut interval = default_watch_interval();
+    let mut interval = contract.interval;
     let mut within: Option<Duration> = None;
     let mut take: Option<usize> = None;
     let mut no_initial = false;

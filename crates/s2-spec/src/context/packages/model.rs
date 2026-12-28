@@ -160,7 +160,7 @@ pub struct SystemUpdateStatus {
     pub last_outcome: String,
     #[serde(default)]
     pub tracks: Vec<String>,
-    pub pending_software_count: u32,
+    pub pending_software_count: Option<u32>,
     pub pending_security_count: u32,
     pub pending_firmware_count: u32,
     #[serde(default)]

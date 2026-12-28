@@ -53,7 +53,7 @@ pub fn show(_: Options, _: bool) -> io::Result<()> {
 fn entries(query: Options, now: u64) -> io::Result<Vec<serde_json::Value>> {
     let path = query
         .db
-        .map_or_else(|| state_dir().map(|p| p.join("history.db")), Ok)?;
+        .unwrap_or_else(|| s2_spec::directories::state().join("history.db"));
     let db = History::inspect(&path).map_err(io::Error::other)?;
     let cutoff = now.saturating_sub(query.since.map_or(0, |d| d.as_millis() as u64));
     let mut entries = Vec::new();

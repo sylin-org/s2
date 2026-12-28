@@ -1,6 +1,8 @@
 //! Authenticate the local Koi pipe owner before writing any protocol bytes.
 use std::{io, os::windows::io::AsRawHandle, time::Duration};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+#[cfg(test)]
+use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::NamedPipeClient;
 use windows::Win32::{
     Foundation::HANDLE,
     Security::{
@@ -59,8 +61,25 @@ async fn live_koi_pipe_identity() {
 /// Callers apply their connect deadline. Keep Tokio's identification-only
 /// security quality of service, including on a failed authentication attempt.
 pub async fn open() -> io::Result<NamedPipeClient> {
+    authenticated(r"\\.\pipe\koi-mesh-v1").await
+}
+pub async fn open_member() -> io::Result<NamedPipeClient> {
+    authenticated(r"\\.\pipe\koi-member-v1").await
+}
+async fn authenticated(path: &str) -> io::Result<NamedPipeClient> {
+    use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
     loop {
-        match ClientOptions::new().open(r"\\.\pipe\koi-mesh-v1") {
+        // Generic write includes FILE_CREATE_PIPE_INSTANCE. Request data access only.
+        let result = std::fs::OpenOptions::new()
+            .access_mode(0x12019b)
+            .custom_flags(0x40000000)
+            .security_qos_flags(0x10000)
+            .open(path)
+            .and_then(|f| {
+                // SAFETY: the owned overlapped handle opened above is transferred once to Tokio.
+                unsafe { NamedPipeClient::from_raw_handle(f.into_raw_handle()) }
+            });
+        match result {
             Ok(pipe) => match verify(&pipe) {
                 Ok(true) => return Ok(pipe),
                 Ok(false) => {

@@ -1,9 +1,7 @@
 use crate::win32_util::OwnedHandle;
 use s2_spec::{AdapterInfo, ElevationLevel};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Cold, zero-hardware-probe caller identity and capability discovery.
@@ -40,9 +38,7 @@ pub fn detect_caller_user() -> String {
 
 pub fn detect_elevation(caller_user: &str) -> ElevationLevel {
     if is_process_token_elevated() {
-        if caller_user.eq_ignore_ascii_case("SYSTEM")
-            || caller_user.ends_with('$')
-        {
+        if caller_user.eq_ignore_ascii_case("SYSTEM") || caller_user.ends_with('$') {
             ElevationLevel::system
         } else {
             ElevationLevel::elevated

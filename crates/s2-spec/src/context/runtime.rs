@@ -4,30 +4,31 @@ pub use model::*;
 mod operator;
 pub use operator::*;
 
-use crate::catalog::{Access, ContextModule, Shape, node};
+use crate::PolicyVerb::*;
+use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
     name: "runtime",
     nodes: &[
-        node("system.process", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Current count. PID lifetime is bounded by the observation."),
-        node("system.process.inventory", Shape::Inventory, "ProcessRecord", Access::Shared, Some(crate::catalog::bind::<crate::ProcessRecord>()), "PID, parent, status and working set. Keep PID reuse visible.").with_fields(process_record_field).keyed_watch(),
-        node("system.service", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Running and total counts. No implicit default service."),
-        node("system.service.inventory", Shape::Inventory, "ServiceRecord", Access::Shared, Some(crate::catalog::bind::<crate::ServiceRecord>()), "Service IDs, state, configuration, exposure and dependency evidence.").with_fields(service_record_field).keyed_watch(),
-        node("system.service/k.dependencies", Shape::Table, "ServiceDependency", Access::Shared, Some(crate::catalog::bind::<crate::ServiceDependency>()), "Retain having dependencies. Direct dependency edges differ from the transitive impact returned by explain.").with_fields(service_dependency_field),
-        node("system.service/k.start", Shape::Action, "receipt", Access::Shared, None, "Explicit target."),
-        node("system.service/k.stop", Shape::Action, "receipt", Access::Shared, None, "Explicit target."),
-        node("system.service/k.restart", Shape::Action, "receipt", Access::Shared, None, "Preserve dry-run, impact and receipt."),
-        node("system.service/k.enable", Shape::Action, "receipt", Access::Shared, None, "Change startup configuration."),
-        node("system.service/k.disable", Shape::Action, "receipt", Access::Shared, None, "Change startup configuration."),
-        node("system.session", Shape::Root, "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Interactive sessions, primary user, lock state, active count and start time."),
-        node("system.session.inventory", Shape::Inventory, "SessionEntry", Access::Shared, Some(crate::catalog::bind::<crate::SessionEntry>()), "Key by session ID. Preserve seat, type and remote status."),
-        node("system.session.uptime", Shape::Read, "seconds", Access::Shared, None, "Primary session duration. Additional fields move to the summary."),
-        node("system.session.locked", Shape::Read, "bool", Access::Private, None, "Primary session lock state."),
-        node("system.session.lock", Shape::Action, "receipt", Access::Shared, None, "Active graphical session only. No inferred ability to lock arbitrary sessions."),
-        node("system.substrate", Shape::Root, "object", Access::Shared, None, "Daemon version, process, start time, supervisor, elevation and restart capability. Protect user and path fields."),
-        node("system.substrate.uptime", Shape::Read, "seconds", Access::Shared, None, "Current daemon lifetime. Other fields remain on the parent."),
-        node("system.substrate.restart", Shape::Action, "receipt", Access::Shared, None, "Native supervisor and receipt semantics."),
+        node("system.process", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Current count. PID lifetime is bounded by the observation."),
+        node("system.process.inventory", Shape::Inventory, &[Read], "ProcessRecord", Access::Shared, Some(crate::catalog::bind::<crate::ProcessRecord>()), "PID, parent, status and working set. Keep PID reuse visible.").with_fields(process_record_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","name","working_set_mb","private_mb","threads","memory_share","parent_pid"]),
+        node("system.service", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Running and total counts. No implicit default service."),
+        node("system.service.inventory", Shape::Inventory, &[Read], "ServiceRecord", Access::Shared, Some(crate::catalog::bind::<crate::ServiceRecord>()), "Service IDs, state, configuration, exposure and dependency evidence.").with_fields(service_record_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","status","category","pid","working_set_mb","exposure","dependents_running","description"]),
+        node("system.service/k.dependencies", Shape::Table, &[Read], "ServiceDependency", Access::Shared, Some(crate::catalog::bind::<crate::ServiceDependency>()), "Retain having dependencies. Direct dependency edges differ from the transitive impact returned by explain.").with_fields(service_dependency_field),
+        node("system.service/k.start", Shape::Action, &[Run], "receipt", Access::Shared, None, "Explicit target."),
+        node("system.service/k.stop", Shape::Action, &[Run], "receipt", Access::Shared, None, "Explicit target."),
+        node("system.service/k.restart", Shape::Action, &[Run], "receipt", Access::Shared, None, "Preserve dry-run, impact and receipt."),
+        node("system.service/k.enable", Shape::Action, &[Run], "receipt", Access::Shared, None, "Change startup configuration."),
+        node("system.service/k.disable", Shape::Action, &[Run], "receipt", Access::Shared, None, "Change startup configuration."),
+        node("system.session", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Interactive sessions, primary user, lock state, active count and start time.").native(),
+        node("system.session.inventory", Shape::Inventory, &[Read], "SessionEntry", Access::Shared, Some(crate::catalog::bind::<crate::SessionEntry>()), "Key by session ID. Preserve seat, type and remote status.").inherit("system.session").watch(WatchContract::new(WatchKind::State)),
+        node("system.session.uptime", Shape::Read, &[Read], "seconds", Access::Shared, None, "Primary session duration. Additional fields move to the summary.").native(),
+        node("system.session.locked", Shape::Read, &[Read], "bool", Access::Private, None, "Primary session lock state.").inherit("system.session"),
+        node("system.session.lock", Shape::Action, &[Run], "receipt", Access::Shared, None, "Active graphical session only. No inferred ability to lock arbitrary sessions.").native(),
+        node("system.substrate", Shape::Root, &[Read], "object", Access::Shared, None, "Daemon version, process, start time, supervisor, elevation and restart capability. Protect user and path fields.").native(),
+        node("system.substrate.uptime", Shape::Read, &[Read], "seconds", Access::Shared, None, "Current daemon lifetime. Other fields remain on the parent.").native(),
+        node("system.substrate.restart", Shape::Action, &[Run], "receipt", Access::Shared, None, "Native supervisor and receipt semantics.").admin().native(),
     ],
     monikers: &[],
 };

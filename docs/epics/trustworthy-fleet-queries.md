@@ -34,7 +34,7 @@ Start in this repository. Reference Koi's `crates/koi-wire/src/schema.rs` and Li
 
 ## S2-01 Observation coverage
 
-**Code** · [Report types](../../crates/s2-spec/src/domains.rs) · [Audit and card assembly](../../crates/s2-engine/src/adapter/mod.rs) · [Engine](../../crates/s2-engine/src/lib.rs)
+**Code** · [Report types](../../crates/s2-spec/src/context/host/model.rs) · [Audit and card assembly](../../crates/s2-engine/src/adapter/mod.rs) · [Engine](../../crates/s2-engine/src/lib.rs)
 
 Koi's `Answer<T>` carries a value, coverage and revision. Align with its available, stale and unavailable states. Represent partial coverage explicitly in S² and document the mapping to Koi. Preserve a reason, source, observation time and revision where known. Keep source freshness separate from the time a response is rendered.
 
@@ -61,7 +61,7 @@ Linux currently filters direct dependents. FreeBSD traverses transitively but de
 
 ## S2-03 Koi integration
 
-**Code** · [Fleet discovery and execution](../../crates/s2-fleet/src/lib.rs) · [Koi registrar](../../crates/s2-fleet/src/koi.rs) · [Policy](../../crates/s2-spec/src/policy.rs) · [HTTP handlers](../../crates/s2-web/src/lib.rs)
+**Code** · [Fleet discovery and execution](../../crates/s2-fleet/src/lib.rs) · [Koi registrar](../../crates/s2-fleet/src/koi/mod.rs) · [Policy](../../crates/s2-spec/src/policy.rs) · [HTTP handlers](../../crates/s2-web/src/lib.rs)
 
 S² checks identity and endpoint readiness separately. [Verified member calls](../HOWTO.md#check-a-member-route) use `koi-wire` over `KOI/2`. A host anomaly alone does not mean the listener is down.
 

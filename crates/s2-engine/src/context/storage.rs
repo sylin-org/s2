@@ -28,7 +28,7 @@ impl S2Engine {
             }
             "system.storage" => {
                 let r = assemble_this_rollup(self.adapter.as_ref())?;
-                value(
+                self.value(
                     path,
                     json!({"volumes":r.storage_volumes,"total_gb":r.storage_total_gb,"available_gb":r.storage_available_gb}),
                 )

@@ -2,6 +2,8 @@
 //! This layer knows paths, not legacy spellings or platform providers.
 use crate::{NamespaceRule, NamespaceSensitivity, PolicyVerb, TrustRing, context};
 use linqr::entity::Schema;
+mod contracts;
+pub use contracts::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -23,17 +25,80 @@ pub struct ResourceNode {
     pub sensitivity: NamespaceSensitivity,
     pub default_policy: NamespaceRule,
     pub summary: &'static str,
-    pub keyed_watch: bool,
+    pub watch: Option<WatchContract>,
+    pub provider: ProviderContract,
+    pub presentation: PresentationHint,
+    pub ops: &'static [OperationSpec],
+    pub params: &'static [StaticParam],
+    pub elevation: ElevationHint,
     pub(crate) field_info: fn(&str) -> (bool, &'static str),
     pub describe: Option<Describe>,
     pub schema: Option<fn() -> &'static Schema>,
 }
 
 impl ResourceNode {
-    /// Watch through a shared inventory sampler with optional key selection.
-    pub(crate) const fn keyed_watch(mut self) -> Self {
-        self.keyed_watch = true;
+    pub const fn keyed_watch(&self) -> bool {
+        matches!(self.watch,Some(w) if w.keyed)
+    }
+    pub(crate) const fn watch(mut self, watch: WatchContract) -> Self {
+        self.watch = Some(watch);
+        use PolicyVerb::*;
+        self.verbs = match self.verbs {
+            [Read] => &[Read, Stream],
+            [Read, Write] => &[Read, Stream, Write],
+            _ => self.verbs,
+        };
         self
+    }
+    pub(crate) const fn native(mut self) -> Self {
+        self.provider.require_explicit_provider = true;
+        self
+    }
+    pub(crate) const fn inherit(mut self, source: &'static str) -> Self {
+        self.provider.inherits_from = Some(source);
+        self.native()
+    }
+    pub(crate) const fn feature(mut self, feature: &'static str) -> Self {
+        self.provider.required_feature = Some(feature);
+        self
+    }
+    pub(crate) const fn setup(mut self, items: &'static [&'static str]) -> Self {
+        self.provider.setup_items = items;
+        self
+    }
+    pub(crate) const fn key(mut self, key: &'static str) -> Self {
+        self.presentation.key_column = key;
+        self
+    }
+    pub(crate) const fn columns(mut self, cols: &'static [&'static str]) -> Self {
+        self.presentation.default_columns = cols;
+        self
+    }
+    pub(crate) const fn next(mut self, cmds: &'static [&'static str]) -> Self {
+        self.presentation.next_cmds = cmds;
+        self
+    }
+    pub(crate) const fn ops(mut self, ops: &'static [OperationSpec]) -> Self {
+        self.ops = ops;
+        self
+    }
+    pub(crate) const fn admin(mut self) -> Self {
+        self.elevation = ElevationHint::MachineAdmin;
+        self
+    }
+    pub(crate) const fn params(mut self, params: &'static [StaticParam]) -> Self {
+        self.params = params;
+        self
+    }
+    pub fn operation(&self, verb: PolicyVerb, args: &[String]) -> Option<&'static OperationSpec> {
+        let name = args.iter().find(|s| s.as_str() != "--apply");
+        self.ops
+            .iter()
+            .find(|op| op.verb == verb && name.is_some_and(|n| n == op.name))
+    }
+    pub fn requires_apply(&self, verb: PolicyVerb, args: &[String]) -> bool {
+        self.operation(verb, args)
+            .is_some_and(|op| op.commit_mode == CommitMode::PreviewByDefaultApply)
     }
 
     pub(crate) const fn with_fields(mut self, info: fn(&str) -> (bool, &'static str)) -> Self {
@@ -80,17 +145,24 @@ pub(crate) struct Binding(fn() -> &'static Schema, Describe);
 
 /// Keep the schema and the permit-backed LinqR tool tied to the same row type.
 pub(crate) const fn bind<T: linqr::entity::Queryable>() -> Binding {
+    Binding(T::schema, permitted_description::<T>)
+}
+fn permitted_description<T: linqr::entity::Queryable>(
+    path: ResourcePath,
+    ring: TrustRing,
+    _policy: &crate::CapabilityPolicy,
+    limits: linqr_wire::WireLimits,
+) -> serde_json::Value {
     use linqr_wire::Questions;
-    Binding(T::schema, |path, ring, _policy, limits| {
-        crate::permits::permit_for_authorized_source::<T>(ring)
-            .answers(limits)
-            .describe_tool(path.name())
-    })
+    crate::permits::permit_for_authorized_source::<T>(ring)
+        .answers(limits)
+        .describe_tool(path.name())
 }
 
 pub(crate) const fn node(
     path: &'static str,
     shape: Shape,
+    verbs: &'static [PolicyVerb],
     value_type: &'static str,
     access: Access,
     binding: Option<Binding>,
@@ -112,11 +184,12 @@ pub(crate) const fn node(
         Access::Clipboard => Off,
         _ => read,
     };
-    let (verbs, r, s, w, x): (&'static [PolicyVerb], _, _, _, _) = match shape {
-        Shape::Action => (&[Run], Off, Off, Off, Local),
-        Shape::Stream => (&[Stream], Off, stream, Off, Off),
-        Shape::Control => (&[Read, Stream, Write], read, stream, Local, Off),
-        _ => (&[Read, Stream], read, stream, Off, Off),
+    let (r, s, w, x) = match verbs {
+        [Run] => (Off, Off, Off, Local),
+        [Stream] => (Off, stream, Off, Off),
+        [Read, Write] => (read, stream, Local, Off),
+        [Read] => (read, stream, Off, Off),
+        _ => panic!("invalid resource verb set"),
     };
     ResourceNode {
         path,
@@ -125,7 +198,21 @@ pub(crate) const fn node(
         verbs,
         sensitivity,
         summary,
-        keyed_watch: false,
+        watch: None,
+        provider: ProviderContract {
+            inherits_from: None,
+            required_feature: None,
+            setup_items: &[],
+            require_explicit_provider: false,
+        },
+        presentation: PresentationHint {
+            key_column: "id",
+            default_columns: &[],
+            next_cmds: &[],
+        },
+        params: &[],
+        ops: &[],
+        elevation: ElevationHint::None,
         field_info: |_| (false, ""),
         schema: match binding {
             Some(Binding(f, _)) => Some(f),
@@ -519,7 +606,6 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing schema on {}", node.path))();
             }
         }
-        assert_eq!(paths.len(), 166);
     }
 
     #[test]

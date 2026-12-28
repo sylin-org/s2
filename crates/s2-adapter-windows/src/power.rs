@@ -1,3 +1,4 @@
+mod policy;
 use crate::lifecycle::{SUBPROCESS_TIMEOUT, run_bounded_command};
 use crate::win32_util::read_reg_string;
 use crate::{HOST_LABEL, WindowsAdapter, battery, diagnostics, elapsed_ms, identity, thermal};
@@ -172,23 +173,32 @@ pub fn execute_power_action(
                 delay_secs,
                 native_action.clone(),
                 move || {
-                    let _ = run_shutdown_exe(&[&flag_owned, "/t", "0", "/d", "p:0:0"]);
+                    if run_shutdown_exe(&[&flag_owned, "/t", "0", "/d", "p:0:0"]) {
+                        Ok(())
+                    } else {
+                        Err(S2Error::Adapter(
+                            "Windows rejected the power request".into(),
+                        ))
+                    }
                 },
-            );
+            )?;
 
             Ok(NamespaceReceipt {
                 namespace: format!("system.power.{normalized}"),
                 verb: "run".into(),
                 dry_run: false,
-                outcome: "applied".into(),
+                outcome: if scheduler.waits_for_dispatch(delay_secs) {
+                    "applied"
+                } else {
+                    "scheduled"
+                }
+                .into(),
                 backend: POWER_BACKEND.into(),
                 elevation_required: true,
                 elapsed_ms: elapsed_ms(t0),
                 previous: prev.map(|p| serde_json::json!(p)),
                 current: Some(serde_json::json!(scheduled)),
-                message: format!(
-                    "Scheduled Windows {verb_label} in {delay_secs}s (cancelable via `s2 run power.cancel`)."
-                ),
+                message: scheduler.description(&scheduled),
                 native_action: Some(native_action),
                 inspect_cmd: Some("s2 get power".into()),
             })
@@ -231,22 +241,29 @@ pub fn execute_power_action(
 
             let scheduled =
                 scheduler.schedule("suspend", delay_secs, native_action.clone(), move || {
-                    let _ = ffi::set_suspend_state(false, false, false);
-                });
+                    if ffi::set_suspend_state(false, false, false) {
+                        Ok(())
+                    } else {
+                        Err(S2Error::Adapter("Windows rejected suspend".into()))
+                    }
+                })?;
 
             Ok(NamespaceReceipt {
                 namespace: "system.power.suspend".into(),
                 verb: "run".into(),
                 dry_run: false,
-                outcome: "applied".into(),
+                outcome: if scheduler.waits_for_dispatch(delay_secs) {
+                    "applied"
+                } else {
+                    "scheduled"
+                }
+                .into(),
                 backend: POWER_BACKEND.into(),
                 elevation_required: false,
                 elapsed_ms: elapsed_ms(t0),
                 previous: prev.map(|p| serde_json::json!(p)),
                 current: Some(serde_json::json!(scheduled)),
-                message: format!(
-                    "Scheduled Windows host suspend in {delay_secs}s (cancelable via `s2 run power.cancel`)."
-                ),
+                message: scheduler.description(&scheduled),
                 native_action: Some(native_action),
                 inspect_cmd: Some("s2 get power".into()),
             })
@@ -523,6 +540,13 @@ impl PowerAdapter for WindowsAdapter {
         Ok(read_power_status(&self.power_scheduler))
     }
 
+    fn power_policy(
+        &self,
+        request: s2_engine::power_policy::Request,
+    ) -> Result<s2_spec::context::power::PowerPolicyReport, S2Error> {
+        policy::execute(request)
+    }
+
     fn power_action(
         &self,
         action: &str,
@@ -638,7 +662,10 @@ mod tests {
     #[test]
     fn live_read_session_overview_and_substrate_supervisor_smoke() {
         let overview = read_session_overview();
-        assert_eq!(overview.lock_supported, overview.active_count > 0);
+        assert_eq!(
+            overview.lock_supported,
+            overview.active_count > 0 && crate::session::interactive_session()
+        );
         for s in &overview.sessions {
             assert!(!s.id.is_empty());
             assert!(!s.user.is_empty());
@@ -693,12 +720,16 @@ mod tests {
         let session = adapter
             .session_overview()
             .expect("adapter.session_overview");
-        assert_eq!(session.lock_supported, session.active_count > 0);
+        assert_eq!(
+            session.lock_supported,
+            session.active_count > 0 && crate::session::interactive_session()
+        );
 
         let (sup, _) = adapter.substrate_supervisor();
         assert!(!sup.is_empty());
 
-        let engine = s2_engine::S2Engine::isolated(std::sync::Arc::new(crate::WindowsAdapter::new()));
+        let engine =
+            s2_engine::S2Engine::isolated(std::sync::Arc::new(crate::WindowsAdapter::new()));
         assert!(matches!(
             engine.execute_str("get power").expect("get power"),
             s2_engine::S2Response::NamespaceRead(_)

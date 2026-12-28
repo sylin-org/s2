@@ -1,5 +1,5 @@
-use super::*;
 use super::exec::infer_mime_from_path;
+use super::*;
 
 async fn execute_and_emit<W: Write, E: Write>(
     engine: &Arc<S2Engine>,
@@ -24,9 +24,15 @@ fn fixture_engine() -> Arc<S2Engine> {
 
 #[test]
 fn parses_global_flags_anywhere_in_argv() {
-    let (opts, action) =
-        parse_cli_args(&args(&["this", "--json", "system.service.inventory", "--compact", "take", "5"]))
-            .unwrap();
+    let (opts, action) = parse_cli_args(&args(&[
+        "this",
+        "--json",
+        "system.service.inventory",
+        "--compact",
+        "take",
+        "5",
+    ]))
+    .unwrap();
     assert_eq!(
         opts,
         CliOptions {
@@ -98,8 +104,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
         }
     );
 
-    let (_, act_ro_short) =
-        parse_cli_args(&args(&["serve", "--ro", "-p", "7733"])).unwrap();
+    let (_, act_ro_short) = parse_cli_args(&args(&["serve", "--ro", "-p", "7733"])).unwrap();
     assert_eq!(
         act_ro_short,
         CliAction::Serve {
@@ -127,8 +132,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
         }
     );
 
-    let (_, act_posture) =
-        parse_cli_args(&args(&["serve", "--posture", "mesh_ops"])).unwrap();
+    let (_, act_posture) = parse_cli_args(&args(&["serve", "--posture", "mesh_ops"])).unwrap();
     assert_eq!(
         act_posture,
         CliAction::Serve {
@@ -142,8 +146,7 @@ fn parses_serve_defaults_bind_port_read_only_no_mdns_and_no_koi() {
         }
     );
 
-    let (_, act_posture_eq) =
-        parse_cli_args(&args(&["serve", "--posture=local_only"])).unwrap();
+    let (_, act_posture_eq) = parse_cli_args(&args(&["serve", "--posture=local_only"])).unwrap();
     assert_eq!(
         act_posture_eq,
         CliAction::Serve {
@@ -172,6 +175,7 @@ fn parses_launch_subcommand_flags() {
     assert_eq!(
         act_default,
         CliAction::Launch {
+            files: Default::default(),
             addr: "127.0.0.1:7722".parse().unwrap(),
             read_only: false,
             locked: false,
@@ -201,6 +205,7 @@ fn parses_launch_subcommand_flags() {
     assert_eq!(
         act_custom,
         CliAction::Launch {
+            files: Default::default(),
             addr: "0.0.0.0:7799".parse().unwrap(),
             read_only: true,
             locked: true,
@@ -217,7 +222,10 @@ fn parses_launch_subcommand_flags() {
     assert!(parse_cli_args(&args(&["launch", "--posture", "unknown"])).is_err());
     assert!(parse_cli_args(&args(&["launch", "--bogus"])).is_err());
 
-    let override_pol = apply_posture(CapabilityPolicy::default(), Some(PolicyPosture::TrustedMeshOps));
+    let override_pol = apply_posture(
+        CapabilityPolicy::default(),
+        Some(PolicyPosture::TrustedMeshOps),
+    );
     assert_eq!(override_pol.posture, PolicyPosture::TrustedMeshOps);
     assert_eq!(override_pol.defaults.run, Some(s2_spec::TrustRing::Mesh));
     assert_eq!(override_pol.defaults.write, Some(s2_spec::TrustRing::Mesh));
@@ -234,7 +242,8 @@ fn parses_mcp_subcommand() {
         }
     );
 
-    let (_, act_ro) = parse_cli_args(&args(&["mcp", "--read-only", "--posture=local_only"])).unwrap();
+    let (_, act_ro) =
+        parse_cli_args(&args(&["mcp", "--read-only", "--posture=local_only"])).unwrap();
     assert_eq!(
         act_ro,
         CliAction::Mcp {
@@ -258,7 +267,13 @@ async fn execute_and_emit_handles_json_compact_human_and_errors() {
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["this", "system.service.inventory", "where", "status=up", "count"]),
+        &args(&[
+            "this",
+            "system.service.inventory",
+            "where",
+            "status=up",
+            "count",
+        ]),
         CliOptions {
             json: true,
             compact: true,
@@ -293,8 +308,8 @@ async fn execute_and_emit_handles_json_compact_human_and_errors() {
     .await;
     assert_eq!(code, ExitCode::FAILURE);
     assert!(out.is_empty());
-    let err_json: Value = serde_json::from_str(std::str::from_utf8(&err).unwrap().trim())
-        .expect("valid JSON error");
+    let err_json: Value =
+        serde_json::from_str(std::str::from_utf8(&err).unwrap().trim()).expect("valid JSON error");
     assert_eq!(err_json["kind"], "parse");
 }
 
@@ -308,8 +323,17 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     let code = execute_and_emit(
         &engine,
         &args(&[
-            "this", "watch", "system.service.inventory", "where", "status=up", "take", "2", "within", "2s",
-            "every", "20ms",
+            "this",
+            "watch",
+            "system.service.inventory",
+            "where",
+            "status=up",
+            "take",
+            "2",
+            "within",
+            "2s",
+            "every",
+            "20ms",
         ]),
         CliOptions::default(),
         &mut out,
@@ -333,8 +357,22 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     let code = execute_and_emit(
         &engine,
         &args(&[
-            "this", "system.service.inventory", "where", "status=up", "count", "then", "watch", "system.service.inventory",
-            "where", "status=up", "take", "1", "within", "2s", "every", "20ms",
+            "this",
+            "system.service.inventory",
+            "where",
+            "status=up",
+            "count",
+            "then",
+            "watch",
+            "system.service.inventory",
+            "where",
+            "status=up",
+            "take",
+            "1",
+            "within",
+            "2s",
+            "every",
+            "20ms",
         ]),
         CliOptions {
             json: true,
@@ -349,7 +387,11 @@ async fn execute_and_emit_streams_ndjson_for_watch_and_then_watch_batches() {
     assert!(err.is_empty());
     let stdout_str = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout_str.lines().collect();
-    assert_eq!(lines.len(), 2, "expected step 1 receipt + 1 watch event: {stdout_str}");
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected step 1 receipt + 1 watch event: {stdout_str}"
+    );
     let step1: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(step1["kind"], "scalar_count");
     let step2_ev: Value = serde_json::from_str(lines[1]).unwrap();
@@ -415,7 +457,10 @@ fn infers_mime_from_file_extensions() {
     assert_eq!(infer_mime_from_path("data.json"), "application/json");
     assert_eq!(infer_mime_from_path("notes.md"), "text/plain");
     assert_eq!(infer_mime_from_path("doc.pdf"), "application/pdf");
-    assert_eq!(infer_mime_from_path("unknown.xyz"), "application/octet-stream");
+    assert_eq!(
+        infer_mime_from_path("unknown.xyz"),
+        "application/octet-stream"
+    );
     assert_eq!(infer_mime_from_path("-"), "application/octet-stream");
 }
 
@@ -466,7 +511,10 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert_eq!(code, ExitCode::SUCCESS);
     assert!(err.is_empty());
     let png_bytes = std::fs::read(&out_png).unwrap();
-    assert_eq!(png_bytes, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert_eq!(
+        png_bytes,
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+    );
     let receipt_json: Value =
         serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(receipt_json["kind"], "blob_written");
@@ -511,8 +559,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     .await;
     assert_eq!(code, ExitCode::SUCCESS);
     assert!(err.is_empty());
-    let set_json: Value =
-        serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+    let set_json: Value = serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(set_json["kind"], "namespace_receipt");
     assert_eq!(set_json["namespace"], "system.clipboard.content");
     assert_eq!(set_json["outcome"], "planned_dry_run");
@@ -524,7 +571,13 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["set", "clipboard.content", &temp_jpg_str, "text/uri-list", "--dry-run"]),
+        &args(&[
+            "set",
+            "clipboard.content",
+            &temp_jpg_str,
+            "text/uri-list",
+            "--dry-run",
+        ]),
         CliOptions {
             json: true,
             compact: true,
@@ -535,8 +588,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     )
     .await;
     assert_eq!(code, ExitCode::SUCCESS);
-    let uri_json: Value =
-        serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+    let uri_json: Value = serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(uri_json["outcome"], "planned_dry_run");
     assert_eq!(uri_json["current"]["mime"], "text/uri-list");
     assert!(
@@ -563,8 +615,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     )
     .await;
     assert_eq!(code, ExitCode::SUCCESS);
-    let in_json: Value =
-        serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+    let in_json: Value = serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(in_json["outcome"], "planned_dry_run");
     assert_eq!(in_json["current"]["mime"], "image/jpeg");
     assert_eq!(in_json["current"]["bytes"], 6);
@@ -608,17 +659,23 @@ fn decode_cbor_test_item(bytes: &[u8], pos: &mut usize) -> Result<Value, String>
                 Ok(u64::from(b))
             }
             25 => {
-                let s = bytes.get(*pos..*pos + 2).ok_or_else(|| "EOF u16".to_owned())?;
+                let s = bytes
+                    .get(*pos..*pos + 2)
+                    .ok_or_else(|| "EOF u16".to_owned())?;
                 *pos += 2;
                 Ok(u64::from(u16::from_be_bytes([s[0], s[1]])))
             }
             26 => {
-                let s = bytes.get(*pos..*pos + 4).ok_or_else(|| "EOF u32".to_owned())?;
+                let s = bytes
+                    .get(*pos..*pos + 4)
+                    .ok_or_else(|| "EOF u32".to_owned())?;
                 *pos += 4;
                 Ok(u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
             }
             27 => {
-                let s = bytes.get(*pos..*pos + 8).ok_or_else(|| "EOF u64".to_owned())?;
+                let s = bytes
+                    .get(*pos..*pos + 8)
+                    .ok_or_else(|| "EOF u64".to_owned())?;
                 *pos += 8;
                 Ok(u64::from_be_bytes([
                     s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -636,13 +693,17 @@ fn decode_cbor_test_item(bytes: &[u8], pos: &mut usize) -> Result<Value, String>
         }
         2 => {
             let len = read_arg(bytes, pos, ai)? as usize;
-            let s = bytes.get(*pos..*pos + len).ok_or_else(|| "EOF bytes".to_owned())?;
+            let s = bytes
+                .get(*pos..*pos + len)
+                .ok_or_else(|| "EOF bytes".to_owned())?;
             *pos += len;
             Ok(json!(s))
         }
         3 => {
             let len = read_arg(bytes, pos, ai)? as usize;
-            let s = bytes.get(*pos..*pos + len).ok_or_else(|| "EOF text".to_owned())?;
+            let s = bytes
+                .get(*pos..*pos + len)
+                .ok_or_else(|| "EOF text".to_owned())?;
             *pos += len;
             let text = std::str::from_utf8(s).map_err(|e| e.to_string())?;
             Ok(Value::String(text.to_owned()))
@@ -671,12 +732,16 @@ fn decode_cbor_test_item(bytes: &[u8], pos: &mut usize) -> Result<Value, String>
             21 => Ok(Value::Bool(true)),
             22 | 23 => Ok(Value::Null),
             26 => {
-                let s = bytes.get(*pos..*pos + 4).ok_or_else(|| "EOF f32".to_owned())?;
+                let s = bytes
+                    .get(*pos..*pos + 4)
+                    .ok_or_else(|| "EOF f32".to_owned())?;
                 *pos += 4;
                 Ok(json!(f32::from_be_bytes([s[0], s[1], s[2], s[3]])))
             }
             27 => {
-                let s = bytes.get(*pos..*pos + 8).ok_or_else(|| "EOF f64".to_owned())?;
+                let s = bytes
+                    .get(*pos..*pos + 8)
+                    .ok_or_else(|| "EOF f64".to_owned())?;
                 *pos += 8;
                 Ok(json!(f64::from_be_bytes([
                     s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
@@ -714,7 +779,9 @@ fn count_protobuf_batch_rows(bytes: &[u8]) -> Result<usize, String> {
     while pos < bytes.len() {
         let tag = decode_protobuf_varint_test(bytes, &mut pos)?;
         if tag != 0x0A {
-            return Err(format!("expected repeated field 1 tag 0x0A, got 0x{tag:02X}"));
+            return Err(format!(
+                "expected repeated field 1 tag 0x0A, got 0x{tag:02X}"
+            ));
         }
         let len = decode_protobuf_varint_test(bytes, &mut pos)? as usize;
         if pos + len > bytes.len() {
@@ -851,7 +918,10 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
     );
     let receipt = String::from_utf8(out).unwrap();
     assert!(
-        receipt.contains(&format!("wrote {} B (application/x-protobuf) -> ", pb_bytes.len())),
+        receipt.contains(&format!(
+            "wrote {} B (application/x-protobuf) -> ",
+            pb_bytes.len()
+        )),
         "unexpected receipt: {receipt}"
     );
 
@@ -916,7 +986,10 @@ async fn execute_and_emit_cbor_protobuf_ndjson_json_and_proto_schema() {
         assert!(err.is_empty());
         let proto = String::from_utf8(out).unwrap();
         assert!(proto.contains("syntax = \"proto3\";"), "proto:\n{proto}");
-        assert!(proto.contains("message ProcessRecordBatch"), "proto:\n{proto}");
+        assert!(
+            proto.contains("message ProcessRecordBatch"),
+            "proto:\n{proto}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -983,7 +1056,10 @@ async fn execute_and_emit_display_compression_jpeg_and_encoder_receipt() {
     assert_eq!(code, ExitCode::SUCCESS);
     assert!(err.is_empty());
     let human = String::from_utf8(out).unwrap();
-    assert!(human.contains("encoder : rust/deflate-png"), "human:\n{human}");
+    assert!(
+        human.contains("encoder : rust/deflate-png"),
+        "human:\n{human}"
+    );
     assert!(human.contains("--out capture-mon-2.png"), "human:\n{human}");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1128,10 +1204,18 @@ async fn cli_watch_audio_as_wav_writes_valid_patched_wav_file() {
         "stderr: {}",
         String::from_utf8_lossy(&err)
     );
-    assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+    assert!(
+        err.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
 
     let bytes = std::fs::read(&out_wav).expect("temp WAV file exists");
-    assert!(bytes.len() > 44, "expected WAV header + PCM payload, got {} B", bytes.len());
+    assert!(
+        bytes.len() > 44,
+        "expected WAV header + PCM payload, got {} B",
+        bytes.len()
+    );
     assert_eq!(&bytes[0..4], b"RIFF");
     assert_eq!(&bytes[8..12], b"WAVE");
     assert_eq!(&bytes[12..16], b"fmt ");
@@ -1171,7 +1255,10 @@ async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
     )
     .await;
     assert_eq!(code, ExitCode::FAILURE);
-    assert!(out.is_empty(), "must not emit raw binary bytes to interactive TTY stdout");
+    assert!(
+        out.is_empty(),
+        "must not emit raw binary bytes to interactive TTY stdout"
+    );
     let err_str = String::from_utf8(err).expect("UTF-8 error guidance");
     assert!(
         err_str.contains(
@@ -1201,16 +1288,16 @@ async fn cli_watch_media_pipeline_blocks_raw_binary_on_tty() {
     )
     .await;
     assert_eq!(code, ExitCode::FAILURE);
-    assert!(out.is_empty(), "must not emit raw MP4 bytes to interactive TTY stdout");
+    assert!(
+        out.is_empty(),
+        "must not emit raw MP4 bytes to interactive TTY stdout"
+    );
     let err_json: Value =
         serde_json::from_str(std::str::from_utf8(&err).unwrap().trim()).expect("valid JSON");
     assert_eq!(err_json["kind"], "cli");
-    assert!(
-        err_json["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("binary media stream (video/mp4) requires --out <file> or --raw (or pipe stdout)")
-    );
+    assert!(err_json["error"].as_str().unwrap_or("").contains(
+        "binary media stream (video/mp4) requires --out <file> or --raw (or pipe stdout)"
+    ));
 }
 
 #[tokio::test]
@@ -1255,7 +1342,11 @@ async fn cli_watch_reactive_ppm_file_as_multipart() {
         "stderr: {}",
         String::from_utf8_lossy(&err)
     );
-    assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+    assert!(
+        err.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
 
     let lossy = String::from_utf8_lossy(&out);
     assert_eq!(
@@ -1288,7 +1379,12 @@ async fn cli_console_render_png_and_watch_stream() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(&engine, &tokens, opts, &mut out, &mut err).await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let rendered = String::from_utf8(out).unwrap();
     assert!(
         rendered.contains("CONSOLE: tty1 (80x25, cursor=17,4, unicode, color)"),
@@ -1297,14 +1393,20 @@ async fn cli_console_render_png_and_watch_stream() {
     assert!(rendered.contains("node-zero login:"));
 
     // 2. `s2 console as image/png --raw` emits valid PNG bytes
-    let (opts, action) = parse_cli_args(&args(&["console.screen", "as", "image/png", "--raw"])).unwrap();
+    let (opts, action) =
+        parse_cli_args(&args(&["console.screen", "as", "image/png", "--raw"])).unwrap();
     let CliAction::Execute { tokens } = action else {
         panic!("expected Execute action");
     };
     let mut png_out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(&engine, &tokens, opts, &mut png_out, &mut err).await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     assert!(
         png_out.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
         "expected valid PNG magic header"
@@ -1327,10 +1429,19 @@ async fn cli_console_render_png_and_watch_stream() {
     let mut watch_out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(&engine, &tokens, opts, &mut watch_out, &mut err).await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let text = String::from_utf8(watch_out).unwrap();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 1, "expected 1 initial full diff line, got:\n{text}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected 1 initial full diff line, got:\n{text}"
+    );
     let ev: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(ev["id"], "tty1");
     assert_eq!(ev["full"], true);
@@ -1357,9 +1468,17 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let fleet_txt = String::from_utf8(out).unwrap();
-    assert!(!fleet_txt.trim().is_empty(), "expected non-empty `s2 peer.inventory` output");
+    assert!(
+        !fleet_txt.trim().is_empty(),
+        "expected non-empty `s2 peer.inventory` output"
+    );
 
     // 2. `s2 fleet/all package.updates` -> executes across fleet peers and formats cleanly
     let mut out = Vec::new();
@@ -1372,7 +1491,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let fleet_pkgs = String::from_utf8(out).unwrap();
     assert!(
         fleet_pkgs.contains("FLEET RESULT:"),
@@ -1390,7 +1514,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let fleet_upd = String::from_utf8(out).unwrap();
     assert!(
         fleet_upd.contains("FLEET RESULT:"),
@@ -1408,7 +1537,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let local_upd = String::from_utf8(out).unwrap();
     assert!(
         local_upd.contains("system.update.apply") && local_upd.contains("DRY-RUN"),
@@ -1426,7 +1560,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let pkgs_txt = String::from_utf8(out).unwrap();
     assert!(
         pkgs_txt.contains("system.package.inventory") || pkgs_txt.contains("NAME"),
@@ -1444,7 +1583,12 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let upd_txt = String::from_utf8(out).unwrap();
     assert!(
         upd_txt.contains("system.update"),
@@ -1462,11 +1606,24 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         &mut err,
     )
     .await;
-    assert_eq!(code, ExitCode::SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
-    assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(
+        err.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
     let watch_txt = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = watch_txt.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 1, "expected 1 snapshot line, got:\n{watch_txt}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected 1 snapshot line, got:\n{watch_txt}"
+    );
     let ev: Value = serde_json::from_str(lines[0]).expect("valid NDJSON event");
     assert_eq!(ev["domain"], "system.update");
     assert_eq!(ev["event"], "snapshot");
@@ -1476,18 +1633,33 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
 async fn bare_pulse_and_intent_help() {
     let engine = fixture_engine();
     for argv in [&[][..], &["-h"], &["--help"], &["help"]] {
-        let (opts, CliAction::Execute { tokens }) = parse_cli_args(&args(argv)).unwrap() else { panic!() };
+        let (opts, CliAction::Execute { tokens }) = parse_cli_args(&args(argv)).unwrap() else {
+            panic!()
+        };
         let mut out = vec![];
-        assert_eq!(execute_and_emit(&engine, &tokens, opts, &mut out, &mut vec![]).await, ExitCode::SUCCESS);
+        assert_eq!(
+            execute_and_emit(&engine, &tokens, opts, &mut out, &mut vec![]).await,
+            ExitCode::SUCCESS
+        );
         let text = String::from_utf8(out).unwrap();
         if argv.is_empty() {
             assert!(matches!(parse_tokens(&tokens), Ok(S2Command::HostRollup)));
             assert!(!text.is_empty() && !text.contains("Check Your Fleet"));
         } else {
-            for group in ["Check This Machine", "Check Your Fleet", "Watch, Diff & History", "Operate & Serve"] {
+            for group in [
+                "Check This Machine",
+                "Check Your Fleet",
+                "Watch, Diff & History",
+                "Operate & Serve",
+            ] {
                 assert!(text.contains(group));
             }
-            for jargon in ["zero hardware I/O", "1-turn", "archetypes", "having <subcol>"] {
+            for jargon in [
+                "zero hardware I/O",
+                "1-turn",
+                "archetypes",
+                "having <subcol>",
+            ] {
                 assert!(!text.contains(jargon));
             }
         }
@@ -1497,32 +1669,70 @@ async fn bare_pulse_and_intent_help() {
 #[test]
 fn local_and_fleet_collection_nouns_share_the_typed_query() {
     for (noun, path, field) in [
-        ("system.power.battery.inventory", "system.power.battery.inventory", "id"),
-        ("system.thermal.readings", "system.thermal.readings", "sensor"),
-        ("system.condition.inventory", "system.condition.inventory", "id"),
+        (
+            "system.power.battery.inventory",
+            "system.power.battery.inventory",
+            "id",
+        ),
+        (
+            "system.thermal.readings",
+            "system.thermal.readings",
+            "sensor",
+        ),
+        (
+            "system.condition.inventory",
+            "system.condition.inventory",
+            "id",
+        ),
         ("system.package.inventory", "system.package.inventory", "id"),
         ("system.package.updates", "system.package.updates", "id"),
-        ("system.package.suggestion.inventory", "system.package.suggestion.inventory", "id"),
+        (
+            "system.package.suggestion.inventory",
+            "system.package.suggestion.inventory",
+            "id",
+        ),
         ("system.diagnostics", "system.diagnostics", "category"),
     ] {
-        for tail in ["".into(), "count".into(), format!("where {field} ne test orderby {field} take 2 select {field}")] {
+        for tail in [
+            "".into(),
+            "count".into(),
+            format!("where {field} ne test orderby {field} take 2 select {field}"),
+        ] {
             let input = format!("{noun} {tail} --json");
-            let (opts, CliAction::Execute { tokens }) = parse_cli_args(&input.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap() else { panic!() };
+            let (opts, CliAction::Execute { tokens }) = parse_cli_args(
+                &input
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap() else {
+                panic!()
+            };
             assert!(opts.json);
-            match parse_tokens(&tokens).unwrap(){
-                S2Command::NamespaceGet{path:actual, query,..}=>{
-                    assert_eq!(actual.canonical,path);
-                    assert_eq!(query.is_some(),!tail.is_empty());
-                },
-                S2Command::Query(q)=>{
-                    assert_eq!(q.domain.name(),path);
-                    assert_eq!(q.wire_query==Default::default(),tail.is_empty());
-                },
-                other=>panic!("{input}: {other:?}"),
+            match parse_tokens(&tokens).unwrap() {
+                S2Command::NamespaceGet {
+                    path: actual,
+                    query,
+                    ..
+                } => {
+                    assert_eq!(actual.canonical, path);
+                    assert_eq!(query.is_some(), !tail.is_empty());
+                }
+                S2Command::Query(q) => {
+                    assert_eq!(q.domain.name(), path);
+                    assert_eq!(q.wire_query == Default::default(), tail.is_empty());
+                }
+                other => panic!("{input}: {other:?}"),
             }
             let mut remote = args(&["fleet/all"]);
             remote.extend(tokens);
-            let S2Command::FleetExec { target_host, inner_cmd } = parse_tokens(&remote).unwrap() else { panic!() };
+            let S2Command::FleetExec {
+                target_host,
+                inner_cmd,
+            } = parse_tokens(&remote).unwrap()
+            else {
+                panic!()
+            };
             assert_eq!(target_host, "all");
             assert_eq!(inner_cmd, format!("{path} {tail}").trim());
         }
@@ -1535,15 +1745,34 @@ fn unattended_options_are_explicit_and_local() {
         (&["install", "--read-only", "--user"][..], true),
         (&["uninstall", "--machine", "--apply"], true),
         (&["install", "--machine", "--user"], false),
-        (&["logs", "--follow", "--tail", "0", "--log-dir", "logs"], true),
+        (
+            &["logs", "--follow", "--tail", "0", "--log-dir", "logs"],
+            true,
+        ),
         (&["logs", "--tail", "-1"], false),
-        (&["history", "--since", "24h", "--db", "archive.db", "--domain", "memory.inventory", "--json"], true),
+        (
+            &[
+                "history",
+                "--since",
+                "24h",
+                "--db",
+                "archive.db",
+                "--domain",
+                "memory.inventory",
+                "--json",
+            ],
+            true,
+        ),
         (&["history", "--since", "0h"], false),
         (&["serve", "--no-log-file", "--log-dir", "logs"], false),
     ] {
         assert_eq!(parse_cli_args(&args(argv)).is_ok(), ok, "{argv:?}");
     }
-    let (_, CliAction::Serve { files, .. }) = parse_cli_args(&args(&["serve", "--history", "local.db", "--no-log-file"])).unwrap() else { panic!() };
+    let (_, CliAction::Serve { files, .. }) =
+        parse_cli_args(&args(&["serve", "--history", "local.db", "--no-log-file"])).unwrap()
+    else {
+        panic!()
+    };
     assert!(files.disabled);
     assert_eq!(files.history.as_deref(), Some(Path::new("local.db")));
 }
@@ -1551,23 +1780,44 @@ fn unattended_options_are_explicit_and_local() {
 #[cfg(not(feature = "history"))]
 #[test]
 fn default_history_explains_build_switch() {
-    assert!(journal::show(Default::default(), false).unwrap_err().to_string().contains("--features history"));
+    assert!(
+        journal::show(Default::default(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("--features history")
+    );
 }
 
 #[tokio::test]
 async fn media_pass_cli_accepts_negative_operands_and_frames_gated_video() {
     let engine = fixture_engine();
     for (cmd, prefix) in [
-        ("watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db attack 5ms release 200ms take 2 as wav --raw", b"RIFF".as_slice()),
-        ("watch playback.samples + recording.samples mix take 2 as wav --raw", b"RIFF"),
-        ("watch display.capture width=160 gate by session.locked=false take 1 within 2s as mjpeg --raw", b"--s2-frame\r\n"),
+        (
+            "watch playback.samples duck by recording.samples where rms_db gt -28 sustained 80ms floor -14db attack 5ms release 200ms take 2 as wav --raw",
+            b"RIFF".as_slice(),
+        ),
+        (
+            "watch playback.samples + recording.samples mix take 2 as wav --raw",
+            b"RIFF",
+        ),
+        (
+            "watch display.capture width=160 gate by session.locked=false take 1 within 2s as mjpeg --raw",
+            b"--s2-frame\r\n",
+        ),
     ] {
         let tokens = cmd.split_whitespace().collect::<Vec<_>>();
         let (opts, action) = parse_cli_args(&args(&tokens)).unwrap();
-        let CliAction::Execute { tokens } = action else { panic!() };
-        let (mut out, mut err) = (Vec::new(),Vec::new());
+        let CliAction::Execute { tokens } = action else {
+            panic!()
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = execute_and_emit(&engine, &tokens, opts, &mut out, &mut err).await;
-        assert_eq!(code, ExitCode::SUCCESS, "{cmd}: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "{cmd}: {}",
+            String::from_utf8_lossy(&err)
+        );
         assert!(out.starts_with(prefix) && out.len() > 44);
     }
 }
@@ -1607,7 +1857,10 @@ fn public_guide_commands_parse_including_media_recipes() {
                 continue;
             }
             let context = || format!("{file}:{} {line}", i + 1);
-            if let Some(command) = line.strip_prefix("s2 ").or_else(|| (line == "s2").then_some("")) {
+            if let Some(command) = line
+                .strip_prefix("s2 ")
+                .or_else(|| (line == "s2").then_some(""))
+            {
                 let argv = s2_engine::tokenize_command_str(command).unwrap();
                 // History subcommands have a feature-specific dispatcher. Validate
                 // the resource expression in both configurations, without a DB.
@@ -1616,14 +1869,16 @@ fn public_guide_commands_parse_including_media_recipes() {
                     [head, rest @ ..] if head == "history" => rest,
                     other => other,
                 };
-                let (_, action) = parse_cli_args(argv).unwrap_or_else(|e| panic!("{} {e:?}", context()));
+                let (_, action) =
+                    parse_cli_args(argv).unwrap_or_else(|e| panic!("{} {e:?}", context()));
                 if let CliAction::Execute { tokens } = action {
                     parse_tokens(&tokens).unwrap_or_else(|e| panic!("{} {e}", context()));
                 }
                 checked += 1;
             } else if let Some((_, tail)) = line.split_once("--data-urlencode \"c=") {
                 let (command, _) = tail.split_once('"').unwrap();
-                s2_engine::parse_command_str(command).unwrap_or_else(|e| panic!("{} {e}", context()));
+                s2_engine::parse_command_str(command)
+                    .unwrap_or_else(|e| panic!("{} {e}", context()));
                 checked += 1;
             }
         }

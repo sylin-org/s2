@@ -1,15 +1,14 @@
 use super::*;
 #[cfg(feature = "fleet")]
-use s2_spec::{Archetype, DEFAULT_FLEET_MAX_CONCURRENCY, FleetPeerStatus, ResourceWireQuery};
-#[cfg(feature = "fleet")]
 use crate::context::finish_wire_query;
 use futures_util::StreamExt;
+#[cfg(feature = "fleet")]
+use s2_spec::{Archetype, DEFAULT_FLEET_MAX_CONCURRENCY, FleetPeerStatus, ResourceWireQuery};
 use s2_spec::{
-    KoiRouteInfo,
-    BusFamily, DeviceClass, DeviceExport, DeviceRecord, MemoryPool, MetricSample, PortForm,
-    ProcessRecord, RawDeviceAtom, RawServiceAtom, ServiceExposure, ServiceKind, ServiceRecord,
-    ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SocketBinding,
-    StorageVolume, StreamEventKind,
+    BusFamily, DeviceClass, DeviceExport, DeviceRecord, KoiRouteInfo, MemoryPool, MetricSample,
+    PortForm, ProcessRecord, RawDeviceAtom, RawServiceAtom, ServiceExposure, ServiceKind,
+    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
+    SocketBinding, StorageVolume, StreamEventKind,
 };
 use serde_json::json;
 use std::fs;
@@ -30,7 +29,11 @@ fn cold_discovery_help_describe_and_ask() {
         match resp {
             S2Response::Help(guide) => {
                 assert_eq!(guide.name, "s2");
-                assert!(guide.domains.contains(&"system.service.inventory".to_owned()));
+                assert!(
+                    guide
+                        .domains
+                        .contains(&"system.service.inventory".to_owned())
+                );
                 assert!(guide.operators.contains(&"ge".to_owned()));
             }
             other => panic!("expected Help for `{cmd}`, got {other:?}"),
@@ -48,7 +51,9 @@ fn cold_discovery_help_describe_and_ask() {
     }
 
     // describe devices
-    let resp = engine.execute_str("describe system.device.inventory").unwrap();
+    let resp = engine
+        .execute_str("describe system.device.inventory")
+        .unwrap();
     match resp {
         S2Response::DescribeDomain(desc) => {
             assert_eq!(desc.domain, "system.device.inventory");
@@ -59,13 +64,21 @@ fn cold_discovery_help_describe_and_ask() {
     }
 
     // Core service schema and suffix form
-    for cmd in ["describe service.inventory", "this describe system.service.inventory", "system.service.inventory describe"] {
+    for cmd in [
+        "describe service.inventory",
+        "this describe system.service.inventory",
+        "system.service.inventory describe",
+    ] {
         let resp = engine.execute_str(cmd).unwrap();
         match resp {
             S2Response::DescribeDomain(desc) => {
                 assert_eq!(desc.domain, "system.service.inventory");
                 assert_eq!(desc.verbs.len(), 5);
-                assert!(desc.sub_collections.iter().any(|s| s.name == "dependencies"));
+                assert!(
+                    desc.sub_collections
+                        .iter()
+                        .any(|s| s.name == "dependencies")
+                );
             }
             other => panic!("expected DescribeDomain(services) for `{cmd}`, got {other:?}"),
         }
@@ -77,7 +90,10 @@ fn cold_discovery_help_describe_and_ask() {
         S2Response::Ask(ask) => {
             assert!(ask.cold_inert);
             assert!(!ask.matches.is_empty());
-            assert_eq!(ask.matches[0].cli, "s2 system.compute.memory.inventory where medium=vram");
+            assert_eq!(
+                ask.matches[0].cli,
+                "s2 system.compute.memory.inventory where medium=vram"
+            );
             assert_eq!(
                 ask.matches[0].web,
                 "GET /api/v1/s2?c=system.compute.memory.inventory%20where%20medium=vram"
@@ -109,9 +125,24 @@ fn host_rollup_and_doctor_anomalies() {
             assert!(!report.is_healthy());
             assert!(report.coverage.is_complete());
             assert!(report.anomaly_count >= 4);
-            assert!(report.findings.iter().any(|f| f.code == "DEVICE_LINK_FULL_SPEED"));
-            assert!(report.findings.iter().any(|f| f.code == "SERVICE_NOT_CRASHED"));
-            assert!(report.findings.iter().any(|f| f.code == "SENSITIVE_PORT_EXPOSURE"));
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "DEVICE_LINK_FULL_SPEED")
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "SERVICE_NOT_CRASHED")
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "SENSITIVE_PORT_EXPOSURE")
+            );
         }
         other => panic!("expected Doctor, got {other:?}"),
     }
@@ -123,11 +154,16 @@ fn shell_native_linq_queries_across_domains() {
 
     // 1. Memory having pools + enum + ge operator
     match engine
-        .execute_str("this system.compute.memory.inventory where medium=vram and available_mb ge 6144")
+        .execute_str(
+            "this system.compute.memory.inventory where medium=vram and available_mb ge 6144",
+        )
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.compute.memory.inventory");
             assert_eq!(count, 1);
@@ -142,7 +178,10 @@ fn shell_native_linq_queries_across_domains() {
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.device.inventory");
             assert_eq!(count, 1);
@@ -169,7 +208,10 @@ fn shell_native_linq_queries_across_domains() {
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.device.inventory");
             assert_eq!(count, 1);
@@ -199,9 +241,12 @@ fn shell_native_linq_queries_across_domains() {
     }
 
     // Slash selectors return a single bound instance.
-    match engine.execute_str("this service/EventLog").unwrap(){
-        S2Response::NamespaceRead(NamespaceReadReport{value:NamespaceValue::Subtree{entries},..})=>assert_eq!(entries["id"],"EventLog"),
-        other=>panic!("expected service, got {other:?}"),
+    match engine.execute_str("this service/EventLog").unwrap() {
+        S2Response::NamespaceRead(NamespaceReadReport {
+            value: NamespaceValue::Subtree { entries },
+            ..
+        }) => assert_eq!(entries["id"], "EventLog"),
+        other => panic!("expected service, got {other:?}"),
     }
 
     // 6. Scalar count & exists
@@ -342,7 +387,10 @@ fn helpful_enum_and_unknown_field_errors() {
 fn concurrent_also_batch_and_direct_wire_query() {
     let engine = fixture_engine();
 
-    match engine.execute_str("this memory.inventory also storage.volume.inventory").unwrap() {
+    match engine
+        .execute_str("this memory.inventory also storage.volume.inventory")
+        .unwrap()
+    {
         S2Response::Batch { mode, results } => {
             assert_eq!(mode, BatchMode::Concurrent);
             assert_eq!(results.len(), 2);
@@ -371,7 +419,10 @@ fn concurrent_also_batch_and_direct_wire_query() {
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.service.inventory");
             assert_eq!(count, 3);
@@ -435,7 +486,11 @@ async fn watch_stream_emits_bounded_snapshots_and_honors_within() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(mem_events.len(), 3);
-    assert!(mem_events.iter().all(|e| e.event == StreamEventKind::snapshot));
+    assert!(
+        mem_events
+            .iter()
+            .all(|e| e.event == StreamEventKind::snapshot)
+    );
 }
 
 /// Stateful mock adapter verifying live `changed` delta detection & `changed_fields`.
@@ -574,8 +629,9 @@ impl MetaAdapter for FlappingServiceAdapter {
 
 #[cfg(feature = "media")]
 impl crate::adapter::MediaAdapter for FlappingServiceAdapter {
-    fn media_host(&self) -> String { self.info().adapter_id }
-
+    fn media_host(&self) -> String {
+        self.info().adapter_id
+    }
 }
 
 #[tokio::test]
@@ -701,7 +757,9 @@ fn where_precedence_parens_string_ops_in_null_and_json_roundtrip() {
     }
 
     // S2Response JSON tagging & round-trip check
-    let resp = engine.execute_str("this system.service.inventory where status=up take 1").unwrap();
+    let resp = engine
+        .execute_str("this system.service.inventory where status=up take 1")
+        .unwrap();
     let val = serde_json::to_value(&resp).unwrap();
     assert_eq!(val["kind"], "query_result");
     let roundtrip: S2Response = serde_json::from_value(val).unwrap();
@@ -737,11 +795,16 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
 
     // 1. `system.service.inventory having dependencies where target=RpcSs` matches Dhcp + Spooler
     match engine
-        .execute_str("this system.service.inventory having dependencies where target=RpcSs orderby id asc")
+        .execute_str(
+            "this system.service.inventory having dependencies where target=RpcSs orderby id asc",
+        )
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.service.inventory");
             assert_eq!(count, 2);
@@ -753,7 +816,9 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
 
     // 1b. Combining `having dependencies` with outer `where status=up` and `service` alias
     match engine
-        .execute_str("this system.service.inventory having dependencies where target=RpcSs where status=up")
+        .execute_str(
+            "this system.service.inventory having dependencies where target=RpcSs where status=up",
+        )
         .unwrap()
     {
         S2Response::QueryResult { count, rows, .. } => {
@@ -786,7 +851,10 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
             assert_eq!(r.expected_status, "disabled");
             assert_eq!(r.native_action, "sc.exe config RpcSs start= disabled");
             assert_eq!(r.blast_radius_count, 2);
-            assert_eq!(r.blast_radius, vec!["Dhcp".to_owned(), "Spooler".to_owned()]);
+            assert_eq!(
+                r.blast_radius,
+                vec!["Dhcp".to_owned(), "Spooler".to_owned()]
+            );
             let impact = r.impact.as_ref().expect("service impact plan");
             assert_eq!(impact.coverage, s2_spec::CoverageState::Available);
             assert!(impact.immediate_confirmed.is_empty());
@@ -956,7 +1024,10 @@ fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.peer.inventory");
             assert_eq!(count, 1);
@@ -967,7 +1038,7 @@ fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
     }
 
     // 3. Gear-2 capability pruning: `s2 fleet/all system.compute.memory.inventory where medium=vram`
-    // Must query `leo-desktop-01` & `test-01` and skip `stone-topaz-butte` (vram_mb == 0)
+    // Must query `workstation-01` & `test-01` and skip `node-small` (vram_mb == 0)
     match engine
         .execute_str("fleet/all system.compute.memory.inventory where medium=vram")
         .unwrap()
@@ -981,11 +1052,11 @@ fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
             ..
         } => {
             assert_eq!(target, "all");
-            assert_eq!(queried_hosts, vec!["leo-desktop-01", "test-01"]);
-            assert_eq!(skipped_hosts, vec!["stone-topaz-butte"]);
+            assert_eq!(queried_hosts, vec!["workstation-01", "test-01"]);
+            assert_eq!(skipped_hosts, vec!["node-small"]);
             assert!(failures.is_empty());
             assert_eq!(results.len(), 2);
-            assert_eq!(results[0].host, "leo-desktop-01");
+            assert_eq!(results[0].host, "workstation-01");
             assert_eq!(results[1].host, "test-01");
             match &results[0].response {
                 S2Response::QueryResult { count, rows, .. } => {
@@ -1022,7 +1093,10 @@ fn machine_card_gear1_lan_cards_and_gear2_fleet_pruning() {
     }
 
     // 5. Gear-2 targeted peer `s2 fleet/test-01 storage.volume.inventory` + unknown peer NotFound
-    match engine.execute_str("fleet/test-01 storage.volume.inventory").unwrap() {
+    match engine
+        .execute_str("fleet/test-01 storage.volume.inventory")
+        .unwrap()
+    {
         S2Response::FleetResult {
             target,
             queried_hosts,
@@ -1050,8 +1124,8 @@ async fn watch_lan_cards_streams_discovered_peers() {
         Arc::new(FixtureAdapter),
         Arc::new(FixtureFleetProvider),
     ));
-    let cmd = parse_command_str("watch peer.inventory where health=attention take 1 within 2s")
-        .unwrap();
+    let cmd =
+        parse_command_str("watch peer.inventory where health=attention take 1 within 2s").unwrap();
     let S2Command::Watch(spec) = cmd else {
         panic!("expected Watch");
     };
@@ -1110,7 +1184,9 @@ fn host_snapshot_and_diff_end_to_end() {
     let mut modified = snap;
     modified.dram_used_mb -= 512;
     modified.services.insert("Spooler".into(), "up".into());
-    modified.sockets.push("tcp 0.0.0.0:9999 (old-daemon)".into());
+    modified
+        .sockets
+        .push("tcp 0.0.0.0:9999 (old-daemon)".into());
     fs::write(&tmp_path, serde_json::to_string_pretty(&modified).unwrap()).unwrap();
 
     match engine
@@ -1135,8 +1211,8 @@ fn host_snapshot_and_diff_end_to_end() {
 #[test]
 fn evaluate_doctor_maps_should_vs_must_severities_accurately() {
     use s2_spec::{
-        AnomalySeverity, MemoryMedium, RawMemoryPoolAtom, RawSocketAtom,
-        RawStorageVolumeAtom, SocketProto, SocketState,
+        AnomalySeverity, MemoryMedium, RawMemoryPoolAtom, RawSocketAtom, RawStorageVolumeAtom,
+        SocketProto, SocketState,
     };
 
     // 92% memory (#[should]) -> advisory; 96% memory -> critical
@@ -1243,7 +1319,10 @@ fn implicit_and_explicit_this_parse_and_execute_identically() {
     let pairs = [
         ("card", "this card"),
         ("doctor", "this doctor"),
-        ("system.compute.memory.inventory", "this system.compute.memory.inventory"),
+        (
+            "system.compute.memory.inventory",
+            "this system.compute.memory.inventory",
+        ),
         ("snapshot baseline.json", "this snapshot baseline.json"),
         ("diff baseline.json", "this diff baseline.json"),
         (
@@ -1262,12 +1341,15 @@ fn implicit_and_explicit_this_parse_and_execute_identically() {
             "watch system.service.inventory where status=up take 2 within 3s",
             "this watch system.service.inventory where status=up take 2 within 3s",
         ),
-        ("system.compute.memory.inventory also system.storage.volume.inventory", "this system.compute.memory.inventory also system.storage.volume.inventory"),
+        (
+            "system.compute.memory.inventory also system.storage.volume.inventory",
+            "this system.compute.memory.inventory also system.storage.volume.inventory",
+        ),
     ];
 
     for (clean, explicit) in pairs {
-        let parsed_clean = parse_command_str(clean)
-            .unwrap_or_else(|e| panic!("failed to parse `{clean}`: {e}"));
+        let parsed_clean =
+            parse_command_str(clean).unwrap_or_else(|e| panic!("failed to parse `{clean}`: {e}"));
         let parsed_explicit = parse_command_str(explicit)
             .unwrap_or_else(|e| panic!("failed to parse `{explicit}`: {e}"));
         assert_eq!(
@@ -1330,20 +1412,50 @@ fn roster_self_query_never_opens_a_member_tunnel() {
             card.trust = s2_spec::CardTrust::Verified;
             Ok(vec![card])
         }
-        fn supports_wire_query(&self) -> bool { true }
+        fn supports_wire_query(&self) -> bool {
+            true
+        }
         fn remote_exec(&self, _: &MachineCard, _: &str) -> Result<S2Response, S2Error> {
             panic!("unexpected self execution")
         }
     }
     let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(SelfProvider));
-    for cmd in ["fleet/all system.metric.inventory select id,current_value", "fleet/garden card"] {
-        let S2Response::FleetResult { results, failures, .. } = engine.execute_str(cmd).unwrap() else {
+    for cmd in [
+        "fleet/all system.metric.inventory select id,current_value",
+        "fleet/garden card",
+    ] {
+        let S2Response::FleetResult {
+            results, failures, ..
+        } = engine.execute_str(cmd).unwrap()
+        else {
             panic!("expected a fleet response");
         };
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(results.len(), 1);
     }
-    let report = engine.recommend_workload("all", WorkloadSpec::for_profile(WorkloadProfile::Build)).unwrap();
+    for (cmd, reason) in [
+        (
+            "fleet/all set power.policy awake",
+            s2_spec::FleetFailureKind::CapabilityUnavailable,
+        ),
+        (
+            "fleet/garden set power.policy restore --apply",
+            s2_spec::FleetFailureKind::PolicyDenied,
+        ),
+    ] {
+        let S2Response::FleetResult { failures, .. } = engine
+            .for_caller(TrustRing::Local, true)
+            .execute_str(cmd)
+            .unwrap()
+        else {
+            panic!("expected fleet result")
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].kind, reason);
+    }
+    let report = engine
+        .recommend_workload("all", WorkloadSpec::for_profile(WorkloadProfile::Build))
+        .unwrap();
     assert_eq!(report.candidates.len(), 1);
     assert_eq!(report.candidates[0].host, "GARDEN");
 }
@@ -1404,8 +1516,7 @@ impl DeviceAdapter for SocketServiceAdapter {
 impl RuntimeAdapter for SocketServiceAdapter {
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
         use s2_spec::{
-            RawServiceAtom, ServiceExposure, ServiceKind, ServiceRecoveryAction,
-            ServiceStartMode,
+            RawServiceAtom, ServiceExposure, ServiceKind, ServiceRecoveryAction, ServiceStartMode,
         };
         let mut rows = FixtureAdapter.services(None)?;
         rows.push(ServiceRecord::from_atom(RawServiceAtom {
@@ -1523,30 +1634,32 @@ impl MetaAdapter for SocketServiceAdapter {
 
 #[cfg(feature = "media")]
 impl crate::adapter::MediaAdapter for SocketServiceAdapter {
-    fn media_host(&self) -> String { self.info().adapter_id }
-
+    fn media_host(&self) -> String {
+        self.info().adapter_id
+    }
 }
 
 #[test]
 fn lan_cards_filter_by_card_trust_and_ask_intents() {
-    let engine = S2Engine::isolated_with_fleet(
-        Arc::new(FixtureAdapter),
-        Arc::new(FixtureFleetProvider),
-    );
+    let engine =
+        S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
 
     match engine
         .execute_str("peer.inventory where trust=verified orderby id asc")
         .unwrap()
     {
         S2Response::QueryResult {
-            domain, count, rows, ..
+            domain,
+            count,
+            rows,
+            ..
         } => {
             assert_eq!(domain, "system.peer.inventory");
             assert_eq!(count, 2);
-            assert_eq!(rows[0]["id"], "leo-desktop-01");
-            assert_eq!(rows[0]["trust"], "verified");
-            assert_eq!(rows[0]["https_url"], "https://s2.leo-desktop-01.internal");
-            assert_eq!(rows[1]["id"], "test-01");
+            assert_eq!(rows[0]["id"], "test-01");
+            assert_eq!(rows[1]["id"], "workstation-01");
+            assert_eq!(rows[1]["trust"], "verified");
+            assert_eq!(rows[1]["https_url"], "https://s2.workstation-01.internal");
         }
         other => panic!("expected QueryResult, got {other:?}"),
     }
@@ -1557,7 +1670,7 @@ fn lan_cards_filter_by_card_trust_and_ask_intents() {
     {
         S2Response::QueryResult { count, rows, .. } => {
             assert_eq!(count, 1);
-            assert_eq!(rows[0]["id"], "stone-topaz-butte");
+            assert_eq!(rows[0]["id"], "node-small");
             assert_eq!(rows[0]["trust"], "ambient");
         }
         other => panic!("expected QueryResult, got {other:?}"),
@@ -1607,13 +1720,20 @@ fn explain_standalone_and_parse_errors() {
             assert_eq!(report.target, "Spooler");
             assert!(!report.koi_connected);
             assert!(report.verdict.contains("Spooler"));
-            assert!(report.steps.iter().any(|s| {
-                s.axis == "horizontal" && s.layer == "koi" && s.status == "unknown"
-            }));
+            assert!(
+                report.steps.iter().any(|s| {
+                    s.axis == "horizontal" && s.layer == "koi" && s.status == "unknown"
+                })
+            );
             assert!(report.steps.iter().any(|s| {
                 s.axis == "vertical" && s.layer == "s2.services" && s.status == "attention"
             }));
-            assert!(report.inspect_cmds.iter().any(|c| c == "s2 service[Spooler]"));
+            assert!(
+                report
+                    .inspect_cmds
+                    .iter()
+                    .any(|c| c == "s2 service[Spooler]")
+            );
             assert!(report.inspect_cmds.iter().any(|c| c == "s2 doctor"));
         }
         other => panic!("expected Explain, got {other:?}"),
@@ -1630,7 +1750,7 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
         suffix: "internal".into(),
         machine_name: "node-zero".into(),
         s2_https_url: Some("https://s2.node-zero.internal".into()),
-        verified_machines: vec!["node-zero".into(), "leo-desktop-01".into()],
+        verified_machines: vec!["node-zero".into(), "workstation-01".into()],
         uninstrumented_machines: Vec::new(),
         local_routes: vec![
             KoiRouteInfo {
@@ -1680,8 +1800,18 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
     match engine.execute_str("explain substrate").unwrap() {
         S2Response::Explain(report) => {
             assert!(report.koi_connected);
-            assert!(report.steps.iter().any(|s| s.axis == "horizontal" && s.layer == "koi.route"));
-            assert!(report.steps.iter().any(|s| s.axis == "horizontal" && s.layer == "koi.dns"));
+            assert!(
+                report
+                    .steps
+                    .iter()
+                    .any(|s| s.axis == "horizontal" && s.layer == "koi.route")
+            );
+            assert!(
+                report
+                    .steps
+                    .iter()
+                    .any(|s| s.axis == "horizontal" && s.layer == "koi.dns")
+            );
             assert!(report.steps.iter().any(|s| {
                 s.axis == "vertical" && s.layer == "s2.sockets" && s.detail.contains("7722")
             }));
@@ -1691,8 +1821,18 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
             assert!(report.steps.iter().any(|s| {
                 s.axis == "vertical" && s.layer == "s2.services" && s.detail.contains("my-api")
             }));
-            assert!(report.inspect_cmds.iter().any(|c| c == "s2 system.network.socket.inventory where port=7722"));
-            assert!(report.inspect_cmds.iter().any(|c| c == "s2 service[my-api]"));
+            assert!(
+                report
+                    .inspect_cmds
+                    .iter()
+                    .any(|c| c == "s2 system.network.socket.inventory where port=7722")
+            );
+            assert!(
+                report
+                    .inspect_cmds
+                    .iter()
+                    .any(|c| c == "s2 service[my-api]")
+            );
         }
         other => panic!("expected Explain, got {other:?}"),
     }
@@ -1703,24 +1843,43 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
             assert!(report.koi_connected);
             assert!(report.verdict.starts_with("Unreachable:"));
             assert!(report.steps.iter().any(|s| {
-                s.axis == "vertical" && s.layer == "s2.sockets" && s.status == "missing" && s.detail.contains("19999")
+                s.axis == "vertical"
+                    && s.layer == "s2.sockets"
+                    && s.status == "missing"
+                    && s.detail.contains("19999")
             }));
         }
         other => panic!("expected Explain, got {other:?}"),
     }
 
     // 4. MutationReceipt.horizontal_routes populated for runtime service (`docker`) -> all local routes
-    match engine.execute_str("run service/docker.restart --dry-run").unwrap() {
+    match engine
+        .execute_str("run service/docker.restart --dry-run")
+        .unwrap()
+    {
         S2Response::Mutation(receipt) => {
             assert_eq!(receipt.horizontal_routes.len(), 2);
-            assert!(receipt.horizontal_routes.iter().any(|r| r.contains("https://substrate.node-zero.internal")));
-            assert!(receipt.horizontal_routes.iter().any(|r| r.contains("https://ghost-app.node-zero.internal")));
+            assert!(
+                receipt
+                    .horizontal_routes
+                    .iter()
+                    .any(|r| r.contains("https://substrate.node-zero.internal"))
+            );
+            assert!(
+                receipt
+                    .horizontal_routes
+                    .iter()
+                    .any(|r| r.contains("https://ghost-app.node-zero.internal"))
+            );
         }
         other => panic!("expected Mutation, got {other:?}"),
     }
 
     // 5. MutationReceipt.horizontal_routes populated via listening socket PID match (`my-api` owns PID 4242 -> port 7722)
-    match engine.execute_str("run service/my-api.stop --dry-run").unwrap() {
+    match engine
+        .execute_str("run service/my-api.stop --dry-run")
+        .unwrap()
+    {
         S2Response::Mutation(receipt) => {
             assert_eq!(receipt.horizontal_routes.len(), 1);
             assert!(receipt.horizontal_routes[0].contains("https://substrate.node-zero.internal"));
@@ -1729,7 +1888,10 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
     }
 
     // 6. Unrelated service (`EventLog`) has empty horizontal_routes
-    match engine.execute_str("run service/EventLog.restart --dry-run").unwrap() {
+    match engine
+        .execute_str("run service/EventLog.restart --dry-run")
+        .unwrap()
+    {
         S2Response::Mutation(receipt) => {
             assert!(receipt.horizontal_routes.is_empty());
         }
@@ -1766,10 +1928,20 @@ fn capabilities_linqr_filtering_and_machine_card_namespace_caps() {
         other => panic!("expected QueryResult for capabilities, got {other:?}"),
     }
 
-    match engine.execute_str("this system.capability.inventory where sensitivity=secret count").unwrap() {
+    match engine
+        .execute_str("this system.capability.inventory where sensitivity=secret count")
+        .unwrap()
+    {
         S2Response::ScalarCount { domain, count } => {
             assert_eq!(domain, "system.capability.inventory");
-            assert_eq!(count as usize, engine.reconciled_capabilities(TrustRing::Local,false).iter().filter(|d|d.sensitivity==NamespaceSensitivity::Secret).count());
+            assert_eq!(
+                count as usize,
+                engine
+                    .reconciled_capabilities(TrustRing::Local, false)
+                    .iter()
+                    .filter(|d| d.sensitivity == NamespaceSensitivity::Secret)
+                    .count()
+            );
         }
         other => panic!("expected ScalarCount, got {other:?}"),
     }
@@ -1806,7 +1978,10 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         }
         other => panic!("expected NamespaceRead, got {other:?}"),
     }
-    match engine.execute_str("this get audio.playback.volume").unwrap() {
+    match engine
+        .execute_str("this get audio.playback.volume")
+        .unwrap()
+    {
         S2Response::NamespaceRead(rep) => {
             assert_eq!(rep.namespace, "system.audio.playback.volume");
             assert_eq!(rep.value, s2_spec::NamespaceValue::Float { value: 0.72 });
@@ -1815,7 +1990,10 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
     }
 
     // 2. Collection LinqR queries including singular `system.audio.device`
-    match engine.execute_str("system.audio.inventory select id,name").unwrap() {
+    match engine
+        .execute_str("system.audio.inventory select id,name")
+        .unwrap()
+    {
         S2Response::QueryResult {
             domain,
             count,
@@ -1824,7 +2002,10 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         } => {
             assert_eq!(domain, "system.audio.inventory");
             assert_eq!(count, 5);
-            assert!(rows.iter().all(|r| r.get("id").is_some() && r.get("name").is_some()));
+            assert!(
+                rows.iter()
+                    .all(|r| r.get("id").is_some() && r.get("name").is_some())
+            );
         }
         other => panic!("expected QueryResult, got {other:?}"),
     }
@@ -1840,7 +2021,10 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         } => {
             assert_eq!(domain, "system.audio.playback.inventory");
             assert_eq!(count, 3);
-            assert!(rows.iter().any(|r| r.get("id") == Some(&json!("stereo-mix"))));
+            assert!(
+                rows.iter()
+                    .any(|r| r.get("id") == Some(&json!("stereo-mix")))
+            );
         }
         other => panic!("expected QueryResult, got {other:?}"),
     }
@@ -1851,10 +2035,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         .unwrap()
     {
         S2Response::NamespaceRead(rep) => {
-            assert_eq!(
-                rep.namespace,
-                "system.audio.playback/stereo-mix.volume"
-            );
+            assert_eq!(rep.namespace, "system.audio.playback/stereo-mix.volume");
             assert_eq!(rep.value, s2_spec::NamespaceValue::Float { value: 0.65 });
         }
         other => panic!("expected NamespaceRead, got {other:?}"),
@@ -1864,10 +2045,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         .unwrap()
     {
         S2Response::NamespaceReceipt(rec) => {
-            assert_eq!(
-                rec.namespace,
-                "system.audio.playback/stereo-mix.volume"
-            );
+            assert_eq!(rec.namespace, "system.audio.playback/stereo-mix.volume");
             assert_eq!(rec.verb, "set");
             assert!(rec.dry_run);
             assert_eq!(rec.outcome, "planned_dry_run");
@@ -1907,7 +2085,10 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         S2Response::NamespaceReceipt(rec) => {
             assert_eq!(rec.namespace, "system.appearance.background.image");
             assert_eq!(rec.outcome, "applied");
-            assert_eq!(rec.current, Some(json!({"value": "foo.jpg", "fit": "cover"})));
+            assert_eq!(
+                rec.current,
+                Some(json!({"value": "foo.jpg", "fit": "cover"}))
+            );
         }
         other => panic!("expected NamespaceReceipt, got {other:?}"),
     }
@@ -1958,7 +2139,10 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         }
         other => panic!("expected QueryResult, got {other:?}"),
     }
-    match engine.execute_str("get clipboard.content image/png").unwrap() {
+    match engine
+        .execute_str("get clipboard.content image/png")
+        .unwrap()
+    {
         S2Response::NamespaceRead(rep) => {
             assert_eq!(rep.namespace, "system.clipboard.content");
             assert_eq!(rep.sensitivity, s2_spec::NamespaceSensitivity::Secret);
@@ -2002,7 +2186,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
     match engine.execute_str("describe audio").unwrap() {
         S2Response::DescribeDomain(desc) => {
             assert_eq!(desc.domain, "system.audio");
-            assert!(desc.fields.iter().any(|f|f.name=="count"));
+            assert!(desc.fields.iter().any(|f| f.name == "count"));
         }
         other => panic!("expected DescribeNamespace, got {other:?}"),
     }
@@ -2023,10 +2207,13 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
 #[cfg(feature = "fleet")]
 #[test]
 fn capability_unavailable_enriches_siblings_and_fleet_routes_namespaces() {
-    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
+    let engine =
+        S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
 
-    for target in ["audio.equalizer","power.unregistered","notify.toast"]{
-        assert!(matches!(engine.execute_str(&format!("get {target}")),Err(S2Error::Parse{message,hint}) if message.contains(target)&&hint.contains("describe")));
+    for target in ["audio.equalizer", "power.unregistered", "notify.toast"] {
+        assert!(
+            matches!(engine.execute_str(&format!("get {target}")),Err(S2Error::Parse{message,hint}) if message.contains(target)&&hint.contains("describe"))
+        );
     }
     // Fleet routing for `fleet/all get clock` and `fleet/test-01 set audio.playback.volume 0.5 --dry-run`
     match engine.execute_str("fleet/all get clock").unwrap() {
@@ -2069,15 +2256,19 @@ fn capability_unavailable_enriches_siblings_and_fleet_routes_namespaces() {
     let ask_clip = engine.ask("clipboard mime formats");
     assert!(ask_clip.matches.iter().any(|m| m.cli.contains("clipboard")));
     let ask_spec = engine.ask("audio spectrum visualizer frequency bands");
-    assert!(ask_spec
-        .matches
-        .iter()
-        .any(|m| m.cli.contains("audio.playback.spectrum")));
+    assert!(
+        ask_spec
+            .matches
+            .iter()
+            .any(|m| m.cli.contains("audio.playback.spectrum"))
+    );
     let ask_policy = engine.ask("trust ring capability policy exposure");
-    assert!(ask_policy
-        .matches
-        .iter()
-        .any(|m| m.cli.contains("exposure")));
+    assert!(
+        ask_policy
+            .matches
+            .iter()
+            .any(|m| m.cli.contains("exposure"))
+    );
 }
 
 #[cfg(feature = "media")]
@@ -2095,7 +2286,10 @@ fn pure_rust_fft_separates_100hz_bass_from_8khz_treble() {
     let bass_mags = fft_512_magnitudes(&bass_samples);
     let (b_bass, _b_mid, b_treble, b_centroid) = compute_spectral_summary(&bass_mags, sr);
     assert!(b_bass > 0.80, "expected strong 100Hz bass, got {b_bass}");
-    assert!(b_treble < 0.05, "expected near-zero treble for 100Hz sine, got {b_treble}");
+    assert!(
+        b_treble < 0.05,
+        "expected near-zero treble for 100Hz sine, got {b_treble}"
+    );
     assert!(
         (60..=220).contains(&b_centroid),
         "expected centroid near 100Hz, got {b_centroid}"
@@ -2106,9 +2300,18 @@ fn pure_rust_fft_separates_100hz_bass_from_8khz_treble() {
 
     let treble_mags = fft_512_magnitudes(&treble_samples);
     let (t_bass, t_mid, t_treble, t_centroid) = compute_spectral_summary(&treble_mags, sr);
-    assert!(t_treble > 0.80, "expected strong 8kHz treble, got {t_treble}");
-    assert!(t_bass < 0.05, "expected near-zero bass for 8kHz sine, got {t_bass}");
-    assert!(t_mid < 0.05, "expected near-zero mid for 8kHz sine, got {t_mid}");
+    assert!(
+        t_treble > 0.80,
+        "expected strong 8kHz treble, got {t_treble}"
+    );
+    assert!(
+        t_bass < 0.05,
+        "expected near-zero bass for 8kHz sine, got {t_bass}"
+    );
+    assert!(
+        t_mid < 0.05,
+        "expected near-zero mid for 8kHz sine, got {t_mid}"
+    );
     assert!(
         (7_200..=8_800).contains(&t_centroid),
         "expected centroid near 8000Hz, got {t_centroid}"
@@ -2266,7 +2469,10 @@ fn audio_tap_hub_shares_single_tap_and_stops_on_last_drop() {
     }
 
     impl RuntimeAdapter for CountingAudioAdapter {
-        fn services(&self, point_key: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+        fn services(
+            &self,
+            point_key: Option<&str>,
+        ) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
             FixtureAdapter.services(point_key)
         }
 
@@ -2304,7 +2510,9 @@ fn audio_tap_hub_shares_single_tap_and_stops_on_last_drop() {
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for CountingAudioAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
         fn start_audio_capture(
             &self,
             _device_key: Option<&str>,
@@ -2345,14 +2553,26 @@ fn audio_tap_hub_shares_single_tap_and_stops_on_last_drop() {
 
     assert_eq!(hub.active_tap_count(), 0);
 
-    let sub1 = hub.subscribe(&adapter, None, AudioDirection::Playback).unwrap();
-    let sub2 = hub.subscribe(&adapter, None, AudioDirection::Playback).unwrap();
-    assert_eq!(starts.load(Ordering::SeqCst), 1, "expected ONE shared OS tap");
+    let sub1 = hub
+        .subscribe(&adapter, None, AudioDirection::Playback)
+        .unwrap();
+    let sub2 = hub
+        .subscribe(&adapter, None, AudioDirection::Playback)
+        .unwrap();
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "expected ONE shared OS tap"
+    );
     assert_eq!(hub.active_tap_count(), 1);
     assert_eq!(sub1.shared_subscriber_count(), 2);
 
     drop(sub1);
-    assert_eq!(stops.load(Ordering::SeqCst), 0, "tap must stay alive while sub2 exists");
+    assert_eq!(
+        stops.load(Ordering::SeqCst),
+        0,
+        "tap must stay alive while sub2 exists"
+    );
     assert_eq!(hub.active_tap_count(), 1);
 
     drop(sub2);
@@ -2394,18 +2614,33 @@ async fn watch_audio_spectrum_end_to_end_and_policy_exposure() {
                 .find(|r| r["namespace"] == "system.clipboard")
                 .expect("system.clipboard capability row");
             assert_eq!(clip_row["exposure"], "r:local");
-            let content = rows.iter().find(|r|r["namespace"]=="system.clipboard.content").unwrap();
-            assert_eq!(content["exposure"],"r:local w:local");
+            let content = rows
+                .iter()
+                .find(|r| r["namespace"] == "system.clipboard.content")
+                .unwrap();
+            assert_eq!(content["exposure"], "r:local w:local");
         }
         other => panic!("expected QueryResult, got {other:?}"),
     }
 
     // Verify S2Engine::check_policy enforcement
-    assert!(engine
-        .check_policy("system.audio.playback.spectrum", PolicyVerb::Stream, TrustRing::Mesh, false)
-        .is_ok());
+    assert!(
+        engine
+            .check_policy(
+                "system.audio.playback.spectrum",
+                PolicyVerb::Stream,
+                TrustRing::Mesh,
+                false
+            )
+            .is_ok()
+    );
     assert!(matches!(
-        engine.check_policy("system.audio.playback.spectrum", PolicyVerb::Stream, TrustRing::Lan, false),
+        engine.check_policy(
+            "system.audio.playback.spectrum",
+            PolicyVerb::Stream,
+            TrustRing::Lan,
+            false
+        ),
         Err(S2Error::PolicyDenied(_))
     ));
 
@@ -2539,7 +2774,10 @@ async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
                     assert_eq!(text, None);
                     assert_eq!(bytes, raw_bytes.len() as u64);
                     assert!(preview.starts_with("image/png 320x180 (rgb, "));
-                    assert_eq!(&raw_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                    assert_eq!(
+                        &raw_bytes[0..8],
+                        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+                    );
                 }
                 other => panic!("expected Blob, got {other:?}"),
             }
@@ -2563,7 +2801,10 @@ async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
                 } => {
                     assert_eq!(mime, "image/png");
                     assert!(preview.starts_with("image/png 160x90 (gray, "));
-                    assert_eq!(&raw_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                    assert_eq!(
+                        &raw_bytes[0..8],
+                        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+                    );
                     assert_eq!(raw_bytes[25], 0);
                 }
                 other => panic!("expected Blob, got {other:?}"),
@@ -2588,7 +2829,10 @@ async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
                 } => {
                     assert_eq!(mime, "image/png");
                     assert!(preview.starts_with("image/png 160x90 (gray, "));
-                    assert_eq!(&raw_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                    assert_eq!(
+                        &raw_bytes[0..8],
+                        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+                    );
                     // IHDR color type at offset 8 (sig) + 4 (len) + 4 (type) + 9 = 25 -> 0 (gray)
                     assert_eq!(raw_bytes[25], 0);
                 }
@@ -2599,10 +2843,9 @@ async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
     }
 
     // 5. `watch display.capture width=128 mode=gray take 2 every 20ms within 2s`
-    let cmd = parse_command_str(
-        "watch display.capture width=128 mode=gray take 2 every 20ms within 2s",
-    )
-    .unwrap();
+    let cmd =
+        parse_command_str("watch display.capture width=128 mode=gray take 2 every 20ms within 2s")
+            .unwrap();
     let spec = match cmd {
         S2Command::Watch(spec) => spec,
         other => panic!("expected Watch command, got {other:?}"),
@@ -2653,9 +2896,19 @@ async fn display_monitors_capture_preview_and_watch_stream_end_to_end() {
 
     // 7. Cold `ask` resolves display intents
     let ask_shot = engine.ask("take a screenshot of my display");
-    assert!(ask_shot.matches.iter().any(|m| m.cli.contains("display.capture")));
+    assert!(
+        ask_shot
+            .matches
+            .iter()
+            .any(|m| m.cli.contains("display.capture"))
+    );
     let ask_mon = engine.ask("list connected monitors resolution refresh hz");
-    assert!(ask_mon.matches.iter().any(|m| m.cli.contains("display.inventory")));
+    assert!(
+        ask_mon
+            .matches
+            .iter()
+            .any(|m| m.cli.contains("display.inventory"))
+    );
 }
 
 #[cfg(feature = "media")]
@@ -2671,13 +2924,19 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
         S2Command::Query(dq) => {
             assert_eq!(dq.domain, ResourcePath::PROCESS_INVENTORY);
             assert_eq!(dq.wire_query.take, Some(5));
-            assert_eq!(dq.output_format, Some(S2OutputFormat::Wire(WireFormat::Protobuf)));
+            assert_eq!(
+                dq.output_format,
+                Some(S2OutputFormat::Wire(WireFormat::Protobuf))
+            );
         }
         other => panic!("expected Query, got {other:?}"),
     }
     match parse_command_str("system.service.inventory where status=up as ndjson").unwrap() {
         S2Command::Query(dq) => {
-            assert_eq!(dq.output_format, Some(S2OutputFormat::Wire(WireFormat::Ndjson)));
+            assert_eq!(
+                dq.output_format,
+                Some(S2OutputFormat::Wire(WireFormat::Ndjson))
+            );
         }
         other => panic!("expected Query, got {other:?}"),
     }
@@ -2730,7 +2989,10 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
             let target = spec.spectrum.expect("spectrum target");
             assert_eq!(target.options.bins, 32);
             assert_eq!(spec.interval, Duration::from_millis(16));
-            assert_eq!(spec.output_format, Some(S2OutputFormat::Wire(WireFormat::Cbor)));
+            assert_eq!(
+                spec.output_format,
+                Some(S2OutputFormat::Wire(WireFormat::Cbor))
+            );
         }
         other => panic!("expected Watch, got {other:?}"),
     }
@@ -2746,8 +3008,9 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
     assert!(proto.contains("syntax = \"proto3\";"));
     assert!(proto.contains("message ProcessRecord"));
 
-    let S2Response::QueryResult { rows, .. } =
-        engine.execute_str("system.process.inventory take 3").unwrap()
+    let S2Response::QueryResult { rows, .. } = engine
+        .execute_str("system.process.inventory take 3")
+        .unwrap()
     else {
         panic!("expected QueryResult");
     };
@@ -2762,14 +3025,15 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
         .unwrap();
     assert!(!pb_bytes.is_empty());
     assert!(!cbor_bytes.is_empty());
-    assert_eq!(ndjson_bytes.iter().filter(|&&b| b == b'\n').count(), rows.len());
+    assert_eq!(
+        ndjson_bytes.iter().filter(|&&b| b == b'\n').count(),
+        rows.len()
+    );
 
     // 5. `get display.preview` (auto -> rust/deflate-png) compresses far smaller than `compression=none` (rust/raw-png)
     let auto_bytes = match engine.execute_str("get display.preview").unwrap() {
         S2Response::NamespaceRead(rep) => match rep.value {
-            NamespaceValue::Blob {
-                bytes, preview, ..
-            } => {
+            NamespaceValue::Blob { bytes, preview, .. } => {
                 assert!(preview.contains("rust/deflate-png"), "preview: {preview}");
                 bytes
             }
@@ -2782,9 +3046,7 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
         .unwrap()
     {
         S2Response::NamespaceRead(rep) => match rep.value {
-            NamespaceValue::Blob {
-                bytes, preview, ..
-            } => {
+            NamespaceValue::Blob { bytes, preview, .. } => {
                 assert!(preview.contains("rust/raw-png"), "preview: {preview}");
                 bytes
             }
@@ -2823,10 +3085,26 @@ async fn hot_codec_as_format_compression_and_zero_base64_display_raw_stream() {
 #[test]
 fn parse_watch_command_supports_tier0_namespaces_and_aliases() {
     let cases = [
-        ("watch audio.inventory", "system.audio.inventory", "system.audio.inventory"),
-        ("watch audio.inventory", "system.audio.inventory", "system.audio.inventory"),
-        ("watch system.audio.inventory", "system.audio.inventory", "system.audio.inventory"),
-        ("watch system.audio.inventory", "system.audio.inventory", "system.audio.inventory"),
+        (
+            "watch audio.inventory",
+            "system.audio.inventory",
+            "system.audio.inventory",
+        ),
+        (
+            "watch audio.inventory",
+            "system.audio.inventory",
+            "system.audio.inventory",
+        ),
+        (
+            "watch system.audio.inventory",
+            "system.audio.inventory",
+            "system.audio.inventory",
+        ),
+        (
+            "watch system.audio.inventory",
+            "system.audio.inventory",
+            "system.audio.inventory",
+        ),
         (
             "watch audio.playback.inventory",
             "system.audio.playback.inventory",
@@ -2908,11 +3186,15 @@ fn parse_watch_command_supports_tier0_namespaces_and_aliases() {
     );
 
     // `watch clipboard changes_only` & `watch appearance` control clauses + suffix syntax
-    let clipboard = match parse_command_str("watch clipboard changes_only take 2 every 100ms").unwrap() {
-        S2Command::Watch(spec) => spec,
-        other => panic!("expected Watch, got {other:?}"),
-    };
-    assert_eq!(clipboard.namespace.as_ref().unwrap().canonical, "system.clipboard");
+    let clipboard =
+        match parse_command_str("watch clipboard changes_only take 2 every 100ms").unwrap() {
+            S2Command::Watch(spec) => spec,
+            other => panic!("expected Watch, got {other:?}"),
+        };
+    assert_eq!(
+        clipboard.namespace.as_ref().unwrap().canonical,
+        "system.clipboard"
+    );
     assert!(clipboard.no_initial);
     assert_eq!(clipboard.take, Some(2));
     assert_eq!(clipboard.interval, Duration::from_millis(100));
@@ -2925,7 +3207,10 @@ fn parse_watch_command_supports_tier0_namespaces_and_aliases() {
         S2Command::Watch(spec) => spec,
         other => panic!("expected Watch, got {other:?}"),
     };
-    assert_eq!(app.namespace.as_ref().unwrap().canonical, "system.appearance");
+    assert_eq!(
+        app.namespace.as_ref().unwrap().canonical,
+        "system.appearance"
+    );
     assert!(app.no_initial);
     assert_eq!(app.interval, Duration::from_secs(2));
     assert_eq!(app.within, Some(Duration::from_secs(10)));
@@ -3212,8 +3497,9 @@ async fn stream_watch_namespace_os_pushed_deltas_via_wait_namespace_event() {
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for PushNamespaceAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     let mock = Arc::new(PushNamespaceAdapter {
@@ -3221,7 +3507,9 @@ async fn stream_watch_namespace_os_pushed_deltas_via_wait_namespace_event() {
         appearance_polls: AtomicUsize::new(0),
         waited_namespaces: Mutex::new(Vec::new()),
     });
-    let engine = Arc::new(S2Engine::isolated(Arc::clone(&mock) as Arc<dyn SystemAdapter>));
+    let engine = Arc::new(S2Engine::isolated(
+        Arc::clone(&mock) as Arc<dyn SystemAdapter>
+    ));
 
     // Audio devices `changes_only` detects `changed` (volume), `added` (usb-dac), `removed` (bt-headset)
     let audio_spec = match parse_command_str(
@@ -3259,8 +3547,7 @@ async fn stream_watch_namespace_os_pushed_deltas_via_wait_namespace_event() {
 
     // Appearance `changes_only` detects theme dark -> light
     let app_spec =
-        match parse_command_str("watch appearance changes_only take 1 every 5s within 2s")
-            .unwrap()
+        match parse_command_str("watch appearance changes_only take 1 every 5s within 2s").unwrap()
         {
             S2Command::Watch(spec) => spec,
             other => panic!("expected Watch, got {other:?}"),
@@ -3360,7 +3647,9 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for SelfHealingAudioAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
         fn start_audio_capture(
             &self,
             _device_key: Option<&str>,
@@ -3492,7 +3781,10 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
             Err(_) => break,
         }
     }
-    assert!(closed, "fatal re-attach error must close subscriber stream cleanly");
+    assert!(
+        closed,
+        "fatal re-attach error must close subscriber stream cleanly"
+    );
     assert_eq!(
         fatal_attempts.load(Ordering::SeqCst),
         2,
@@ -3559,7 +3851,9 @@ fn system_events_parse_watch_and_proto_schema() {
     );
 
     let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
-    let proto = engine.proto_schema("events").expect("proto schema for events");
+    let proto = engine
+        .proto_schema("events")
+        .expect("proto schema for events");
     assert!(proto.contains("syntax = \"proto3\";"));
     assert!(proto.contains("message SystemEventRecord"));
     assert!(proto.contains("SystemEventRecordBatch"));
@@ -3611,7 +3905,10 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
     }
 
     impl RuntimeAdapter for MockOsEventsAdapter {
-        fn services(&self, point_key: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+        fn services(
+            &self,
+            point_key: Option<&str>,
+        ) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
             FixtureAdapter.services(point_key)
         }
 
@@ -3659,8 +3956,9 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for MockOsEventsAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     let (tx, _) = tokio::sync::broadcast::channel(32);
@@ -3750,7 +4048,10 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
     assert_eq!(collected[0].row["category"], "audio.inventory");
     assert_eq!(collected[0].row["event"], "connect");
     assert_eq!(collected[0].row["target"], "bt-headset");
-    assert!(collected[0].row.get("source").is_none(), "select should omit unselected fields");
+    assert!(
+        collected[0].row.get("source").is_none(),
+        "select should omit unselected fields"
+    );
 
     assert_eq!(collected[1].domain, "system.events");
     assert_eq!(collected[1].event, StreamEventKind::added);
@@ -3802,7 +4103,10 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
     }
 
     impl RuntimeAdapter for MutatingReconcileAdapter {
-        fn services(&self, point_key: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+        fn services(
+            &self,
+            point_key: Option<&str>,
+        ) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
             let mut svcs = FixtureAdapter.services(point_key)?;
             if self.flipped.load(Ordering::SeqCst)
                 && let Some(spooler) = svcs.iter_mut().find(|s| s.id == "Spooler")
@@ -3867,8 +4171,9 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for MutatingReconcileAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     let flipped = Arc::new(AtomicBool::new(false));
@@ -3921,35 +4226,58 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
         tx: tokio::sync::broadcast::Sender<SystemEventRecord>,
     }
     impl HostAdapter for LaggingEventsAdapter {
-        fn info(&self) -> AdapterInfo { FixtureAdapter.info() }
+        fn info(&self) -> AdapterInfo {
+            FixtureAdapter.info()
+        }
 
-        fn host_facts(&self) -> Result<HostFacts, S2Error> { FixtureAdapter.host_facts() }
+        fn host_facts(&self) -> Result<HostFacts, S2Error> {
+            FixtureAdapter.host_facts()
+        }
     }
 
     impl ComputeAdapter for LaggingEventsAdapter {
-        fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> { FixtureAdapter.memory_pools() }
+        fn memory_pools(&self) -> Result<Vec<s2_spec::MemoryPool>, S2Error> {
+            FixtureAdapter.memory_pools()
+        }
     }
 
     impl StorageAdapter for LaggingEventsAdapter {
-        fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> { FixtureAdapter.storage_volumes() }
+        fn storage_volumes(&self) -> Result<Vec<s2_spec::StorageVolume>, S2Error> {
+            FixtureAdapter.storage_volumes()
+        }
     }
 
     impl DeviceAdapter for LaggingEventsAdapter {
-        fn devices(&self) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> { FixtureAdapter.devices() }
+        fn devices(
+            &self,
+        ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+            FixtureAdapter.devices()
+        }
     }
 
     impl RuntimeAdapter for LaggingEventsAdapter {
-        fn services(&self, k: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> { FixtureAdapter.services(k) }
+        fn services(&self, k: Option<&str>) -> Result<Vec<s2_spec::ServiceRecord>, S2Error> {
+            FixtureAdapter.services(k)
+        }
 
-        fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> { FixtureAdapter.processes() }
+        fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
+            FixtureAdapter.processes()
+        }
 
-        fn service_verb(&self, id: &str, v: s2_spec::ServiceVerb, d: bool) -> Result<MutationReceipt, S2Error> {
+        fn service_verb(
+            &self,
+            id: &str,
+            v: s2_spec::ServiceVerb,
+            d: bool,
+        ) -> Result<MutationReceipt, S2Error> {
             FixtureAdapter.service_verb(id, v, d)
         }
     }
 
     impl NetworkAdapter for LaggingEventsAdapter {
-        fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> { FixtureAdapter.sockets() }
+        fn sockets(&self) -> Result<Vec<s2_spec::SocketBinding>, S2Error> {
+            FixtureAdapter.sockets()
+        }
     }
 
     impl PowerAdapter for LaggingEventsAdapter {}
@@ -3959,17 +4287,22 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
     impl DesktopAdapter for LaggingEventsAdapter {}
 
     impl MetaAdapter for LaggingEventsAdapter {
-        fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> { FixtureAdapter.metrics() }
+        fn metrics(&self) -> Result<Vec<s2_spec::MetricSample>, S2Error> {
+            FixtureAdapter.metrics()
+        }
 
-        fn subscribe_system_events(&self) -> Option<tokio::sync::broadcast::Receiver<SystemEventRecord>> {
+        fn subscribe_system_events(
+            &self,
+        ) -> Option<tokio::sync::broadcast::Receiver<SystemEventRecord>> {
             Some(self.tx.subscribe())
         }
     }
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for LaggingEventsAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     let (lag_tx, _) = tokio::sync::broadcast::channel(2);
@@ -4009,8 +4342,8 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
 #[test]
 fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card() {
     use s2_spec::{
-        CapabilityAvailability, CapabilityStatus, ElevationLevel, SetupCheckItem,
-        SetupItemStatus, display_namespace_descriptors, wave1_namespace_descriptors,
+        CapabilityAvailability, CapabilityStatus, ElevationLevel, SetupCheckItem, SetupItemStatus,
+        display_namespace_descriptors, wave1_namespace_descriptors,
     };
 
     struct ReconcileFixtureAdapter {
@@ -4149,6 +4482,7 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
             );
             caps.extend(display_namespace_descriptors("linux/headless"));
             caps.push(NamespaceDescriptor {
+                ops: Vec::new(),
                 namespace: "system.power.reboot".into(),
                 monikers: "power".into(),
                 kind: NamespaceKind::Action,
@@ -4170,8 +4504,9 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for ReconcileFixtureAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     let adapter = Arc::new(ReconcileFixtureAdapter {
@@ -4206,10 +4541,13 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
         .describe_namespace(&NamespacePath::parse("display.capture").unwrap())
         .unwrap();
     #[cfg(feature = "media")]
-    assert_eq!(disp_desc.availability.status, CapabilityStatus::SessionUnavailable);
+    assert_eq!(
+        disp_desc.availability.status,
+        CapabilityStatus::SessionUnavailable
+    );
     #[cfg(not(feature = "media"))]
     assert_eq!(disp_desc.availability.status, CapabilityStatus::Unsupported);
-    assert_eq!(disp_desc.availability.session_available,Some(false));
+    assert_eq!(disp_desc.availability.session_available, Some(false));
     assert_eq!(
         disp_desc.availability.setup_item_id.as_deref(),
         Some("media.ffmpeg")
@@ -4221,8 +4559,11 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
         .describe_namespace(&NamespacePath::parse("audio.playback.volume").unwrap())
         .unwrap();
     let audio_row = row_by_ns("system.audio.playback.volume");
-    assert_eq!(audio_desc.availability.status, CapabilityStatus::SessionUnavailable);
-    assert_eq!(audio_desc.availability.hardware_present,None);
+    assert_eq!(
+        audio_desc.availability.status,
+        CapabilityStatus::SessionUnavailable
+    );
+    assert_eq!(audio_desc.availability.hardware_present, None);
     assert_eq!(audio_row["status"], "session_unavailable");
 
     // Appearance with `unsupported` backend -> Unsupported
@@ -4244,10 +4585,11 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
         },
     );
     engine.set_policy(restricted_policy);
-    let cap_rows: Vec<serde_json::Value> = match engine.execute_str("system.capability.inventory").unwrap() {
-        S2Response::QueryResult { rows, .. } => rows,
-        other => panic!("expected capabilities QueryResult, got {other:?}"),
-    };
+    let cap_rows: Vec<serde_json::Value> =
+        match engine.execute_str("system.capability.inventory").unwrap() {
+            S2Response::QueryResult { rows, .. } => rows,
+            other => panic!("expected capabilities QueryResult, got {other:?}"),
+        };
     let row_by_ns = |ns: &str| -> serde_json::Value {
         cap_rows
             .iter()
@@ -4261,9 +4603,15 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
         .describe_namespace(&NamespacePath::parse("power.reboot").unwrap())
         .unwrap();
     let reboot_row = row_by_ns("system.power.reboot");
-    assert_eq!(reboot_desc.availability.status, CapabilityStatus::PermissionDenied);
+    assert_eq!(
+        reboot_desc.availability.status,
+        CapabilityStatus::PermissionDenied
+    );
     assert!(!reboot_desc.availability.caller_permitted);
-    assert_eq!(reboot_desc.availability.setup_item_id.as_deref(), Some("priv.sudo"));
+    assert_eq!(
+        reboot_desc.availability.setup_item_id.as_deref(),
+        Some("priv.sudo")
+    );
     assert_eq!(reboot_row["status"], "permission_denied");
     assert_eq!(reboot_row["caller_permitted"], false);
     assert_eq!(reboot_row["setup_item_id"], "priv.sudo");
@@ -4286,7 +4634,10 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
             false,
         )
         .unwrap();
-    assert_eq!(remote_clip.availability.status, CapabilityStatus::PermissionDenied);
+    assert_eq!(
+        remote_clip.availability.status,
+        CapabilityStatus::PermissionDenied
+    );
     assert!(!remote_clip.availability.caller_permitted);
 
     // MachineCard MUST NOT advertise unavailable subsystems (`system.display`, `system.audio`,
@@ -4297,11 +4648,31 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
     };
     let advertised: Vec<&str> = card.caps.iter().map(String::as_str).collect();
     assert!(advertised.contains(&"system.clock"), "caps={:?}", card.caps);
-    assert!(advertised.contains(&"system.clipboard"), "caps={:?}", card.caps);
-    assert!(!advertised.contains(&"system.display"), "caps={:?}", card.caps);
-    assert!(!advertised.contains(&"system.audio"), "caps={:?}", card.caps);
-    assert!(!advertised.contains(&"system.appearance"), "caps={:?}", card.caps);
-    assert!(!advertised.contains(&"system.power"), "caps={:?}", card.caps);
+    assert!(
+        advertised.contains(&"system.clipboard"),
+        "caps={:?}",
+        card.caps
+    );
+    assert!(
+        !advertised.contains(&"system.display"),
+        "caps={:?}",
+        card.caps
+    );
+    assert!(
+        !advertised.contains(&"system.audio"),
+        "caps={:?}",
+        card.caps
+    );
+    assert!(
+        !advertised.contains(&"system.appearance"),
+        "caps={:?}",
+        card.caps
+    );
+    assert!(
+        !advertised.contains(&"system.power"),
+        "caps={:?}",
+        card.caps
+    );
 
     // Setup was strictly read-only inspection (probed, never auto-applied).
     assert!(adapter.setup_calls.load(Ordering::Acquire) >= 1);
@@ -4391,9 +4762,19 @@ fn s2_04_mixed_boolean_vram_pruning_and_coverage_safety() {
 
     let fleet = Arc::new(PruningTestFleet {
         cards: vec![
-            mk_card("gpu-confirmed", 24_576, "RTX 4090", CoverageState::Available),
+            mk_card(
+                "gpu-confirmed",
+                24_576,
+                "RTX 4090",
+                CoverageState::Available,
+            ),
             mk_card("cpu-only-confirmed", 0, "none", CoverageState::Available),
-            mk_card("unmeasured-gpu", 0, "AMD Radeon RX 7900 XTX", CoverageState::Available),
+            mk_card(
+                "unmeasured-gpu",
+                0,
+                "AMD Radeon RX 7900 XTX",
+                CoverageState::Available,
+            ),
             mk_card("partial-coverage", 0, "none", CoverageState::Partial),
             mk_card("stale-coverage", 0, "none", CoverageState::Stale),
         ],
@@ -4418,7 +4799,10 @@ fn s2_04_mixed_boolean_vram_pruning_and_coverage_safety() {
                     5,
                     "`{non_pruning_cmd}` must NOT prune any peer, skipped={skipped_hosts:?}"
                 );
-                assert!(skipped_hosts.is_empty(), "`{non_pruning_cmd}` skipped={skipped_hosts:?}");
+                assert!(
+                    skipped_hosts.is_empty(),
+                    "`{non_pruning_cmd}` skipped={skipped_hosts:?}"
+                );
                 assert_eq!(peer_outcomes.len(), 5);
             }
             other => panic!("expected FleetResult for `{non_pruning_cmd}`, got {other:?}"),
@@ -4543,9 +4927,14 @@ fn s2_04_bounded_fleet_fanout_respects_max_concurrency_and_order() {
         inflight: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
     });
-    let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::clone(&fleet) as Arc<dyn FleetProvider>);
+    let engine = S2Engine::isolated_with_fleet(
+        Arc::new(FixtureAdapter),
+        Arc::clone(&fleet) as Arc<dyn FleetProvider>,
+    );
 
-    let resp = engine.execute_str("fleet/all system.compute.memory.inventory count").unwrap();
+    let resp = engine
+        .execute_str("fleet/all system.compute.memory.inventory count")
+        .unwrap();
     match resp {
         S2Response::FleetResult {
             queried_hosts,
@@ -4741,7 +5130,10 @@ fn s2_04_per_host_vs_global_ordering_limits_aggregation_and_rejections() {
     }
 
     // 4. Global count & exists
-    match engine.execute_str("fleet/all global system.compute.memory.inventory count").unwrap() {
+    match engine
+        .execute_str("fleet/all global system.compute.memory.inventory count")
+        .unwrap()
+    {
         S2Response::FleetResult {
             aggregation: Some(agg),
             ..
@@ -4751,7 +5143,9 @@ fn s2_04_per_host_vs_global_ordering_limits_aggregation_and_rejections() {
         other => panic!("expected global count aggregation, got {other:?}"),
     }
     match engine
-        .execute_str("fleet/all global system.compute.memory.inventory where available_mb ge 15000 exists")
+        .execute_str(
+            "fleet/all global system.compute.memory.inventory where available_mb ge 15000 exists",
+        )
         .unwrap()
     {
         S2Response::FleetResult {
@@ -4763,7 +5157,9 @@ fn s2_04_per_host_vs_global_ordering_limits_aggregation_and_rejections() {
         other => panic!("expected global exists aggregation, got {other:?}"),
     }
     match engine
-        .execute_str("fleet/all global system.compute.memory.inventory where available_mb ge 99999 exists")
+        .execute_str(
+            "fleet/all global system.compute.memory.inventory where available_mb ge 99999 exists",
+        )
         .unwrap()
     {
         S2Response::FleetResult {
@@ -4859,10 +5255,19 @@ fn s2_05_workload_command_parser_ask_and_local_evaluation() {
         );
     }
 
-    for (value, expected) in [("5m", 300), ("2h", 7200), ("8H", 28800), ("1d", 86400), ("30", 30)] {
-        let S2Command::WorkloadRecommend {spec, ..} = parse_command_str(
-            &format!("fleet/all suitable build duration={value} max_age=15s")
-        ).unwrap() else { panic!() };
+    for (value, expected) in [
+        ("5m", 300),
+        ("2h", 7200),
+        ("8H", 28800),
+        ("1d", 86400),
+        ("30", 30),
+    ] {
+        let S2Command::WorkloadRecommend { spec, .. } = parse_command_str(&format!(
+            "fleet/all suitable build duration={value} max_age=15s"
+        ))
+        .unwrap() else {
+            panic!()
+        };
         assert_eq!(spec.duration_secs, Some(expected));
         assert_eq!(spec.max_evidence_age_secs, 15);
     }
@@ -4891,7 +5296,10 @@ fn s2_05_workload_command_parser_ask_and_local_evaluation() {
         ask_workload.matches
     );
     let ask_vram = engine.ask("gpu vram");
-    assert_eq!(ask_vram.matches[0].cli, "s2 system.compute.memory.inventory where medium=vram");
+    assert_eq!(
+        ask_vram.matches[0].cli,
+        "s2 system.compute.memory.inventory where medium=vram"
+    );
 }
 
 #[cfg(feature = "media")]
@@ -5063,7 +5471,10 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
     // 5. `ask` resolves virtual console intent
     let ask_console = engine.ask("linux tty console text screen");
     assert!(
-        ask_console.matches.iter().any(|m| m.cli == "s2 console.screen"),
+        ask_console
+            .matches
+            .iter()
+            .any(|m| m.cli == "s2 console.screen"),
         "expected s2 console in ask matches: {:?}",
         ask_console.matches
     );
@@ -5120,7 +5531,9 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
     }
 
     impl DeviceAdapter for ChangingConsoleAdapter {
-        fn devices(&self) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
+        fn devices(
+            &self,
+        ) -> Result<(Vec<s2_spec::DeviceRecord>, Vec<s2_spec::DeviceExport>), S2Error> {
             FixtureAdapter.devices()
         }
     }
@@ -5190,8 +5603,9 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
 
     #[cfg(feature = "media")]
     impl crate::adapter::MediaAdapter for ChangingConsoleAdapter {
-        fn media_host(&self) -> String { self.info().adapter_id }
-
+        fn media_host(&self) -> String {
+            self.info().adapter_id
+        }
     }
 
     let changing_engine = Arc::new(S2Engine::isolated(Arc::new(ChangingConsoleAdapter {
@@ -5235,7 +5649,12 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
     assert_eq!(desc.backend, "fixture/hostname");
 
     // 2. `get system.host.name`, `get hostname`, bare `system.host.name`, bare `hostname`
-    for cmd in ["get system.host.name", "get hostname", "system.host.name", "hostname"] {
+    for cmd in [
+        "get system.host.name",
+        "get hostname",
+        "system.host.name",
+        "hostname",
+    ] {
         let resp = engine.execute_str(cmd).expect(cmd);
         match resp {
             S2Response::NamespaceRead(rep) => {
@@ -5328,9 +5747,9 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
     ] {
         let res = engine.ask(query);
         assert!(
-            res.matches
-                .iter()
-                .any(|m| m.cli.contains("system.host.name") || m.intent.contains("system.host.name")),
+            res.matches.iter().any(
+                |m| m.cli.contains("system.host.name") || m.intent.contains("system.host.name")
+            ),
             "expected system.host.name in ask matches for `{query}`: {:?}",
             res.matches
         );
@@ -5340,7 +5759,9 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
 #[test]
 fn isolated_engines_share_wake_targets_only_with_their_own_clones() {
     let first = S2Engine::isolated(Arc::new(FixtureAdapter));
-    first.wol_cache().record_host_nics("peer", None, &first.adapter().wol_nics().unwrap());
+    first
+        .wol_cache()
+        .record_host_nics("peer", None, &first.adapter().wol_nics().unwrap());
     assert!(first.clone().wol_cache().lookup_hostname("peer").is_some());
     let second = S2Engine::isolated(Arc::new(FixtureAdapter));
     assert!(second.wol_cache().list().is_empty());
@@ -5350,11 +5771,9 @@ fn isolated_engines_share_wake_targets_only_with_their_own_clones() {
 fn slice1_power_session_substrate_and_wol_end_to_end() {
     let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
     assert!(engine.wol_cache().list().is_empty());
-    engine.wol_cache().record_host_nics(
-        "node-zero",
-        None,
-        &engine.adapter().wol_nics().unwrap(),
-    );
+    engine
+        .wol_cache()
+        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap());
 
     // 1. Power status, reboot_required, and WoL NICs
     match engine.execute_str("get power").unwrap() {
@@ -5364,7 +5783,11 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
                 NamespaceValue::Subtree { entries } => {
                     assert_eq!(entries["reboot_required"], serde_json::json!(true));
                     assert_eq!(entries["supports_suspend"], serde_json::json!(true));
-                    assert!(entries["wol_nics"].as_array().is_some_and(|a| !a.is_empty()));
+                    assert!(
+                        entries["wol_nics"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                    );
                 }
                 other => panic!("expected Subtree, got {other:?}"),
             }
@@ -5376,8 +5799,10 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
         S2Response::NamespaceRead(_)
     ));
     assert!(matches!(
-        engine.execute_str("get power.wake_on_lan.inventory").unwrap(),
-        S2Response::QueryResult{..}
+        engine
+            .execute_str("get power.wake_on_lan.inventory")
+            .unwrap(),
+        S2Response::QueryResult { .. }
     ));
 
     // 2. Power dry-run actions (reboot, shutdown, suspend, cancel, wake by cached hostname)
@@ -5402,7 +5827,7 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
     match engine.execute_str("get session.uptime").unwrap() {
         S2Response::NamespaceRead(rep) => {
             assert_eq!(rep.namespace, "system.session.uptime");
-            assert_eq!(rep.value,NamespaceValue::Integer {value:3720});
+            assert_eq!(rep.value, NamespaceValue::Integer { value: 3720 });
         }
         other => panic!("expected NamespaceRead, got {other:?}"),
     }
@@ -5429,7 +5854,9 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
         other => panic!("expected NamespaceRead, got {other:?}"),
     }
     assert!(matches!(
-        engine.execute_str("run substrate.restart --dry-run").unwrap(),
+        engine
+            .execute_str("run substrate.restart --dry-run")
+            .unwrap(),
         S2Response::NamespaceReceipt(_)
     ));
 }
@@ -5448,15 +5875,18 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
         }
     );
     assert_eq!(
-        parse_command_str("fleet/test-popos package.updates").unwrap(),
+        parse_command_str("fleet/office-laptop package.updates").unwrap(),
         S2Command::FleetExec {
-            target_host: "test-popos".into(),
+            target_host: "office-laptop".into(),
             inner_cmd: "package.updates".into(),
         }
     );
 
     // 2. Full Shell-Native LINQ on `system.package.inventory` and `system.package.updates`
-    match engine.execute_str("system.package.inventory where name ~ open").unwrap() {
+    match engine
+        .execute_str("system.package.inventory where name ~ open")
+        .unwrap()
+    {
         S2Response::QueryResult { rows, .. } => {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["name"], "openssl");
@@ -5464,7 +5894,10 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
         }
         other => panic!("expected QueryResult, got {other:?}"),
     }
-    match engine.execute_str("package.updates where security=true").unwrap() {
+    match engine
+        .execute_str("package.updates where security=true")
+        .unwrap()
+    {
         S2Response::QueryResult { rows, .. } => {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["id"], "apt:openssl");
@@ -5475,7 +5908,7 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
     // 3. `get package.manager.inventory` & `get update`
     assert!(matches!(
         engine.execute_str("get package.manager.inventory").unwrap(),
-        S2Response::QueryResult{..}
+        S2Response::QueryResult { .. }
     ));
     match engine.execute_str("get update").unwrap() {
         S2Response::NamespaceRead(rep) => {
@@ -5543,11 +5976,17 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
     assert_eq!(final_snap.log_tail.len(), 1);
 
     // 7. JSON round-trip of S2Response::NamespaceRead & DescribeNamespace must NEVER emit duplicate `kind`!
-    for cmd in ["get power", "get update", "get session.uptime", "describe power"] {
+    for cmd in [
+        "get power",
+        "get update",
+        "get session.uptime",
+        "describe power",
+    ] {
         let resp = engine.execute_str(cmd).expect(cmd);
         let json = serde_json::to_string(&resp).expect("serialize S2Response");
-        let parsed: S2Response = serde_json::from_str(&json)
-            .unwrap_or_else(|e| panic!("S2Response JSON round-trip failed for `{cmd}`: {e}\njson={json}"));
+        let parsed: S2Response = serde_json::from_str(&json).unwrap_or_else(|e| {
+            panic!("S2Response JSON round-trip failed for `{cmd}`: {e}\njson={json}")
+        });
         assert_eq!(parsed, resp, "round-trip mismatch for `{cmd}`");
     }
 }

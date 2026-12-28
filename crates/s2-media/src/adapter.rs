@@ -7,6 +7,7 @@ use s2_spec::{AudioDirection, DisplayCaptureOptions, DisplayColorMode};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::thread::JoinHandle;
+use std::{fs::File, io::Read, path::Path};
 use tokio::sync::broadcast;
 
 /// Hardware video encoder acceleration preference (`hw=auto|on|off`).
@@ -100,6 +101,62 @@ pub trait MediaFileReaderSession: Send {
     fn next_packet(&mut self) -> Result<MediaFilePacket, S2Error>;
 }
 
+const MAX_DECODED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+pub(crate) fn image_label_from_path(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+pub(crate) fn file_starts_with_ppm_p6(path: &str) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == *b"P6"
+}
+
+pub fn try_decode_png_in_process(path: &str) -> Option<Result<RawDisplayImage, String>> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() || magic != PNG_MAGIC {
+        return None;
+    }
+
+    let max_rest = MAX_DECODED_IMAGE_BYTES.saturating_sub(magic.len());
+    let mut bytes = Vec::new();
+    if let Ok(meta) = file.metadata() {
+        let hint = (meta.len() as usize).min(MAX_DECODED_IMAGE_BYTES);
+        bytes.reserve(hint);
+    }
+    bytes.extend_from_slice(&magic);
+
+    let mut limited = file.take((max_rest as u64).saturating_add(1));
+    if let Err(err) = limited.read_to_end(&mut bytes) {
+        return Some(Err(format!("failed to read PNG file `{path}`: {err}")));
+    }
+    if bytes.len() > MAX_DECODED_IMAGE_BYTES {
+        return Some(Err(format!(
+            "PNG file `{path}` exceeds {MAX_DECODED_IMAGE_BYTES}-byte in-process read limit"
+        )));
+    }
+
+    Some(
+        crate::display::decode_png_rgb24(&bytes).map(|(width, height, rgb)| RawDisplayImage {
+            monitor_id: image_label_from_path(path),
+            width,
+            height,
+            native_width: width,
+            native_height: height,
+            rgb,
+        }),
+    )
+}
+
 /// Native capture and codec hooks. Unavailable providers report their platform identity.
 pub trait MediaAdapter: Send + Sync + 'static {
     fn media_host(&self) -> String;
@@ -185,25 +242,21 @@ pub trait MediaAdapter: Send + Sync + 'static {
 
     /// Decodes a local image file on disk into tightly packed RGB24 [`RawDisplayImage`].
     ///
-    /// The portable default decodes binary `.ppm` (P6) images; platform adapters override
-    /// this with OS-native decoders (Windows WIC / Linux `ffmpeg` or `convert`) for
-    /// `.jpg`, `.png`, `.bmp`, and `.webp`.
+    /// Portable P6 and non-interlaced 8-bit PNG decoding.
     fn decode_image_file(&self, path: &str) -> Result<RawDisplayImage, S2Error> {
         let normalized = crate::pipeline::normalize_file_path(path);
-        let is_ppm_ext = normalized.to_ascii_lowercase().ends_with(".ppm");
-        if is_ppm_ext {
-            return crate::pipeline::decode_ppm_p6_file(&normalized);
+        if let Some(result) = try_decode_png_in_process(&normalized) {
+            return result.map_err(S2Error::Adapter);
         }
-        if let Ok(bytes) = std::fs::read(&normalized)
-            && bytes.starts_with(b"P6")
+        if normalized.to_ascii_lowercase().ends_with(".ppm") || file_starts_with_ppm_p6(&normalized)
         {
-            return crate::pipeline::decode_ppm_p6_bytes(&normalized, &bytes);
+            return crate::pipeline::decode_ppm_p6_file(&normalized);
         }
         Err(S2Error::CapabilityUnavailable {
             namespace: "system.file.read".into(),
             host: self.media_host(),
             reason: format!(
-                "native image file decoding for `{normalized}` is not available on this host adapter (portable fallback supports `.ppm` P6; Windows WIC or Linux ffmpeg/ImageMagick is required for JPEG/PNG/BMP/WebP)"
+                "native image file decoding for `{normalized}` is not available on this host adapter (portable fallback supports `.ppm` P6 and PNG. Other formats require a platform decoder)"
             ),
             siblings: vec!["system.display.capture".into()],
         })

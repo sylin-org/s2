@@ -105,9 +105,11 @@ pub fn parse_boottime_sec(raw: &str) -> Option<u64> {
 /// Parses FreeBSD `vm.loadavg` (`{ 0.14 0.12 0.23 }`) into `(1m, 5m, 15m)` averages.
 pub fn parse_loadavg(raw: &str) -> Option<(f64, f64, f64)> {
     let cleaned = raw.trim().trim_matches(['{', '}']).trim();
-    let mut vals = cleaned
-        .split_whitespace()
-        .filter_map(|tok| tok.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let mut vals = cleaned.split_whitespace().filter_map(|tok| {
+        tok.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    });
     Some((vals.next()?, vals.next()?, vals.next()?))
 }
 

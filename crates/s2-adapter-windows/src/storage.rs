@@ -187,8 +187,8 @@ pub(crate) fn volume_disk_extents_map() -> HashMap<u32, Vec<String>> {
         };
 
         // Space for header + up to 16 extents (handles striped/spanned volumes cleanly).
-        let buf_len = std::mem::size_of::<VOLUME_DISK_EXTENTS>()
-            + 16 * std::mem::size_of::<DISK_EXTENT>();
+        let buf_len =
+            std::mem::size_of::<VOLUME_DISK_EXTENTS>() + 16 * std::mem::size_of::<DISK_EXTENT>();
         let mut buf = vec![0u8; buf_len];
         let mut returned: u32 = 0;
 
@@ -211,9 +211,8 @@ pub(crate) fn volume_disk_extents_map() -> HashMap<u32, Vec<String>> {
         let extents_hdr = buf.as_ptr().cast::<VOLUME_DISK_EXTENTS>();
         let count = unsafe { (*extents_hdr).NumberOfDiskExtents as usize };
         let extents_off = std::mem::offset_of!(VOLUME_DISK_EXTENTS, Extents);
-        let max_fit = (returned as usize)
-            .saturating_sub(extents_off)
-            / std::mem::size_of::<DISK_EXTENT>();
+        let max_fit =
+            (returned as usize).saturating_sub(extents_off) / std::mem::size_of::<DISK_EXTENT>();
         let safe_count = count.min(max_fit);
 
         let extents_ptr =

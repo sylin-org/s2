@@ -389,10 +389,7 @@ fn headless_linux_adapter_returns_capability_unavailable_on_start_audio_capture(
         .unwrap_err();
     match rec_err {
         S2Error::CapabilityUnavailable { namespace, .. } => {
-            assert_eq!(
-                namespace,
-                "system.audio.recording/shure-mv7.spectrum"
-            );
+            assert_eq!(namespace, "system.audio.recording/shure-mv7.spectrum");
         }
         other => panic!("expected CapabilityUnavailable, got {other:?}"),
     }
@@ -403,7 +400,13 @@ fn recording_activity_excludes_monitors_and_preserves_unknown() {
     use super::recording_active;
     let outputs = "1 speakers.monitor module float32le 2ch 48000Hz RUNNING\n";
     assert_eq!(recording_active(outputs), Some(false));
-    assert_eq!(recording_active("2 mic module s16le 1ch 48000Hz RUNNING"), Some(true));
-    assert_eq!(recording_active("2 mic module s16le 1ch 48000Hz IDLE"), Some(false));
+    assert_eq!(
+        recording_active("2 mic module s16le 1ch 48000Hz RUNNING"),
+        Some(true)
+    );
+    assert_eq!(
+        recording_active("2 mic module s16le 1ch 48000Hz IDLE"),
+        Some(false)
+    );
     assert_eq!(recording_active("2 mic"), None);
 }

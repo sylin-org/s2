@@ -10,8 +10,8 @@ use super::{
     maybe_crop_to_monitor, parse_ppm_p6, read_bounded_file, run_display_cmd, sanitize_refresh_hz,
     sanitize_scale, strip_file_uri,
 };
-use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use crate::command::{CMD_TIMEOUT, PROBE_TIMEOUT, command_in_path, non_empty_env, run_cmd_capture};
+use crate::probe::{AppearanceBackend, LinuxNamespaceProbe};
 use s2_engine::S2Error;
 use s2_spec::DisplayMonitorRecord;
 use serde::Deserialize;
@@ -119,11 +119,7 @@ pub fn parse_kscreen_doctor_json(raw: &str) -> Result<Vec<DisplayMonitorRecord>,
         let current_mode_key = entry.current_mode_id.as_ref().map(KScreenModeId::as_key);
         let active_mode = current_mode_key.as_deref().and_then(|target_id| {
             entry.modes.iter().find(|mode| {
-                mode.id
-                    .as_ref()
-                    .map(KScreenModeId::as_key)
-                    .as_deref()
-                    == Some(target_id)
+                mode.id.as_ref().map(KScreenModeId::as_key).as_deref() == Some(target_id)
             })
         });
 
@@ -454,9 +450,8 @@ impl LinuxDesktopAdapter for KdePlasmaDesktop {
         let native_action = format!("plasma-apply-colorscheme {scheme}");
         if !dry_run {
             if command_in_path("plasma-apply-colorscheme") {
-                let out =
-                    run_cmd_capture("plasma-apply-colorscheme", &[scheme], CMD_TIMEOUT)
-                        .map_err(S2Error::Adapter)?;
+                let out = run_cmd_capture("plasma-apply-colorscheme", &[scheme], CMD_TIMEOUT)
+                    .map_err(S2Error::Adapter)?;
                 if !out.success {
                     return Err(S2Error::Adapter(format!(
                         "`{native_action}` failed: {}",
@@ -717,6 +712,10 @@ mod tests {
             "plasma-apply-wallpaperimage /home/user/wall.jpg"
         );
         let bg_action = kde.set_color(true, "#202326", true).unwrap();
-        assert!(bg_action.contains("--file kdeglobals --group Colors:Window --key BackgroundNormal 32,35,38"));
+        assert!(
+            bg_action.contains(
+                "--file kdeglobals --group Colors:Window --key BackgroundNormal 32,35,38"
+            )
+        );
     }
 }

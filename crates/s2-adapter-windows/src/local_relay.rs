@@ -21,7 +21,7 @@ use windows::{
     core::PWSTR,
 };
 
-fn peer_pid(client: u16) -> Option<u32> {
+fn peer_pid(client: u16, server: u16) -> Option<u32> {
     let mut size = 0;
     // SAFETY: GetExtendedTcpTable fills a word-aligned buffer, followed by
     // count fixed-size rows. Check the returned byte range before iteration.
@@ -57,7 +57,7 @@ fn peer_pid(client: u16) -> Option<u32> {
             std::slice::from_raw_parts(rows.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count);
         let mut found = table.iter().filter(|r| {
             r.dwState == 5
-                && decode_win32_port(r.dwLocalPort) == 7722
+                && decode_win32_port(r.dwLocalPort) == server
                 && decode_win32_port(r.dwRemotePort) == client
                 && decode_win32_ipv4(r.dwLocalAddr) == Ipv4Addr::LOCALHOST
                 && decode_win32_ipv4(r.dwRemoteAddr) == Ipv4Addr::LOCALHOST
@@ -67,11 +67,11 @@ fn peer_pid(client: u16) -> Option<u32> {
     }
 }
 
-pub fn verified(client: SocketAddr) -> bool {
+pub fn verified(client: SocketAddr, server: u16) -> bool {
     if client.ip() != Ipv4Addr::LOCALHOST {
         return false;
     }
-    let Some(pid) = peer_pid(client.port()) else {
+    let Some(pid) = peer_pid(client.port(), server) else {
         return false;
     };
     if pid == std::process::id() {
@@ -117,6 +117,6 @@ pub fn verified(client: SocketAddr) -> bool {
         )
         .is_ok()
             && elevated.TokenIsElevated != 0
-            && peer_pid(client.port()) == Some(pid)
+            && peer_pid(client.port(), server) == Some(pid)
     }
 }

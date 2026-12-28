@@ -1,8 +1,6 @@
 use crate::devices::{extract_last_pci_addr, pci_vendor_name};
 use s2_engine::S2Error;
-use s2_spec::{
-    MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom,
-};
+use s2_spec::{MemoryEvidence, MemoryMeasurementKind, MemoryMedium, MemoryPool, RawMemoryPoolAtom};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -546,15 +544,16 @@ pub fn scan_drm_vram_cards(drm_root: &Path) -> Vec<DrmVramRaw> {
         // Intel discrete (i915/xe) may expose lmem_total_bytes / lmem_avail_bytes.
         let vram_total_bytes = read_u64_file(&dev_dir.join("mem_info_vram_total"))
             .or_else(|| read_u64_file(&dev_dir.join("lmem_total_bytes")));
-        let vram_used_bytes = read_u64_file(&dev_dir.join("mem_info_vram_used")).or_else(|| {
-            match (
-                vram_total_bytes,
-                read_u64_file(&dev_dir.join("lmem_avail_bytes")),
-            ) {
-                (Some(tot), Some(avail)) => Some(tot.saturating_sub(avail)),
-                _ => None,
-            }
-        });
+        let vram_used_bytes =
+            read_u64_file(&dev_dir.join("mem_info_vram_used")).or_else(|| {
+                match (
+                    vram_total_bytes,
+                    read_u64_file(&dev_dir.join("lmem_avail_bytes")),
+                ) {
+                    (Some(tot), Some(avail)) => Some(tot.saturating_sub(avail)),
+                    _ => None,
+                }
+            });
         let gtt_total_bytes = read_u64_file(&dev_dir.join("mem_info_gtt_total"));
         let gtt_used_bytes = read_u64_file(&dev_dir.join("mem_info_gtt_used"));
 
@@ -721,11 +720,7 @@ Cached:          3145728 kB
         fs::write(card0_dev.join("mem_info_gtt_used"), "1073741824\n").expect("write");
         fs::write(card0_dev.join("vendor"), "0x1002\n").expect("write");
         fs::write(card0_dev.join("device"), "0x744c\n").expect("write");
-        fs::write(
-            card0_dev.join("product_name"),
-            "AMD Radeon RX 7900 XTX\n",
-        )
-        .expect("write");
+        fs::write(card0_dev.join("product_name"), "AMD Radeon RX 7900 XTX\n").expect("write");
 
         let cards = scan_drm_vram_cards(&base);
         let _ = fs::remove_dir_all(&base);
@@ -984,7 +979,7 @@ NVIDIA GeForce RTX 4090, 24564, 18000, 6000, 00000000:02:00.0
     fn gates_nvidia_smi_on_pci_vendor_10de() {
         let base = crate::test_support::unique_path("linux-nvidia-gate-test");
 
-        // Intel-only host (like stone-obsidian-summit / stone-topaz-butte) -> false
+        // An Intel-only host must skip the NVIDIA probe.
         let intel_dev = base.join("bus/pci/devices/0000_00_02.0");
         fs::create_dir_all(&intel_dev).expect("mkdir");
         fs::write(intel_dev.join("vendor"), "0x8086\n").expect("write");

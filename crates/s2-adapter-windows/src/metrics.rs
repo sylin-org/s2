@@ -34,10 +34,7 @@ pub fn collect_metrics(cpu_sampler: &CpuSampler) -> Result<Vec<MetricSample>, S2
                 dram.used_mb as f64,
                 dram.total_mb as f64,
                 "MiB",
-                format!(
-                    "Physical DRAM utilization ({} MiB free)",
-                    dram.available_mb
-                ),
+                format!("Physical DRAM utilization ({} MiB free)", dram.available_mb),
             ));
         }
 
