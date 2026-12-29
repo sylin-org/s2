@@ -158,7 +158,11 @@ impl DeviceRecord {
             (_, BusFamily::acpi, _) | (_, _, PortForm::embedded) => ConnectorType::internal,
             _ => ConnectorType::unknown,
         };
-        let binding = if atom.problem_code != 0 {
+        // CM_PROB_DISABLED means the device is administratively offline.
+        // Keep the CM code visible even when an installed driver is present.
+        let binding = if atom.problem_code == 22 {
+            BindingState::unbound
+        } else if atom.problem_code != 0 {
             BindingState::degraded
         } else if atom.present_driver {
             BindingState::bound
@@ -199,7 +203,7 @@ impl DeviceRecord {
 
 #[rules]
 impl DeviceRecord {
-    /// Hardware devices should bind cleanly without Windows ConfigManager problem codes.
+    /// Binding failures exclude administratively disabled devices.
     #[must("DEVICE_DRIVER_HEALTHY")]
     pub fn healthy_binding(&self) -> bool {
         self.binding != BindingState::degraded

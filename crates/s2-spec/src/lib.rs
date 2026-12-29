@@ -205,7 +205,7 @@ mod tests {
             export_target: None,
             native_instance_id: "DISPLAY\\DEL423F".into(),
         });
-        let sata_drive = DeviceRecord::from_atom(RawDeviceAtom {
+        let device = RawDeviceAtom {
             id: "sata-0".into(),
             parent_id: None,
             name: "Crucial MX500".into(),
@@ -224,7 +224,23 @@ mod tests {
             driver_date: None,
             export_target: None,
             native_instance_id: "SCSI\\DISK&VEN_CT".into(),
+        };
+        let disabled = DeviceRecord::from_atom(RawDeviceAtom {
+            problem_code: 22,
+            ..device.clone()
         });
+        assert!(disabled.healthy_binding());
+        assert_eq!(disabled.binding, BindingState::unbound);
+        assert_eq!(disabled.problem_code, 22);
+        assert_eq!(disabled.problem_reason, decode_cm_problem(22));
+        for code in [28, 31, 32] {
+            let fault = DeviceRecord::from_atom(RawDeviceAtom {
+                problem_code: code,
+                ..device.clone()
+            });
+            assert!(!fault.healthy_binding());
+        }
+        let sata_drive = DeviceRecord::from_atom(device);
 
         assert_eq!(healthy_gpu.port.connector, ConnectorType::pcie);
         assert_eq!(healthy_gpu.problem_reason, "OK");

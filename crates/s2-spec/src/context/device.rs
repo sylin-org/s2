@@ -36,7 +36,7 @@ pub(super) fn device_record_field(name: &str) -> (bool, &'static str) {
         ),
         "problem_code" => (
             false,
-            "Win32 CM_PROB_* code (0 = healthy; non-zero = Device Manager fault)",
+            "Win32 CM_PROB_* code (0 = healthy, 22 = disabled and unbound, other non-zero = fault)",
         ),
         "problem_reason" => (
             true,

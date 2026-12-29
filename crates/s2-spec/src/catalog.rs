@@ -2,6 +2,7 @@
 //! This layer knows paths, not legacy spellings or platform providers.
 use crate::{NamespaceRule, NamespaceSensitivity, PolicyVerb, TrustRing, context};
 use linqr::entity::Schema;
+use linqr_wire::{Questions, WireError, WireLimits, WireQuery, WireResponse};
 mod contracts;
 pub use contracts::*;
 
@@ -33,11 +34,28 @@ pub struct ResourceNode {
     pub elevation: ElevationHint,
     pub(crate) field_info: fn(&str) -> (bool, &'static str),
     pub describe: Option<Describe>,
+    merge: Option<Merge>,
     pub schema: Option<fn() -> &'static Schema>,
     identity_columns: &'static [&'static str],
 }
 
 impl ResourceNode {
+    /// Merge already authorized shard answers using this resource's typed ordering.
+    /// The caller must authorize the source and supply complete candidate prefixes.
+    pub fn merge_global(
+        &self,
+        ring: TrustRing,
+        query: &WireQuery,
+        limits: WireLimits,
+        partials: Vec<WireResponse>,
+    ) -> Result<WireResponse, WireError> {
+        let merge = self.merge.ok_or(WireError::UnsupportedOperation {
+            operation: "global merge without a typed schema",
+            delivery: linqr_wire::WireDelivery::Answer,
+        })?;
+        merge(ring, query, limits, partials)
+    }
+
     pub const fn keyed_watch(&self) -> bool {
         matches!(self.watch,Some(w) if w.keyed)
     }
@@ -132,25 +150,50 @@ type Describe = fn(
     &crate::CapabilityPolicy,
     linqr_wire::WireLimits,
 ) -> serde_json::Value;
-pub(crate) struct Binding(fn() -> &'static Schema, Describe, &'static [&'static str]);
+type Merge =
+    fn(TrustRing, &WireQuery, WireLimits, Vec<WireResponse>) -> Result<WireResponse, WireError>;
+
+pub(crate) struct Binding {
+    schema: fn() -> &'static Schema,
+    describe: Describe,
+    merge: Merge,
+    keys: &'static [&'static str],
+}
 impl Binding {
     pub(crate) const fn identity(mut self, keys: &'static [&'static str]) -> Self {
-        self.2 = keys;
+        self.keys = keys;
         self
     }
 }
 
 /// Keep the schema and the permit-backed LinqR tool tied to the same row type.
 pub(crate) const fn bind<T: linqr::entity::Queryable>() -> Binding {
-    Binding(T::schema, permitted_description::<T>, &[])
+    Binding {
+        schema: T::schema,
+        describe: permitted_description::<T>,
+        merge: merge_typed_responses::<T>,
+        keys: &[],
+    }
 }
+
+fn merge_typed_responses<T: linqr::entity::Queryable>(
+    ring: TrustRing,
+    query: &WireQuery,
+    limits: WireLimits,
+    partials: Vec<WireResponse>,
+) -> Result<WireResponse, WireError> {
+    crate::permits::permit_for_authorized_source::<T>(ring)
+        .answers(limits)
+        .compile(query)?
+        .merge(partials)
+}
+
 fn permitted_description<T: linqr::entity::Queryable>(
     path: ResourcePath,
     ring: TrustRing,
     _policy: &crate::CapabilityPolicy,
     limits: linqr_wire::WireLimits,
 ) -> serde_json::Value {
-    use linqr_wire::Questions;
     crate::permits::permit_for_authorized_source::<T>(ring)
         .answers(limits)
         .describe_tool(path.name())
@@ -212,15 +255,19 @@ pub(crate) const fn node(
         elevation: ElevationHint::None,
         field_info: |_| (false, ""),
         identity_columns: match binding {
-            Some(Binding(_, _, keys)) => keys,
+            Some(Binding { keys, .. }) => keys,
             None => &[],
         },
         schema: match binding {
-            Some(Binding(f, _, _)) => Some(f),
+            Some(Binding { schema, .. }) => Some(schema),
             None => None,
         },
         describe: match binding {
-            Some(Binding(_, f, _)) => Some(f),
+            Some(Binding { describe, .. }) => Some(describe),
+            None => None,
+        },
+        merge: match binding {
+            Some(Binding { merge, .. }) => Some(merge),
             None => None,
         },
         default_policy: NamespaceRule {

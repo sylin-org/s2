@@ -2,11 +2,11 @@ use crate::{
     DEFAULT_WIRE_LIMITS, FleetHostFailure, FleetHostResponse, S2Command, S2Engine, S2Error,
     S2Response, classify_s2_error_for_fleet, parse_command_str,
 };
-use linqr_wire::federated::{merge_responses, strip_fields};
+use linqr_wire::federated::strip_fields;
 use linqr_wire::{WireQuery, WireResponse};
 use s2_spec::{
     DEFAULT_FLEET_MAX_CONCURRENCY, FleetAggregation, FleetFailureKind, FleetOrderScope,
-    FleetPeerOutcome, FleetPeerStatus, MachineCard, ResourcePath, ResourceWireQuery,
+    FleetPeerOutcome, FleetPeerStatus, MachineCard, ResourcePath, ResourceWireQuery, TrustRing,
     can_conclusively_prune_peer_for_vram, wire_filter_conclusively_requires_vram,
 };
 use serde_json::Value;
@@ -67,12 +67,23 @@ impl S2Engine {
                     hint: "Use per_host for singleton commands or having.".into(),
                 });
             };
-            let domain = &resource.name();
+            let domain = resource.name();
+            // Reject peer-local shapes before compilation so their diagnostics
+            // describe the fleet restriction even on an empty roster.
+            if query.page || query.cursor.is_some() || query.distinct || query.per_group.is_some() {
+                return Err(global_error(
+                    domain,
+                    "cannot merge pages, distinct values or per-group windows",
+                ));
+            }
             // Validate composability before contacting any peers, even on an empty roster.
-            merge_responses(query, Vec::new()).map_err(|e| global_error(domain, e))?;
+            resource
+                .node()
+                .merge_global(self.caller_ring, query, DEFAULT_WIRE_LIMITS, Vec::new())
+                .map_err(|e| global_error(domain, e))?;
             if query.skip.is_some_and(|s| s > 0) && query.order_by.is_empty() {
                 return Err(S2Error::Query {
-                    domain: (*domain).into(),
+                    domain: domain.into(),
                     message: "deterministic global skip requires orderby".into(),
                     hint: "Add orderby before skip.".into(),
                 });
@@ -83,7 +94,7 @@ impl S2Engine {
                     "global groups and resources require WireQuery peers",
                 ));
             }
-            Some((*domain, *query))
+            Some((*resource, *query, global_prefix(domain, query)?))
         } else {
             None
         };
@@ -102,7 +113,7 @@ impl S2Engine {
         let wire_req = request.filter(|_| self.fleet.supports_wire_query()).map(
             |(resource, query, key, details)| {
                 let mut peer_wq = query.clone();
-                if scope == FleetOrderScope::Global {
+                if let Some((_, _, prefix)) = global_query {
                     peer_wq.skip = None;
                     if query.group_by.is_some() {
                         // Local top groups can lose a global winner. Bound the full partials
@@ -110,13 +121,7 @@ impl S2Engine {
                         peer_wq.take = Some(DEFAULT_WIRE_LIMITS.max_take);
                         peer_wq.order_by.clear();
                     } else if query.aggregate.is_none() && query.terminal.is_none() {
-                        peer_wq.take = query.take.map(|take| {
-                            query
-                                .skip
-                                .unwrap_or(0)
-                                .saturating_add(take)
-                                .min(DEFAULT_WIRE_LIMITS.max_take)
-                        });
+                        peer_wq.take = prefix;
                         if let Some(sel) = &mut peer_wq.select {
                             for sort in &query.order_by {
                                 if !sel.contains(&sort.field) {
@@ -410,8 +415,14 @@ impl S2Engine {
         // An unavailable fleet is not evidence of a zero count or empty summary.
         let aggregation = global_query
             .filter(|_| !results.is_empty() || failures.is_empty())
-            .map(|(domain, query)| {
-                global_aggregation(domain, query, &mut results, &injected_sort_fields)
+            .map(|(resource, query, _)| {
+                global_aggregation(
+                    resource,
+                    self.caller_ring,
+                    query,
+                    &mut results,
+                    &injected_sort_fields,
+                )
             })
             .transpose()?;
 
@@ -516,12 +527,33 @@ fn global_error(domain: &str, error: impl std::fmt::Display) -> S2Error {
     }
 }
 
+/// Each peer may hold the entire requested page, including the skipped prefix.
+fn global_prefix(domain: &str, query: &WireQuery) -> Result<Option<usize>, S2Error> {
+    if query.group_by.is_some() || query.aggregate.is_some() || query.terminal.is_some() {
+        return Ok(None);
+    }
+    let skip = query.skip.unwrap_or(0);
+    let effective_take = query.take.unwrap_or(DEFAULT_WIRE_LIMITS.default_take);
+    let limit = DEFAULT_WIRE_LIMITS.max_take;
+    let needed = skip
+        .checked_add(effective_take)
+        .filter(|n| *n <= limit)
+        .ok_or_else(|| S2Error::Query {
+            domain: domain.into(),
+            message: format!("Global skip + take exceeds the {limit} row peer limit"),
+            hint: format!("Reduce skip or take so their sum is at most {limit}."),
+        })?;
+    Ok((skip > 0 || query.take.is_some()).then_some(needed))
+}
+
 fn global_aggregation(
-    domain: &str,
+    resource: ResourcePath,
+    ring: TrustRing,
     query: &WireQuery,
     results: &mut [FleetHostResponse],
     injected: &[&str],
 ) -> Result<FleetAggregation, S2Error> {
+    let domain = resource.name();
     // Preserve the host tie-break without changing the public roster order.
     let mut peers: Vec<_> = results.iter_mut().collect();
     if !query.order_by.is_empty() {
@@ -571,7 +603,9 @@ fn global_aggregation(
 
     // Count unique groups before pagination for the fleet envelope.
     let unpaged;
+    let mut limits = DEFAULT_WIRE_LIMITS;
     let merge_query = if query.group_by.is_some() {
+        limits.default_take = limits.max_take;
         unpaged = WireQuery {
             skip: None,
             take: None,
@@ -581,7 +615,11 @@ fn global_aggregation(
     } else {
         query
     };
-    match merge_responses(merge_query, partials).map_err(|e| global_error(domain, e))? {
+    match resource
+        .node()
+        .merge_global(ring, merge_query, limits, partials)
+        .map_err(|e| global_error(domain, e))?
+    {
         WireResponse::Count(n) => answer.count = Some(n),
         WireResponse::Exists(found) => answer.exists = Some(found),
         WireResponse::Summary(row) => {
@@ -589,6 +627,12 @@ fn global_aggregation(
             answer.rows.push(Value::Object(row));
         }
         WireResponse::Groups(rows) => {
+            if rows.len() >= limits.max_take {
+                return Err(global_error(
+                    domain,
+                    "merged group limit reached, completeness unknown",
+                ));
+            }
             answer.total_rows = rows.len();
             answer.rows = rows
                 .into_iter()
@@ -657,6 +701,256 @@ mod tests {
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(results.len(), 3);
         merged
+    }
+
+    #[test]
+    fn global_service_pages_follow_typed_order() {
+        let up = serde_json::json!({"id": "s2d", "status": "up"});
+        let down = serde_json::json!({"id": "backupd", "status": "down"});
+        let asc = [&up, &up, &up, &down];
+        let desc = [&down, &up, &up, &up];
+        for (order, expected) in [("status", asc), ("status desc", desc), ("id", desc)] {
+            for (window, len) in [("take 1", 1), ("take 2", 2), ("", 4)] {
+                let result = global(&format!(
+                    "fleet/* global service.inventory orderby {order} {window} select id,status"
+                ));
+                assert_eq!(
+                    result.rows.iter().collect::<Vec<_>>(),
+                    expected[..len],
+                    "{order} {window}"
+                );
+            }
+        }
+        let pages: Vec<_> = (0..4).flat_map(|skip| {
+            global(&format!(
+                "fleet/* global service.inventory orderby status skip {skip} take 1 select id,status"
+            )).rows
+        }).collect();
+        assert_eq!(pages.iter().collect::<Vec<_>>(), asc);
+    }
+
+    #[test]
+    fn global_projection_strips_sort_keys_on_both_surfaces() {
+        let S2Response::FleetResult {
+            results,
+            aggregation: Some(merged),
+            failures,
+            ..
+        } = fleet()
+            .execute_str("fleet/* global service.inventory orderby status take 2 select id")
+            .unwrap()
+        else {
+            panic!("expected fleet merge")
+        };
+        assert!(failures.is_empty());
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            merged.rows,
+            [
+                serde_json::json!({"id":"s2d"}),
+                serde_json::json!({"id":"s2d"})
+            ]
+        );
+        for result in results {
+            let S2Response::QueryResult { rows, .. } = result.response else {
+                panic!("expected peer rows")
+            };
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert_eq!(row, serde_json::json!({"id":row["id"]}));
+            }
+        }
+    }
+
+    fn partial(host: &str, domain: ResourcePath, rows: Vec<Value>) -> FleetHostResponse {
+        FleetHostResponse {
+            host: host.into(),
+            response: S2Response::QueryResult {
+                domain: domain.name().into(),
+                archetype: "Resource".into(),
+                count: rows.len(),
+                total_unfiltered: rows.len(),
+                rows,
+                details: false,
+                evidence: None,
+                applied_wire_query: WireQuery::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn service_ties_use_host_order_without_reordering_the_roster() {
+        let path = ResourcePath::SERVICE_INVENTORY;
+        let query: WireQuery = serde_json::from_value(serde_json::json!({
+            "order_by":[{"field":"status"}], "select":["id"]
+        }))
+        .unwrap();
+        let mut peers = [
+            partial(
+                "b",
+                path,
+                vec![serde_json::json!({"id":"first","status":"up"})],
+            ),
+            partial(
+                "a",
+                path,
+                vec![serde_json::json!({"id":"last","status":"up"})],
+            ),
+        ];
+        let result =
+            global_aggregation(path, TrustRing::Mesh, &query, &mut peers, &["status"]).unwrap();
+        assert_eq!(
+            result.rows,
+            [
+                serde_json::json!({"id":"last"}),
+                serde_json::json!({"id":"first"})
+            ]
+        );
+        assert_eq!(peers[0].host, "b");
+    }
+
+    #[test]
+    fn skipped_rows_extend_the_default_peer_window() {
+        let S2Response::FleetResult {
+            results, failures, ..
+        } = fleet()
+            .execute_str("fleet/* global service.inventory orderby status skip 10")
+            .unwrap()
+        else {
+            panic!("expected fleet result")
+        };
+        assert!(failures.is_empty());
+        assert_eq!(results.len(), 3);
+        for result in results {
+            let S2Response::QueryResult {
+                applied_wire_query, ..
+            } = result.response
+            else {
+                panic!("expected rows")
+            };
+            assert_eq!(applied_wire_query.skip, None);
+            assert_eq!(applied_wire_query.take, Some(1010));
+        }
+        let overflow = WireQuery {
+            skip: Some(usize::MAX),
+            take: Some(1),
+            ..WireQuery::default()
+        };
+        assert!(matches!(
+            global_prefix("service", &overflow),
+            Err(S2Error::Query { .. })
+        ));
+    }
+
+    #[test]
+    fn global_preflight_refuses_oversize_or_denied_queries_before_discovery() {
+        struct NoContact;
+        impl crate::FleetProvider for NoContact {
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                panic!("unexpected discovery")
+            }
+            fn remote_exec(&self, _: &MachineCard, _: &str) -> Result<S2Response, S2Error> {
+                panic!("unexpected peer call")
+            }
+        }
+        let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(NoContact))
+            .for_caller(TrustRing::Mesh, false);
+        for clause in [
+            "orderby status skip 4900 take 200",
+            "orderby status skip 4001",
+            "orderby binary_path select id",
+            "where account=root select id",
+        ] {
+            let result = engine.execute_str(&format!("fleet/* global service.inventory {clause}"));
+            assert!(
+                matches!(&result, Err(S2Error::Query { .. })),
+                "{clause}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_peers_do_not_produce_an_empty_success() {
+        struct Missing;
+        impl crate::FleetProvider for Missing {
+            fn supports_wire_query(&self) -> bool {
+                true
+            }
+            fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+                Ok(Vec::new())
+            }
+            fn discover_for_query(
+                &self,
+                _: &str,
+            ) -> Result<(Vec<MachineCard>, Vec<FleetHostFailure>), S2Error> {
+                Ok((
+                    Vec::new(),
+                    vec![FleetHostFailure {
+                        host: "missing".into(),
+                        kind: FleetFailureKind::TransportError,
+                        error: "unreachable".into(),
+                    }],
+                ))
+            }
+            fn remote_exec(&self, _: &MachineCard, _: &str) -> Result<S2Response, S2Error> {
+                panic!("unavailable peer")
+            }
+        }
+        let engine = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(Missing));
+        for query in ["orderby status take 1", "aggregate count"] {
+            let S2Response::FleetResult {
+                results,
+                failures,
+                peer_outcomes,
+                aggregation,
+                ..
+            } = engine
+                .execute_str(&format!("fleet/* global service.inventory {query}"))
+                .unwrap()
+            else {
+                panic!("expected fleet failure evidence")
+            };
+            assert!(results.is_empty() && aggregation.is_none());
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].host, "missing");
+            assert_eq!(peer_outcomes[0].status, FleetPeerStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn global_groups_count_past_default_and_refuse_saturated_inputs_or_union() {
+        let path = ResourcePath::PROCESS_INVENTORY;
+        let query: WireQuery = serde_json::from_value(serde_json::json!({
+            "group_by":["name"], "aggregate":{"count":{"op":"count"}},
+            "order_by":[{"field":"name"}], "skip":1000,"take":1
+        }))
+        .unwrap();
+        let shard = |host, range: std::ops::Range<usize>| {
+            partial(
+                host,
+                path,
+                range
+                    .map(|i| serde_json::json!({"name":format!("p{i:04}"), "count":1}))
+                    .collect(),
+            )
+        };
+        let merge = |peers: &mut [FleetHostResponse]| {
+            global_aggregation(path, TrustRing::Local, &query, peers, &[])
+        };
+        let result = merge(&mut [shard("a", 0..1001), shard("b", 1000..1003)]).unwrap();
+        assert_eq!(result.total_rows, 1003);
+        assert_eq!(result.rows, [serde_json::json!({"name":"p1000","count":2})]);
+        for mut peers in [
+            vec![shard("a", 0..5000)],
+            vec![shard("a", 0..2500), shard("b", 2500..5000)],
+        ] {
+            assert!(
+                matches!(merge(&mut peers),Err(S2Error::Query {message,..}) if message.contains("completeness unknown"))
+            );
+        }
     }
 
     #[test]

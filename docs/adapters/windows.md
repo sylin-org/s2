@@ -193,3 +193,7 @@ From another verified member, run `s2 fleet/all get cpu.usage` and check for one
 A live GPU returned a usable temperature while its reported maximum converted to just 11 °C under the [WDDM temperature contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_adapter_perfdatacaps). That would have marked an idle GPU critical. S² accepts WDDM upper limits from 30 through 160 °C as a plausibility check. This range is a probe validation rule, never a workload threshold. It does not guess an alternate unit or discard readings just because the current temperature exceeds a valid limit.
 
 Check `thermal.readings where component=gpu` alongside `power.coverage where capability=thermal.gpu`. With no credible upper limit, the temperature remains visible and the coverage is partial. The regression test `gpu_limits_must_be_plausible_in_declared_units` exercises both a malformed limit and a genuine overshoot.
+
+### Disabled devices and driver errors
+
+Windows ConfigManager reports Code 22 for a disabled device. Keep this code and its reason visible in `s2 device.inventory where problem_code=22`, with binding `unbound` even when a driver package is installed. The driver health check still flags binding failures such as Code 31. On systems with multiple Bluetooth adapters, verify the active radio before making any configuration change. [Windows Bluetooth FAQ](https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/bluetooth-faq).

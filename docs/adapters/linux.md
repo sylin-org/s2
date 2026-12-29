@@ -358,3 +358,9 @@ When one definition and one binding leave occupancy unknown, an explicit detaile
 - Read the zone name from `/etc/localtime` when it links into `zoneinfo`. A running OpenRC `ntpd` can coexist with the kernel's `STA_UNSYNC` flag. Check `adjtimex` before reporting sync. `s2 clock plan sync` previews the available action.
 - `ip -4 addr show` exposes broadcast addresses on BusyBox. For suspend, inspect `/sys/power/state` and available providers. Use `s2 power plan suspend` to inspect the chosen backend without suspending the host.
 - Audio and clipboard commands inherit session variables through the shared command runner. The event hub starts `pactl subscribe` on demand, retries failed connections with bounded backoff, and stops the reader on last disconnect.
+
+### Linux virtual memory commitment
+
+Read `/proc/sys/vm/overcommit_memory` alongside `CommitLimit` and `Committed_AS`. Only strict mode 2 supports treating the difference as a budget. In heuristic or permissive mode, or if policy cannot be read, `commit-system` reports `accounting_only`. Its observed `used_mb` can exceed the reference `total_mb`. Check `available_measured` before interpreting headroom or pressure. Missing commit counters do not justify a RAM-plus-swap estimate. The physical DRAM check remains independent. [Linux overcommit accounting](https://docs.kernel.org/mm/overcommit-accounting.html).
+
+Compare `s2 memory.inventory where medium=commit` with those kernel values and `s2 doctor`. The synthetic test `commit_accounting_is_not_allocatable_headroom` also checks strict mode and concurrent DRAM pressure.

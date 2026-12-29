@@ -70,6 +70,9 @@ pub enum MemoryMeasurementKind {
     /// Total capacity is known, but live usage/free counters are absent or unreadable.
     /// `available_mb` is `0` and `available_measured` is `false` — missing usage NEVER implies 100% free.
     capacity_only,
+    /// An observed reservation counter and a reference limit that is not enforced.
+    /// Usage can exceed that reference. No allocatable headroom can be derived.
+    accounting_only,
 }
 
 impl MemoryMeasurementKind {
@@ -79,6 +82,7 @@ impl MemoryMeasurementKind {
             Self::computed_from_usage => "computed_from_usage",
             Self::os_budget => "os_budget",
             Self::capacity_only => "capacity_only",
+            Self::accounting_only => "accounting_only",
         }
     }
 }
@@ -128,7 +132,7 @@ pub struct MemoryPool {
     /// Native source identifier (e.g. `linux:nvidia-smi`, `linux:drm_sysfs`, `win32:pdh_gpu_adapter_memory`).
     #[serde(default)]
     pub measurement_source: String,
-    /// True when live usage/free counters were measured; false for `capacity_only` pools.
+    /// True when the source supports an allocatable headroom estimate.
     #[serde(default = "default_true")]
     pub available_measured: bool,
     /// Synthetic Stage-2 utilization ratio (`0.0..=1.0`, `0.0` when `!available_measured`).
@@ -166,8 +170,12 @@ impl MemoryPool {
     /// 100% free memory.
     pub fn from_measured(atom: RawMemoryPoolAtom, evidence: MemoryEvidence) -> Self {
         let dedicated = matches!(atom.medium, MemoryMedium::dram | MemoryMedium::vram);
-        let available_measured = evidence.measurement_kind != MemoryMeasurementKind::capacity_only;
-        let (used_mb, available_mb, usage_ratio, pressure) = if available_measured {
+        let accounting = evidence.measurement_kind == MemoryMeasurementKind::accounting_only;
+        let available_measured =
+            !accounting && evidence.measurement_kind != MemoryMeasurementKind::capacity_only;
+        let (used_mb, available_mb, usage_ratio, pressure) = if accounting {
+            (atom.used_mb, 0, 0.0, PressureLevel::ok)
+        } else if available_measured {
             let used = atom.used_mb.min(atom.total_mb);
             let avail = atom.available_mb.min(atom.total_mb);
             let ratio = round_ratio(used, atom.total_mb);

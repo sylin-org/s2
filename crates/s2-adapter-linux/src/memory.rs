@@ -18,6 +18,7 @@ pub struct MemInfoParsed {
     pub swap_free_kb: u64,
     pub committed_as_kb: Option<u64>,
     pub commit_limit_kb: Option<u64>,
+    pub overcommit_mode: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,59 +369,41 @@ pub fn memory_pools_from_meminfo(parsed: &MemInfoParsed) -> Vec<MemoryPool> {
         ));
     }
 
-    match (parsed.commit_limit_kb, parsed.committed_as_kb) {
-        (Some(limit_kb), Some(committed_kb)) if limit_kb > 0 => {
-            let total_mb = limit_kb / 1024;
-            let used_mb = committed_kb / 1024;
-            let available_mb = total_mb.saturating_sub(used_mb);
-            pools.push(MemoryPool::from_measured(
-                RawMemoryPoolAtom {
-                    id: "commit-system".to_owned(),
-                    name: "Kernel Virtual Memory Commit".to_owned(),
-                    medium: MemoryMedium::commit,
-                    adapter: "system".to_owned(),
-                    total_mb,
-                    used_mb,
-                    available_mb,
+    if let (Some(limit_kb), Some(committed_kb)) = (
+        parsed.commit_limit_kb.filter(|limit| *limit >= 1024),
+        parsed.committed_as_kb,
+    ) {
+        // Only strict overcommit mode enforces CommitLimit. In the other modes
+        // Committed_AS may exceed it even with abundant physical memory.
+        let strict = parsed.overcommit_mode == Some(2);
+        let total_mb = limit_kb / 1024;
+        let used_mb = committed_kb / 1024;
+        pools.push(MemoryPool::from_measured(
+            RawMemoryPoolAtom {
+                id: "commit-system".to_owned(),
+                name: "Kernel Virtual Memory Commit".to_owned(),
+                medium: MemoryMedium::commit,
+                adapter: "system".to_owned(),
+                total_mb,
+                used_mb,
+                available_mb: total_mb.saturating_sub(used_mb),
+            },
+            MemoryEvidence {
+                measurement_kind: if strict {
+                    MemoryMeasurementKind::computed_from_usage
+                } else {
+                    MemoryMeasurementKind::accounting_only
                 },
-                MemoryEvidence {
-                    measurement_kind: MemoryMeasurementKind::computed_from_usage,
-                    measurement_source: "linux:proc_meminfo_commit".to_owned(),
-                    reported_free_mb: None,
-                    reserved_mb: None,
-                    os_budget_mb: None,
-                },
-            ));
-        }
-        _ if parsed.swap_total_kb > 0 => {
-            let total_kb = parsed.mem_total_kb.saturating_add(parsed.swap_total_kb);
-            let avail_kb = parsed
-                .mem_available_kb
-                .saturating_add(parsed.swap_free_kb)
-                .min(total_kb);
-            let total_mb = total_kb / 1024;
-            let available_mb = avail_kb / 1024;
-            let used_mb = total_mb.saturating_sub(available_mb);
-            pools.push(MemoryPool::from_measured(
-                RawMemoryPoolAtom {
-                    id: "commit-system".to_owned(),
-                    name: "System Commit (DRAM + Swap)".to_owned(),
-                    medium: MemoryMedium::commit,
-                    adapter: "system".to_owned(),
-                    total_mb,
-                    used_mb,
-                    available_mb,
-                },
-                MemoryEvidence {
-                    measurement_kind: MemoryMeasurementKind::computed_from_usage,
-                    measurement_source: "linux:proc_meminfo_commit".to_owned(),
-                    reported_free_mb: None,
-                    reserved_mb: None,
-                    os_budget_mb: None,
-                },
-            ));
-        }
-        _ => {}
+                measurement_source: match parsed.overcommit_mode {
+                    Some(0) => "linux:proc_meminfo_commit_heuristic",
+                    Some(1) => "linux:proc_meminfo_commit_always",
+                    Some(2) => "linux:proc_meminfo_commit",
+                    _ => "linux:proc_meminfo_commit_unknown",
+                }
+                .to_owned(),
+                ..MemoryEvidence::default()
+            },
+        ));
     }
 
     pools
@@ -598,7 +581,10 @@ pub fn read_total_dram_mb() -> u64 {
 pub fn read_memory_pools() -> Result<Vec<MemoryPool>, S2Error> {
     let meminfo_raw = fs::read_to_string("/proc/meminfo")
         .map_err(|e| S2Error::Adapter(format!("failed to read /proc/meminfo: {e}")))?;
-    let parsed = parse_proc_meminfo(&meminfo_raw);
+    let mut parsed = parse_proc_meminfo(&meminfo_raw);
+    parsed.overcommit_mode = fs::read_to_string("/proc/sys/vm/overcommit_memory")
+        .ok()
+        .and_then(|mode| mode.trim().parse().ok());
     let mut pools = memory_pools_from_meminfo(&parsed);
 
     let sys_root = Path::new("/sys");
@@ -642,7 +628,8 @@ SwapFree:        8388608 kB
 CommitLimit:    25165824 kB
 Committed_AS:   12582912 kB
 ";
-        let parsed = parse_proc_meminfo(meminfo);
+        let mut parsed = parse_proc_meminfo(meminfo);
+        parsed.overcommit_mode = Some(2);
         assert_eq!(parsed.mem_total_kb, 33_554_432);
         assert_eq!(parsed.mem_available_kb, 20_971_520);
         assert_eq!(parsed.commit_limit_kb, Some(25_165_824));
@@ -679,6 +666,45 @@ Committed_AS:   12582912 kB
         assert!(commit.available_measured);
         assert!((commit.usage_ratio - 0.5).abs() < 1e-6);
         assert!(!commit.dedicated);
+    }
+
+    #[test]
+    fn commit_accounting_is_not_allocatable_headroom() {
+        let mut parsed = parse_proc_meminfo(
+            "MemTotal: 8192000 kB\nMemAvailable: 409600 kB\nCommitLimit: 4096000 kB\nCommitted_AS: 12288000 kB\n",
+        );
+        for mode in [None, Some(0), Some(1), Some(3)] {
+            parsed.overcommit_mode = mode;
+            let pools = memory_pools_from_meminfo(&parsed);
+            assert!(
+                !pools[0].healthy_headroom(),
+                "real DRAM pressure still matters"
+            );
+            let commit = &pools[1];
+            assert_eq!(
+                commit.measurement_kind,
+                MemoryMeasurementKind::accounting_only
+            );
+            assert_eq!((commit.used_mb, commit.total_mb), (12000, 4000));
+            assert!(!commit.available_measured);
+            assert_eq!(commit.available_mb, 0);
+            assert_eq!(commit.pressure, PressureLevel::ok);
+            assert!(commit.healthy_headroom());
+        }
+        parsed.overcommit_mode = Some(2);
+        let pools = memory_pools_from_meminfo(&parsed);
+        assert!(pools[1].available_measured);
+        assert!(!pools[1].healthy_headroom());
+        assert_eq!(pools[1].pressure, PressureLevel::critical);
+    }
+
+    #[test]
+    fn missing_commit_counters_do_not_turn_swap_into_a_commit_budget() {
+        let mut parsed = parse_proc_meminfo(
+            "MemTotal: 8192000 kB\nSwapTotal: 4096000 kB\nCommitLimit: 4096000 kB\n",
+        );
+        parsed.overcommit_mode = Some(2);
+        assert_eq!(memory_pools_from_meminfo(&parsed).len(), 1);
     }
 
     #[test]

@@ -39,11 +39,14 @@ fn memory_pool_field(name: &str) -> (bool, &'static str) {
             "Physical/logical backing class: dram, vram (dedicated GPU), shared_gpu, or commit",
         ),
         "adapter" => (false, "Backing controller ('system' or DXGI GPU name)"),
-        "total_mb" => (false, "Total pool capacity or OS budget in MiB"),
-        "used_mb" => (false, "Currently allocated/resident memory in MiB"),
+        "total_mb" => (false, "Capacity, OS budget or accounting reference in MiB"),
+        "used_mb" => (
+            false,
+            "Usage in MiB. For accounting_only this is committed virtual memory and can exceed total_mb",
+        ),
         "available_mb" => (
             false,
-            "Allocatable headroom in MiB (`0` when `measurement_kind=capacity_only` — never fabricated)",
+            "Allocatable headroom in MiB (`0` when `!available_measured` — never fabricated)",
         ),
         "reported_free_mb" => (
             false,
@@ -59,7 +62,7 @@ fn memory_pool_field(name: &str) -> (bool, &'static str) {
         ),
         "measurement_kind" => (
             false,
-            "Measurement scope (`direct_free` | `computed_from_usage` | `os_budget` | `capacity_only`)",
+            "Measurement scope (`direct_free` | `computed_from_usage` | `os_budget` | `capacity_only` | `accounting_only`)",
         ),
         "measurement_source" => (
             false,
@@ -67,7 +70,7 @@ fn memory_pool_field(name: &str) -> (bool, &'static str) {
         ),
         "available_measured" => (
             true,
-            "True when live usage/free counters were measured; false for `capacity_only` pools",
+            "True when the source supports an allocatable headroom estimate",
         ),
         "usage_ratio" => (
             true,
