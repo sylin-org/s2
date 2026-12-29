@@ -1,26 +1,56 @@
 use super::*;
 
+pub(super) fn validate_intent(
+    path: &NamespacePath,
+    args: &[String],
+    _dry: bool,
+) -> Result<(), S2Error> {
+    match path.canonical.as_str() {
+        "system.power.reboot" | "system.power.shutdown" | "system.power.suspend" => {
+            s2_spec::parse_power_delay_secs(args).map_err(|message| err(path, &message))?;
+        }
+        "system.power.cancel" => match args {
+            [] => {}
+            [value] if matches!(value.as_str(), "scope=os" | "scope=local") => {}
+            _ => return Err(err(path, "Expected scope=local or scope=os")),
+        },
+        "system.power.wake" => match args {
+            [target] if !target.trim().is_empty() => {}
+            [target, broadcast]
+                if s2_spec::parse_mac_address(
+                    target
+                        .strip_prefix("target=")
+                        .or_else(|| target.strip_prefix("mac="))
+                        .unwrap_or(target),
+                )
+                .is_ok()
+                    && broadcast
+                        .strip_prefix("broadcast=")
+                        .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()) => {}
+            _ => {
+                return Err(err(
+                    path,
+                    "Expected a cached host or MAC with optional broadcast address",
+                ));
+            }
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 impl S2Engine {
-    pub(super) fn set_power_policy(
+    fn run_power_policy(
         &self,
         path: &NamespacePath,
-        args: &[String],
+        request: crate::power_policy::Request,
         dry: bool,
     ) -> Result<S2Response, S2Error> {
-        use crate::power_policy::Request;
         let start = std::time::Instant::now();
-        // Revalidate the explicit commit marker even for a deserialized command.
-        let request = Request::parse(args, dry)?;
-        self.check_policy(
-            &path.canonical,
-            PolicyVerb::Read,
-            self.caller_ring,
-            self.caller_read_only,
-        )?;
         let report = self.adapter.power_policy(request)?;
         Ok(S2Response::NamespaceReceipt(s2_spec::NamespaceReceipt {
             namespace: path.canonical.clone(),
-            verb: "set".into(),
+            verb: "run".into(),
             dry_run: dry,
             outcome: if dry { "preview" } else { "verified" }.into(),
             backend: report.provider.clone(),
@@ -48,7 +78,10 @@ impl S2Engine {
             .canonical
             .strip_prefix("system.power.")
             .ok_or_else(|| missing(path))?;
+        use crate::power_policy::Request;
         let delay = match action {
+            "policy.awake" => return self.run_power_policy(path, Request::Awake(!dry), dry),
+            "policy.restore" => return self.run_power_policy(path, Request::Restore(!dry), dry),
             "wake" => {
                 return self
                     .execute_power_wake(args, dry)
@@ -59,13 +92,21 @@ impl S2Engine {
             "suspend" | "reboot" | "shutdown" => {
                 s2_spec::parse_power_delay_secs(args).map_err(|message| S2Error::Parse {
                     message,
-                    hint: format!("Try `s2 run power.{action} delay=5s --dry-run`."),
+                    hint: format!("Try `s2 power plan {action} delay=5s`."),
                 })?
             }
             _ => return Err(missing(path)),
         };
         self.adapter
-            .power_action(action, delay, dry)
+            .power_action(
+                if action == "cancel" && args == ["scope=os"] {
+                    "cancel_os"
+                } else {
+                    action
+                },
+                delay,
+                dry,
+            )
             .map(S2Response::NamespaceReceipt)
             .map_err(|e| self.enrich_capability_unavailable(e))
     }
@@ -328,7 +369,7 @@ impl S2Engine {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| S2Error::Parse {
                 message: "missing target for `system.power.wake`".into(),
-                hint: "Pass a MAC address (`aa:bb:cc:dd:ee:ff`) or cached fleet hostname (e.g. `s2 run power.wake office-laptop --dry-run`).".into(),
+                hint: "Pass a MAC address (`aa:bb:cc:dd:ee:ff`) or cached fleet hostname (e.g. `s2 power plan wake office-laptop`).".into(),
             })?;
 
         let raw_target = raw_target

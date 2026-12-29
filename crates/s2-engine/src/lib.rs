@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod admission;
 pub mod ask;
 pub mod codec;
 #[cfg(feature = "media")]
@@ -8,16 +9,31 @@ pub use s2_media::{HardwareAccel, MediaAdapter, display, dsp, fmp4, graph, pipel
 pub mod battery;
 mod context;
 pub mod diagnostics;
+pub mod finite;
 #[cfg(feature = "history")]
 pub mod history;
+pub mod intent;
 pub mod linq_parser;
+pub use s2_spec::{ActionMode, Disposition, SelectionActionReceipt, SelectionItemReceipt};
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActionStep {
+    pub verb: String,
+    pub action_path: s2_spec::NamespacePath,
+    pub args: Vec<String>,
+}
 pub mod mcp;
 #[cfg(feature = "media")]
 mod media_controls;
 pub mod operator;
+mod outcome;
+pub mod registration;
+pub mod schedule;
+mod update;
+pub use update::{SecurityReview, UpdatePlan, UpdateProof, UpdateStep};
 #[cfg(all(feature = "media", test))]
 mod pipeline_tests;
 pub mod power_policy;
+mod select_exec;
 mod suggestions;
 pub use context::ResourceRequest;
 mod conditions;
@@ -117,8 +133,8 @@ use s2_spec::{
     DomainDescriptor, ExplainReport, FleetAggregation, FleetFailureKind, FleetOrderScope,
     FleetPeerOutcome, HostDiff, HostSnapshot, KoiSpaceSummary, MachineCard, MutationReceipt,
     NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    NamespaceValue, PolicyVerb, ReceiptOutcome, ResourcePath, S2StreamEvent, SetupCategory,
-    SetupReport, SubstrateOverview, ThisRollup, TrustRing, describe_overview,
+    NamespaceValue, PolicyVerb, ResourcePath, S2StreamEvent, SetupCategory, SetupReport,
+    SubstrateOverview, ThisRollup, TrustRing, describe_overview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -229,44 +245,20 @@ pub enum S2Response {
         domain: String,
         exists: bool,
     },
-    Mutation(MutationReceipt),
+    Mutation(#[serde(serialize_with = "outcome::service_wire")] MutationReceipt),
     NamespaceRead(NamespaceReadReport),
-    NamespaceReceipt(NamespaceReceipt),
+    SelectionActionReceipt(SelectionActionReceipt),
+    NamespaceReceipt(#[serde(serialize_with = "outcome::namespace_wire")] NamespaceReceipt),
     Batch {
         mode: BatchMode,
         results: Vec<S2Response>,
     },
+    /// A runtime failure in an admitted batch. Earlier receipts remain available.
+    ClauseFailure {
+        index: usize,
+        error: Box<S2Error>,
+    },
     WatchRequired(WatchSpec),
-}
-
-impl S2Response {
-    /// Keep the receipt intact while giving command and tool callers the same outcome.
-    pub fn action_failed(&self) -> bool {
-        use s2_spec::ReceiptOutcome::*;
-        match self {
-            Self::Mutation(receipt) => !matches!(
-                receipt.outcome,
-                planned_dry_run | converged | already_satisfied
-            ),
-            Self::NamespaceReceipt(receipt) => matches!(
-                receipt.outcome.as_str(),
-                "failed"
-                    | "elevation_required"
-                    | "permission_denied"
-                    | "denied"
-                    | "incomplete"
-                    | "unsupported_backend"
-                    | "timeout_unconverged"
-                    | "blocked"
-                    | "unavailable"
-            ),
-            Self::Batch { results, .. } => results.iter().any(Self::action_failed),
-            Self::FleetResult { results, .. } => {
-                results.iter().any(|host| host.response.action_failed())
-            }
-            _ => false,
-        }
-    }
 }
 
 /// Ingest-agnostic S² execution engine shared by CLI and Web/HTTP/SSE adapters.
@@ -280,6 +272,7 @@ pub struct S2Engine {
     adapter: Arc<dyn SystemAdapter>,
     fleet: Arc<dyn FleetProvider>,
     policy: Arc<RwLock<CapabilityPolicy>>,
+    policy_revision: tokio::sync::watch::Sender<()>,
     #[cfg(feature = "media")]
     audio_tap_hub: Arc<AudioTapHub>,
     #[cfg(feature = "media")]
@@ -347,6 +340,7 @@ impl S2Engine {
             adapter,
             fleet,
             policy: Arc::new(RwLock::new(policy)),
+            policy_revision: tokio::sync::watch::channel(()).0,
             #[cfg(feature = "media")]
             audio_tap_hub: Arc::new(AudioTapHub::new()),
             #[cfg(feature = "media")]
@@ -416,15 +410,37 @@ impl S2Engine {
             .clone()
     }
 
-    /// Atomically replaces the active 4-ring [`CapabilityPolicy`] and bumps the codec policy epoch.
     pub fn set_policy(&self, policy: CapabilityPolicy) {
+        self.commit_policy(None, policy, |_| Ok(()))
+            .expect("in-memory unconditional replacement");
+    }
+
+    /// Subscribe before reading a policy or opening any of its sources.
+    pub fn policy_revision(&self) -> tokio::sync::watch::Receiver<()> {
+        self.policy_revision.subscribe()
+    }
+
+    /// Persist only a current edit and publish only a durable change.
+    /// The persistence callback must not call back into this engine.
+    pub fn commit_policy(
+        &self,
+        expected: Option<&tokio::sync::watch::Receiver<()>>,
+        policy: CapabilityPolicy,
+        persist: impl FnOnce(&CapabilityPolicy) -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut guard = self
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if expected.is_some_and(|revision| revision.has_changed().unwrap_or(true)) {
+            return Err("Policy changed during edit. Reload and retry.".into());
+        }
+        persist(&policy)?;
+        self.policy_revision.send_replace(());
         *guard = policy;
         self.transition_samples.invalidate();
         crate::codec::bump_policy_epoch();
+        Ok(())
     }
 
     /// Evaluates `namespace` + `verb` against the active [`CapabilityPolicy`] for `caller`.
@@ -477,17 +493,15 @@ impl S2Engine {
         &self,
         graph: &s2_media::graph::MediaGraph,
     ) -> Result<MediaPipelineSubscription, S2Error> {
+        let revision = self.policy_revision();
         graph.validate()?;
         for target in graph.policy_targets() {
             self.authorize_media_target(&target)?;
         }
         let reader = self.media_controls(graph)?;
-        self.media_pipeline_hub.subscribe_observed(
-            &self.media_adapter(),
-            &self.audio_tap_hub,
-            graph,
-            reader,
-        )
+        self.media_pipeline_hub
+            .subscribe_observed(&self.media_adapter(), &self.audio_tap_hub, graph, reader)
+            .map(|s| s.bind_revision(revision))
     }
 
     /// Advertises audio/video media codecs and muxers available on this host adapter.
@@ -617,10 +631,10 @@ impl S2Engine {
                 "not".into(),
             ],
             verbs: vec![
-                "get <ns> [linq_clauses... | mime] | set <ns> <val...> [--dry-run] | run <ns> [args...] [--dry-run]".into(),
-                "service <id> start|stop|restart|enable|disable [--dry-run]".into(),
+                "get <ns> [linq_clauses... | mime] | [plan] set <ns> <val...> | <subject> plan|do <verb> [args...]".into(),
+                "service/<id> plan|do start|stop|restart|enable|disable".into(),
                 "explain <service-or-route>".into(),
-                "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [--changes-only|--no-initial]".into(),
+                "watch <domain> [key] [where ...] [take <n>] [within <dur>] [every <dur>] [changes_only|no_initial]".into(),
                 "snapshot [path] | diff <path>".into(),
                 "fleet/<host|all> <cmd>".into(),
                 "fleet/<host|all> suitable <inference|encoding|build> [vram=12GiB] [ram=16GiB] [cores=8] [disk=20GiB] [duration=2h]".into(),
@@ -674,7 +688,7 @@ impl S2Engine {
 
     /// Parses and executes a raw command string.
     pub fn execute_str(&self, cmd: &str) -> Result<S2Response, S2Error> {
-        self.execute_tokens(&tokenize_command_str(cmd)?)
+        self.execute_tokens(&linq_parser::command_tokens(cmd, true)?)
     }
 
     /// Parses and executes pre-tokenized CLI arguments.
@@ -693,6 +707,12 @@ impl S2Engine {
 
     /// Executes a pre-parsed [`S2Command`].
     pub fn execute_command(&self, cmd: S2Command) -> Result<S2Response, S2Error> {
+        cmd.plan()?
+            .authorize(self, self.caller_ring, self.caller_read_only)?;
+        self.dispatch_command(cmd)
+    }
+
+    fn dispatch_command(&self, cmd: S2Command) -> Result<S2Response, S2Error> {
         match cmd {
             S2Command::Help => Ok(S2Response::Help(self.help())),
             S2Command::DescribeOverview => {
@@ -754,15 +774,41 @@ impl S2Engine {
                 blob: None,
                 dry: dry_run,
             }),
-            S2Command::NamespaceRun {
-                path,
-                args,
-                dry_run,
-            } => self.execute(ResourceRequest::Run {
-                path: &path,
-                args: &args,
-                dry: dry_run,
-            }),
+            S2Command::ActionInvoke {
+                subject,
+                mode,
+                mut steps,
+                ..
+            } => {
+                if steps.len() == 1 {
+                    let step = steps.pop().expect("one checked step");
+                    self.execute(ResourceRequest::Run {
+                        path: &step.action_path,
+                        args: &step.args,
+                        dry: mode == ActionMode::Plan,
+                    })
+                } else {
+                    let clauses = steps
+                        .into_iter()
+                        .map(|step| S2Command::ActionInvoke {
+                            subject: subject.clone(),
+                            mode,
+                            steps: vec![step],
+                            output_format: None,
+                        })
+                        .collect();
+                    self.execute_batch(BatchMode::Sequential, clauses)
+                }
+            }
+            S2Command::SelectAction {
+                source,
+                wire_query,
+                mode,
+                steps,
+                ..
+            } => self
+                .execute_selection(source, &wire_query, mode, &steps)
+                .map(S2Response::SelectionActionReceipt),
             S2Command::Watch(spec) => self.execute(ResourceRequest::Watch(Box::new(spec))),
             S2Command::Query(dq) => self.execute_domain_query(dq),
             S2Command::Batch { mode, clauses } => self.execute_batch(mode, clauses),
@@ -827,19 +873,11 @@ impl S2Engine {
                 let mut results = Vec::with_capacity(clauses.len());
                 let mut last_mutation: Option<MutationReceipt> = None;
 
-                for clause in clauses {
+                for (index, clause) in clauses.into_iter().enumerate() {
                     if let S2Command::Watch(mut spec) = clause {
                         if let Some(ref receipt) = last_mutation {
-                            // If a preceding service mutation was a dry-run, blocked on elevation,
-                            // or failed, skip attaching the convergence watch.
-                            if receipt.dry_run
-                                || matches!(
-                                    receipt.outcome,
-                                    ReceiptOutcome::elevation_required
-                                        | ReceiptOutcome::failed
-                                        | ReceiptOutcome::unsupported_backend
-                                )
-                            {
+                            // A preview has no change to observe. Failed receipts already stop the sequence.
+                            if receipt.dry_run {
                                 last_mutation = None;
                                 continue;
                             }
@@ -852,7 +890,20 @@ impl S2Engine {
                         continue;
                     }
 
-                    let resp = self.execute_command(clause)?;
+                    let resp = match self.dispatch_command(clause) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            results.push(S2Response::ClauseFailure {
+                                index,
+                                error: Box::new(error),
+                            });
+                            break;
+                        }
+                    };
+                    if resp.action_failed() {
+                        results.push(resp);
+                        break;
+                    }
                     last_mutation = match &resp {
                         S2Response::Mutation(r) => Some(r.clone()),
                         _ => None,
@@ -863,20 +914,23 @@ impl S2Engine {
                 Ok(S2Response::Batch { mode, results })
             }
             BatchMode::Concurrent => {
-                let results = std::thread::scope(|s| -> Result<Vec<S2Response>, S2Error> {
-                    let handles: Vec<_> = clauses
-                        .into_iter()
-                        .map(|clause| s.spawn(move || self.execute_command(clause)))
-                        .collect();
-                    let mut out = Vec::with_capacity(handles.len());
-                    for h in handles {
-                        let res = h.join().map_err(|_| {
-                            S2Error::Adapter("concurrent batch worker panicked".into())
-                        })??;
-                        out.push(res);
-                    }
-                    Ok(out)
-                })?;
+                let results = schedule::indexed_map(
+                    clauses,
+                    admission::MAX_WORKERS,
+                    || false,
+                    |item| self.dispatch_command(item),
+                )
+                .into_iter()
+                .enumerate()
+                .map(|(index, result)| {
+                    result
+                        .unwrap_or_else(|e| Err(S2Error::Adapter(e.into())))
+                        .unwrap_or_else(|error| S2Response::ClauseFailure {
+                            index,
+                            error: Box::new(error),
+                        })
+                })
+                .collect();
                 Ok(S2Response::Batch { mode, results })
             }
         }

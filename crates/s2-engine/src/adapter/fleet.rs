@@ -9,36 +9,8 @@ pub fn classify_s2_error_for_fleet(err: &S2Error) -> FleetFailureKind {
         | S2Error::Query { .. }
         | S2Error::UnknownDomain { .. }
         | S2Error::NotFound { .. } => FleetFailureKind::QueryError,
-        S2Error::Adapter(msg) => {
-            let low = msg.to_ascii_lowercase();
-            if low.contains("unsupported_version") || low.contains("http 426") {
-                FleetFailureKind::UnsupportedVersion
-            } else if low.contains("policy_denied")
-                || low.contains("http 403")
-                || low.contains("read-only")
-                || low.contains("read_only")
-            {
-                FleetFailureKind::PolicyDenied
-            } else if low.contains("timed out")
-                || low.contains("timeout")
-                || low.contains("http 408")
-                || low.contains("http 504")
-            {
-                FleetFailureKind::Timeout
-            } else if low.contains("capability_unavailable") || low.contains("http 501") {
-                FleetFailureKind::CapabilityUnavailable
-            } else if low.contains("connection refused")
-                || low.contains("failed to connect")
-                || low.contains("failed to resolve")
-                || low.contains("unreachable")
-            {
-                FleetFailureKind::Unreachable
-            } else if low.contains("invalid json") {
-                FleetFailureKind::InvalidResponse
-            } else {
-                FleetFailureKind::TransportError
-            }
-        }
+        S2Error::Peer { kind, .. } => *kind,
+        S2Error::Adapter(_) | S2Error::AudioInterrupted(_) => FleetFailureKind::TransportError,
     }
 }
 

@@ -134,8 +134,7 @@ fn normalize_kv_clause_name(low: &str) -> Option<&'static str> {
         "video",
         "loop",
     ];
-    let key = low.strip_prefix("--").unwrap_or(low);
-    KEYS.iter().copied().find(|k| *k == key)
+    KEYS.iter().copied().find(|k| *k == low)
 }
 
 fn normalize_kv_clause_value(clause: &str, raw: &str) -> String {
@@ -288,6 +287,9 @@ fn quote_literal(tok: &str) -> String {
 }
 
 fn format_codec_token(tok: &str) -> String {
+    if super::quoted_operator(tok) {
+        return tok.to_owned();
+    }
     if needs_quotes(tok) || (tok.len() > 1 && tok.contains(['(', ')'])) {
         quote_literal(tok)
     } else {
@@ -328,24 +330,18 @@ pub(super) fn is_query_clause_keyword(tok: &str) -> bool {
             | "count"
             | "exists"
             | "details"
-            | "--details"
             | "as"
-            | "--as"
             | "format"
             | "within"
-            | "--within"
             | "timeout"
             | "for"
             | "every"
-            | "--every"
             | "interval"
-            | "--no-initial"
             | "no-initial"
             | "no_initial"
-            | "--changes-only"
             | "changes-only"
             | "changes_only"
-    ) || (low.starts_with("--") && normalize_kv_clause_name(&low).is_some())
+    )
 }
 
 pub(super) fn is_watch_clause_keyword(tok: &str) -> bool {
@@ -358,19 +354,14 @@ pub(super) fn is_watch_clause_keyword(tok: &str) -> bool {
             | "limit"
             | "top"
             | "within"
-            | "--within"
             | "timeout"
             | "for"
             | "every"
-            | "--every"
             | "interval"
             | "as"
-            | "--as"
             | "format"
-            | "--no-initial"
             | "no-initial"
             | "no_initial"
-            | "--changes-only"
             | "changes-only"
             | "changes_only"
     )

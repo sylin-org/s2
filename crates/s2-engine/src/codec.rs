@@ -67,30 +67,27 @@ pub fn s2_codec() -> &'static Arc<HotCodecCache> {
             builder = builder.column_alias(entity, alias, field);
         }
         let codec = builder
-            .clause(Clause::flag("details").aliases(&["--details"]).doc("Show full column set and extended diagnostic fields."))
+            .clause(Clause::flag("details").doc("Show full column set and extended diagnostic fields."))
             .clause(Clause::flag("changes_only").aliases(&[
-                    "--changes-only",
                     "changes-only",
-                    "--no-initial",
                     "no-initial",
                     "no_initial",
                 ]).doc("Skip initial snapshot emission on watch streams; emit deltas only."))
-            .clause(Clause::flag("dry_run").aliases(&["--dry-run", "dry-run", "--plan"]).doc("Preview a mutation or action without applying OS changes."))
-            .clause(Clause::keyword("as").aliases(&["--as", "format"]).doc("Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, text/plain, text/x-ansi, image/png, image/jpeg, wav, aac, mp3, mp4).").hint("format|mime"))
-            .clause(Clause::keyword("every").aliases(&["--every", "interval"]).doc("Sampling or polling cadence for watch streams (e.g. 500ms, .5s, 2s).").hint("duration"))
-            .clause(Clause::keyword("within").aliases(&["--within", "timeout", "for"]).doc("Maximum wall-clock duration for a watch stream (e.g. 5s, 1m).").hint("duration"))
-            .clause(Clause::key_value("width").aliases(&["--width"]).doc("Target pixel width for display capture downscaling (32..=3840).").hint("32..=3840"))
-            .clause(Clause::key_value("mode").aliases(&["--mode"]).doc("Display capture color mode.").values(&["rgb", "gray"]))
-            .clause(Clause::key_value("compression").aliases(&["--compression"]).doc("Display image compression tier (auto defaults to lossless PNG unless JPEG is requested).").values(&["auto", "lossless", "lossy", "none"]))
-            .clause(Clause::key_value("bins").aliases(&["--bins"]).doc("Log-spaced perceptual FFT bin count for audio.spectrum.").values(&["3", "8", "16", "24", "32"]))
-            .clause(Clause::key_value("channels").aliases(&["--channels"]).doc("Audio channel mixing layout alias.").values(&["mono", "stereo", "quad", "5.1", "7.1", "native"]))
-            .clause(Clause::key_value("layout").aliases(&["--layout"]).doc("Audio channel mixing layout for audio.spectrum.").values(&["mono", "stereo", "quad", "5.1", "7.1", "native"]))
-            .clause(Clause::key_value("gain").aliases(&["--gain"]).doc("Audio track linear gain multiplier (e.g. 0.0..=4.0, default 1.0).").hint("0.0..=4.0"))
-            .clause(Clause::key_value("hw").aliases(&["--hw"]).doc("Hardware video encoder acceleration preference (auto, on, off).").values(&["auto", "on", "off"]))
-            .clause(Clause::key_value("bitrate").aliases(&["--bitrate"]).doc("Target video encoder bitrate in kbps or Mbps (e.g. 4000, 2500k, 4M).").hint("kbps|2M"))
-            .clause(Clause::key_value("audio").aliases(&["--audio"]).doc("Enable or disable audio track on bundled file media sources.").values(&["on", "off"]))
-            .clause(Clause::key_value("video").aliases(&["--video"]).doc("Enable or disable video track on bundled file media sources.").values(&["on", "off"]))
-            .clause(Clause::key_value("loop").aliases(&["--loop"]).doc("Loop finite file media sources continuously.").values(&["true", "false"]))
+            .clause(Clause::keyword("as").aliases(&["format"]).doc("Select wire or media output format (json, ndjson, cbor, cbor-seq, protobuf, proto, sse, multipart, text/plain, text/x-ansi, image/png, image/jpeg, wav, aac, mp3, mp4).").hint("format|mime"))
+            .clause(Clause::keyword("every").aliases(&["interval"]).doc("Sampling or polling cadence for watch streams (e.g. 500ms, .5s, 2s).").hint("duration"))
+            .clause(Clause::keyword("within").aliases(&["timeout", "for"]).doc("Maximum wall-clock duration for a watch stream (e.g. 5s, 1m).").hint("duration"))
+            .clause(Clause::key_value("width").doc("Target pixel width for display capture downscaling (32..=3840).").hint("32..=3840"))
+            .clause(Clause::key_value("mode").doc("Display capture color mode.").values(&["rgb", "gray"]))
+            .clause(Clause::key_value("compression").doc("Display image compression tier (auto defaults to lossless PNG unless JPEG is requested).").values(&["auto", "lossless", "lossy", "none"]))
+            .clause(Clause::key_value("bins").doc("Log-spaced perceptual FFT bin count for audio.spectrum.").values(&["3", "8", "16", "24", "32"]))
+            .clause(Clause::key_value("channels").doc("Audio channel mixing layout alias.").values(&["mono", "stereo", "quad", "5.1", "7.1", "native"]))
+            .clause(Clause::key_value("layout").doc("Audio channel mixing layout for audio.spectrum.").values(&["mono", "stereo", "quad", "5.1", "7.1", "native"]))
+            .clause(Clause::key_value("gain").doc("Audio track linear gain multiplier (e.g. 0.0..=4.0, default 1.0).").hint("0.0..=4.0"))
+            .clause(Clause::key_value("hw").doc("Hardware video encoder acceleration preference (auto, on, off).").values(&["auto", "on", "off"]))
+            .clause(Clause::key_value("bitrate").doc("Target video encoder bitrate in kbps or Mbps (e.g. 4000, 2500k, 4M).").hint("kbps|2M"))
+            .clause(Clause::key_value("audio").doc("Enable or disable audio track on bundled file media sources.").values(&["on", "off"]))
+            .clause(Clause::key_value("video").doc("Enable or disable video track on bundled file media sources.").values(&["on", "off"]))
+            .clause(Clause::key_value("loop").doc("Loop finite file media sources continuously.").values(&["true", "false"]))
             .clause(Clause::nested("having").doc("Filter parent entities by a nested sub-collection query (pools, exports, dependencies)."))
             .build()
             .expect("S² static codec definition must never collide or fail boot validation");

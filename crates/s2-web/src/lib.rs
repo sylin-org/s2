@@ -18,11 +18,11 @@ use console_ui::{
     styles_css_handler,
 };
 use routes::{
-    all_canonical_domain_names, build_watch_url, describe_codec_handler, describe_proto_handler,
-    koi_handler, lan_tile_handler, mcp_handler, policy_get_handler, policy_put_handler,
-    s2_get_handler, s2_post_handler,
+    all_canonical_domain_names, describe_codec_handler, describe_proto_handler, koi_handler,
+    lan_tile_handler, mcp_handler, policy_get_handler, policy_put_handler, s2_get_handler,
+    s2_post_handler,
 };
-use s2_engine::{S2Engine, S2Error, WatchSpec};
+use s2_engine::{S2Engine, S2Error};
 use s2_spec::{PolicyDenial, TrustRing};
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -336,7 +336,9 @@ impl ApiError {
                     watch_url: None,
                 },
             ),
-            S2Error::Adapter(msg) => Self::new(
+            S2Error::Adapter(msg)
+            | S2Error::Peer { message: msg, .. }
+            | S2Error::AudioInterrupted(msg) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorBody::simple(
                     "adapter",
@@ -365,29 +367,14 @@ impl ApiError {
         )
     }
 
-    fn watch_required(spec: &WatchSpec) -> Self {
-        let url = build_watch_url(spec);
-        let target_label = if let Some(ref pipeline) = spec.pipeline {
-            pipeline.policy_targets().join(" + ")
-        } else if let Some(ref sp) = spec.spectrum {
-            sp.policy_namespace()
-        } else if let Some(ref disp) = spec.display {
-            disp.policy_namespace()
-        } else if let Some(ref con) = spec.console {
-            con.policy_namespace()
-        } else if let Some(ref ns) = spec.namespace {
-            ns.policy_namespace().to_owned()
-        } else {
-            spec.domain.name().to_owned()
-        };
+    fn watch_required(url: Option<String>) -> Self {
+        let hint = url.as_ref().map_or_else(|| "Open a standalone watch through the CLI or GET /api/v1/s2 with the original options.".to_owned(),|url|format!("Open an SSE stream at GET {url}"));
         let mut body = ErrorBody::simple(
             "watch_required",
-            format!(
-                "watch commands for `{target_label}` require a streaming Server-Sent Events (SSE) endpoint"
-            ),
-            format!("Open an SSE stream at GET {url}"),
+            "A watch requires a streaming endpoint",
+            hint,
         );
-        body.watch_url = Some(url);
+        body.watch_url = url;
         Self::new(StatusCode::BAD_REQUEST, body)
     }
 
@@ -396,8 +383,8 @@ impl ApiError {
             StatusCode::FORBIDDEN,
             ErrorBody::simple(
                 "read_only",
-                "mutations are disabled in read-only telemetry mode (use --dry-run to plan)",
-                "Append --dry-run to preview the mutation plan without modifying host state, or restart without --read-only.",
+                "mutations are disabled in read-only telemetry mode (use plan to preview)",
+                "Use plan to preview the mutation plan without modifying host state, or restart without --read-only.",
             ),
         )
     }
@@ -407,8 +394,8 @@ impl ApiError {
             StatusCode::FORBIDDEN,
             ErrorBody::simple(
                 "locked",
-                "mutations are paused by the runtime safety lock (use --dry-run to preview)",
-                "Unlock the safety lock from localhost (top-bar Lock chip or PUT /api/v1/policy {\"locked\":false}), or append --dry-run to preview.",
+                "mutations are paused by the runtime safety lock (use plan to preview)",
+                "Unlock the safety lock from localhost (top-bar Lock chip or PUT /api/v1/policy {\"locked\":false}), or preview with <subject> plan <verb> or plan set <control> <value>.",
             ),
         )
     }

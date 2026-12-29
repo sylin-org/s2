@@ -14,10 +14,6 @@ use s2_spec::{
 };
 #[cfg(feature = "fleet")]
 use serde_json::Value;
-#[cfg(feature = "fleet")]
-use std::collections::VecDeque;
-#[cfg(feature = "fleet")]
-use std::sync::Mutex;
 
 use linqr::prelude::*;
 
@@ -318,46 +314,24 @@ impl S2Engine {
             }
         };
 
-        if work_items.len() <= 1 {
-            for (idx, card) in work_items {
-                slots[idx] = Some(refresh_one(card));
-            }
-        } else {
-            let worker_count = work_items.len().clamp(1, DEFAULT_FLEET_MAX_CONCURRENCY);
-            let queue = Mutex::new(VecDeque::from(work_items));
-            let slots_mutex = Mutex::new(slots);
-
-            std::thread::scope(|s| {
-                for _ in 0..worker_count {
-                    let queue_ref = &queue;
-                    let slots_ref = &slots_mutex;
-                    let refresh_ref = &refresh_one;
-                    s.spawn(move || {
-                        loop {
-                            let next = {
-                                let mut guard = queue_ref
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                guard.pop_front()
-                            };
-                            let Some((idx, card)) = next else {
-                                break;
-                            };
-                            let ev = refresh_ref(card);
-                            let mut out_guard = slots_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            out_guard[idx] = Some(ev);
-                        }
-                    });
-                }
-            });
-
-            slots = slots_mutex
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jobs = crate::schedule::indexed_map(
+            work_items.iter().map(|(_, card)| card).collect(),
+            DEFAULT_FLEET_MAX_CONCURRENCY,
+            || false,
+            |card| refresh_one(card.clone()),
+        );
+        for ((idx, card), result) in work_items.into_iter().zip(jobs) {
+            slots[idx] = Some(result.unwrap_or_else(|message| PeerWorkloadEvidence {
+                card,
+                observed_at_ms: None,
+                refreshed: false,
+                power: None,
+                refresh_error: Some((FleetFailureKind::TransportError, message.into())),
+                memory_pools: None,
+                storage_volumes: None,
+                anomalies: Vec::new(),
+            }));
         }
-
         let evidences: Vec<PeerWorkloadEvidence> = slots.into_iter().flatten().collect();
         Ok(evaluate_workload_recommendations(
             target_host,

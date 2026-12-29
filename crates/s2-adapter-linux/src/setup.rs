@@ -530,7 +530,7 @@ networking.firewall.allowedUDPPorts = [ 5353 ];"
 }
 
 fn build_service_control_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
-    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 service.inventory`, `--dry-run` mutation plans) works unprivileged.".to_owned();
+    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 service.inventory`, action previews with `plan`) works unprivileged.".to_owned();
     let unlocks = "Live service lifecycle mutations (`start`/`stop`/`restart`/`enable`/`disable`)."
         .to_owned();
 

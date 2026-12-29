@@ -53,18 +53,36 @@ Watch, Diff & History
 
 Operate & Serve
 {}
-  s2 run service[Spooler].restart --dry-run
+  s2 service/Spooler plan restart
+  s2 service.inventory where status=down plan start and enable
+  s2 suggestions where installable=true plan install
+  s2 update plan check and install scope=security
+  s2 plan set playback.volume 0.4
+  Use plan to preview, do to execute actions, and set to assign values.
   s2 launch                Open the web console
   s2 serve                 Run the server here
   s2 install | s2 uninstall   Preview automatic startup changes
   s2 logs                  Read recent server events
   s2 setup                 Check local configuration
   s2 mcp                   Connect an assistant over standard input"#,
-        guide.name, guide.summary, s2_spec::Catalog::nodes().filter(|n|!n.presentation.next_cmds.is_empty()).map(|n|{
-let name=n.path.trim_start_matches("system.");
-let summary=n.ops.iter().find(|op|op.verb==s2_spec::PolicyVerb::Read).map_or(n.summary,|op|op.summary);
-format!("  s2 {name:<21} {summary}\n  s2 set {name} {}   Preview changes, add --apply to commit",n.presentation.next_cmds.join(" | "))
-}).collect::<Vec<_>>().join("\n")
+        guide.name,
+        guide.summary,
+        s2_spec::Catalog::nodes()
+            .filter(|n| !n.presentation.next_cmds.is_empty())
+            .map(|n| {
+                let name = n.path.trim_start_matches("system.");
+                let summary = n
+                    .ops
+                    .iter()
+                    .find(|op| op.verb == s2_spec::PolicyVerb::Read)
+                    .map_or(n.summary, |op| op.summary);
+                format!(
+                    "  s2 {name:<21} {summary}\n  s2 {name} plan {}   Use do to execute",
+                    n.presentation.next_cmds.join(" | ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     )
 }
 
@@ -202,19 +220,7 @@ pub(super) fn render_describe_domain(desc: &DomainDescriptor) -> String {
         }
     }
 
-    if !desc.verbs.is_empty() {
-        out.push('\n');
-        let _ = writeln!(out, "VERBS:");
-        for v in &desc.verbs {
-            let dry = if v.supports_dry_run {
-                " [--dry-run]"
-            } else {
-                ""
-            };
-            let _ = writeln!(out, "  {}{dry} -- {}", v.verb, v.description);
-            let _ = writeln!(out, "    converge: {}", v.convergence_watch);
-        }
-    }
+    render_actions(&mut out, &desc.verbs);
 
     if !desc.examples.is_empty() {
         out.push('\n');
@@ -355,6 +361,7 @@ pub(super) fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
     let _ = writeln!(out, "  summary   : {}", desc.summary);
     let _ = writeln!(out, "  example   : {}", desc.example);
 
+    render_actions(&mut out, &desc.actions);
     render_operations(&mut out, &desc.ops);
     if !desc.params.is_empty() {
         out.push('\n');
@@ -527,8 +534,8 @@ pub fn render_setup(report: &SetupReport) -> String {
 
     out.push('\n');
     out.push_str(&format_next(&[
-        "s2 setup --check",
-        "s2 setup --apply",
+        "s2 setup plan",
+        "s2 setup do",
         "s2 setup --json",
         "s2 doctor",
     ]));
@@ -631,12 +638,33 @@ fn render_operations(out: &mut String, ops: &[s2_spec::catalog::OperationDescrip
     for op in ops {
         let _ = writeln!(
             out,
-            "  {} ({}, {:?}, {:?})  {}",
+            "  {} ({}, {:?})  {}",
             op.name,
             op.verb.as_str(),
-            op.commit_mode,
             op.elevation,
             op.summary
         );
+    }
+}
+
+fn render_actions(out: &mut String, actions: &[s2_spec::VerbDescriptor]) {
+    if actions.is_empty() {
+        return;
+    }
+    out.push_str("\nACTIONS:\n");
+    for v in actions {
+        let availability = match (v.provider_supported, v.caller_permitted) {
+            (Some(false), _) => " [unsupported]",
+            (_, Some(false)) => " [execution restricted]",
+            _ => "",
+        };
+        let _ = writeln!(
+            out,
+            "  plan|do {}{}  {}",
+            v.verb, availability, v.description
+        );
+        if !v.convergence_watch.is_empty() {
+            let _ = writeln!(out, "    converge: {}", v.convergence_watch);
+        }
     }
 }

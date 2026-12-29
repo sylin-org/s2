@@ -2,42 +2,50 @@ use super::*;
 #[test]
 fn is_mutating_remote_cmd_distinguishes_live_mutations_from_reads_and_dry_runs() {
     // Live mutating commands -> true
-    assert!(is_mutating_remote_cmd("run service/sshd.restart"));
-    assert!(is_mutating_remote_cmd("run service/sshd.start"));
-    assert!(is_mutating_remote_cmd("run service/sshd.stop"));
-    assert!(is_mutating_remote_cmd("run service/sshd.enable"));
-    assert!(is_mutating_remote_cmd("run service/sshd.disable"));
-    assert!(is_mutating_remote_cmd("this run service/sshd.restart"));
+    assert!(is_mutating_remote_cmd("service/sshd do restart"));
+    assert!(is_mutating_remote_cmd("service/sshd do start"));
+    assert!(is_mutating_remote_cmd("service/sshd do stop"));
+    assert!(is_mutating_remote_cmd("service/sshd do enable"));
+    assert!(is_mutating_remote_cmd("service/sshd do disable"));
+    assert!(is_mutating_remote_cmd("this service/sshd do restart"));
     assert!(is_mutating_remote_cmd(
-        "set system.audio.playback.volume 50"
+        "set system.audio.playback.volume 50%"
     ));
     assert!(is_mutating_remote_cmd("set custom.remote.flag on"));
-    assert!(is_mutating_remote_cmd("run system.power.reboot"));
-    assert!(is_mutating_remote_cmd("run custom.remote.action"));
+    assert!(is_mutating_remote_cmd("system.power do reboot"));
+    assert!(is_mutating_remote_cmd("custom.remote do action"));
     assert!(is_mutating_remote_cmd(
-        "system.compute.memory.inventory also run service/sshd.restart"
+        "system.compute.memory.inventory also service/sshd do restart"
     ));
     assert!(is_mutating_remote_cmd(
-        "doctor then set system.audio.playback.volume 40"
+        "doctor then set system.audio.playback.volume 40%"
     ));
 
-    // Dry-run commands -> false
-    assert!(!is_mutating_remote_cmd(
-        "run service/sshd.restart --dry-run"
+    // An invalid ratio has no trusted preview semantics.
+    assert!(is_mutating_remote_cmd(
+        "plan set system.audio.playback.volume 50"
     ));
+    // Only recognized previews have a known effect.
+    assert!(!is_mutating_remote_cmd("service/sshd plan restart"));
     assert!(!is_mutating_remote_cmd(
-        "set system.audio.playback.volume 50 --dry-run"
+        "plan set system.audio.playback.volume 50%"
     ));
+    assert!(is_mutating_remote_cmd("plan set custom.remote.flag on"));
+    assert!(!is_mutating_remote_cmd("system.power plan reboot"));
+    assert!(is_mutating_remote_cmd("custom.remote plan action"));
     assert!(!is_mutating_remote_cmd(
-        "set custom.remote.flag on --dry-run"
+        "service/sshd plan restart then system.compute.memory.inventory"
     ));
-    assert!(!is_mutating_remote_cmd("run system.power.reboot --dry-run"));
-    assert!(!is_mutating_remote_cmd(
-        "run custom.remote.action --dry-run"
-    ));
-    assert!(!is_mutating_remote_cmd(
-        "run service/sshd.restart --dry-run then system.compute.memory.inventory"
-    ));
+
+    for unknown in [
+        "devices",
+        "services",
+        "processes",
+        "sockets",
+        "unknown --dry-run",
+    ] {
+        assert!(is_mutating_remote_cmd(unknown), "{unknown}");
+    }
 
     // Read-only queries -> false
     for ro in [
@@ -47,12 +55,12 @@ fn is_mutating_remote_cmd_distinguishes_live_mutations_from_reads_and_dry_runs()
         "memory",
         "this system.compute.memory.inventory count",
         "storage",
-        "devices",
-        "services",
-        "service sshd",
-        "processes",
-        "sockets",
-        "metrics",
+        "device.inventory",
+        "service.inventory",
+        "get service/sshd",
+        "process.inventory",
+        "socket.inventory",
+        "metric.inventory",
         "setup",
         "get system.audio.playback.volume",
         "describe",
@@ -103,7 +111,7 @@ fn verified_peer_routes_strictly_through_verified_https_transport_without_ambien
     );
 
     let mut_resp = provider
-        .remote_exec(&peer, "run service/sshd.restart")
+        .remote_exec(&peer, "service/sshd do restart")
         .expect("verified mutation should succeed over verified HTTPS");
     assert_eq!(
         mut_resp,
@@ -122,7 +130,7 @@ fn verified_peer_routes_strictly_through_verified_https_transport_without_ambien
             ),
             (
                 "https://s2.gpu-rig-02.internal".to_owned(),
-                "run service/sshd.restart".to_owned()
+                "service/sshd do restart".to_owned()
             ),
         ]
     );
@@ -332,7 +340,7 @@ fn verified_peer_expired_trust_and_route_change_never_downgrade_to_ambient_http(
     // Phase 3: Trust expired -> must fail explicitly for both reads and mutations, ZERO ambient calls.
     mode.store(3, Ordering::Release);
     let expired_err = provider
-        .remote_exec(&peer, "run service/sshd.restart")
+        .remote_exec(&peer, "service/sshd do restart")
         .expect_err("expired trust must reject remote mutation");
     assert!(
         expired_err.to_string().contains("expired or been revoked"),
@@ -390,9 +398,9 @@ fn ambient_peer_rejects_live_mutations_but_allows_dry_run_and_read_only_without_
 
     // Live mutation against Ambient peer MUST be rejected with ZERO HTTP requests sent!
     for mut_cmd in [
-        "run service/sshd.restart",
-        "set system.audio.playback.volume 50",
-        "run system.power.reboot",
+        "service/sshd do restart",
+        "set system.audio.playback.volume 50%",
+        "system.power do reboot",
     ] {
         let err = provider
             .remote_exec(peer, mut_cmd)
@@ -414,7 +422,7 @@ fn ambient_peer_rejects_live_mutations_but_allows_dry_run_and_read_only_without_
 
     // Dry-run and read-only queries against Ambient peer succeed cleanly without Koi.
     let dry_resp = provider
-        .remote_exec(peer, "run service/sshd.restart --dry-run")
+        .remote_exec(peer, "service/sshd plan restart")
         .expect("dry-run on ambient peer should succeed");
     assert_eq!(
         dry_resp,
@@ -493,4 +501,47 @@ fn default_koi_verified_transport_reports_explicit_boundary_when_membership_unav
         member_err.to_string().contains("member"),
         "unexpected membership error: {member_err}"
     );
+}
+
+#[test]
+fn longer_member_deadline_requires_a_valid_security_preview() {
+    use crate::trust::classify;
+    assert!(classify("update plan install scope=security").security_preview);
+    for cmd in [
+        "update do install scope=security",
+        "update plan install scope=security scope=security",
+        "update plan install scope=software",
+        "power plan cancel",
+        "get cpu.usage",
+    ] {
+        assert!(!classify(cmd).security_preview, "{cmd}");
+    }
+}
+
+#[test]
+fn member_deadlines_preserve_explicit_overrides_and_do_not_replay() {
+    let mut peer = sample_card("member", 0);
+    peer.trust = CardTrust::Verified;
+    peer.https_url = "https://s2.member.internal".into();
+    let transport = Arc::new(RecordingVerifiedTransport::failing("timed out"));
+    let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
+        .with_koi_url(None)
+        .with_verified_transport(Some(transport.clone()));
+    let custom = provider
+        .clone()
+        .with_exec_timeouts(Duration::from_millis(90), Duration::from_millis(140));
+    let mut expected = Vec::new();
+    for (cmd, connect, read) in [
+        ("get cpu.usage", 8, 20),
+        ("power plan cancel", 8, 20),
+        ("update plan install scope=security", 8, 50),
+        ("power do cancel", 2, 6),
+        ("update do install scope=security", 2, 6),
+    ] {
+        assert!(provider.remote_exec(&peer, cmd).is_err());
+        expected.push((Duration::from_secs(connect), Duration::from_secs(read)));
+        assert!(custom.remote_exec(&peer, cmd).is_err());
+        expected.push((Duration::from_millis(90), Duration::from_millis(140)));
+    }
+    assert_eq!(*transport.limits.lock().unwrap(), expected);
 }

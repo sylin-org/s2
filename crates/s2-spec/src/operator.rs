@@ -5,7 +5,9 @@
 //!
 //! Zero `unsafe`, zero third-party runtime dependencies beyond `serde`.
 
-pub use crate::context::power::{PendingPowerAction, PowerStatus, WolCacheEntry, WolNicInfo};
+pub use crate::context::power::{
+    PendingPowerAction, PowerDispatch, PowerStatus, WolCacheEntry, WolNicInfo,
+};
 pub use crate::context::runtime::{SessionEntry, SessionOverview, SubstrateInfo};
 
 /// Default receipt-safe handoff delay (in seconds) for `power.reboot` and `power.shutdown`
@@ -105,7 +107,9 @@ pub fn parse_power_delay_secs(args: &[String]) -> Result<u64, String> {
                 MAX_POWER_DELAY_SECS
             ));
         }
-        parsed = Some(secs);
+        if parsed.replace(secs).is_some() {
+            return Err("Specify a single power delay".into());
+        }
     }
     Ok(parsed.unwrap_or(DEFAULT_POWER_DELAY_SECS))
 }

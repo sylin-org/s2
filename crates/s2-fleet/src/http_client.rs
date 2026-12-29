@@ -357,9 +357,10 @@ pub(crate) fn extract_error_detail(body: &[u8]) -> String {
     }
 }
 
-struct RequestTimeouts {
-    connect_timeout: Duration,
-    read_timeout: Duration,
+#[derive(Clone, Copy)]
+pub(crate) struct RequestTimeouts {
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
 }
 
 fn send_http_request(
@@ -498,7 +499,13 @@ pub(crate) async fn exchange(
         }
         Ok(HttpResponse { status, body })
     })
-    .await?
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("HTTP exchange timed out after {} ms", timeout.as_millis()),
+        )
+    })?
 }
 
 fn format_host_header(host: &str, port: u16) -> String {

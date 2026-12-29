@@ -164,7 +164,7 @@ fn dry_run_receipts_cover_audio_appearance_clock_and_clipboard() {
     });
     let adapter = LinuxAdapter::with_namespace_probe(InitSystem::Systemd, desktop_probe);
 
-    // 1. Audio master volume (percentage syntax) & mute toggle + keyed item receipt
+    // 1. Audio master volume (percentage syntax) & explicit mute + keyed item receipt
     let vol_r = adapter
         .namespace_set(
             &NamespacePath::parse("audio.playback.volume").unwrap(),
@@ -187,7 +187,7 @@ fn dry_run_receipts_cover_audio_appearance_clock_and_clipboard() {
     let mute_r = adapter
         .namespace_set(
             &NamespacePath::parse("audio.playback.muted").unwrap(),
-            &["toggle".into()],
+            &["true".into()],
             None,
             true,
         )
@@ -208,6 +208,15 @@ fn dry_run_receipts_cover_audio_appearance_clock_and_clipboard() {
         layout: "stereo".into(),
         sample_rate_hz: 48_000,
     };
+    let (toggle, _, _) = plan_audio_device_item_set(
+        AudioBackend::PulsePactl,
+        &NamespacePath::parse("playback/speakers.muted").unwrap(),
+        &sample_dev,
+        &["toggle".into()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(toggle.current, Some(json!(true)));
     let (item_r, prog, cmd_args) = plan_audio_device_item_set(
         AudioBackend::PulsePactl,
         &NamespacePath::parse("playback/speakers.volume").unwrap(),

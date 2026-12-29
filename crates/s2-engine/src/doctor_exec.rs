@@ -645,10 +645,13 @@ impl S2Engine {
         let raw = fs::read_to_string(path).map_err(|e| {
             S2Error::Adapter(format!("failed to read baseline snapshot `{path}`: {e}"))
         })?;
-        let baseline: HostSnapshot = serde_json::from_str(&raw)
-            .map_err(|e| S2Error::Adapter(format!("invalid snapshot JSON in `{path}`: {e}")))?;
+        let baseline: HostSnapshot = serde_json::from_str(&raw).map_err(|e| {
+            S2Error::Adapter(format!(
+                "Invalid or legacy snapshot. Capture a new baseline for `{path}`: {e}"
+            ))
+        })?;
         let current = capture_host_snapshot(self.adapter.as_ref())?;
-        Ok(S2Response::Diff(HostDiff::between(&baseline, &current)))
+        Ok(S2Response::Diff(HostDiff::between(&baseline, &current)?))
     }
 }
 

@@ -22,6 +22,19 @@ pub fn watch_console_stream(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<ConsoleDiffEvent, S2Error>> + Send>> {
+    let revision = engine.policy_revision();
+    let owner = engine.policy_revision.clone();
+    crate::watch::until_replaced(
+        owner,
+        revision,
+        watch_console_stream_authorized(engine, spec),
+    )
+}
+
+fn watch_console_stream_authorized(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<ConsoleDiffEvent, S2Error>> + Send>> {
     if let Some(target) = spec
         .console
         .as_ref()
@@ -199,6 +212,19 @@ mod capture {
         engine: Arc<S2Engine>,
         spec: WatchSpec,
     ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+        let revision = engine.policy_revision();
+        let owner = engine.policy_revision.clone();
+        crate::watch::until_replaced(
+            owner,
+            revision,
+            stream_audio_spectrum_authorized(engine, spec),
+        )
+    }
+
+    fn stream_audio_spectrum_authorized(
+        engine: Arc<S2Engine>,
+        spec: WatchSpec,
+    ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
         if let Some(target) = spec
             .spectrum
             .as_ref()
@@ -367,6 +393,15 @@ mod capture {
         engine: Arc<S2Engine>,
         spec: WatchSpec,
     ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
+        let revision = engine.policy_revision();
+        let owner = engine.policy_revision.clone();
+        crate::watch::until_replaced(owner, revision, stream_display_raw_authorized(engine, spec))
+    }
+
+    fn stream_display_raw_authorized(
+        engine: Arc<S2Engine>,
+        spec: WatchSpec,
+    ) -> Pin<Box<dyn Stream<Item = Result<DisplayStreamPacket, S2Error>> + Send>> {
         if let Some(target) = spec
             .display
             .as_ref()
@@ -381,7 +416,7 @@ mod capture {
             return Box::pin(stream::once(async move { Err(e) }));
         }
         if let Some(ref pipeline) = spec.pipeline {
-            if let Err(e) = crate::mcp::check_pipeline_policy(
+            if let Err(e) = crate::admission::check_pipeline_policy(
                 &engine,
                 pipeline,
                 engine.caller_ring,

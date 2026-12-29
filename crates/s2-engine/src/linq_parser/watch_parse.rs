@@ -383,16 +383,11 @@ pub(super) fn parse_console_watch_clauses(
         let low = tok.to_ascii_lowercase();
         if matches!(
             low.as_str(),
-            "changes_only"
-                | "--changes-only"
-                | "changes-only"
-                | "no_initial"
-                | "--no-initial"
-                | "no-initial"
+            "changes_only" | "changes-only" | "no_initial" | "no-initial"
         ) {
             no_initial = true;
             idx += 1;
-        } else if matches!(low.as_str(), "every" | "--every" | "interval") {
+        } else if matches!(low.as_str(), "every" | "interval") {
             idx += 1;
             let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
                 message: format!("`{tok}` requires a duration value"),
@@ -402,12 +397,11 @@ pub(super) fn parse_console_watch_clauses(
             idx += 1;
         } else if let Some(val) = tok
             .strip_prefix("every=")
-            .or_else(|| tok.strip_prefix("--every="))
             .or_else(|| tok.strip_prefix("interval="))
         {
             interval = parse_duration(val)?;
             idx += 1;
-        } else if matches!(low.as_str(), "within" | "--within" | "timeout" | "for") {
+        } else if matches!(low.as_str(), "within" | "timeout" | "for") {
             idx += 1;
             let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
                 message: format!("`{tok}` requires a duration value"),
@@ -417,7 +411,6 @@ pub(super) fn parse_console_watch_clauses(
             idx += 1;
         } else if let Some(val) = tok
             .strip_prefix("within=")
-            .or_else(|| tok.strip_prefix("--within="))
             .or_else(|| tok.strip_prefix("timeout="))
         {
             within = Some(parse_duration(val)?);
@@ -444,7 +437,7 @@ pub(super) fn parse_console_watch_clauses(
             })?;
             take = Some(parsed);
             idx += 1;
-        } else if matches!(low.as_str(), "as" | "--as" | "format") {
+        } else if matches!(low.as_str(), "as" | "format") {
             idx += 1;
             let val = tokens.get(idx).ok_or_else(|| S2Error::Parse {
                 message: format!("`{tok}` requires an output format"),
@@ -454,7 +447,6 @@ pub(super) fn parse_console_watch_clauses(
             idx += 1;
         } else if let Some(val) = tok
             .strip_prefix("as=")
-            .or_else(|| tok.strip_prefix("--as="))
             .or_else(|| tok.strip_prefix("format="))
         {
             output_format = Some(S2OutputFormat::parse(val)?);

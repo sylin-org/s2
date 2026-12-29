@@ -24,6 +24,15 @@ pub struct PendingPowerAction {
     pub native_action: String,
 }
 
+/// Latest local dispatch claim. A successful request does not prove a power transition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerDispatch {
+    pub request: PendingPowerAction,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
+}
+
 /// Host power readiness, reboot-required state, WoL NIC inventory, and pending schedule (`system.power`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerStatus {
@@ -35,6 +44,8 @@ pub struct PowerStatus {
     pub wol_nics: Vec<WolNicInfo>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pending_action: Option<PendingPowerAction>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub last_dispatch: Option<PowerDispatch>,
 }
 
 /// Cached Wake-on-LAN addressing entry persisted locally so offline machines can be woken

@@ -1,15 +1,11 @@
 //! Synchronous MCP dispatch shared by newline-delimited stdio and HTTP.
-#[cfg(feature = "fleet")]
-use crate::parse_fleet_scope_prefix;
-#[cfg(feature = "media")]
-use crate::pipeline::PipelineSpec;
-use crate::{S2Command, S2Engine, S2Error, S2Response, WatchSpec, parse_command_str};
-use s2_spec::{PolicyDenial, PolicyVerb, ResourcePath, TrustRing};
+use crate::{S2Engine, S2Error, S2Response, parse_command_str};
+use s2_spec::{ResourcePath, TrustRing};
 use serde_json::{Value, json};
 
 const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const MCP_SERVER_NAME: &str = "s2-semantic-substrate";
-const MCP_SERVER_INSTRUCTIONS: &str = "Use s2_discover(mode='help'|'describe'|'ask') for cold zero-I/O schema/intent lookup, then s2_exec(cmd=...) for Shell-Native LINQ queries, host doctor audits, or --dry-run plans.";
+const MCP_SERVER_INSTRUCTIONS: &str = "Use s2_discover(mode='help'|'describe'|'ask') for cold zero-I/O schema/intent lookup, then s2_exec(cmd=...) for Shell-Native LINQ queries, host doctor audits, or plans.";
 
 const MCP_ERR_PARSE: i64 = -32700;
 const MCP_ERR_INVALID_REQUEST: i64 = -32600;
@@ -293,139 +289,6 @@ fn call_mcp_s2_discover(
     }
 }
 
-pub fn command_contains_mutation(cmd: &S2Command) -> bool {
-    match cmd {
-        S2Command::NamespaceSet { dry_run: false, .. }
-        | S2Command::NamespaceRun { dry_run: false, .. } => true,
-        S2Command::Batch { clauses, .. } => clauses.iter().any(command_contains_mutation),
-        #[cfg(feature = "fleet")]
-        S2Command::FleetExec { inner_cmd, .. } => {
-            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
-            parse_command_str(stripped).is_ok_and(|inner| command_contains_mutation(&inner))
-        }
-        _ => false,
-    }
-}
-
-pub fn watch_policy_target(spec: &WatchSpec) -> String {
-    if let Some(ref sp) = spec.spectrum {
-        sp.policy_namespace()
-    } else if let Some(ref disp) = spec.display {
-        disp.policy_namespace()
-    } else if let Some(ref con) = spec.console {
-        con.policy_namespace()
-    } else if let Some(ref ns) = spec.namespace {
-        ns.policy_namespace().to_owned()
-    } else {
-        spec.domain.name().to_owned()
-    }
-}
-
-#[cfg(feature = "media")]
-pub fn check_pipeline_policy(
-    engine: &S2Engine,
-    pipeline: &PipelineSpec,
-    caller_ring: TrustRing,
-    read_only: bool,
-) -> Result<(), S2Error> {
-    let scoped = engine.for_caller(caller_ring, read_only);
-    for target in pipeline.to_graph()?.policy_targets() {
-        scoped.authorize_media_target(&target)?;
-    }
-    Ok(())
-}
-
-fn check_mutation_policy(
-    engine: &S2Engine,
-    namespace: &str,
-    verb: PolicyVerb,
-    caller_ring: TrustRing,
-) -> Result<(), S2Error> {
-    if caller_ring == TrustRing::Lan {
-        return Err(S2Error::PolicyDenied(Box::new(PolicyDenial {
-            namespace: namespace.to_owned(),
-            verb: verb.as_str().to_owned(),
-            required_ring: TrustRing::Mesh.as_str().to_owned(),
-            caller_ring: caller_ring.as_str().to_owned(),
-            message: format!(
-                "remote mutation `{verb}` on `{namespace}` requires verified Koi mesh identity and explicit authorization (unverified `lan` callers are rejected)"
-            ),
-            hint: "Authenticate through a verified Koi mesh HTTPS route and explicitly grant policy authorization for this namespace, or append `--dry-run` to preview."
-                .to_owned(),
-        })));
-    }
-    engine.check_policy(namespace, verb, caller_ring, false)
-}
-
-pub fn check_command_policy(
-    engine: &S2Engine,
-    cmd: &S2Command,
-    caller_ring: TrustRing,
-    read_only: bool,
-) -> Result<(), S2Error> {
-    let read = |domain: &str| engine.check_policy(domain, PolicyVerb::Read, caller_ring, read_only);
-    match cmd {
-        S2Command::NamespaceGet { path, .. } => {
-            engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
-        }
-        S2Command::NamespaceSet { path, dry_run, .. } => {
-            if *dry_run {
-                engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
-            } else {
-                check_mutation_policy(engine, &path.canonical, PolicyVerb::Write, caller_ring)
-            }
-        }
-        S2Command::NamespaceRun { path, dry_run, .. } => {
-            if *dry_run {
-                engine.check_policy(&path.canonical, PolicyVerb::Read, caller_ring, read_only)
-            } else {
-                check_mutation_policy(engine, &path.canonical, PolicyVerb::Run, caller_ring)
-            }
-        }
-        #[cfg(feature = "fleet")]
-        S2Command::FleetExec { inner_cmd, .. } => {
-            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
-            if let Ok(inner) = parse_command_str(stripped) {
-                check_command_policy(engine, &inner, caller_ring, read_only)
-            } else {
-                Ok(())
-            }
-        }
-        #[cfg(not(feature = "fleet"))]
-        S2Command::FleetExec { .. } => Err(S2Error::Adapter(
-            "Fleet execution requires the fleet feature".into(),
-        )),
-        S2Command::Watch(spec) => {
-            #[cfg(feature = "media")]
-            if let Some(ref pipeline) = spec.pipeline {
-                return check_pipeline_policy(engine, pipeline, caller_ring, read_only);
-            }
-            let target = watch_policy_target(spec);
-            engine.check_policy(&target, PolicyVerb::Stream, caller_ring, read_only)
-        }
-        S2Command::Batch { clauses, .. } => {
-            for clause in clauses {
-                check_command_policy(engine, clause, caller_ring, read_only)?;
-            }
-            Ok(())
-        }
-        S2Command::Help
-        | S2Command::DescribeOverview
-        | S2Command::DescribeDomain(_)
-        | S2Command::DescribeNamespace(_)
-        | S2Command::Ask(_) => Ok(()),
-        S2Command::HostRollup => read("system.host"),
-        S2Command::Card => read("system.host.card"),
-        S2Command::Doctor => read("system.host.audit"),
-        S2Command::Setup { .. } => read("system.host.setup"),
-        S2Command::Explain(_) => read("system.host.explain"),
-        S2Command::Snapshot { .. } => read("system.host.snapshot"),
-        S2Command::Diff { .. } => read("system.host.diff"),
-        S2Command::WorkloadRecommend { .. } => read("system.host.suitable"),
-        S2Command::Query(q) => read(q.domain.name()),
-    }
-}
-
 fn call_mcp_s2_exec(
     engine: &S2Engine,
     safety: McpSafetyState,
@@ -446,20 +309,34 @@ fn call_mcp_s2_exec(
             Ok(c) => c,
             Err(err) => return mcp_tool_s2_error(&err),
         };
-        if let Err(err) =
-            check_command_policy(engine, &parsed, caller_ring, safety.effective_read_only)
-        {
-            return mcp_tool_s2_error(&err);
-        }
-        if safety.effective_read_only && command_contains_mutation(&parsed) {
+        let plan = match parsed.plan() {
+            Ok(plan) => plan,
+            Err(err) => return mcp_tool_s2_error(&err),
+        };
+        if safety.effective_read_only && plan.mutates() {
+            if let Err(err) = plan.authorize(engine, caller_ring, false) {
+                return mcp_tool_s2_error(&err);
+            }
             if safety.read_only_clamp {
                 return mcp_tool_error(
-                    "mutations are disabled in read-only MCP mode (--read-only). Append --dry-run to preview the mutation plan without modifying host state.",
+                    "mutations are disabled in read-only MCP mode (--read-only). Use plan to preview the mutation plan without modifying host state.",
                 );
             }
             return mcp_tool_error(
-                "mutations are paused by the runtime safety lock (use --dry-run to preview). Hint: Unlock the safety lock from localhost (top-bar Lock chip or PUT /api/v1/policy {\"locked\":false}), or append --dry-run to preview.",
+                "mutations are paused by the runtime safety lock (use plan to preview). Hint: Unlock the safety lock from localhost (top-bar Lock chip or PUT /api/v1/policy {\"locked\":false}), or preview with <subject> plan <verb> or plan set <control> <value>.",
             );
+        }
+        if let Err(err) = plan.authorize(engine, caller_ring, safety.effective_read_only) {
+            return mcp_tool_s2_error(&err);
+        }
+        if plan.streams() {
+            let mut message = String::from(
+                "Streaming watch requires a standalone CLI or HTTP GET request. Synchronous MCP cannot deliver streams.",
+            );
+            if let Some(url) = parsed.watch_url(cmd_str) {
+                message.push_str(&format!(" Use s2 {cmd_str} or GET {url}."));
+            }
+            return mcp_tool_error(&message);
         }
         return match engine.execute_command(parsed) {
             Ok(resp) => finish_mcp_exec_response(resp),
@@ -497,53 +374,9 @@ fn call_mcp_s2_exec(
 }
 
 fn finish_mcp_exec_response(resp: S2Response) -> Value {
-    if let Some(spec) = find_mcp_watch_spec(&resp) {
-        return mcp_tool_error(&mcp_watch_guidance_message(spec));
-    }
     let mut result = mcp_tool_response(&resp);
     result["isError"] = Value::Bool(resp.action_failed());
     result
-}
-
-fn find_mcp_watch_spec(resp: &S2Response) -> Option<&WatchSpec> {
-    match resp {
-        S2Response::WatchRequired(spec) => Some(spec),
-        S2Response::Batch { results, .. } => results.iter().find_map(find_mcp_watch_spec),
-        _ => None,
-    }
-}
-
-fn mcp_watch_guidance_message(spec: &WatchSpec) -> String {
-    #[cfg(feature = "media")]
-    let is_pipeline = spec.pipeline.is_some();
-    #[cfg(not(feature = "media"))]
-    let is_pipeline = false;
-    let domain = if is_pipeline {
-        "pipeline"
-    } else if let Some(ref ns) = spec.namespace {
-        ns.canonical.as_str()
-    } else if let Some(ref spectrum) = spec.spectrum {
-        match spectrum.direction {
-            s2_spec::AudioDirection::Playback => "playback.spectrum",
-            s2_spec::AudioDirection::Recording => "recording.spectrum",
-        }
-    } else if spec.display.is_some() {
-        "display.capture"
-    } else {
-        spec.domain.name()
-    };
-    let target = match &spec.point_key {
-        Some(k) => format!(
-            "{}[{k}]",
-            domain.strip_suffix(".inventory").unwrap_or(domain)
-        ),
-        None => domain.to_owned(),
-    };
-    format!(
-        "streaming `watch` is not supported over synchronous MCP tools/call (request/response). \
-         Use CLI `s2 watch {target} ...` for NDJSON streaming, `GET /api/v1/s2?c=watch%20{domain}` (SSE via `s2 serve`), \
-         or omit `watch` to run a point-in-time snapshot via `s2_exec(cmd=\"{target}\")`."
-    )
 }
 
 fn mcp_tool_response(resp: &S2Response) -> Value {
@@ -610,7 +443,9 @@ fn mcp_tool_s2_error(err: &S2Error) -> Value {
             "caller_ring": denial.caller_ring,
             "hint": denial.hint,
         }),
-        S2Error::Adapter(msg) => json!({
+        S2Error::Adapter(msg)
+        | S2Error::Peer { message: msg, .. }
+        | S2Error::AudioInterrupted(msg) => json!({
             "error": msg,
             "kind": "adapter",
         }),
@@ -865,7 +700,7 @@ mod tests {
         assert_eq!(tools[1]["annotations"]["readOnlyHint"], false);
         assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
 
-        // Read-only mode flips s2_exec annotations and blocks live mutations while allowing --dry-run
+        // Read-only mode flips s2_exec annotations and blocks live mutations while allowing plan
         let ro_opts = true;
         let ro_list = handle_jsonrpc_message_with_options(
             &engine,
@@ -884,7 +719,7 @@ mod tests {
 
         let ro_mutate = handle_jsonrpc_message_with_options(
             &engine,
-            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"run service/Spooler.restart"}}}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"service/Spooler do restart"}}}"#,
             ro_opts,
         )
         .unwrap();
@@ -898,11 +733,48 @@ mod tests {
 
         let ro_dry = handle_jsonrpc_message_with_options(
             &engine,
-            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"run service/Spooler.restart --dry-run"}}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":"service/Spooler plan restart"}}}"#,
             ro_opts,
         )
         .unwrap();
         assert_eq!(ro_dry["result"]["isError"], false);
+        for (mode, failed) in [("plan", false), ("do", true)] {
+            let cmd = format!("service.inventory where id=Spooler {mode} restart");
+            let request = json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"s2_exec","arguments":{"cmd":cmd}}});
+            let resp = handle_jsonrpc_message_with_options(&engine, &request.to_string(), ro_opts)
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], failed, "{resp}");
+            if !failed {
+                assert_eq!(extract_tool_json(&resp)["kind"], "selection_action_receipt");
+            }
+        }
+    }
+
+    #[test]
+    fn selection_tool_errors_follow_receipt_evidence() {
+        let engine = fixture_engine();
+        for (cmd, disposition, failed) in [
+            (
+                "suggestions where installable=true plan install",
+                "preview",
+                false,
+            ),
+            ("suggestions where id=absent do install", "complete", false),
+            // The fixture still reports the suggestion after installation.
+            (
+                "suggestions where installable=true do install",
+                "failed",
+                true,
+            ),
+        ] {
+            let reply = call_tool(&engine, 1, "s2_exec", json!({"cmd":cmd}));
+            let result = &reply["result"];
+            assert_eq!(result["isError"], failed, "{reply}");
+            let receipt: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(receipt["kind"], "selection_action_receipt");
+            assert_eq!(receipt["disposition"], disposition);
+        }
     }
 
     #[test]
@@ -996,12 +868,12 @@ mod tests {
             assert_eq!(svc["count"], 3);
         }
 
-        // Shell-Native LINQ: dry-run run service/with.stop blast radius
+        // Shell-Native LINQ: dry-run service/with do stop blast radius
         let mut_resp = call_tool(
             &engine,
             3,
             "s2_exec",
-            json!({ "cmd": "run service/RpcSs.stop --dry-run" }),
+            json!({ "cmd": "service/RpcSs plan stop" }),
         );
         let receipt = extract_tool_json(&mut_resp);
         assert_eq!(receipt["kind"], "mutation");
@@ -1057,7 +929,10 @@ mod tests {
         assert_eq!(watch_resp["result"]["isError"], true);
         let watch_msg = watch_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(watch_msg.contains("s2 watch system.service.inventory"));
-        assert!(watch_msg.contains("/api/v1/s2?c=watch%20system.service.inventory"));
+        assert!(
+            watch_msg
+                .contains("/api/v1/s2?c=watch%20system.service.inventory%20where%20status%3Dup")
+        );
     }
 
     #[test]

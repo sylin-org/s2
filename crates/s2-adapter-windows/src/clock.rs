@@ -210,7 +210,7 @@ pub fn set_timezone(args: &[String], dry_run: bool) -> Result<NamespaceReceipt, 
         .filter(|s| !s.is_empty())
         .ok_or_else(|| S2Error::Parse {
             message: "missing timezone identifier for `system.clock.timezone`".into(),
-            hint: "Example: `s2 set clock.timezone \"UTC\" --dry-run` (use Windows TZ key name from `tzutil /l`)".into(),
+            hint: "Example: `s2 plan set clock.timezone \"UTC\"` (use Windows TZ key name from `tzutil /l`)".into(),
         })?;
     let prev = read_timezone_name();
     let elevated = is_process_token_elevated();

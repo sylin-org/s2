@@ -1,5 +1,5 @@
-use crate::ServiceStatus;
 use crate::impact::ServiceImpactPlan;
+use crate::{NamespaceReceipt, ServiceStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -116,4 +116,109 @@ pub struct S2StreamEvent {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub changed_fields: Vec<String>,
     pub row: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionMode {
+    Plan,
+    Do,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Preview,
+    Accepted,
+    PendingReboot,
+    Complete,
+    Skipped,
+    Partial,
+    Failed,
+    Unknown,
+}
+
+impl Disposition {
+    pub fn failed(self) -> bool {
+        matches!(self, Self::Failed | Self::Partial | Self::Unknown)
+    }
+
+    pub fn service(receipt: &MutationReceipt) -> Self {
+        use crate::ReceiptOutcome::*;
+        match receipt.outcome {
+            planned_dry_run if receipt.dry_run => Self::Preview,
+            converged | already_satisfied if receipt.converged && !receipt.dry_run => {
+                Self::Complete
+            }
+            _ => Self::Failed,
+        }
+    }
+
+    pub fn namespace(receipt: &NamespaceReceipt) -> Self {
+        match (receipt.dry_run, receipt.outcome.as_str()) {
+            (true, "preview" | "planned_dry_run" | "no_change" | "no_op") => Self::Preview,
+            (false, "started" | "scheduled") => Self::Accepted,
+            (false, "applied_pending_reboot") => Self::PendingReboot,
+            (false, "ok" | "applied" | "no_op" | "no_change" | "verified" | "cancelled") => {
+                Self::Complete
+            }
+            (
+                _,
+                "failed"
+                | "elevation_required"
+                | "permission_denied"
+                | "denied"
+                | "incomplete"
+                | "already_running"
+                | "conflict"
+                | "unsupported_backend"
+                | "timeout_unconverged"
+                | "blocked"
+                | "unavailable",
+            ) => Self::Failed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionItemOutcome {
+    Preview,
+    Succeeded,
+    Failed,
+    DriftDetected,
+    PolicyChanged,
+    Skipped,
+    Unattempted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectionItemReceipt {
+    pub key: String,
+    pub outcome: SelectionItemOutcome,
+    pub attempted: bool,
+    pub steps: Vec<MutationReceipt>,
+    pub message: String,
+}
+
+/// One stable document for a complete selection, including zero matches.
+/// Counts refer to targets, not verbs or native package transactions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectionActionReceipt {
+    pub source: String,
+    pub verb: String,
+    pub action: String,
+    pub mode: ActionMode,
+    pub strategy: crate::catalog::ExecutionStrategy,
+    pub matched_count: usize,
+    pub attempted_count: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub unattempted_count: usize,
+    pub disposition: Disposition,
+    pub outcome: String,
+    pub items: Vec<SelectionItemReceipt>,
+    pub transaction_receipt: Option<NamespaceReceipt>,
+    pub summary: String,
 }

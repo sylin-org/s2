@@ -33,7 +33,7 @@ impl S2Engine {
             }
             "system.compute.gpu.acceleration" => self.health_read(path, q, details),
             "system.compute.cpu" | "system.compute.cpu.usage" => {
-                let r = assemble_this_rollup(self.adapter.as_ref())?;
+                let r = self.adapter.host_facts()?;
                 if name.ends_with(".usage") {
                     return self.value(path, json!(r.cpu_usage_ratio));
                 }

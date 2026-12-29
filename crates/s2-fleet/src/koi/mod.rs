@@ -5,7 +5,15 @@ use koi_wire::{
     PeersResponse, QueryRequest, ReadinessMode, ReadinessReport, ReplaceOffersRequest, Source,
     TrustState, member::valid_key_id,
 };
-use linqr_wire::{WireFilter, WireOp};
+/// Construct the predicate in the Koi wire schema. Koi owns its embedded
+/// query type independently of the LinqR version used by the S2 engine.
+pub fn filtered_rows(source: Source, field: &str, value: Value) -> Option<QueryRequest> {
+    let mut request = QueryRequest::rows(source);
+    request.query.filter = Some(
+        serde_json::from_value(serde_json::json!({"field":field,"op":"eq","value":value})).ok()?,
+    );
+    Some(request)
+}
 use s2_engine::S2Error;
 use s2_spec::{
     CardHealth, CardTrust, CoverageState, KoiPeerStub, KoiRouteInfo, KoiSpaceSummary, MachineCard,
@@ -545,13 +553,12 @@ impl KoiBridge {
 
     // The 2.0 API may include legacy expiry fields outside MachineRow.
     fn machines(&self, filter: Option<(&str, Value)>, now: u64) -> Option<Vec<MachineRow>> {
-        let mut req = QueryRequest::rows(Source::Machines);
-        req.query.take = Some(if filter.is_some() { 2 } else { 256 });
-        req.query.filter = filter.map(|(field, value)| WireFilter::Predicate {
-            field: field.into(),
-            op: WireOp::Eq,
-            value: Some(value),
-        });
+        let limit = if filter.is_some() { 2 } else { 256 };
+        let mut req = match filter {
+            Some((field, value)) => filtered_rows(Source::Machines, field, value)?,
+            None => QueryRequest::rows(Source::Machines),
+        };
+        req.query.take = Some(limit);
         let mut value = self.query(req)?;
         for row in value.as_array_mut()? {
             if row["expired"] == true

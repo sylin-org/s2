@@ -18,7 +18,6 @@ pub mod hostname;
 pub mod identity;
 pub mod memory;
 mod meta;
-pub mod metrics;
 pub mod packages;
 pub mod power;
 pub mod probe;
@@ -43,11 +42,11 @@ use s2_engine::{
 };
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, DeviceExport, DeviceRecord, MemoryPool, MetricSample,
-    MutationReceipt, NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    PackageManagerInfo, PackageRecord, PowerStatus, ProcessRecord, ServiceDependency,
-    ServiceRecord, ServiceVerb, SessionOverview, SetupReport, SocketBinding, StorageVolume,
-    SystemUpdateStatus, UpdateScope, packages_namespace_descriptors, power_namespace_descriptors,
-    session_namespace_descriptors, substrate_namespace_descriptors, update_namespace_descriptors,
+    NamespaceDescriptor, NamespacePath, NamespaceReadReport, NamespaceReceipt, PackageManagerInfo,
+    PackageRecord, PowerStatus, ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb,
+    SessionOverview, SetupReport, SocketBinding, StorageVolume, SystemUpdateStatus, UpdateScope,
+    packages_namespace_descriptors, power_namespace_descriptors, session_namespace_descriptors,
+    substrate_namespace_descriptors, update_namespace_descriptors,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -113,6 +112,17 @@ impl Default for FreeBsdAdapter {
 }
 
 impl HostAdapter for FreeBsdAdapter {
+    fn host_name(&self) -> Result<s2_spec::NamespaceReadReport, S2Error> {
+        hostname::get_system_name()
+    }
+    fn rename_host(
+        &self,
+        name: &s2_engine::intent::HostName,
+        dry: bool,
+    ) -> Result<s2_spec::NamespaceReceipt, S2Error> {
+        hostname::set_system_name(&self.host_label(), name, dry)
+    }
+
     fn info(&self) -> AdapterInfo {
         identity::read_adapter_info()
     }

@@ -115,6 +115,7 @@ pub fn read_power_status(scheduler: &PowerActionScheduler) -> PowerStatus {
         supports_suspend,
         wol_nics,
         pending_action,
+        last_dispatch: scheduler.last_dispatch(),
     }
 }
 
@@ -269,80 +270,13 @@ pub fn execute_power_action(
             })
         }
 
-        "cancel" => {
-            let native_action = format!("{SHUTDOWN_EXE} /a");
-            let pending = scheduler.pending();
-
-            if dry_run {
-                let message = if let Some(ref p) = pending {
-                    format!(
-                        "Dry-run plan: would cancel pending `{}` action and invoke `{native_action}`.",
-                        p.action
-                    )
-                } else {
-                    format!(
-                        "Dry-run plan: no in-process pending S² power action; would invoke best-effort `{native_action}` (requires Administrator elevation)."
-                    )
-                };
-                return Ok(NamespaceReceipt {
-                    namespace: "system.power.cancel".into(),
-                    verb: "run".into(),
-                    dry_run: true,
-                    outcome: "planned_dry_run".into(),
-                    backend: POWER_BACKEND.into(),
-                    elevation_required: true,
-                    elapsed_ms: 0,
-                    previous: pending.map(|p| serde_json::json!(p)),
-                    current: Some(serde_json::json!({ "cancelled": true })),
-                    message,
-                    native_action: Some(native_action),
-                    inspect_cmd: Some("s2 get power".into()),
-                });
-            }
-
-            if !elevated {
-                return Err(S2Error::Adapter(
-                    "elevation required: Windows power action `cancel` requires an Administrator token; re-run from an elevated terminal or service".into(),
-                ));
-            }
-
-            let cancelled_local = scheduler.cancel();
-            let os_abort_ok = run_shutdown_exe(&["/a"]);
-
-            let (outcome, message) = match (&cancelled_local, os_abort_ok) {
-                (Some(prev), _) => (
-                    "applied",
-                    format!(
-                        "Cancelled pending S² `{}` power action (and issued best-effort `shutdown.exe /a`).",
-                        prev.action
-                    ),
-                ),
-                (None, true) => (
-                    "applied",
-                    "Aborted active Windows OS shutdown countdown via `shutdown.exe /a`.".into(),
-                ),
-                (None, false) => (
-                    "no_op",
-                    "No pending S² or OS shutdown action to cancel.".into(),
-                ),
-            };
-
-            Ok(NamespaceReceipt {
-                namespace: "system.power.cancel".into(),
-                verb: "run".into(),
-                dry_run: false,
-                outcome: outcome.into(),
-                backend: POWER_BACKEND.into(),
-                elevation_required: true,
-                elapsed_ms: elapsed_ms(t0),
-                previous: cancelled_local.map(|p| serde_json::json!(p)),
-                current: Some(serde_json::json!({ "pending_action": serde_json::Value::Null })),
-                message,
-                native_action: Some(native_action),
-                inspect_cmd: Some("s2 get power".into()),
-            })
-        }
-
+        "cancel" => scheduler.cancel_request(POWER_BACKEND, elevated, dry_run, None),
+        "cancel_os" => scheduler.cancel_request(
+            POWER_BACKEND,
+            elevated,
+            dry_run,
+            Some((&format!("{SHUTDOWN_EXE} /a"), || run_shutdown_exe(&["/a"]))),
+        ),
         other => Err(S2Error::CapabilityUnavailable {
             namespace: format!("system.power.{other}"),
             host: HOST_LABEL.into(),
@@ -744,7 +678,7 @@ mod tests {
         ));
         assert!(matches!(
             engine
-                .execute_str("run power.reboot delay=5s --dry-run")
+                .execute_str("power plan reboot delay=5s")
                 .expect("dry-run power.reboot"),
             s2_engine::S2Response::NamespaceReceipt(r) if r.dry_run && r.outcome == "planned_dry_run"
         ));

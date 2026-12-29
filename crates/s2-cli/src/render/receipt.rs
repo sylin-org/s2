@@ -1,12 +1,16 @@
 use super::*;
 
 fn receipt_header(resource: &str, verb: impl std::fmt::Display, dry_run: bool) -> String {
-    let mode = if dry_run { "DRY-RUN" } else { "LIVE" };
+    let mode = if dry_run { "PLAN" } else { "LIVE" };
     format!("RECEIPT: {resource} {verb} [{mode}]\n")
 }
 
 pub(super) fn render_mutation(r: &MutationReceipt) -> String {
-    let target = format!("service[{}]", r.entity_id);
+    let target = if r.entity_id.contains('.') {
+        format!("service[{}]", r.entity_id)
+    } else {
+        format!("service/{}", r.entity_id)
+    };
     let mut out = receipt_header(&target, &r.verb, r.dry_run);
     let _ = writeln!(
         out,
@@ -131,7 +135,7 @@ pub(super) fn render_mutation(r: &MutationReceipt) -> String {
     out.push('\n');
     let watch_cmd = format!("s2 watch {target}");
     let next_line = if r.dry_run {
-        format_next(&["drop --dry-run to apply", &watch_cmd])
+        format_next(&[&format!("s2 {target} do {}", r.verb), &watch_cmd])
     } else {
         let service_cmd = format!("s2 {target}");
         format_next(&[&service_cmd, &watch_cmd, "s2 doctor"])
@@ -173,27 +177,28 @@ struct Plan {
     blockers: Vec<String>,
 }
 pub(super) fn operation_report(path: &str, v: Value, preview: bool) -> Option<String> {
-    let node = s2_spec::Catalog::lookup(path)?;
+    let name = "power.policy";
+    let subject = "system.power.policy";
     let p = serde_json::from_value::<Plan>(v).ok()?;
-    let op = node.ops.iter().find(|op| op.name == p.operation)?;
-    let name = path.trim_start_matches("system.");
-    let verb = if op.verb == s2_spec::PolicyVerb::Run {
-        "run"
-    } else {
-        "set"
-    };
+    let inspect = path == subject && p.operation == "inspect";
+    if !inspect
+        && !s2_spec::Catalog::bindings()
+            .any(|b| b.subject == subject && b.action == path && b.verb == p.operation)
+    {
+        return None;
+    }
     let mut out = format!(
         "{name} · {} · {}\n",
         p.provider,
         if preview {
             "preview"
-        } else if op.verb == s2_spec::PolicyVerb::Read {
+        } else if inspect {
             "current"
         } else {
             "verified"
         }
     );
-    if op.verb == s2_spec::PolicyVerb::Read {
+    if inspect {
         for (k, v) in p.settings {
             let _ = writeln!(out, "  {k:<40} {v}");
         }
@@ -213,30 +218,26 @@ pub(super) fn operation_report(path: &str, v: Value, preview: bool) -> Option<St
     if p.checkpoint {
         out.push_str("  Prior policy saved on this machine.\n");
     }
-    if preview
-        && p.blockers.is_empty()
-        && op.commit_mode == s2_spec::catalog::CommitMode::PreviewByDefaultApply
-    {
-        let _ = write!(out, "Apply with s2 {verb} {name} {} --apply", op.name);
+    if preview && p.blockers.is_empty() {
+        let _ = write!(out, "Apply with s2 {name} do {}", p.operation);
     } else if !preview {
-        for next in node.ops.iter().filter(|o| {
-            o.commit_mode == s2_spec::catalog::CommitMode::PreviewByDefaultApply
-                && o.supports_restore != p.checkpoint
-        }) {
-            let _ = writeln!(out, "Preview with s2 {verb} {name} {}", next.name);
-        }
+        let next = if p.checkpoint { "restore" } else { "awake" };
+        let _ = writeln!(out, "Preview with s2 {name} plan {next}");
     }
     Some(out)
 }
 
 pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
-    if s2_spec::Catalog::lookup(&receipt.namespace).is_some_and(|n| !n.ops.is_empty())
+    if receipt.namespace.starts_with("system.power.policy.")
         && let Some(current) = receipt.current.clone()
         && let Some(text) = operation_report(&receipt.namespace, current, receipt.dry_run)
     {
         return text;
     }
-    let mut out = receipt_header(&receipt.namespace, &receipt.verb, receipt.dry_run);
+    let verb = s2_spec::Catalog::bindings()
+        .find(|b| b.action == receipt.namespace)
+        .map_or(receipt.verb.as_str(), |b| b.verb);
+    let mut out = receipt_header(&receipt.namespace, verb, receipt.dry_run);
     let _ = writeln!(
         out,
         "  outcome   : {} (backend={}, elevation_required={}, elapsed={}ms)",
@@ -264,8 +265,10 @@ pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
         .filter(|s| !s.is_empty());
     let next_line = if receipt.dry_run {
         match inspect {
-            Some(cmd) => format_next(&["drop --dry-run to apply", cmd, &desc_cmd]),
-            None => format_next(&["drop --dry-run to apply", &desc_cmd]),
+            Some(cmd) => {
+                format_next(&["use do for actions or set for assignments", cmd, &desc_cmd])
+            }
+            None => format_next(&["use do for actions or set for assignments", &desc_cmd]),
         }
     } else {
         match inspect {
@@ -277,4 +280,30 @@ pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
     out.push_str("\n\n");
     out.push_str(&next_line);
     out
+}
+
+pub(super) fn render_selection(r: &s2_spec::SelectionActionReceipt) -> String {
+    let mut text = format!(
+        "{} {} {} [{}]\n{}\n",
+        r.source,
+        if r.mode == s2_spec::ActionMode::Plan {
+            "plan"
+        } else {
+            "do"
+        },
+        r.verb,
+        r.outcome,
+        r.summary
+    );
+    for item in &r.items {
+        let _ = writeln!(text, "  {}  {:?}  {}", item.key, item.outcome, item.message);
+        for step in &item.steps {
+            text.push_str(&render_mutation(step));
+            text.push('\n');
+        }
+    }
+    if let Some(transaction) = &r.transaction_receipt {
+        text.push_str(&render_namespace_receipt(transaction));
+    }
+    text
 }

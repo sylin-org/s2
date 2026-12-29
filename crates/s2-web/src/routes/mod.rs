@@ -10,9 +10,8 @@ pub(super) use meta::{
     koi_handler, policy_get_handler, policy_put_handler,
 };
 pub(super) use query::{s2_get_handler, s2_post_handler};
-pub(super) use watch::build_watch_url;
 #[cfg(test)]
-pub(super) use watch::percent_encode_query_component;
+pub(super) use s2_engine::admission::percent_encode_query_component;
 
 use crate::AppState;
 use crate::auth::{MaybeConnectInfo, resolve_caller_ring_and_validate};

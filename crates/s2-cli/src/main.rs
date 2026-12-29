@@ -131,14 +131,17 @@ async fn main() -> ExitCode {
     run_cli(&raw_args).await
 }
 
-async fn run_cli(raw_args: &[String]) -> ExitCode {
-    let json_errors = raw_args.iter().any(|a| a == "--json");
-    let compact = raw_args.iter().any(|a| a == "--compact");
+fn is_version_request(raw_args: &[String]) -> bool {
     let mut args = raw_args
         .iter()
         .filter(|a| !matches!(a.as_str(), "--json" | "--compact"));
-    if matches!(args.next().map(String::as_str), Some("--version" | "-V")) && args.next().is_none()
-    {
+    matches!(args.next().map(String::as_str), Some("--version" | "-V")) && args.next().is_none()
+}
+
+async fn run_cli(raw_args: &[String]) -> ExitCode {
+    let json_errors = raw_args.iter().any(|a| a == "--json");
+    let compact = raw_args.iter().any(|a| a == "--compact");
+    if is_version_request(raw_args) {
         if json_errors {
             println!(
                 "{}",
@@ -179,7 +182,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                  Options:\n  \
                    --bind <addr>      Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>  TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
-                   --read-only, --ro  Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
+                   --read-only, --ro  Block live mutations (allow plan) and advertise mode=ro via mDNS\n  \
                    --locked           Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns          Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
@@ -189,7 +192,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                    --no-koi           Disable opportunistic Koi route/offer/readiness integration\n\n\
                  Unified API:\n  \
                    GET  /api/v1/s2?c=card | packages | get%20update | watch%20update\n  \
-                   POST /api/v1/s2  {{\"c\": \"fleet/all run update.apply --dry-run\"}}"
+                   POST /api/v1/s2  {{\"c\": \"fleet/all update plan install\"}}"
             );
             ExitCode::SUCCESS
         }
@@ -217,7 +220,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                  Options:\n  \
                    --bind <addr>       Socket address to bind (default: 127.0.0.1:{DEFAULT_SERVE_PORT})\n  \
                    --port, -p <port>   TCP port to listen on (overrides bind port; default: {DEFAULT_SERVE_PORT})\n  \
-                   --read-only, --ro   Block live mutations (allow --dry-run) and advertise mode=ro via mDNS\n  \
+                   --read-only, --ro   Block live mutations (allow plan) and advertise mode=ro via mDNS\n  \
                    --locked            Start with the runtime safety lock engaged (toggleable from localhost only)\n  \
                    --posture <name>    Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)\n  \
                    --no-mdns           Disable LAN mDNS (_s2._tcp.local.) MachineCard advertising (automatically skipped on loopback binds)\n  \
@@ -257,7 +260,7 @@ async fn run_cli(raw_args: &[String]) -> ExitCode {
                  Runs the 2-tool Model Context Protocol (MCP) JSON-RPC 2.0 server over stdin/stdout\n\
                  exposing `s2_discover` and `s2_exec`.\n\n\
                  Options:\n  \
-                   --read-only, --ro  Block live mutations via s2_exec (allow --dry-run plans) and set readOnlyHint=true\n  \
+                   --read-only, --ro  Block live mutations via s2_exec (allow plans) and set readOnlyHint=true\n  \
                    --posture <name>   Override capability posture (local_only | trusted_mesh | mesh_ops | open_lan_read)"
             );
             ExitCode::SUCCESS

@@ -1,4 +1,4 @@
-# First session with S² 0.4.0
+# First session with S²
 
 Build on a development machine with Rust 1.92 or newer. Use the MSVC toolchain on Windows. The [workspace](../Cargo.toml) uses crates.io and local workspace members.
 
@@ -17,7 +17,7 @@ s2
 s2 help
 s2 card
 s2 doctor
-s2 capability.inventory where has_gap=true --details
+s2 capability.inventory where has_gap=true details
 ```
 
 The first command gives the same host pulse as `s2 this`. A card summarizes resources. Doctor reports findings and incomplete observations. If an expected device is missing, look for a capability gap before treating the device as absent.
@@ -40,10 +40,10 @@ Choose an ID from the inventory. On Windows a print service may appear as `Spool
 ```sh
 s2 "service[Spooler]"
 s2 explain Spooler
-s2 run "service[Spooler].restart" --dry-run
+s2 service[Spooler] plan restart
 ```
 
-Review dependent services and possible interruptions. Leave `--dry-run` in place during inspection.
+Review dependent services and possible interruptions. Use `plan` during inspection.
 
 ## Watch a bounded stream
 

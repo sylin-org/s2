@@ -345,9 +345,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "koi-wire"
-version = "2.2.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec7704a485d76ff1d76a06d7816bd53da56d1c0d6db7df3e83846858270ecb4d"
+checksum = "3bea1c0e663a4ecdce9065f6e3ec0db91277d51e6f89f9f638ebbe82ec82a627"
 dependencies = [
  "futures-util",
  "http-body-util",
@@ -402,18 +402,18 @@ dependencies = [
 
 [[package]]
 name = "linqr"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f7574bf1e8284954ed024e72540d77749b04949df2c30518ff6ec4b8cc90f0a"
+checksum = "f7bd2751c446938dd0cf8306f816d862bb8224b566c43a605f2f73c199c6394c"
 dependencies = [
  "linqr-macros",
 ]
 
 [[package]]
 name = "linqr-codec"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ddea243dbd83d8aeb5d91c7f040877daadc819c6d4f8cf65f9f1c75990a51c6"
+checksum = "c54592baf32fe06b36b561d356cff679a8c4a2b6e5007526ddb5272caec4c04f"
 dependencies = [
  "linqr",
  "linqr-wire",
@@ -423,9 +423,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-fs"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1023979ca548f87f11e0a5a3062867f7e7f1290d60dc07d4d1c7ae199e60853e"
+checksum = "964ae526447e741d2a3a57a4573afe7b3b5a56ea060f285a79ac65b8b23d3abc"
 dependencies = [
  "futures-core",
  "linqr",
@@ -436,9 +436,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-macros"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c8770d4a6de90ab8de6204e186a085660d725a506c858c2bad7ccde14f51291"
+checksum = "3d02bf6c05468c3165364cd595a37df0156ed6213ca945863fc1a67902f92a8c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -447,9 +447,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-sqlite"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccfa30d776be22e771378e2723ae105a2db673f3e27d87582e6bd6ac317e5d1b"
+checksum = "483d443cfb0b277b731c9cedffb2ef764aa5ede453c0795e66834b9cb7170502"
 dependencies = [
  "linqr",
  "linqr-store",
@@ -458,9 +458,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-store"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a376cc1895772a13f1091de177c43ac97dd5b781a48333336c729ea48687647c"
+checksum = "9a7aa0ae1cb8f6182237a4e2cd270e5c36cabd180b5709ef0261f09a3a23aaac"
 dependencies = [
  "linqr",
  "linqr-store-macros",
@@ -468,9 +468,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-store-macros"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "793eb555592ac4bfeaee70b14b8a3008d8a5f192d19ef6c28a44c61219f6bd8d"
+checksum = "395522671a866037a615d59fa8b10dfc45d389f4839b0c544bc290eb46ba0005"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -479,9 +479,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-stream"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e860d305f28c2cbc00d7a6bed15f265e85c0722ae87d8b61a1d5370a040abac8"
+checksum = "5242e32f1a07aad34964bddfdacf4dbedc9a8f71a41668a4b637e320c33754c0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -490,9 +490,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-tracing"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f000631548fad315b17cd64d774f49122a304a628f4f0b80bc62c7a236d86141"
+checksum = "74acc9a47f740d6637f22b264f4f1ac48fad6e3aa9e546ec596961c8c13d4143"
 dependencies = [
  "linqr",
  "tracing",
@@ -500,9 +500,9 @@ dependencies = [
 
 [[package]]
 name = "linqr-wire"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28d53ad8db1a3d39f894376a97fcfa21ff3f40cea72c0e2834c26a130bd17b"
+checksum = "06459946ab6df138b7625e23dc3d758cbefdc3f3bf7906fed3a658b406101cee"
 dependencies = [
  "linqr",
  "serde",
@@ -689,7 +689,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s2-adapter-freebsd"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "s2-engine",
  "s2-media",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "s2-adapter-linux"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "s2-engine",
  "s2-media",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "s2-adapter-windows"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "s2-engine",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "s2-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "koi-wire",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "s2-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "s2-fleet"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -775,7 +775,6 @@ dependencies = [
  "if-addrs 0.15.0",
  "koi-wire",
  "libc",
- "linqr-wire",
  "mdns-sd",
  "s2-adapter-windows",
  "s2-engine",
@@ -787,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "s2-media"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -803,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "s2-spec"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "linqr",
  "linqr-codec",
@@ -815,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "s2-web"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "futures-core",

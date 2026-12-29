@@ -10,31 +10,73 @@ fn select<'a>(
     rows: &'a [PackageSuggestion],
     ids: &[String],
 ) -> Result<Vec<&'a PackageSuggestion>, S2Error> {
-    let mut selected = Vec::new();
     if ids.is_empty() {
-        selected.extend(rows.iter().filter(|s| s.installable));
-    } else {
-        for id in ids {
-            let mut matches = rows.iter().filter(|s| s.id == *id);
-            let row = match (matches.next(), matches.next()) {
-                (Some(s), None) if s.installable => s,
-                _ => {
-                    return Err(S2Error::Parse {
-                        message: format!(
-                            "Suggestion `{id}` is missing, ambiguous or unavailable for installation."
-                        ),
-                        hint: format!(
-                            "Refresh with `{INSPECT}` and select current installable IDs."
-                        ),
-                    });
-                }
-            };
-            if !selected.contains(&row) {
-                selected.push(row);
-            }
+        return Err(S2Error::Parse {
+            message: "Expected explicit suggestion IDs".into(),
+            hint: format!("Select IDs from {INSPECT}."),
+        });
+    }
+    let by_id = crate::select_exec::index(rows, |r| &r.id)?;
+    let mut selected = Vec::new();
+    for id in ids {
+        let row = *by_id
+            .get(id.as_str())
+            .ok_or_else(|| S2Error::Adapter(format!("Missing suggestion {id}")))?;
+        if !selected.contains(&row) {
+            selected.push(row);
         }
     }
+    packages(&selected)?;
     Ok(selected)
+}
+
+pub(super) fn packages(selected: &[&PackageSuggestion]) -> Result<Vec<String>, S2Error> {
+    let Some(first) = selected.first() else {
+        return Err(S2Error::Adapter("Empty suggestion transaction".into()));
+    };
+    let incompatible = selected
+        .iter()
+        .any(|s| s.manager.trim().is_empty() || s.manager != first.manager);
+    let blocked = selected
+        .iter()
+        .filter(|s| incompatible || !s.installable || s.name.trim().is_empty())
+        .map(|s| format!("{} ({})", s.id, s.manager))
+        .collect::<Vec<_>>();
+    if !blocked.is_empty() {
+        return Err(S2Error::Adapter(format!(
+            "Ineligible or incompatible suggestions: {}",
+            blocked.join(", ")
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    Ok(selected
+        .iter()
+        .filter(|s| seen.insert(&s.name))
+        .map(|s| s.name.clone())
+        .collect())
+}
+
+pub(super) fn revalidate(
+    selected: &[&PackageSuggestion],
+    fresh: &[PackageSuggestion],
+    matches: impl Fn(&PackageSuggestion) -> Result<bool, S2Error>,
+) -> Result<(), S2Error> {
+    let index = crate::select_exec::index(fresh, |s| &s.id)?;
+    for old in selected {
+        if let Some(row) = index.get(old.id.as_str())
+            && row.installable
+            && old.manager == row.manager
+            && old.name == row.name
+            && matches(row)?
+        {
+            continue;
+        }
+        return Err(S2Error::Adapter(format!(
+            "Suggestion mapping drift for {}",
+            old.id
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn install(
@@ -44,50 +86,61 @@ pub(super) fn install(
 ) -> Result<NamespaceReceipt, S2Error> {
     let rows = adapter.package_suggestions()?;
     let selected = select(&rows, ids)?;
-    if selected.is_empty() {
-        return Ok(NamespaceReceipt {
-            namespace: ACTION.into(),
-            verb: "run".into(),
-            dry_run,
-            outcome: "no_change".into(),
-            backend: adapter.info().adapter_id,
-            elevation_required: false,
-            elapsed_ms: 0,
-            previous: None,
-            current: Some(json!({"suggestion_ids": [], "packages": []})),
-            message: "No optional packages are eligible for installation.".into(),
-            native_action: None,
-            inspect_cmd: Some(INSPECT.into()),
-        });
+    let packages = packages(&selected)?;
+    if !dry_run {
+        revalidate(&selected, &adapter.package_suggestions()?, |_| Ok(true))?;
     }
-    let mut packages = Vec::new();
-    for item in &selected {
-        if !packages.contains(&item.name) {
-            packages.push(item.name.clone());
-        }
-    }
-    let mut receipt = adapter.package_action("install", &packages, dry_run)?;
+    install_selected(adapter, &selected, &packages, dry_run).map(|result| result.receipt)
+}
+
+pub(super) struct Installation {
+    pub receipt: NamespaceReceipt,
+    pub verified: std::collections::BTreeSet<String>,
+}
+
+pub(super) fn install_selected(
+    adapter: &dyn PackagesAdapter,
+    selected: &[&PackageSuggestion],
+    packages: &[String],
+    dry_run: bool,
+) -> Result<Installation, S2Error> {
+    let mut receipt = adapter.package_action("install", packages, dry_run)?;
+    receipt.verb = "install".into();
     receipt.namespace = ACTION.into();
     receipt.inspect_cmd = Some(INSPECT.into());
     let mut current = receipt.current.take().unwrap_or_else(|| json!({}));
     current["suggestion_ids"] = json!(selected.iter().map(|s| &s.id).collect::<Vec<_>>());
     current["packages"] = json!(packages);
-    if !dry_run && receipt.outcome == "applied" {
-        match adapter.package_suggestions() {
-            Ok(after) => {
-                let remaining: Vec<_> = selected
-                    .iter()
-                    .filter(|s| after.iter().any(|item| item.id == s.id))
-                    .map(|s| &s.id)
-                    .collect();
-                if !remaining.is_empty() {
+    let mut verified = std::collections::BTreeSet::new();
+    if !dry_run {
+        let complete = s2_spec::Disposition::namespace(&receipt) == s2_spec::Disposition::Complete;
+        let after = adapter.package_suggestions().and_then(|rows| {
+            crate::select_exec::index(&rows, |s| &s.id)?;
+            Ok(rows
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<std::collections::BTreeSet<_>>())
+        });
+        match after {
+            Ok(ids) => {
+                let mut remaining = Vec::new();
+                for row in selected {
+                    if ids.contains(&row.id) {
+                        remaining.push(&row.id);
+                    } else if complete {
+                        verified.insert(row.id.clone());
+                    }
+                }
+                if complete && !remaining.is_empty() {
                     receipt.outcome = "incomplete".into();
                     receipt.message.push_str(" Some helpers are still suggested. Check the service environment and refresh.");
                 }
                 current["remaining_ids"] = json!(remaining);
             }
             Err(error) => {
-                receipt.outcome = "incomplete".into();
+                if complete {
+                    receipt.outcome = "incomplete".into();
+                }
                 receipt.message.push_str(&format!(
                     " Could not recheck suggestions after installation. {error}"
                 ));
@@ -95,7 +148,7 @@ pub(super) fn install(
         }
     }
     receipt.current = Some(current);
-    Ok(receipt)
+    Ok(Installation { receipt, verified })
 }
 
 #[cfg(test)]
@@ -114,11 +167,14 @@ mod tests {
         };
         assert_eq!(rows[0]["id"], "preview-jpeg");
         assert_eq!(rows[0]["name"], "libjpeg-turbo-progs");
-        for selection in ["", "preview-jpeg", "preview-jpeg preview-jpeg"] {
+        assert!(
+            engine
+                .execute_str("package.suggestion plan install")
+                .is_err()
+        );
+        for selection in ["preview-jpeg", "preview-jpeg preview-jpeg"] {
             let S2Response::NamespaceReceipt(r) = engine
-                .execute_str(&format!(
-                    "run package.suggestion.install {selection} --dry-run"
-                ))
+                .execute_str(&format!("package.suggestion plan install {selection}"))
                 .unwrap()
             else {
                 panic!()
@@ -142,7 +198,7 @@ mod tests {
         ] {
             assert!(
                 engine
-                    .execute_str(&format!("run package.suggestion.install {invalid}"))
+                    .execute_str(&format!("package.suggestion do install {invalid}"))
                     .is_err()
             );
         }
@@ -172,7 +228,7 @@ mod tests {
         let mut rows = FixtureAdapter.package_suggestions().unwrap();
         let id = rows[0].id.clone();
         rows[0].installable = false;
-        assert!(select(&rows, &[]).unwrap().is_empty());
+        assert!(select(&rows, &[]).is_err());
         assert!(select(&rows, std::slice::from_ref(&id)).is_err());
         rows.push(FixtureAdapter.package_suggestions().unwrap().remove(0));
         assert!(select(&rows, &[id]).is_err());

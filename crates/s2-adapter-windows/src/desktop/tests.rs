@@ -439,7 +439,8 @@ fn system_name_get_dry_run_set_and_rfc1123_validation() {
     assert!(!before.is_empty());
     for raw_path in ["system.host.name", "hostname"] {
         let path = NamespacePath::parse(raw_path).unwrap();
-        let rep = namespace_get(&path, None).expect(raw_path);
+        assert_eq!(path.canonical, "system.host.name");
+        let rep = crate::system_name::get_system_name_report();
         assert_eq!(rep.namespace, "system.host.name");
         assert_eq!(rep.kind, NamespaceKind::Property);
         assert_eq!(rep.access, NamespaceAccess::Rw);
@@ -454,9 +455,11 @@ fn system_name_get_dry_run_set_and_rfc1123_validation() {
     }
 
     // 3. Dry-run set plans cleanly with zero mutation and reboot notice
-    let path = NamespacePath::parse("system.host.name").unwrap();
-    let receipt = namespace_set(&path, &["win-node-99".into()], None, true)
-        .expect("dry-run set system.host.name");
+    let receipt = crate::system_name::set_system_name(
+        &s2_engine::intent::HostName::parse(&["win-node-99".into()]).unwrap(),
+        true,
+    )
+    .expect("dry-run set system.host.name");
     assert_eq!(receipt.namespace, "system.host.name");
     assert_eq!(receipt.verb, "set");
     assert!(receipt.dry_run);
@@ -482,11 +485,11 @@ fn system_name_get_dry_run_set_and_rfc1123_validation() {
 
     // 4. RFC-1123 validation rejects invalid hostnames & extra args
     for bad in ["bad;rm -rf /", "-bad", "bad-", "a.b", ""] {
-        let err = namespace_set(&path, &[bad.into()], None, true)
+        let err = s2_engine::intent::HostName::parse(&[bad.into()])
             .expect_err(&format!("expected `{bad}` to be rejected"));
         assert!(matches!(err, S2Error::Query { .. }));
     }
-    let multi_err = namespace_set(&path, &["win".into(), "node".into()], None, true)
+    let multi_err = s2_engine::intent::HostName::parse(&["win".into(), "node".into()])
         .expect_err("multiple args must be rejected");
     assert!(matches!(multi_err, S2Error::Query { .. }));
 }

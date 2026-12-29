@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 import tempfile
 import tomllib
@@ -13,6 +15,23 @@ from stage_cargo import stage
 
 
 class PublicationTests(unittest.TestCase):
+    def test_release_inventory_matches_uploads_launcher_and_guides(self):
+        workflow = Path(".github/workflows/release.yml").read_text(encoding="utf8")
+        assets = re.findall(r"dist/([\w.-]+)", workflow.split("gh release create", 1)[1])
+        self.assertCountEqual(assets, [*p.FILES, p.SUMS])
+        # Execute the installer selector without invoking the download entry point.
+        selector = """
+            const {target} = require('./bin/install');
+            const files = require('./package.json').os.map(os => target(os, 'x64'));
+            console.log(JSON.stringify([...files, target('linux', 'ia32')]));
+        """
+        selected = subprocess.check_output(["node", "-e", selector], cwd=p.NPM, text=True)
+        self.assertCountEqual(json.loads(selected), p.FILES)
+        for guide in ("packaging/README.md", "packaging/npm/README.md", "CONTINUATION.md"):
+            text = Path(guide).read_text(encoding="utf8")
+            for name in p.FILES:
+                self.assertIn(name, text, guide)
+
     def test_i686_pin_required(self):
         self.assertIn("s2-linux-i686-musl", p.FILES)
 

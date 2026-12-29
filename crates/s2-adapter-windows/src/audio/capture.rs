@@ -45,10 +45,13 @@ fn resolve_capture_endpoint(
     };
     // SAFETY: `enumerator` is valid under active COM.
     let dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(|e| {
-        S2Error::Adapter(format!(
-            "no active default {} audio endpoint found: {e}",
-            direction.as_str()
-        ))
+        wasapi_open_error(
+            e.code(),
+            format!(
+                "no active default {} audio endpoint found: {e}",
+                direction.as_str()
+            ),
+        )
     })?;
     let native_id = read_device_id(&dev)?;
     let friendly = read_device_friendly_name(&dev).unwrap_or_else(|| native_id.clone());
@@ -72,21 +75,26 @@ fn init_wasapi_capture_client(
     let wide_id = to_wide(native_id);
     // SAFETY: `wide_id` is NUL-terminated UTF-16; `enumerator` is valid under active COM.
     let dev = unsafe { enumerator.GetDevice(PCWSTR(wide_id.as_ptr())) }.map_err(|e| {
-        S2Error::Adapter(format!(
-            "IMMDeviceEnumerator::GetDevice(`{native_id}`): {e}"
-        ))
+        wasapi_open_error(
+            e.code(),
+            format!("IMMDeviceEnumerator::GetDevice(`{native_id}`): {e}"),
+        )
     })?;
 
     // SAFETY: `dev` is a valid `IMMDevice`.
     let audio_client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| {
-        S2Error::Adapter(format!(
-            "IMMDevice::Activate(IAudioClient) for `{native_id}`: {e}"
-        ))
+        wasapi_open_error(
+            e.code(),
+            format!("IMMDevice::Activate(IAudioClient) for `{native_id}`: {e}"),
+        )
     })?;
 
     // SAFETY: `GetMixFormat` allocates a `WAVEFORMATEX` freed on drop by `OwnedWaveFormat`.
     let raw_fmt = unsafe { audio_client.GetMixFormat() }.map_err(|e| {
-        S2Error::Adapter(format!("IAudioClient::GetMixFormat for `{native_id}`: {e}"))
+        wasapi_open_error(
+            e.code(),
+            format!("IAudioClient::GetMixFormat for `{native_id}`: {e}"),
+        )
     })?;
     let owned_fmt = OwnedWaveFormat(raw_fmt);
     let (channels, sample_rate_hz, _block_align, sample_format) =
@@ -109,23 +117,31 @@ fn init_wasapi_capture_client(
         )
     }
     .map_err(|e| {
-        S2Error::Adapter(format!(
-            "IAudioClient::Initialize(shared, flags=0x{stream_flags:x}) for `{native_id}`: {e}"
-        ))
+        wasapi_open_error(
+            e.code(),
+            format!(
+                "IAudioClient::Initialize(shared, flags=0x{stream_flags:x}) for `{native_id}`: {e}"
+            ),
+        )
     })?;
     drop(owned_fmt);
 
     // SAFETY: `audio_client` is initialized; `GetService` resolves `IAudioCaptureClient`.
     let capture_client: IAudioCaptureClient =
         unsafe { audio_client.GetService() }.map_err(|e| {
-            S2Error::Adapter(format!(
-                "IAudioClient::GetService(IAudioCaptureClient) for `{native_id}`: {e}"
-            ))
+            wasapi_open_error(
+                e.code(),
+                format!("IAudioClient::GetService(IAudioCaptureClient) for `{native_id}`: {e}"),
+            )
         })?;
 
     // SAFETY: `audio_client` is initialized and ready to stream.
-    unsafe { audio_client.Start() }
-        .map_err(|e| S2Error::Adapter(format!("IAudioClient::Start for `{native_id}`: {e}")))?;
+    unsafe { audio_client.Start() }.map_err(|e| {
+        wasapi_open_error(
+            e.code(),
+            format!("IAudioClient::Start for `{native_id}`: {e}"),
+        )
+    })?;
 
     Ok((
         audio_client,
@@ -134,6 +150,14 @@ fn init_wasapi_capture_client(
         sample_rate_hz,
         sample_format,
     ))
+}
+
+fn wasapi_open_error(code: HRESULT, message: String) -> S2Error {
+    if is_wasapi_device_invalidated(code) {
+        S2Error::AudioInterrupted(message)
+    } else {
+        S2Error::Adapter(message)
+    }
 }
 
 /// Returns `true` when a WASAPI HRESULT signals endpoint invalidation or audio engine

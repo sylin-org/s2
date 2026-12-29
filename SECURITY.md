@@ -9,7 +9,7 @@ The CLI runs with the invoking account's OS privileges. An HTTP request or sched
 - Start a local inspection session with `s2 serve --read-only --no-mdns --no-koi`. The default TCP bind is `127.0.0.1:7722`. The standalone server has no password or bearer-token login.
 - Other local processes can reach a loopback listener. On a shared machine, prefer one-shot commands or a private stdio MCP process. Treat an assistant with write access as an operator.
 - A non-loopback listener can advertise a machine card over mDNS on UDP 5353. Use `--no-mdns` to suppress advertisements. Loopback binds skip advertising. Koi integration is separate. Use `--no-koi` or `KOI_DISABLED=1` to disable it.
-- `--read-only` prevents live writes and actions. `--locked` sets a runtime lock that a local operator can release. Unlocking cannot override the startup clamp. `--dry-run` previews the operation and can still reveal host data.
+- `--read-only` prevents live writes and actions. `--locked` sets a runtime lock that a local operator can release. Unlocking cannot override the startup clamp. `plan` previews the operation and can still reveal host data.
 - Review `s2 install --machine` carefully. Applying it can install startup under a privileged identity. Protect the executable, configuration, credential paths and parent directories against modification by other users.
 
 ## Trust rings and caller classification

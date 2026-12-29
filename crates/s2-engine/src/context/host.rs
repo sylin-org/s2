@@ -34,10 +34,8 @@ impl S2Engine {
             }
             "system.host.audit" => Ok(S2Response::Doctor(self.run_doctor()?)),
 
-            _ => self
-                .adapter
-                .namespace_get(path, None)
-                .and_then(|r| self.read_report(path, r.value)),
+            "system.host.name" => self.adapter.host_name().map(S2Response::NamespaceRead),
+            _ => Err(missing(path)),
         }
     }
 }

@@ -14,14 +14,29 @@ impl RuntimeAdapter for WindowsAdapter {
         processes::collect_processes()
     }
 
-    fn service_verb(
+    fn service_operation_with_impact(
         &self,
-        id: &str,
+        svc: &ServiceRecord,
         verb: ServiceVerb,
-        dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
+        impact: s2_spec::ServiceImpactPlan,
+    ) -> Result<s2_engine::adapter::ServiceOperation, S2Error> {
+        Ok(services::operation(svc, verb, impact))
+    }
+
+    fn service_operation(
+        &self,
+        svc: &ServiceRecord,
+        verb: ServiceVerb,
+    ) -> Result<s2_engine::adapter::ServiceOperation, S2Error> {
         let elevated = identity::is_process_token_elevated();
-        services::execute_service_verb(id, verb, dry_run, elevated)
+        Ok(services::prepare(svc, verb, elevated))
+    }
+    fn dispatch_service(
+        &self,
+        svc: &ServiceRecord,
+        verb: ServiceVerb,
+    ) -> s2_engine::adapter::ServiceDispatch {
+        services::dispatch(svc, verb)
     }
 
     fn wait_service_event(&self, timeout: Duration) -> bool {

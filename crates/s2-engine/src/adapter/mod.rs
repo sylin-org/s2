@@ -30,8 +30,7 @@ use s2_spec::{
     display_namespace_descriptors, normalize_color_token, packages_namespace_descriptors,
     plan_service_impact, power_namespace_descriptors, round_ratio, session_namespace_descriptors,
     substrate_namespace_descriptors, system_events_descriptor, system_name_descriptor,
-    update_namespace_descriptors, validate_hostname, validate_package_name,
-    wave1_namespace_descriptors,
+    update_namespace_descriptors, validate_package_name, wave1_namespace_descriptors,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -48,7 +47,10 @@ mod fixture;
 mod fixture_fleet;
 mod fleet;
 mod inventory;
+mod metrics;
 mod platform;
+mod service;
+pub use service::*;
 pub mod telemetry;
 #[cfg(feature = "media")]
 pub use s2_media::adapter::*;
@@ -58,6 +60,7 @@ pub use fixture::FixtureAdapter;
 pub use fixture_fleet::FixtureFleetProvider;
 pub use fleet::*;
 pub use inventory::*;
+pub use metrics::standard_metrics;
 pub use platform::*;
 
 #[cfg(test)]

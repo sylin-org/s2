@@ -1,6 +1,6 @@
-# Maintaining S² 0.4.0
+# Maintaining S²
 
-Start with [the resource standard](docs/namespaces/STANDARD.md) and [the manifest](docs/namespaces/MANIFEST.md). Ten context modules own their contracts. Nine Rust crates share the workspace. Cargo uses the locked crates.io releases of LinqR 0.3.1 and koi-wire 2.2.0.
+Start with [the resource standard](docs/namespaces/STANDARD.md) and [the manifest](docs/namespaces/MANIFEST.md). Ten context modules own their contracts. Nine Rust crates share the workspace. Cargo uses the locked crates.io releases of LinqR 0.4.0 and koi-wire 2.3.1.
 
 ## Where to change query behavior
 
@@ -39,7 +39,7 @@ Run from the repository root in PowerShell with rustup and the Windows MSVC tool
 .\scripts\build-release.ps1 -Check
 ```
 
-The [build script](scripts/build-release.ps1) uses the Rust linker for the cross-targets and caches the FreeBSD sysroot under `.build/`. The default outputs in `dist/` are `s2-windows-x86_64.exe`, `s2-linux-x86_64-musl`, `s2-freebsd-x86_64` and `SHA256SUMS.txt`. For a 32-bit Linux host, build separately with `.\scripts\build-release.ps1 -Check -Targets linux-i686`. Verify the checksum for the artifact you intend to deploy.
+The [build script](scripts/build-release.ps1) uses the Rust linker for the cross-targets and caches the FreeBSD sysroot under `.build/`. The default outputs in `dist/` are `s2-windows-x86_64.exe`, `s2-linux-x86_64-musl`, `s2-linux-i686-musl`, `s2-freebsd-x86_64` and `SHA256SUMS.txt`. To build only for 32-bit Linux, use `.\scripts\build-release.ps1 -Check -Targets linux-i686`. Verify the checksum for the artifact you intend to deploy.
 
 Check the target OS, architecture and existing service manager first. Compile locally or in CI. Transfer only the matching executable. Keep the previous binary available for rollback. A successful cross-build does not establish live hardware coverage.
 

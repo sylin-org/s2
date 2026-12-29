@@ -37,7 +37,7 @@ Pitched only as AI agent middleware, S² would get ignored by sysadmins and powe
 2. Compute derived domain fields: raw OS counters omit important context. Compute higher-order fields deterministically at construction time (`.bus.bottlenecked`, `.port.connector`, `.exposure`, `.flapping`, double-count-free Pool and Claims) and report anomalies directly.
 3. Zero idle footprint, caller identity, embeddable core: no root daemon. Ship both a stateless userland binary and library crates (`s2-spec` and `s2-adapter-*` as a Rust `sysinfo` replacement), using kernel notifications (`udev`/netlink, Win32/ETW) instead of polling loops.
 4. Unquoted shell-proof LINQ on the CLI, typed AST on the wire: every CLI command runs unquoted in `bash`, `zsh`, `fish`, `pwsh` 7, Windows `powershell.exe` 5.1, and `cmd.exe` without `$`, `|`, `>`, `&`, `@`, `(`, `{`, `[`, or trailing `,` shell hazards, and without nested quote-escaping inside LLM JSON tool calls. Both the CLI grammar and wire JSON/BSON ASTs lower into the same `LinqR` logical plan.
-5. Cold discovery and verified convergence: `s2 describe` and `s2 ask` never wake sleeping hardware. Every mutation supports `plan` (`--dry-run`), pre-subscribes its post-condition stream (`within <dur>`) to catch silent exit-0 failures, or fails closed with a native `inspect` escape hatch.
+5. Cold discovery and verified convergence: `s2 describe` and `s2 ask` never wake sleeping hardware. Every mutation supports `plan`, pre-subscribes its post-condition stream (`within <dur>`) to catch silent exit-0 failures, or fails closed with a native `inspect` escape hatch.
 6. Useful to humans and small local models alike: give terminal users immediate answers while removing OS flag trivia so 3B-8B local models can diagnose and manage hosts reliably.
 
 ## 4. Architecture and capabilities
@@ -150,7 +150,7 @@ Adapters (`L`, `W`) do not format strings or invent JSON keys:
 1. Stage 1 (raw adapter atoms): platform crates populate strict Rust structs and enums (`PortFamily::Usb`, `PortForm::C`, `speed_mbps: 480`, `max_speed_mbps: Some(10000)`), dumpable via `s2 debug dump-atoms --redact` as portable hardware test fixtures.
 2. Stage 2 (agnostic constructor and pure synthesis in `s2-spec` / `s2-engine`): validates cross-field invariants and computes synthetic handles at construction time (`.port.connector`, `.bus.bottlenecked`, `.exposure`, `.usage_ratio`, `.pressure`, `.crashed`, `.blast_radius`).
 3. Stage 3 (conformance, transactional mutations, and semantic diffing): checks referential integrity across `exports[]` pointers and governs state transitions:
-   - `plan` (`--dry-run`): reports the resolved native mechanism (`backend: windows/win32-scm`, `linux/systemd`, or `linux/openrc`), required privileges, running-dependent `blast_radius`, and reversible pre-state.
+   - `plan`: reports the resolved native mechanism (`backend: windows/win32-scm`, `linux/systemd`, or `linux/openrc`), required privileges, running-dependent `blast_radius`, and reversible pre-state.
    - `converge`: pre-registers the post-condition event stream before changing state and waits for convergence (`within <dur>`), returning a `MutationReceipt` with pre-state and native escape hatches.
    - `fail-closed`: if a host config cannot be mutated safely (such as a hand-edited `/etc/nftables.conf`), S² does not rewrite text files blindly; it returns `UnsupportedBackend { inspect }` so the operator or agent can inspect natively.
    - `s2 snapshot` / `s2 diff <snap>` (v0.3 target): captures a deterministic JSON snapshot of normalized host state (`ThisRollup`, memory and storage pools, topology, services, listening sockets, and `doctor` findings) and computes a structured diff after an operator change or agent session, showing new ports, service state changes, memory or storage shifts, and new anomalies in one command.
@@ -158,7 +158,7 @@ Adapters (`L`, `W`) do not format strings or invent JSON keys:
 ### 4.7 Dual agent harness: direct CLI and 2-tool `s2 mcp` (`stdio`)
 
 - Shell-enabled agents invoke `s2` directly in `bash` or `pwsh` with zero upfront schema overhead.
-- Sandboxed or GUI agents use `s2 mcp` (`crates/s2-cli/src/mcp.rs`), a newline-delimited JSON-RPC 2.0 MCP server over `stdin`/`stdout` (`initialize`, `ping`, `tools/list`, `tools/call`) exposing two tools: `s2_discover` (wrapping cold zero-I/O `help`, `describe`, and `ask`) and `s2_exec` (executing Shell-Native LINQ queries, `doctor` audits, `--dry-run` mutation plans, or typed `WireQuery` ASTs). The full schema is under 250 tokens, roughly 1/30th the context cost of multi-tool MCP servers.
+- Sandboxed or GUI agents use `s2 mcp` (`crates/s2-cli/src/mcp.rs`), a newline-delimited JSON-RPC 2.0 MCP server over `stdin`/`stdout` (`initialize`, `ping`, `tools/list`, `tools/call`) exposing two tools: `s2_discover` (wrapping cold zero-I/O `help`, `describe`, and `ask`) and `s2_exec` (executing Shell-Native LINQ queries, `doctor` audits, `plan` previews, or typed `WireQuery` ASTs). The full schema is under 250 tokens, roughly 1/30th the context cost of multi-tool MCP servers.
 
 ### 4.8 Tier-0 capability namespace tree, monikers, and MIME-agnostic control plane
 
@@ -168,7 +168,7 @@ Alongside telemetry collections (`memory`, `storage`, `devices`, `services`, `pr
 - 8 Tier-0 namespaces and authorized short monikers:
   - Wave 1: `system.audio` (`audio`), `system.appearance` (`appearance`), `system.clock` (`clock`, `time`), `system.clipboard` (`clipboard`, `clip`).
   - Wave 2 (reserved in the moniker table from day 1): `system.power` (`power`), `system.display` (`display`, `displays`), `system.network` (`network`, `net`), `system.notify` (`notify`).
-- Uniform verb triad and typed degradation: `get <ns>` (or bare `<ns>`), `set <ns> <arg0> [arg1...] [--dry-run]`, and `run <ns> [arg0...] [--dry-run]` share `Ref` validation, shell-safe color normalization (`ffffff`, `#fff`, or CSS names to `#rrggbb`), `NamespaceReceipt` responses, and sibling hints on `CapabilityUnavailable` errors. Typed collections (`system.audio.devices*`, `system.clipboard.mime`) run through the `LinqR` query engine.
+- Uniform verb triad and typed degradation: `get <ns>` (or bare `<ns>`), `[plan] set <ns> <arg0> [arg1...]`, and `<ns> plan|do <verb> [args...]` share `Ref` validation, shell-safe color normalization (`ffffff`, `#fff`, or CSS names to `#rrggbb`), `NamespaceReceipt` responses, and sibling hints on `CapabilityUnavailable` errors. Typed collections (`system.audio.devices*`, `system.clipboard.mime`) run through the `LinqR` query engine.
 - MIME-agnostic clipboard (`sensitivity: secret`): `system.clipboard` treats clipboard payloads as MIME-typed blobs (`text/plain;charset=utf-8`, `text/html`, `image/png`, files, binary), paired with `system.clipboard.mime` format inspection and `system.clipboard.clear`. Active top-level `system.*` roots are advertised on `MachineCard.caps` for zero-TCP LAN awareness.
 
 ## 5. Red-team audit: hard questions and architectural answers

@@ -2,7 +2,7 @@ use crate::cmd::{CMD_TIMEOUT, run_cmd_capture};
 use s2_engine::S2Error;
 use s2_spec::{
     NamespaceAccess, NamespaceKind, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity,
-    NamespaceValue, validate_hostname,
+    NamespaceValue,
 };
 use serde_json::json;
 use std::time::Instant;
@@ -77,30 +77,10 @@ pub(crate) fn get_system_name() -> Result<NamespaceReadReport, S2Error> {
 
 pub(crate) fn set_system_name(
     host: &str,
-    args: &[String],
+    name: &s2_engine::intent::HostName,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if args.is_empty() {
-        return Err(S2Error::Parse {
-            message: "missing hostname value for `system.host.name`".into(),
-            hint: "Example: `s2 set system.host.name bsd-node-01 --dry-run`".into(),
-        });
-    }
-    if args.len() > 1 {
-        return Err(S2Error::Query {
-            domain: "system.host.name".into(),
-            message: format!(
-                "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
-                args.join(" ")
-            ),
-            hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `bsd-node-01`).".into(),
-        });
-    }
-    let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
-        domain: "system.host.name".into(),
-        message: msg,
-        hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `bsd-node-01`).".into(),
-    })?;
+    let target = name.as_str().to_owned();
 
     if dry_run {
         return Ok(plan_freebsd_set_hostname(host, &target));

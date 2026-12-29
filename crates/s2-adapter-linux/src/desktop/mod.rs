@@ -587,7 +587,7 @@ pub fn has_graphical_session() -> bool {
     wayland.is_some() || x11.is_some()
 }
 
-/// Setup check item ID linking `system.display.virtual` to `s2 setup --check`.
+/// Setup check item ID linking `system.display.virtual` to `s2 setup plan`.
 pub const VIRTUAL_DISPLAY_SETUP_ITEM_ID: &str = "media-virtual-display";
 
 /// Passive DRM connector power snapshot read from `/sys/class/drm/card*-*/{status,dpms}`.

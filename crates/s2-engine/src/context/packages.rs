@@ -1,5 +1,34 @@
 use super::*;
 
+pub(super) fn validate_intent(path: &NamespacePath, args: &[String]) -> Result<(), S2Error> {
+    let invalid = |message| S2Error::Parse {
+        message,
+        hint: format!("Use s2 describe {}", path.canonical),
+    };
+    match path.canonical.as_str() {
+        "system.package.suggestion.install" if args.is_empty() => return Err(invalid(
+            "Expected explicit suggestion IDs or suggestions where installable=true plan install"
+                .into(),
+        )),
+        "system.update.install" => {
+            s2_spec::parse_update_run_args(args).map_err(invalid)?;
+        }
+        "system.package.install" | "system.package.remove" => {
+            if args.is_empty() {
+                return Err(invalid("Expected at least one package name".into()));
+            }
+            for name in args {
+                s2_spec::validate_package_name(name).map_err(invalid)?;
+            }
+        }
+        "system.package.refresh" | "system.package.upgrade" if !args.is_empty() => {
+            return Err(invalid("This action takes no arguments".into()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl S2Engine {
     pub(super) fn run_packages(
         &self,
@@ -12,11 +41,11 @@ impl S2Engine {
                 suggestions::install(self.adapter.as_ref(), args, dry)
             }
             "system.update.check" => self.adapter.system_update_check(dry),
-            "system.update.apply" => {
+            "system.update.install" => {
                 let (scope, auto_reboot) =
                     s2_spec::parse_update_run_args(args).map_err(|message| S2Error::Parse {
                         message,
-                        hint: "Try `s2 run update.apply scope=all --dry-run`.".into(),
+                        hint: "Try `s2 update plan install scope=all`.".into(),
                     })?;
                 self.adapter.system_update_run(scope, auto_reboot, dry)
             }

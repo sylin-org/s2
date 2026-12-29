@@ -73,7 +73,7 @@ impl VerifiedHttpsTransport for KoiVerifiedTransport {
             connect_timeout,
             read_timeout,
         )
-        .map_err(|(_, msg)| S2Error::Adapter(msg))
+        .map_err(|(kind, message)| S2Error::Peer { kind, message })
     }
 
     fn post_wire_query_verified(
@@ -216,6 +216,7 @@ impl MdnsFleetProvider {
         peer: &MachineCard,
         cmd: &str,
         mutating: bool,
+        limits: crate::http_client::RequestTimeouts,
     ) -> Result<S2Response, S2Error> {
         let https_url = self.resolve_verified_https_route(peer).map_err(|err| {
             if mutating {
@@ -243,22 +244,13 @@ impl MdnsFleetProvider {
         };
 
         transport
-            .post_exec_verified(
-                &https_url,
-                cmd,
-                self.exec_connect_timeout,
-                self.exec_read_timeout,
-            )
-            .map_err(|err| {
-                let msg = err.to_string();
-                if msg.contains("verified Koi HTTPS") {
-                    err
-                } else {
-                    S2Error::Adapter(format!(
-                        "verified Koi HTTPS transport unavailable for `{}`: {msg}",
-                        peer.id
-                    ))
-                }
+            .post_exec_verified(&https_url, cmd, limits.connect_timeout, limits.read_timeout)
+            .map_err(|err| S2Error::Peer {
+                kind: s2_engine::classify_s2_error_for_fleet(&err),
+                message: format!(
+                    "verified Koi HTTPS transport unavailable for {host}: {err}",
+                    host = peer.id
+                ),
             })
     }
 
@@ -285,8 +277,8 @@ impl MdnsFleetProvider {
             .post_wire_query_verified(
                 &https_url,
                 req,
-                self.exec_connect_timeout,
-                self.exec_read_timeout,
+                self.member_reads.connect_timeout,
+                self.member_reads.read_timeout,
             )
             .map_err(|(kind, msg)| {
                 if msg.contains("verified Koi HTTPS") {

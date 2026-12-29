@@ -409,7 +409,7 @@ fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
 
 /// Backend identifier for Windows WDDM Indirect Display / virtual display status.
 pub const VIRTUAL_DISPLAY_BACKEND: &str = "windows/wddm-idd";
-/// Setup check item ID linking `system.display.virtual` to `s2 setup --check`.
+/// Setup check item ID linking `system.display.virtual` to `s2 setup plan`.
 pub const VIRTUAL_DISPLAY_SETUP_ITEM_ID: &str = "media-virtual-display";
 
 /// Passive snapshot of Windows physical display and WDDM Indirect Display (IDD) virtual driver readiness.

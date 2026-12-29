@@ -34,6 +34,7 @@ pub struct ResourceNode {
     pub(crate) field_info: fn(&str) -> (bool, &'static str),
     pub describe: Option<Describe>,
     pub schema: Option<fn() -> &'static Schema>,
+    identity_columns: &'static [&'static str],
 }
 
 impl ResourceNode {
@@ -90,17 +91,6 @@ impl ResourceNode {
         self.params = params;
         self
     }
-    pub fn operation(&self, verb: PolicyVerb, args: &[String]) -> Option<&'static OperationSpec> {
-        let name = args.iter().find(|s| s.as_str() != "--apply");
-        self.ops
-            .iter()
-            .find(|op| op.verb == verb && name.is_some_and(|n| n == op.name))
-    }
-    pub fn requires_apply(&self, verb: PolicyVerb, args: &[String]) -> bool {
-        self.operation(verb, args)
-            .is_some_and(|op| op.commit_mode == CommitMode::PreviewByDefaultApply)
-    }
-
     pub(crate) const fn with_fields(mut self, info: fn(&str) -> (bool, &'static str)) -> Self {
         self.field_info = info;
         self
@@ -115,6 +105,7 @@ pub struct MonikerSpec {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContextModule {
+    pub bindings: &'static [ActionBinding],
     pub name: &'static str,
     pub nodes: &'static [ResourceNode],
     pub monikers: &'static [MonikerSpec],
@@ -141,11 +132,17 @@ type Describe = fn(
     &crate::CapabilityPolicy,
     linqr_wire::WireLimits,
 ) -> serde_json::Value;
-pub(crate) struct Binding(fn() -> &'static Schema, Describe);
+pub(crate) struct Binding(fn() -> &'static Schema, Describe, &'static [&'static str]);
+impl Binding {
+    pub(crate) const fn identity(mut self, keys: &'static [&'static str]) -> Self {
+        self.2 = keys;
+        self
+    }
+}
 
 /// Keep the schema and the permit-backed LinqR tool tied to the same row type.
 pub(crate) const fn bind<T: linqr::entity::Queryable>() -> Binding {
-    Binding(T::schema, permitted_description::<T>)
+    Binding(T::schema, permitted_description::<T>, &[])
 }
 fn permitted_description<T: linqr::entity::Queryable>(
     path: ResourcePath,
@@ -214,12 +211,16 @@ pub(crate) const fn node(
         ops: &[],
         elevation: ElevationHint::None,
         field_info: |_| (false, ""),
+        identity_columns: match binding {
+            Some(Binding(_, _, keys)) => keys,
+            None => &[],
+        },
         schema: match binding {
-            Some(Binding(f, _)) => Some(f),
+            Some(Binding(f, _, _)) => Some(f),
             None => None,
         },
         describe: match binding {
-            Some(Binding(_, f)) => Some(f),
+            Some(Binding(_, f, _)) => Some(f),
             None => None,
         },
         default_policy: NamespaceRule {
@@ -282,7 +283,8 @@ impl Catalog {
     pub const VERBS: &'static [&'static str] = &[
         "get",
         "set",
-        "run",
+        "do",
+        "plan",
         "watch",
         "describe",
         "ask",
@@ -310,6 +312,17 @@ impl Catalog {
             .expect("registered node")
     }
 
+    pub fn bindings() -> impl Iterator<Item = &'static ActionBinding> {
+        Self::MODULES.iter().flat_map(|m| m.bindings)
+    }
+    pub fn binding(
+        subject: &str,
+        cardinality: TargetCardinality,
+        verb: &str,
+    ) -> Option<&'static ActionBinding> {
+        Self::bindings()
+            .find(|b| b.subject == subject && b.cardinality == cardinality && b.verb == verb)
+    }
     pub fn nodes() -> impl Iterator<Item = &'static ResourceNode> {
         Self::MODULES.iter().flat_map(|module| module.nodes)
     }
@@ -398,7 +411,6 @@ const REMOVED: &[(&str, &str)] = &[
     ("thermals", "thermal.readings"),
     ("conditions", "condition.inventory"),
     ("packages", "package.inventory"),
-    ("updates", "package.updates"),
     ("lan", "fleet/all"),
     ("volume", "storage.volume"),
     ("ps", "process.inventory"),
@@ -454,7 +466,6 @@ const REMOVED: &[(&str, &str)] = &[
     ("screens", "display"),
     ("sessions", "session.inventory"),
     ("event", "events"),
-    ("suggestions", "package.suggestion.inventory"),
     ("audio.volume", "playback.volume"),
     ("audio.spectrum", "playback.spectrum"),
     ("display.monitors", "display.inventory"),
@@ -513,6 +524,75 @@ const fn reserved(word: &str) -> bool {
     false
 }
 
+// Queryable::schema() is runtime-built. Tie selectable names to generated
+// LinqR field constants and real row members at the schema declaration site.
+macro_rules! selectable {
+    ($ty:ty, $($column:ident => $field:ident),+) => {{
+        $(let _ = <$ty>::$field;
+          let _ = |row: &$ty| { let _ = &row.$column; };)+
+        crate::catalog::bind::<$ty>().identity(&[$(stringify!($column)),+])
+    }};
+}
+pub(crate) use selectable;
+
+const fn declared(nodes: &'static [ResourceNode], path: &str) -> &'static ResourceNode {
+    let mut rest = nodes;
+    while let [n, tail @ ..] = rest {
+        if same(n.path, path) {
+            return n;
+        }
+        rest = tail;
+    }
+    panic!("action or subject outside owning context")
+}
+const fn check_actions(module: &ContextModule) {
+    let mut actions = module.bindings;
+    while let [b, tail @ ..] = actions {
+        let subject = declared(module.nodes, b.subject);
+        let action = declared(module.nodes, b.action);
+        assert!(matches!(action.shape, Shape::Action) && matches!(action.verbs, [PolicyVerb::Run]));
+        if matches!(b.cardinality, TargetCardinality::Selection) {
+            assert!(
+                subject.schema.is_some() && b.selection.is_some() && !b.identity_columns.is_empty()
+            );
+            assert!(b.identity_columns.len() == subject.identity_columns.len());
+            let mut i = 0;
+            while i < b.identity_columns.len() {
+                assert!(same(b.identity_columns[i], subject.identity_columns[i]));
+                i += 1;
+            }
+        } else {
+            assert!(b.selection.is_none() && matches!(b.strategy, ExecutionStrategy::Direct));
+        }
+        let mut others = tail;
+        while let [o, more @ ..] = others {
+            assert!(
+                !(same(b.subject, o.subject)
+                    && b.cardinality as u8 == o.cardinality as u8
+                    && same(b.verb, o.verb))
+            );
+            others = more;
+        }
+        actions = tail;
+    }
+    let mut nodes = module.nodes;
+    while let [n, tail @ ..] = nodes {
+        if matches!(n.shape, Shape::Action) {
+            let mut found = false;
+            let mut entries = module.bindings;
+            while let [b, more @ ..] = entries {
+                if same(n.path, b.action) {
+                    found = true;
+                    break;
+                }
+                entries = more;
+            }
+            assert!(found, "unbound action");
+        }
+        nodes = tail;
+    }
+}
+
 const _: () = {
     let modules = Catalog::MODULES;
     let mut count = 0;
@@ -527,6 +607,7 @@ const _: () = {
     }
     let mut rest = modules;
     while let [module, others @ ..] = rest {
+        check_actions(module);
         let mut nodes = module.nodes;
         while let [node, tail @ ..] = nodes {
             let root = head(node.path);
@@ -583,8 +664,25 @@ const _: () = {
         }
         rest = others;
     }
-    assert!(count == 10);
+    assert!(count == 12);
 };
+
+#[test]
+fn catalog_identity_columns_match_wire_schemas() {
+    for b in Catalog::bindings() {
+        let subject = Catalog::lookup(b.subject).unwrap();
+        for key in b.identity_columns {
+            assert!(
+                subject.schema.unwrap()()
+                    .columns
+                    .iter()
+                    .any(|c| c.path == [*key]),
+                "{} {key}",
+                b.subject
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -615,6 +713,8 @@ mod tests {
             assert!(names.insert(reserved), "{reserved}");
         }
         let mut expected = HashSet::from([
+            "updates",
+            "suggestions",
             "hostname",
             "card",
             "doctor",

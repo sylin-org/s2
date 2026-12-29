@@ -10,6 +10,8 @@ pub fn power_namespace_descriptors(
         resource_descriptor("system.power", backend),
         resource_descriptor("system.power.source", backend),
         resource_descriptor("system.power.policy", backend),
+        resource_descriptor("system.power.policy.awake", backend),
+        resource_descriptor("system.power.policy.restore", backend),
         resource_descriptor("system.condition.inventory", backend),
         resource_descriptor("system.power.coverage", backend),
         resource_descriptor("system.thermal.readings", backend),

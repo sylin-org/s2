@@ -97,7 +97,8 @@ fn fixture_describes_and_dispatches_every_resource() {
     assert!(engine.wol_cache().list().is_empty());
     engine
         .wol_cache()
-        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap());
+        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap())
+        .unwrap();
     engine.set_policy(CapabilityPolicy::default());
     let mut failures = Vec::new();
     for node in Catalog::nodes() {
@@ -135,13 +136,59 @@ fn fixture_describes_and_dispatches_every_resource() {
             .replace("device/k.", "device[usb-ssd-1].");
         let command = match node.shape {
             Shape::Action => {
+                let (root, verb) = target.rsplit_once('.').unwrap();
+                let prefix = format!("{root} plan {verb}");
+                if node.params.is_empty() && node.ops.is_empty() {
+                    let invalid = format!("{prefix} unexpected");
+                    assert!(
+                        matches!(engine.execute_str(&invalid), Err(S2Error::Parse { .. })),
+                        "parameterless action accepted an argument or reached a provider: {key}"
+                    );
+                }
                 let args = match key {
                     "system.power.wake" => " node-zero",
                     "system.package.install" | "system.package.remove" => " ripgrep",
                     "system.package.suggestion.install" => " preview-jpeg",
                     _ => "",
                 };
-                format!("run {target}{args} --dry-run")
+                // Execute live mode only against the fixture. Use a cache miss for
+                // wake because UDP dispatch is owned by the engine itself.
+                let live_args = if key == "system.power.wake" {
+                    " no-such-cached-host"
+                } else {
+                    args
+                };
+                let live = format!("{root} do {verb}{live_args}");
+                assert!(
+                    engine
+                        .for_caller(TrustRing::Local, true)
+                        .execute_str(&live)
+                        .is_err(),
+                    "{live}"
+                );
+                assert!(
+                    engine
+                        .for_caller(TrustRing::Lan, false)
+                        .execute_str(&live)
+                        .is_err(),
+                    "{live}"
+                );
+                match engine.execute_str(&live) {
+                    Ok(S2Response::NamespaceReceipt(r)) => assert!(!r.dry_run),
+                    Ok(S2Response::Mutation(r)) => assert!(!r.dry_run),
+                    Err(S2Error::CapabilityUnavailable { reason, .. })
+                        if key == "system.package.updates.install" =>
+                    {
+                        assert!(reason.contains("unsupported_backend"))
+                    }
+                    Err(S2Error::CapabilityUnavailable { .. })
+                        if key.starts_with("system.power.policy.") => {}
+                    Err(S2Error::NotFound { domain, .. }) if key == "system.power.wake" => {
+                        assert_eq!(domain, "wol_cache")
+                    }
+                    other => failures.push(format!("{live}: {other:?}")),
+                }
+                format!("{prefix}{args}")
             }
             Shape::Stream if key.ends_with(".samples") => {
                 let cmd = format!("watch {target} as wav");
@@ -172,9 +219,15 @@ fn fixture_describes_and_dispatches_every_resource() {
             Ok(S2Response::Mutation(r)) => assert!(r.dry_run),
             Ok(_) if !matches!(node.shape, Shape::Stream | Shape::Action) => {}
             Err(S2Error::CapabilityUnavailable { .. })
-                if matches!(key, "system.display.virtual" | "system.power.policy")
-                    || (!cfg!(feature = "media")
-                        && matches!(key, "system.display.capture" | "system.display.preview")) => {}
+                if matches!(
+                    key,
+                    "system.display.virtual"
+                        | "system.power.policy"
+                        | "system.power.policy.awake"
+                        | "system.power.policy.restore"
+                        | "system.package.updates.install"
+                ) || (!cfg!(feature = "media")
+                    && matches!(key, "system.display.capture" | "system.display.preview")) => {}
             other => failures.push(format!("{command}: {other:?}")),
         }
     }
@@ -269,7 +322,9 @@ fn grammar_is_disjoint_and_retired_inputs_only_give_hints() {
             "socket",
             "playback",
             "recording",
-            "battery"
+            "battery",
+            "updates",
+            "suggestions"
         ])
     );
     for (old, hint) in [
@@ -281,7 +336,6 @@ fn grammar_is_disjoint_and_retired_inputs_only_give_hints() {
         ("thermals", "thermal.readings"),
         ("conditions", "condition.inventory"),
         ("packages", "package.inventory"),
-        ("updates", "package.updates"),
         ("volume", "storage.volume"),
         ("lan/all card", "fleet/all"),
     ] {
@@ -318,6 +372,17 @@ fn no_retired_sources_or_unrestricted_row_grants() {
         assert!(!crates.join(path).exists(), "{path}");
     }
     let banned = [
+        concat!("Namespace", "Run"),
+        concat!("parse_namespace", "_run"),
+        concat!("OperationSelector::", "Subcommand"),
+        concat!("PreviewByDefault", "Apply"),
+        concat!("is_dry_run", "_flag"),
+        concat!("commit_", "preview"),
+        concat!("--", "as\""),
+        concat!("--", "as="),
+        concat!("--", "mime\""),
+        concat!("--", "mime="),
+        concat!("system.update.", "apply"),
         concat!("Canonical", "Domain"),
         concat!("TIER0_", "MONIKERS"),
         concat!("system.", "telemetry."),
@@ -480,7 +545,7 @@ fn media_inventory_is_private_typed_and_dormant_with_or_without_media() {
 
 #[test]
 fn catalog_controls_watch_and_commit() {
-    use s2_spec::catalog::{CommitMode, WatchKind};
+    use s2_spec::catalog::WatchKind;
     let engine =
         S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider));
     for n in Catalog::nodes() {
@@ -497,60 +562,31 @@ fn catalog_controls_watch_and_commit() {
             n.watch.is_some() && (!samples || cfg!(feature = "media")),
             "{cmd}: {parsed:?}"
         );
-        for op in n
-            .ops
-            .iter()
-            .filter(|op| op.commit_mode == CommitMode::PreviewByDefaultApply)
-        {
-            let action = match op.verb {
-                PolicyVerb::Write => "set",
-                PolicyVerb::Run => "run",
-                _ => panic!("preview on a read"),
-            };
-            let text = format!("{action} {} {}", n.path, op.name);
-            assert!(matches!(
-                parse_command_str(&text).unwrap(),
-                s2_engine::S2Command::NamespaceSet { dry_run: true, .. }
-                    | s2_engine::S2Command::NamespaceRun { dry_run: true, .. }
-            ));
-            assert!(parse_command_str(&format!("{text} --dry-run --apply")).is_err());
-            let path = NamespacePath::parse(n.path).unwrap();
-            for dry in [true, false] {
-                let mut args = vec![op.name.to_owned()];
-                if dry {
-                    args.push("--apply".into());
-                }
-                let forged = match op.verb {
-                    PolicyVerb::Write => s2_engine::ResourceRequest::Write {
-                        path: &path,
-                        args: &args,
-                        blob: None,
-                        dry,
-                    },
-                    PolicyVerb::Run => s2_engine::ResourceRequest::Run {
-                        path: &path,
-                        args: &args,
-                        dry,
-                    },
-                    _ => unreachable!(),
-                };
-                assert!(matches!(engine.execute(forged), Err(S2Error::Query { .. })));
+        for b in Catalog::bindings().filter(|b| {
+            b.subject == n.path && b.cardinality == s2_spec::catalog::TargetCardinality::Singleton
+        }) {
+            if b.subject != "system.power.policy" {
+                continue;
             }
-            let apply = format!("{text} --apply");
-            assert!(matches!(
-                parse_command_str(&apply).unwrap(),
-                s2_engine::S2Command::NamespaceSet { dry_run: false, .. }
-                    | s2_engine::S2Command::NamespaceRun { dry_run: false, .. }
-            ));
+            let apply = format!("{} do {}", b.subject, b.verb);
+            let preview = format!("{} plan {}", b.subject, b.verb);
+            assert!(
+                !parse_command_str(&preview)
+                    .unwrap()
+                    .plan()
+                    .unwrap()
+                    .mutates()
+            );
+            assert!(parse_command_str(&apply).unwrap().plan().unwrap().mutates());
             for (ring, ro) in [
                 (TrustRing::Local, true),
                 (TrustRing::Lan, false),
                 (TrustRing::Mesh, false),
             ] {
-                let err = engine.for_caller(ring, ro).execute_str(&apply).unwrap_err();
+                let e = engine.for_caller(ring, ro).execute_str(&apply).unwrap_err();
                 assert!(
-                    matches!(err, S2Error::PolicyDenied(_) | S2Error::Query { .. }),
-                    "reached provider: {err}"
+                    !matches!(e, S2Error::CapabilityUnavailable { .. }),
+                    "reached provider: {e}"
                 );
             }
         }
@@ -600,6 +636,242 @@ fn generic_consumers_do_not_dispatch_lists_of_resource_literals() {
                 "undeclared path switch in {}: {arm}",
                 file.display()
             );
+        }
+    }
+}
+
+#[test]
+fn direct_pipelines_return_ordered_dispositions_and_selections_keep_their_shape() {
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
+    for (text, dispositions) in [
+        ("package do refresh and upgrade", ["complete", "complete"]),
+        (
+            "update plan check and install scope=security",
+            ["preview", "preview"],
+        ),
+        (
+            "service/Spooler plan stop and start",
+            ["preview", "preview"],
+        ),
+    ] {
+        let response = engine.execute_str(text).unwrap();
+        assert!(!response.action_failed(), "{response:?}");
+        let S2Response::Batch { results, .. } = response else {
+            panic!()
+        };
+        assert_eq!(results.len(), 2);
+        for (step, disposition) in results.iter().zip(dispositions) {
+            assert_eq!(
+                serde_json::to_value(step).unwrap()["disposition"],
+                disposition
+            );
+        }
+    }
+    for text in [
+        "service.inventory where id=Spooler plan restart",
+        "suggestions where installable=true plan install",
+    ] {
+        assert!(
+            matches!(engine.execute_str(text), Ok(S2Response::SelectionActionReceipt(r)) if r.matched_count==1 && r.disposition==s2_spec::Disposition::Preview),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn discovery_distinguishes_declaration_provider_and_caller() {
+    let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
+    let path = NamespacePath::parse("service[nginx.service]").unwrap();
+    for (ring, clamped, permitted) in [
+        (TrustRing::Local, false, true),
+        (TrustRing::Local, true, false),
+        (TrustRing::Lan, false, false),
+    ] {
+        let d = engine
+            .describe_namespace_for_caller(&path, ring, clamped)
+            .unwrap();
+        let verb = d.actions.iter().find(|a| a.verb == "restart").unwrap();
+        assert_eq!(verb.provider_supported, Some(true));
+        assert_eq!(verb.caller_permitted, Some(permitted));
+        assert_eq!(
+            verb.action.as_deref(),
+            Some(
+                NamespacePath::parse("service[nginx.service].restart")
+                    .unwrap()
+                    .canonical
+                    .as_str()
+            )
+        );
+    }
+    let S2Response::DescribeDomain(d) = engine.execute_str("describe updates").unwrap() else {
+        panic!()
+    };
+    assert_eq!(d.verbs.len(), 1);
+    assert_eq!(d.verbs[0].verb, "install");
+    assert_eq!(d.verbs[0].provider_supported, Some(false));
+    let mut policy = CapabilityPolicy::default();
+    policy
+        .overrides
+        .entry("system.power.policy".into())
+        .or_default()
+        .set_verb(PolicyVerb::Read, Some(TrustRing::Off));
+    engine.set_policy(policy);
+    let d = engine
+        .describe_namespace(&NamespacePath::parse("power.policy").unwrap())
+        .unwrap();
+    assert_eq!(d.actions.len(), 2);
+    assert!(d.actions.iter().all(|a| a.caller_permitted == Some(false)));
+}
+
+#[test]
+fn action_bindings_cover_every_action_and_resolve_real_schema_keys() {
+    use s2_spec::catalog::TargetCardinality;
+    for node in Catalog::nodes().filter(|n| n.shape == Shape::Action) {
+        assert!(
+            Catalog::bindings().any(|b| b.action == node.path),
+            "{}",
+            node.path
+        );
+    }
+    for binding in Catalog::bindings() {
+        let subject = Catalog::lookup(binding.subject).unwrap();
+        let action = Catalog::lookup(binding.action).unwrap();
+        assert_eq!(Catalog::owner(subject).name, Catalog::owner(action).name);
+        assert_eq!(action.shape, Shape::Action);
+        assert_eq!(action.verbs, [PolicyVerb::Run]);
+        if binding.cardinality == TargetCardinality::Selection {
+            let schema = subject.schema.unwrap()();
+            assert!(!binding.identity_columns.is_empty());
+            for key in binding.identity_columns {
+                assert!(
+                    schema.columns.iter().any(|col| col.path == [*key]),
+                    "{} {key}",
+                    binding.subject
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn semantic_routers_and_discovery_use_the_catalog_and_broker_requires_read_effects() {
+    let crates = workspace().join("crates");
+    let broker = fs::read_to_string(crates.join("s2-fleet/src/member.rs")).unwrap();
+    let read = broker
+        .split("pub fn suggestion_read(")
+        .nth(1)
+        .unwrap()
+        .split("#[test]")
+        .next()
+        .unwrap();
+    assert!(read.contains("plan.mutates()") && read.contains("ActionMode::Plan"));
+    assert!(!read.contains("ActionMode::Do"));
+    let parser = fs::read_to_string(crates.join("s2-engine/src/linq_parser/actions.rs")).unwrap();
+    let discovery = fs::read_to_string(crates.join("s2-spec/src/discovery.rs")).unwrap();
+    assert!(parser.contains("Catalog::binding("));
+    assert!(discovery.contains("Catalog::bindings()"));
+    // None of the generic invokers should even need literal verb names.
+    // This catches lists and lookup tables as well as match arms.
+    for file in [
+        "s2-engine/src/linq_parser/actions.rs",
+        "s2-engine/src/admission.rs",
+        "s2-spec/src/discovery.rs",
+        "s2-engine/src/mcp.rs",
+        "s2-cli/src/main.rs",
+        "s2-web/src/lib.rs",
+    ] {
+        let source = fs::read_to_string(crates.join(file)).unwrap();
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        for binding in Catalog::bindings() {
+            let verb = format!("\"{}\"", binding.verb);
+            assert!(
+                !production.contains(&verb),
+                "hardcoded action {verb} in {file}"
+            );
+        }
+    }
+    for file in ["s2-web/ui/app.js", "s2-web/ui/index.html"] {
+        let ui = fs::read_to_string(crates.join(file)).unwrap();
+        for retired in [
+            "--dry-run",
+            "--apply",
+            "set power.policy",
+            "update.apply",
+            "`run ",
+            "\"run ",
+            concat!("s2 ", "run "),
+            "'run ",
+            "fleet/all run ",
+        ] {
+            assert!(!ui.contains(retired), "{file}: {retired}");
+        }
+    }
+}
+
+#[test]
+fn selected_updates_have_no_general_upgrade_dispatch() {
+    let crates = workspace().join("crates");
+    let coordinator =
+        fs::read_to_string(crates.join("s2-engine/src/select_exec/updates.rs")).unwrap();
+    for method in ["plan_selected_updates(", "install_selected_updates("] {
+        assert!(coordinator.contains(method));
+    }
+    for method in ["package_action(", "system_update_run(", "execute_str("] {
+        assert!(!coordinator.contains(method), "{method}");
+    }
+    for file in [
+        "s2-adapter-linux/src/packages/apt_selected.py",
+        "s2-adapter-windows/src/packages/wua_selected.ps1",
+    ] {
+        let script = fs::read_to_string(crates.join(file)).unwrap();
+        for forbidden in [
+            " upgrade ",
+            "dist-upgrade",
+            "winget",
+            "UsoClient",
+            "package_action",
+        ] {
+            assert!(!script.contains(forbidden), "{file} contains {forbidden}");
+        }
+    }
+}
+
+#[test]
+fn semantic_clauses_have_no_flag_aliases() {
+    let codec = include_str!("../src/codec.rs");
+    let clauses = codec
+        .split_once(".clause(")
+        .unwrap()
+        .1
+        .split_once(".build()")
+        .unwrap()
+        .0;
+    assert!(!clauses.contains("--"), "semantic clauses use bare names");
+    for clause in [
+        "details",
+        "changes-only",
+        "no-initial",
+        "every",
+        "within",
+        "width",
+        "mode",
+        "compression",
+        "bins",
+        "channels",
+        "layout",
+        "gain",
+        "hw",
+        "bitrate",
+        "audio",
+        "video",
+        "loop",
+    ] {
+        for suffix in ["", "=value"] {
+            let text = format!("watch events --{clause}{suffix}");
+            let Err(S2Error::Parse { hint, .. }) = parse_command_str(&text) else {
+                panic!("{text}")
+            };
+            assert!(hint.contains("Use") && hint.contains(clause), "{hint}");
         }
     }
 }

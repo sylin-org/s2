@@ -10,8 +10,6 @@ use s2_spec::{
     can_conclusively_prune_peer_for_vram, wire_filter_conclusively_requires_vram,
 };
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::sync::Mutex;
 
 impl S2Engine {
     pub(super) fn execute_fleet(
@@ -33,24 +31,27 @@ impl S2Engine {
         scope: FleetOrderScope,
     ) -> Result<S2Response, S2Error> {
         let trimmed_cmd = inner_cmd.trim();
-        let parsed_inner = parse_command_str(trimmed_cmd);
+        let parsed_inner = parse_command_str(trimmed_cmd)?;
+        parsed_inner
+            .plan_member()?
+            .authorize(self, self.caller_ring, self.caller_read_only)?;
         let default_query = WireQuery::default();
         let request = match &parsed_inner {
-            Ok(S2Command::NamespaceGet {
+            S2Command::NamespaceGet {
                 path,
                 query,
                 details,
                 mime_hint: None,
                 capture_opts: None,
                 ..
-            }) if path.item_key.is_none()
+            } if path.item_key.is_none()
                 && (query.is_some() || scope == FleetOrderScope::Global) =>
             {
                 ResourcePath::resolve(&path.canonical)
                     .filter(|r| r.node().schema.is_some())
                     .map(|r| (r, query.as_ref().unwrap_or(&default_query), None, *details))
             }
-            Ok(S2Command::Query(dq)) if dq.having.is_none() => Some((
+            S2Command::Query(dq) if dq.having.is_none() => Some((
                 dq.domain,
                 &dq.wire_query,
                 dq.point_key.clone(),
@@ -88,7 +89,7 @@ impl S2Engine {
         };
 
         let requires_vram = match &parsed_inner {
-            Ok(S2Command::Query(dq)) if dq.domain == ResourcePath::COMPUTE_MEMORY_INVENTORY => dq
+            S2Command::Query(dq) if dq.domain == ResourcePath::COMPUTE_MEMORY_INVENTORY => dq
                 .wire_query
                 .filter
                 .as_ref()
@@ -130,7 +131,49 @@ impl S2Engine {
             },
         );
 
+        let revision = self.policy_revision();
         let (cards, discovery_failures) = self.fleet.discover_for_query(target_host)?;
+        let wake_source = match &parsed_inner {
+            S2Command::NamespaceGet {
+                path,
+                query,
+                mime_hint: None,
+                capture_opts: None,
+                ..
+            } if path.item_key.is_none() && query.as_ref().is_none_or(|q| q == &default_query) => {
+                Some(path.canonical.as_str())
+            }
+            S2Command::Query(dq)
+                if dq.point_key.is_none()
+                    && dq.having.is_none()
+                    && dq.wire_query == default_query =>
+            {
+                Some(dq.domain.name())
+            }
+            _ => None,
+        }
+        .filter(|source| {
+            matches!(
+                *source,
+                "system.power" | "system.power.wake_on_lan.inventory"
+            )
+        });
+        // Only unique identities from this discovery pass may update the local cache.
+        let mut verified = std::collections::HashMap::new();
+        if wake_source.is_some() {
+            for peer in &cards {
+                let id = crate::operator::normalize_wol_host_key(&peer.id);
+                let eligible = peer.trust == s2_spec::CardTrust::Verified
+                    && peer.coverage == s2_spec::CoverageState::Available;
+                verified
+                    .entry(id)
+                    .and_modify(|v| *v = false)
+                    .or_insert(eligible);
+            }
+            for peer in &discovery_failures {
+                verified.remove(&crate::operator::normalize_wol_host_key(&peer.host));
+            }
+        }
         let is_all = target_host.eq_ignore_ascii_case("all") || target_host == "*";
         let prune_vram = is_all && requires_vram;
 
@@ -191,16 +234,20 @@ impl S2Engine {
             }
         }
 
-        // Preview and commit belong to the same destination. Keep a verified
-        // self slot on this caller-scoped engine, including all policy, explicit
-        // apply and native privilege checks. Remote relay opt-ins are independent.
-        let local_operation = match &parsed_inner {
-            Ok(S2Command::NamespaceSet { path, args, .. }) => s2_spec::Catalog::resolve(path)
-                .is_some_and(|n| n.requires_apply(s2_spec::PolicyVerb::Write, args)),
-            Ok(S2Command::NamespaceRun { path, args, .. }) => s2_spec::Catalog::resolve(path)
-                .is_some_and(|n| n.requires_apply(s2_spec::PolicyVerb::Run, args)),
-            _ => false,
-        };
+        // A verified self slot may preview under this caller's read grants.
+        // Never turn a brokered preview into a local live operation.
+        let local_operation = matches!(
+            &parsed_inner,
+            S2Command::NamespaceSet { dry_run: true, .. }
+                | S2Command::ActionInvoke {
+                    mode: crate::ActionMode::Plan,
+                    ..
+                }
+                | S2Command::SelectAction {
+                    mode: crate::ActionMode::Plan,
+                    ..
+                }
+        );
         // The signed roster includes this machine. A member tunnel to self
         // is deliberately impossible. Use the already authorized local
         // query, retaining the projection and global sort fields for this slot.
@@ -210,10 +257,9 @@ impl S2Engine {
                 && local_id
                     .as_deref()
                     .is_some_and(|id| id.eq_ignore_ascii_case(&peer.id))
-                && let Ok(inner) = &parsed_inner
                 && (local_operation
                     || matches!(
-                        inner,
+                        &parsed_inner,
                         S2Command::Query(_)
                             | S2Command::Card
                             | S2Command::HostRollup
@@ -242,53 +288,20 @@ impl S2Engine {
             }
         };
 
-        if work_items.len() <= 1 {
-            for (idx, peer) in work_items {
-                let outcome = exec_one(peer);
-                initial_slots[idx] = Some(PeerSlot::Executed {
-                    host: peer.id.clone(),
-                    outcome: Box::new(outcome),
-                });
-            }
-        } else {
-            let worker_count = work_items.len().clamp(1, DEFAULT_FLEET_MAX_CONCURRENCY);
-            let queue = Mutex::new(VecDeque::from(work_items));
-            let slots_mutex = Mutex::new(initial_slots);
-
-            std::thread::scope(|s| {
-                for _ in 0..worker_count {
-                    let queue_ref = &queue;
-                    let slots_ref = &slots_mutex;
-                    let exec_ref = &exec_one;
-                    s.spawn(move || {
-                        loop {
-                            let next = {
-                                let mut guard = queue_ref
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                guard.pop_front()
-                            };
-                            let Some((idx, peer)) = next else {
-                                break;
-                            };
-                            let outcome = exec_ref(peer);
-                            let mut out_guard = slots_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            out_guard[idx] = Some(PeerSlot::Executed {
-                                host: peer.id.clone(),
-                                outcome: Box::new(outcome),
-                            });
-                        }
-                    });
-                }
+        let jobs = crate::schedule::indexed_map(
+            work_items.clone(),
+            DEFAULT_FLEET_MAX_CONCURRENCY,
+            || false,
+            |(_, peer)| exec_one(peer),
+        );
+        for ((idx, peer), result) in work_items.into_iter().zip(jobs) {
+            let outcome =
+                result.unwrap_or_else(|err| Err((FleetFailureKind::TransportError, err.into())));
+            initial_slots[idx] = Some(PeerSlot::Executed {
+                host: peer.id.clone(),
+                outcome: Box::new(outcome),
             });
-
-            initial_slots = slots_mutex
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-
         let mut queried_hosts = Vec::new();
         let mut skipped_hosts = Vec::new();
         let mut results = Vec::new();
@@ -314,6 +327,7 @@ impl S2Engine {
                         Ok(response) => {
                             let row_count = match &response {
                                 S2Response::QueryResult { rows, .. } => Some(rows.len()),
+                                S2Response::SelectionActionReceipt(r) => Some(r.matched_count),
                                 S2Response::ScalarCount { count, .. } => {
                                     usize::try_from(*count).ok()
                                 }
@@ -348,6 +362,51 @@ impl S2Engine {
             }
         }
 
+        if let Some(source) = wake_source {
+            for item in &results {
+                let id = crate::operator::normalize_wol_host_key(&item.host);
+                if !matches!(verified.get(&id), Some(true))
+                    || local_id
+                        .as_ref()
+                        .is_some_and(|name| crate::operator::normalize_wol_host_key(name) == id)
+                {
+                    continue;
+                }
+                let Some(nics) = complete_wake_observation(source, &item.response) else {
+                    continue;
+                };
+                let Ok(entry) = crate::WolCache::candidate(&item.host, None, &nics) else {
+                    continue;
+                };
+                let policy = self
+                    .policy
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if revision.has_changed().unwrap_or(true)
+                    || [
+                        "system.power.wake_on_lan.inventory",
+                        "system.power.wake_on_lan.cache",
+                    ]
+                    .iter()
+                    .any(|name| {
+                        policy
+                            .check(
+                                name,
+                                s2_spec::PolicyVerb::Read,
+                                self.caller_ring,
+                                self.caller_read_only,
+                            )
+                            .is_err()
+                    })
+                {
+                    break;
+                }
+                if let Err(error) = self.wol_cache.upsert(entry) {
+                    tracing::warn!(%error,"Could not persist verified Wake-on-LAN observation");
+                }
+            }
+        }
+
         // An unavailable fleet is not evidence of a zero count or empty summary.
         let aggregation = global_query
             .filter(|_| !results.is_empty() || failures.is_empty())
@@ -367,6 +426,60 @@ impl S2Engine {
             aggregation,
         })
     }
+}
+
+fn complete_wake_observation(
+    source: &str,
+    response: &S2Response,
+) -> Option<Vec<s2_spec::WolNicInfo>> {
+    let raw = match response {
+        S2Response::NamespaceRead(report)
+            if source == "system.power" && report.namespace == source =>
+        {
+            let s2_spec::NamespaceValue::Subtree { entries } = &report.value else {
+                return None;
+            };
+            if entries
+                .get("complete")
+                .is_some_and(|v| v != &Value::Bool(true))
+            {
+                return None;
+            }
+            entries.get("wol_nics")?.clone()
+        }
+        S2Response::QueryResult {
+            domain,
+            rows,
+            count,
+            total_unfiltered,
+            applied_wire_query,
+            evidence,
+            ..
+        } if source == "system.power.wake_on_lan.inventory"
+            && domain == source
+            && *count == rows.len()
+            && count == total_unfiltered
+            && *applied_wire_query == WireQuery::default()
+            && !evidence.as_ref().is_some_and(|e| e.gap.is_some()) =>
+        {
+            Value::Array(rows.clone())
+        }
+        _ => return None,
+    };
+    let rows = raw.as_array()?;
+    if rows.is_empty() || rows.len() > 256 {
+        return None;
+    }
+    let nics: Vec<s2_spec::WolNicInfo> = serde_json::from_value(raw).ok()?;
+    let mut names = std::collections::HashSet::new();
+    if nics.iter().any(|nic| {
+        nic.interface.trim().is_empty()
+            || !names.insert(&nic.interface)
+            || s2_spec::parse_mac_address(&nic.mac).is_err()
+    }) {
+        return None;
+    }
+    Some(nics)
 }
 
 /// Parses an optional leading fleet scope keyword (`global`, `scope=global`, `per_host`,
@@ -505,6 +618,30 @@ mod tests {
 
     fn fleet() -> S2Engine {
         S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(FixtureFleetProvider))
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_wake_reports_are_not_learnable() {
+        let mut report = fleet().execute_str("get power").unwrap();
+        assert!(complete_wake_observation("system.power", &report).is_some());
+        let S2Response::NamespaceRead(read) = &mut report else {
+            unreachable!()
+        };
+        let s2_spec::NamespaceValue::Subtree { entries } = &mut read.value else {
+            unreachable!()
+        };
+        entries.insert("complete".into(), Value::Bool(false));
+        assert!(complete_wake_observation("system.power", &report).is_none());
+        let S2Response::NamespaceRead(read) = &mut report else {
+            unreachable!()
+        };
+        let s2_spec::NamespaceValue::Subtree { entries } = &mut read.value else {
+            unreachable!()
+        };
+        entries.remove("complete");
+        let rows = entries.get_mut("wol_nics").unwrap().as_array_mut().unwrap();
+        rows.push(rows[0].clone());
+        assert!(complete_wake_observation("system.power", &report).is_none());
     }
 
     fn global(command: &str) -> FleetAggregation {

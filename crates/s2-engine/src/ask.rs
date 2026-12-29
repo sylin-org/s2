@@ -254,7 +254,7 @@ pub fn resolve_ask(query: &str, adapter: &AdapterInfo) -> AskResponse {
             let auth_status = if entry.shape != s2_spec::catalog::Shape::Action || elevated {
                 "ok".to_owned()
             } else {
-                "requires_elevation (use --dry-run to plan without elevation)".to_owned()
+                "requires_elevation (use plan to preview without elevation)".to_owned()
             };
             let command = recipe(entry.path).map(str::to_owned).unwrap_or_else(|| {
                 if entry.path.contains("/k.")

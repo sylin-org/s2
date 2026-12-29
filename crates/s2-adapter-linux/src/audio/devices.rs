@@ -1,5 +1,5 @@
 use crate::capabilities::capability_unavailable;
-use crate::command::{PROBE_TIMEOUT, run_cmd_capture};
+use crate::command::PROBE_TIMEOUT;
 use crate::probe::{AudioBackend, LinuxNamespaceProbe};
 use s2_engine::S2Error;
 use s2_spec::{AudioChannelLayout, AudioDeviceRecord, AudioDirection};
@@ -423,22 +423,24 @@ pub fn parse_wpctl_status(output: &str) -> Vec<AudioDeviceRecord> {
     records
 }
 
-pub(crate) fn read_audio_devices_pactl() -> Result<Vec<AudioDeviceRecord>, String> {
-    let info_out = run_cmd_capture("pactl", &["info"], PROBE_TIMEOUT)?;
+pub(crate) fn read_audio_devices_pactl(
+    session: &super::session::Session,
+) -> Result<Vec<AudioDeviceRecord>, String> {
+    let info_out = session.run("pactl", &["info"], PROBE_TIMEOUT)?;
     if !info_out.success {
         return Err(format!(
             "pactl info failed: {}",
             String::from_utf8_lossy(&info_out.stderr).trim()
         ));
     }
-    let sinks_out = run_cmd_capture("pactl", &["list", "sinks"], PROBE_TIMEOUT)?;
+    let sinks_out = session.run("pactl", &["list", "sinks"], PROBE_TIMEOUT)?;
     if !sinks_out.success {
         return Err(format!(
             "pactl list sinks failed: {}",
             String::from_utf8_lossy(&sinks_out.stderr).trim()
         ));
     }
-    let sources_out = run_cmd_capture("pactl", &["list", "sources"], PROBE_TIMEOUT)?;
+    let sources_out = session.run("pactl", &["list", "sources"], PROBE_TIMEOUT)?;
     if !sources_out.success {
         return Err(format!(
             "pactl list sources failed: {}",
@@ -453,8 +455,10 @@ pub(crate) fn read_audio_devices_pactl() -> Result<Vec<AudioDeviceRecord>, Strin
     ))
 }
 
-pub(crate) fn read_audio_devices_wpctl() -> Result<Vec<AudioDeviceRecord>, String> {
-    let status_out = run_cmd_capture("wpctl", &["status"], PROBE_TIMEOUT)?;
+pub(crate) fn read_audio_devices_wpctl(
+    session: &super::session::Session,
+) -> Result<Vec<AudioDeviceRecord>, String> {
+    let status_out = session.run("wpctl", &["status"], PROBE_TIMEOUT)?;
     if !status_out.success {
         return Err(format!(
             "wpctl status failed: {}",
@@ -476,10 +480,14 @@ pub(crate) fn read_audio_devices_for_backend(
             probe,
             host,
             ns,
-            "no reachable PipeWire or PulseAudio server with active endpoints on this host",
+            probe.session.unavailable_reason(),
         )),
-        AudioBackend::PulsePactl => read_audio_devices_pactl().map_err(S2Error::Adapter),
-        AudioBackend::WirePlumber => read_audio_devices_wpctl().map_err(S2Error::Adapter),
+        AudioBackend::PulsePactl => {
+            read_audio_devices_pactl(&probe.session).map_err(S2Error::Adapter)
+        }
+        AudioBackend::WirePlumber => {
+            read_audio_devices_wpctl(&probe.session).map_err(S2Error::Adapter)
+        }
     }
 }
 

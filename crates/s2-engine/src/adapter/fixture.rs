@@ -4,6 +4,73 @@ use super::*;
 pub struct FixtureAdapter;
 
 impl HostAdapter for FixtureAdapter {
+    fn host_name(&self) -> Result<NamespaceReadReport, S2Error> {
+        let current_name = self
+            .host_facts()
+            .map(|f| f.hostname)
+            .unwrap_or_else(|_| "node-zero".into());
+        Ok(NamespaceReadReport {
+            namespace: "system.host.name".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Privileged,
+            backend: "fixture/hostname".into(),
+            value: NamespaceValue::String {
+                value: current_name,
+            },
+        })
+    }
+    fn rename_host(
+        &self,
+        name: &crate::intent::HostName,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let target = name.as_str().to_owned();
+        let current_name = self
+            .host_facts()
+            .map(|f| f.hostname)
+            .unwrap_or_else(|_| "node-zero".into());
+        let is_noop = current_name == target;
+        let final_outcome = if dry_run {
+            "planned_dry_run"
+        } else if is_noop {
+            "no_op"
+        } else {
+            "applied"
+        };
+        let message = if dry_run && is_noop {
+            format!(
+                "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
+            )
+        } else if dry_run {
+            format!(
+                "Dry-run plan: would rename host `{current_name}` -> `{target}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            )
+        } else if is_noop {
+            format!("Host is already named `{target}`; no change required.")
+        } else {
+            format!(
+                "Renamed host `{current_name}` -> `{target}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            )
+        };
+        Ok(NamespaceReceipt {
+            namespace: "system.host.name".into(),
+            verb: "set".into(),
+            dry_run,
+            outcome: final_outcome.into(),
+            backend: "fixture/hostname".into(),
+            elevation_required: true,
+            elapsed_ms: if dry_run { 0 } else { 1 },
+            previous: Some(serde_json::json!(current_name)),
+            current: Some(serde_json::json!(target)),
+            message,
+            native_action: Some(format!(
+                "SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"{target}\")"
+            )),
+            inspect_cmd: Some("s2 get system.host.name".into()),
+        })
+    }
+
     fn info(&self) -> AdapterInfo {
         AdapterInfo {
             adapter_id: "fixture/windows-sim".into(),
@@ -361,26 +428,11 @@ impl RuntimeAdapter for FixtureAdapter {
         })])
     }
 
-    fn service_verb(
+    fn service_operation(
         &self,
-        id: &str,
+        svc: &ServiceRecord,
         verb: ServiceVerb,
-        dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
-        let svcs = self.services(Some(id))?;
-        let Some(svc) = svcs.first() else {
-            return Err(S2Error::NotFound {
-                domain: "services".into(),
-                id: id.to_owned(),
-            });
-        };
-        let expected = verb.expected_post_state_label().to_owned();
-        let pre_status = match verb {
-            ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
-            ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-                format!("{:?}", svc.status)
-            }
-        };
+    ) -> Result<ServiceOperation, S2Error> {
         let native_action = match verb {
             ServiceVerb::start => format!("sc.exe start {}", svc.id),
             ServiceVerb::stop => format!("sc.exe stop {}", svc.id),
@@ -405,68 +457,13 @@ impl RuntimeAdapter for FixtureAdapter {
         } else {
             plan_service_impact(&svc.id, verb, &[], Ok(&[]))
         };
-        let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
-        let blast_radius_count = blast_radius.len();
-        let blast_suffix = impact
-            .summary_clause()
-            .map(|clause| format!("; {clause}"))
-            .unwrap_or_default();
-
-        if dry_run {
-            return Ok(MutationReceipt {
-                domain: "services".into(),
-                entity_id: svc.id.clone(),
-                verb: verb.as_str().into(),
-                dry_run: true,
-                outcome: ReceiptOutcome::planned_dry_run,
-                converged: false,
-                backend: "fixture/win32-scm".into(),
-                elevation_required: svc.elevation_required,
-                pre_status: pre_status.clone(),
-                post_status: pre_status,
-                expected_status: expected,
-                elapsed_ms: 0,
-                blast_radius_count,
-                blast_radius,
-                impact: Some(impact),
-                horizontal_routes: Vec::new(),
-                message: format!(
-                    "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({}){}",
-                    verb.as_str(),
-                    svc.id,
-                    if svc.elevation_required {
-                        "requires administrator elevation"
-                    } else {
-                        "authorized under current token"
-                    },
-                    blast_suffix
-                ),
-                native_action,
-                inspect_native,
-            });
-        }
-        Ok(MutationReceipt {
-            domain: "services".into(),
-            entity_id: svc.id.clone(),
-            verb: verb.as_str().into(),
-            dry_run: false,
-            outcome: ReceiptOutcome::elevation_required,
-            converged: false,
+        Ok(ServiceOperation {
             backend: "fixture/win32-scm".into(),
-            elevation_required: true,
-            pre_status: pre_status.clone(),
-            post_status: pre_status,
-            expected_status: expected,
-            elapsed_ms: 1,
-            blast_radius_count,
-            blast_radius,
-            impact: Some(impact),
-            horizontal_routes: Vec::new(),
-            message: format!(
-                "Caller is running with standard token; mutating Win32 SCM system services requires elevation.{blast_suffix}"
-            ),
+            impact,
             native_action,
             inspect_native,
+            supported: true,
+            startup_proof: ServiceStartupProof::StartMode,
         })
     }
 
@@ -625,6 +622,7 @@ impl PowerAdapter for FixtureAdapter {
                 detail: Some("Wake-on: g (MagicPacket)".into()),
             }],
             pending_action: None,
+            last_dispatch: None,
         })
     }
 
@@ -749,7 +747,7 @@ impl PackagesAdapter for FixtureAdapter {
                 Some(
                     validate_package_name(raw).map_err(|message| S2Error::Parse {
                         message,
-                        hint: format!("Example: `s2 run package.{action} ripgrep --dry-run`."),
+                        hint: format!("Example: `s2 package plan {action} ripgrep`."),
                     })?,
                 )
             }
@@ -850,7 +848,7 @@ impl PackagesAdapter for FixtureAdapter {
         dry_run: bool,
     ) -> Result<NamespaceReceipt, S2Error> {
         Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
+            namespace: "system.update.install".into(),
             verb: "run".into(),
             dry_run,
             outcome: if dry_run {
@@ -1184,22 +1182,6 @@ impl DesktopAdapter for FixtureAdapter {
         }
 
         match path.canonical.as_str() {
-            "system.host.name" => {
-                let current_name = self
-                    .host_facts()
-                    .map(|f| f.hostname)
-                    .unwrap_or_else(|_| "node-zero".into());
-                Ok(NamespaceReadReport {
-                    namespace: "system.host.name".into(),
-                    kind: NamespaceKind::Property,
-                    access: NamespaceAccess::Rw,
-                    sensitivity: NamespaceSensitivity::Privileged,
-                    backend: "fixture/hostname".into(),
-                    value: NamespaceValue::String {
-                        value: current_name,
-                    },
-                })
-            }
             "system.console" => {
                 let screen = self.namespace_console_screen(None)?;
                 Ok(NamespaceReadReport {
@@ -1516,7 +1498,7 @@ impl DesktopAdapter for FixtureAdapter {
 
             return match path.member.as_deref() {
                 Some("volume") => {
-                    let level = parse_unit_float(&path.canonical, raw_val)?;
+                    let level = crate::intent::volume(&path.canonical, raw_val)?;
                     Ok(NamespaceReceipt {
                         namespace: path.canonical.clone(),
                         verb: "set".into(),
@@ -1546,7 +1528,7 @@ impl DesktopAdapter for FixtureAdapter {
                     })
                 }
                 Some("muted") => {
-                    let muted = parse_bool_token(&path.canonical, raw_val)?;
+                    let muted = crate::intent::mute(&path.canonical, raw_val, dev.muted)?;
                     Ok(NamespaceReceipt {
                         namespace: path.canonical.clone(),
                         verb: "set".into(),
@@ -1584,78 +1566,12 @@ impl DesktopAdapter for FixtureAdapter {
         }
 
         match path.canonical.as_str() {
-            "system.host.name" => {
-                if args.is_empty() {
-                    return Err(S2Error::Parse {
-                        message: "missing hostname value for `system.host.name`".into(),
-                        hint: "Example: `s2 set system.host.name node-01 --dry-run`".into(),
-                    });
-                }
-                if args.len() > 1 {
-                    return Err(S2Error::Query {
-                        domain: "system.host.name".into(),
-                        message: format!(
-                            "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
-                            args.join(" ")
-                        ),
-                        hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
-                    });
-                }
-                let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
-                    domain: "system.host.name".into(),
-                    message: msg,
-                    hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
-                })?;
-                let current_name = self
-                    .host_facts()
-                    .map(|f| f.hostname)
-                    .unwrap_or_else(|_| "node-zero".into());
-                let is_noop = current_name == target;
-                let final_outcome = if dry_run {
-                    "planned_dry_run"
-                } else if is_noop {
-                    "no_op"
-                } else {
-                    "applied"
-                };
-                let message = if dry_run && is_noop {
-                    format!(
-                        "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
-                    )
-                } else if dry_run {
-                    format!(
-                        "Dry-run plan: would rename host `{current_name}` -> `{target}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
-                    )
-                } else if is_noop {
-                    format!("Host is already named `{target}`; no change required.")
-                } else {
-                    format!(
-                        "Renamed host `{current_name}` -> `{target}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
-                    )
-                };
-                Ok(NamespaceReceipt {
-                    namespace: "system.host.name".into(),
-                    verb: "set".into(),
-                    dry_run,
-                    outcome: final_outcome.into(),
-                    backend: "fixture/hostname".into(),
-                    elevation_required: true,
-                    elapsed_ms: if dry_run { 0 } else { 1 },
-                    previous: Some(serde_json::json!(current_name)),
-                    current: Some(serde_json::json!(target)),
-                    message,
-                    native_action: Some(format!(
-                        "SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"{target}\")"
-                    )),
-                    inspect_cmd: Some("s2 get system.host.name".into()),
-                })
-            }
             "system.audio.playback.volume" => {
                 let raw_val = args.first().ok_or_else(|| S2Error::Parse {
                     message: "missing float level for `system.audio.playback.volume`".into(),
                     hint: "Example: `s2 set audio.volume 0.5`".into(),
                 })?;
-                let level = parse_unit_float("system.audio.playback.volume", raw_val)?;
+                let level = crate::intent::volume("system.audio.playback.volume", raw_val)?;
                 Ok(NamespaceReceipt {
                     namespace: "system.audio.playback.volume".into(),
                     verb: "set".into(),
@@ -1686,7 +1602,7 @@ impl DesktopAdapter for FixtureAdapter {
                     message: "missing boolean for `system.audio.playback.muted`".into(),
                     hint: "Example: `s2 set audio.muted true`".into(),
                 })?;
-                let muted = parse_bool_token("system.audio.playback.muted", raw_val)?;
+                let muted = crate::intent::mute("system.audio.playback.muted", raw_val, false)?;
                 Ok(NamespaceReceipt {
                     namespace: "system.audio.playback.muted".into(),
                     verb: "set".into(),
@@ -1923,7 +1839,7 @@ impl DesktopAdapter for FixtureAdapter {
             "system.clock.timezone" => {
                 let tz = args.first().ok_or_else(|| S2Error::Parse {
                     message: "missing timezone value for `system.clock.timezone`".into(),
-                    hint: "Example: `s2 set clock.timezone UTC --dry-run`".into(),
+                    hint: "Example: `s2 plan set clock.timezone UTC`".into(),
                 })?;
                 Ok(NamespaceReceipt {
                     namespace: "system.clock.timezone".into(),
@@ -2158,6 +2074,7 @@ impl MetaAdapter for FixtureAdapter {
             "fixture/packages",
             true,
             true,
+            None,
         ));
         caps.extend(update_namespace_descriptors("fixture/update", true));
         caps.push(system_events_descriptor("fixture/events"));
@@ -2227,33 +2144,5 @@ impl crate::adapter::MediaAdapter for FixtureAdapter {
         };
 
         s2_media::fixture::audio(matched.id, tx, stop)
-    }
-}
-
-fn parse_unit_float(ns: &str, raw: &str) -> Result<f64, S2Error> {
-    let val: f64 = raw.trim().parse().map_err(|_| S2Error::Query {
-        domain: ns.to_owned(),
-        message: format!("invalid float `{raw}` for `{ns}`"),
-        hint: "Expected a normalized float between 0.0 and 1.0 (e.g. `0.5`).".into(),
-    })?;
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return Err(S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("value `{raw}` out of range for `{ns}`"),
-            hint: "Expected a float in `0.0..=1.0` (e.g. `0.0`, `0.5`, `1.0`).".into(),
-        });
-    }
-    Ok(val)
-}
-
-fn parse_bool_token(ns: &str, raw: &str) -> Result<bool, S2Error> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        _ => Err(S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid boolean `{raw}` for `{ns}`"),
-            hint: "Expected `true` or `false`.".into(),
-        }),
     }
 }

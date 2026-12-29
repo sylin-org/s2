@@ -65,7 +65,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-windows/src/identity.r
 ### 4. Protected system service DACLs (`RpcSs`) deny `EnumDependentServicesW` to standard callers
 
 - OS quirk / trap: core system services such as `RpcSs` enforce hardened service DACLs that deny `SERVICE_ENUMERATE_DEPENDENTS` to standard non-admin tokens. `OpenServiceW` / `EnumDependentServicesW` fails even though `SC_MANAGER_ENUMERATE_SERVICE` and `SERVICE_QUERY_CONFIG` succeed on the dependent services themselves.
-- Observed live symptom: running `s2 run service[RpcSs].stop --dry-run` or `s2 service[RpcSs]` as a standard user returned `dependents_running: 0` and an empty `blast_radius`, hiding the impact of stopping RPC Endpoint / Subsystem services.
+- Observed live symptom: running `s2 service/RpcSs plan stop` or `s2 service[RpcSs]` as a standard user returned `dependents_running: 0` and an empty `blast_radius`, hiding the impact of stopping RPC Endpoint / Subsystem services.
 - Adapter decision: try `EnumDependentServicesW(SERVICE_ACTIVE)` first; when access is denied, build a live reverse dependency adjacency map from `EnumServicesStatusExW(SERVICE_WIN32, SERVICE_STATE_ALL)` and `QueryServiceConfigW(lpDependencies)` (`parse_multi_sz_dependencies`) across running services and run a breadth-first traversal (`bfs_running_dependents`). On `workstation-01`, this surfaced all 81 running transitive dependents of `RpcSs` under a standard token.
 - Capability handle: `win32_scm`
 - Code and test anchor:
@@ -183,6 +183,10 @@ Declared cold (no hardware probing) in `crates/s2-adapter-windows/src/identity.r
 S² uses `koi-wire` to reach a verified peer through local Koi. The [Windows pipe adapter](../../crates/s2-adapter-windows/src/koi_pipe.rs) checks the server identity before the `KOI/2` handshake.
 
 If Windows denies a standard user access to the pipe before the handshake, the CLI can request supported reads through the elevated local S² service on `127.0.0.1:7722`. The service checks the target key again. A failed member handshake ends the request. See [Check a member route](../HOWTO.md#check-a-member-route).
+
+Inbound registration uses a separate local pipe restricted to administrators and SYSTEM. A successful outbound call or pipe identity test alone cannot prove inbound operation. For an existing interactive task on an administrator account, an operator can select **Run with highest privileges** in Task Scheduler and restart the task. Keep the original account, action, triggers and access policy. This elevates the whole process. Recheck the run level after recreating the task. No Koi pipe ACL change is needed.
+
+From another verified member, run `s2 fleet/all get cpu.usage` and check for one successful workstation entry and no duplicate LAN failure. When the verified local Koi member name differs from the OS name, S² uses that member name for its mDNS advertisement. With Koi disabled or no local membership proof, the card retains the OS identity. Receivers still authorize each request through their own policy and Koi membership checks.
 
 ### GPU readings and driver limits can have different quality
 

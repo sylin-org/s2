@@ -7,6 +7,7 @@ use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[],
     name: "storage",
     nodes: &[
         node("system.storage", Shape::Root, &[Read], "object", Access::Shared, None, "Volume totals with existing deduplication. Physical drive count is a separate fact."),

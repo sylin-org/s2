@@ -374,10 +374,8 @@ impl MachineCard {
             .get("dram")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let vram_mb = map
-            .get("vram")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let vram = map.get("vram").and_then(|v| v.trim().parse::<u64>().ok());
+        let gpu = map.get("gpu").map(|v| v.trim()).filter(|v| !v.is_empty());
         let storage_gb = map
             .get("stor")
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -389,14 +387,17 @@ impl MachineCard {
         let coverage = map
             .get("cov")
             .and_then(|v| CoverageState::parse(v))
-            .unwrap_or(CoverageState::Available);
+            .unwrap_or(CoverageState::Unavailable);
+        let coverage = if coverage.is_complete() && (gpu.is_none() || vram.is_none()) {
+            CoverageState::Partial
+        } else {
+            coverage
+        };
         let health = map
             .get("health")
             .and_then(|v| CardHealth::parse(v))
             .unwrap_or(if anomalies > 0 {
                 CardHealth::Attention
-            } else if coverage.is_complete() {
-                CardHealth::Ok
             } else {
                 CardHealth::Indeterminate
             });
@@ -424,8 +425,8 @@ impl MachineCard {
             cpu_cores,
             cpu_threads,
             dram_mb,
-            gpu: map.get("gpu").copied().unwrap_or("none").trim().to_owned(),
-            vram_mb,
+            gpu: gpu.unwrap_or("unknown").to_owned(),
+            vram_mb: vram.unwrap_or_default(),
             storage_gb,
             storage_buses: card_tags::parse(map.get("buses").copied().unwrap_or("")),
             caps: card_tags::parse(map.get("caps").copied().unwrap_or("")),
@@ -450,11 +451,23 @@ pub struct ServiceDelta {
     pub after: String,
 }
 
+/// Stable identity and measurement method for one snapshot memory pool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotMemorySource {
+    pub medium: crate::MemoryMedium,
+    pub kind: crate::MemoryMeasurementKind,
+    pub source: String,
+    pub capacity_mb: u64,
+}
+
 /// Point-in-time host baseline snapshot for drift comparison via `s2 diff <path>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSnapshot {
     pub timestamp_ms: u64,
     pub hostname: String,
+    /// Baselines lacking source identity cannot prove comparability.
+    pub coverage: crate::ObservationCoverage,
+    pub memory_sources: BTreeMap<String, SnapshotMemorySource>,
     pub dram_used_mb: u64,
     pub vram_used_mb: u64,
     pub sockets: Vec<String>,
@@ -483,9 +496,48 @@ pub struct HostDiff {
 
 impl HostDiff {
     /// Computes a deterministic drift report from `baseline` to `current`.
-    pub fn between(baseline: &HostSnapshot, current: &HostSnapshot) -> Self {
-        let dram_delta_mb = (current.dram_used_mb as i64) - (baseline.dram_used_mb as i64);
-        let vram_delta_mb = (current.vram_used_mb as i64) - (baseline.vram_used_mb as i64);
+    pub fn between(
+        baseline: &HostSnapshot,
+        current: &HostSnapshot,
+    ) -> Result<Self, crate::S2Error> {
+        fn sources(snapshot: &HostSnapshot) -> Option<BTreeMap<&str, &str>> {
+            let coverage = &snapshot.coverage;
+            if !coverage.is_complete()
+                || coverage.observed_at_ms == 0
+                || !snapshot.memory_sources.values().all(|pool| {
+                    pool.kind != crate::MemoryMeasurementKind::capacity_only && pool.capacity_mb > 0
+                })
+                || &crate::ObservationCoverage::from_sources(coverage.sources.clone()) != coverage
+            {
+                return None;
+            }
+            let mut ids = BTreeMap::new();
+            for s in &coverage.sources {
+                if s.domain.is_empty()
+                    || s.source.is_empty()
+                    || s.observed_at_ms == 0
+                    || ids.insert(s.domain.as_str(), s.source.as_str()).is_some()
+                {
+                    return None;
+                }
+            }
+            Some(ids)
+        }
+        let invalid = || {
+            crate::S2Error::Adapter("Snapshots need complete evidence from the same host, sources and memory pools. Capture a new baseline.".into())
+        };
+        if baseline.hostname.is_empty()
+            || baseline.hostname != current.hostname
+            || sources(baseline).ok_or_else(invalid)? != sources(current).ok_or_else(invalid)?
+            || baseline.memory_sources != current.memory_sources
+        {
+            return Err(invalid());
+        }
+        let delta = |now: u64, then: u64| {
+            i64::try_from(i128::from(now) - i128::from(then)).map_err(|_| invalid())
+        };
+        let dram_delta_mb = delta(current.dram_used_mb, baseline.dram_used_mb)?;
+        let vram_delta_mb = delta(current.vram_used_mb, baseline.vram_used_mb)?;
 
         let base_socks: BTreeSet<&str> = baseline.sockets.iter().map(String::as_str).collect();
         let cur_socks: BTreeSet<&str> = current.sockets.iter().map(String::as_str).collect();
@@ -520,13 +572,13 @@ impl HostDiff {
         let processes_added: Vec<String> = current
             .process_names
             .iter()
-            .filter(|(pid, _)| !baseline.process_names.contains_key(*pid))
+            .filter(|(pid, name)| baseline.process_names.get(*pid) != Some(*name))
             .map(|(pid, name)| format!("{name} (pid {pid})"))
             .collect();
         let processes_removed: Vec<String> = baseline
             .process_names
             .iter()
-            .filter(|(pid, _)| !current.process_names.contains_key(*pid))
+            .filter(|(pid, name)| current.process_names.get(*pid) != Some(*name))
             .map(|(pid, name)| format!("{name} (pid {pid})"))
             .collect();
 
@@ -549,7 +601,7 @@ impl HostDiff {
             && anomalies_added.is_empty()
             && anomalies_removed.is_empty();
 
-        Self {
+        Ok(Self {
             baseline_hostname: baseline.hostname.clone(),
             baseline_timestamp_ms: baseline.timestamp_ms,
             current_timestamp_ms: current.timestamp_ms,
@@ -563,7 +615,7 @@ impl HostDiff {
             anomalies_added,
             anomalies_removed,
             clean,
-        }
+        })
     }
 }
 

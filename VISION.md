@@ -13,7 +13,7 @@ S² exposes typed observations through one [Catalog](docs/namespaces/MANIFEST.md
 
 ## Prelude
 
-Version 0.4.0 belongs to S²:Prelude, the period before 1.0. Pin the release when embedding the engine or automating operations. A change to grammar, schema or policy should have one documented meaning and a test at the public boundary.
+The 0.x releases belong to S²:Prelude, the period before 1.0. Pin the release when embedding the engine or automating operations. A change to grammar, schema or policy should have one documented meaning and a test at the public boundary.
 
 ## Graduating to 1.0
 

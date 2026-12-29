@@ -16,7 +16,8 @@ The summary and list answer different questions. Choose an ID from the list and 
 ```sh
 s2 "service[Spooler]"
 s2 "service[Spooler].dependencies"
-s2 run "service[Spooler].stop" --dry-run
+s2 service/Spooler plan stop
+s2 service.inventory where id=Spooler plan restart
 ```
 
 The dependencies table describes what the service requires. The stop preview reports affected dependents where the OS can identify them. Review the [adapter notes](../adapters/README.md) when those sets differ between systems.
@@ -26,7 +27,7 @@ The dependencies table describes what the service requires. The stop preview rep
 ```sh
 s2 describe battery.inventory
 s2 battery.present
-s2 battery.inventory --details
+s2 battery.inventory details
 s2 thermal.readings
 s2 condition.inventory where state=unknown select id,evidence
 s2 power.readiness
@@ -37,9 +38,10 @@ A report can distinguish hardware absence from a missing provider, insufficient 
 ## Understanding capability gaps
 
 ```sh
-s2 capability.inventory where has_gap=true select namespace,gap,explanation,remediation --details
+s2 capability.inventory where has_gap=true select namespace,gap,explanation,remediation details
 s2 package.suggestion.inventory
-s2 setup --check
+s2 suggestions where installable=true plan install
+s2 setup plan
 ```
 
 Read the explanation before installing anything. A desktop provider might require an interactive session. An installer cannot create missing hardware or grant a remote caller access.

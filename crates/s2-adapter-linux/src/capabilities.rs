@@ -173,6 +173,8 @@ pub fn namespace_capabilities(
         &pkg_backend,
         supports_upgrade,
         supports_install_remove,
+        (pkg_sig.has_python_apt && pkg_managers.iter().any(|p| p.name == "apt"))
+            .then_some("linux/apt"),
     ));
     let update_backend = crate::packages::update_backend_for(&pkg_managers, pkg_sig.has_fwupdmgr);
     let supports_run = crate::packages::supports_update_run(&pkg_managers);

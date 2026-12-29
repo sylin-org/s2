@@ -8,7 +8,7 @@ use std::io::{self, BufRead, ErrorKind, Write};
 /// Runtime safety options for the stdio MCP server (`s2 mcp`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct McpOptions {
-    /// When `true`, blocks live mutations via `s2_exec` (allowing `--dry-run` plans)
+    /// When `true`, blocks live mutations via `s2_exec` (allowing `plan` plans)
     /// and clamps capability policy writes/runs to `Off`.
     pub read_only: bool,
 }

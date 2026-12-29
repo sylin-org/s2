@@ -117,7 +117,7 @@ pub(super) async fn root_handler(State(state): State<AppState>, headers: HeaderM
             "GET /api/v1/s2?c=watch%20update",
             "POST /api/v1/s2 {\"cmd\":\"system.device.inventory where bus.bottlenecked\"}",
             "POST /api/v1/s2 {\"cmd\":\"fleet/all system.compute.memory.inventory where medium=vram\"}",
-            "POST /api/v1/s2 {\"cmd\":\"fleet/all run update.apply --dry-run\"}",
+            "POST /api/v1/s2 {\"cmd\":\"fleet/all update plan install\"}",
         ],
         next_step: "Use GET /api/v1/s2?c=<cmd> for cold discovery (help, describe, ask), host triage (this, card, doctor, setup), queries, and live watch streams; use POST /api/v1/s2 for mutations and structured WireQuery execution; manage trust rings via /api/v1/policy.",
     };

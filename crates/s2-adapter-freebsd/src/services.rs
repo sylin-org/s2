@@ -1,17 +1,21 @@
 use crate::cmd::{CMD_TIMEOUT, PROBE_TIMEOUT, run_cmd_capture};
 use crate::sockets::read_sockets;
-use s2_engine::S2Error;
-use s2_spec::{
-    DependencyRelation, ExposureScope, MutationReceipt, RawServiceAtom, ReceiptOutcome,
-    ServiceDependency, ServiceExposure, ServiceImpactPlan, ServiceKind, ServiceRecord,
-    ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SocketState,
-    plan_service_impact,
+use s2_engine::{
+    S2Error,
+    adapter::{
+        ServiceDispatch, ServiceFailure, ServiceObservation, ServiceOperation, ServiceStartupProof,
+    },
 };
+use s2_spec::{
+    DependencyRelation, ExposureScope, RawServiceAtom, ServiceDependency, ServiceExposure,
+    ServiceImpactPlan, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
+    ServiceStatus, ServiceVerb, SocketState, plan_service_impact,
+};
+#[cfg(test)]
+use s2_spec::{MutationReceipt, ReceiptOutcome};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
 
 /// Known FreeBSD one-shot boot scripts that run to completion during rc(8) startup
 /// and do not stay resident as long-running daemons.
@@ -770,79 +774,35 @@ fn native_action_for_verb(id: &str, verb: ServiceVerb) -> String {
     }
 }
 
-/// Builds a deterministic dry-run [`MutationReceipt`] for a FreeBSD `rc.d` lifecycle verb.
-pub fn build_service_verb_plan(
+pub(crate) fn operation(
+    svc: &ServiceRecord,
+    verb: ServiceVerb,
+    impact: ServiceImpactPlan,
+) -> ServiceOperation {
+    ServiceOperation {
+        backend: "freebsd/rc.d".into(),
+        native_action: native_action_for_verb(&svc.id, verb),
+        inspect_native: format!("service {} status", svc.id),
+        impact,
+        supported: true,
+        startup_proof: ServiceStartupProof::Autostart,
+    }
+}
+
+#[cfg(test)]
+fn build_service_verb_plan(
     svc: &ServiceRecord,
     verb: ServiceVerb,
     impact: ServiceImpactPlan,
 ) -> MutationReceipt {
-    let pre_status = match verb {
-        ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
-        ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-            format!("{:?}", svc.status)
-        }
-    };
-    let expected_status = verb.expected_post_state_label().to_owned();
-    let native_action = native_action_for_verb(&svc.id, verb);
-    let inspect_native = format!("service {} status", svc.id);
-    let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
-    let blast_count = blast_radius.len();
-
-    let message = match impact.summary_clause() {
-        Some(clause) => {
-            format!("Dry-run plan: `{native_action}` ({pre_status} -> {expected_status}); {clause}")
-        }
-        None => format!("Dry-run plan: `{native_action}` ({pre_status} -> {expected_status})"),
-    };
-
-    MutationReceipt {
-        domain: "services".to_owned(),
-        entity_id: svc.id.clone(),
-        verb: verb.as_str().to_owned(),
-        dry_run: true,
-        outcome: ReceiptOutcome::planned_dry_run,
-        converged: false,
-        backend: "freebsd/rc.d".to_owned(),
-        elevation_required: svc.elevation_required,
-        pre_status: pre_status.clone(),
-        post_status: pre_status,
-        expected_status,
-        elapsed_ms: 0,
-        blast_radius_count: blast_count,
-        blast_radius,
-        impact: Some(impact),
-        horizontal_routes: Vec::new(),
-        message,
-        native_action,
-        inspect_native,
-    }
+    operation(svc, verb, impact).preview(svc, verb)
 }
 
-fn status_matches_verb(svc: &ServiceRecord, verb: ServiceVerb) -> bool {
-    match verb {
-        ServiceVerb::start => svc.status == ServiceStatus::up,
-        ServiceVerb::stop => svc.status == ServiceStatus::down,
-        ServiceVerb::restart => svc.status == ServiceStatus::up,
-        ServiceVerb::enable => svc.autostart,
-        ServiceVerb::disable => svc.start_mode == ServiceStartMode::disabled || !svc.autostart,
-    }
-}
-
-/// Plans (`dry_run = true`) or executes a lifecycle verb against FreeBSD `rc.d` / `sysrc`.
-pub fn execute_service_verb(
-    id: &str,
+pub(crate) fn prepare(
+    svc: &ServiceRecord,
     verb: ServiceVerb,
-    dry_run: bool,
     caller_elevated: bool,
-) -> Result<MutationReceipt, S2Error> {
-    let svcs = read_services(Some(id), caller_elevated)?;
-    let Some(svc) = svcs.first() else {
-        return Err(S2Error::NotFound {
-            domain: "services".to_owned(),
-            id: id.to_owned(),
-        });
-    };
-
+) -> ServiceOperation {
     let impact = if matches!(
         verb,
         ServiceVerb::stop | ServiceVerb::restart | ServiceVerb::disable
@@ -871,38 +831,10 @@ pub fn execute_service_verb(
         plan_service_impact(&svc.id, verb, &[], Ok(&[]))
     };
 
-    let plan = build_service_verb_plan(svc, verb, impact);
-    if dry_run {
-        return Ok(plan);
-    }
+    operation(svc, verb, impact)
+}
 
-    if verb != ServiceVerb::restart && status_matches_verb(svc, verb) {
-        return Ok(MutationReceipt {
-            dry_run: false,
-            outcome: ReceiptOutcome::already_satisfied,
-            converged: true,
-            message: format!(
-                "Service `{}` is already in desired state `{}`",
-                svc.id, plan.expected_status
-            ),
-            ..plan
-        });
-    }
-
-    if svc.elevation_required {
-        return Ok(MutationReceipt {
-            dry_run: false,
-            outcome: ReceiptOutcome::elevation_required,
-            converged: false,
-            message: format!(
-                "Elevation required: run as root or via sudo/doas to execute `{}`",
-                plan.native_action
-            ),
-            ..plan
-        });
-    }
-
-    let started = Instant::now();
+pub(crate) fn dispatch(svc: &ServiceRecord, verb: ServiceVerb) -> ServiceDispatch {
     let sysrc_arg;
     let (program, args): (&str, Vec<&str>) = match verb {
         ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
@@ -918,89 +850,15 @@ pub fn execute_service_verb(
         }
     };
 
-    let out = match run_cmd_capture(program, &args, CMD_TIMEOUT) {
-        Ok(o) => o,
-        Err(e) => {
-            return Ok(MutationReceipt {
-                dry_run: false,
-                outcome: ReceiptOutcome::failed,
-                converged: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                message: format!("Failed to spawn `{}`: {e}", plan.native_action),
-                ..plan
-            });
-        }
-    };
-
+    let out = run_cmd_capture(program, &args, CMD_TIMEOUT).map_err(ServiceFailure::Dispatch)?;
     if !out.success {
-        return Ok(MutationReceipt {
-            dry_run: false,
-            outcome: ReceiptOutcome::failed,
-            converged: false,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            message: format!(
-                "`{}` exited with {:?}: {}",
-                plan.native_action,
-                out.exit_code,
-                out.stderr_string().trim()
-            ),
-            ..plan
-        });
+        return Err(ServiceFailure::Dispatch(format!(
+            "{program} exited with {:?}: {}",
+            out.exit_code,
+            out.stderr_string().trim()
+        )));
     }
-
-    // Poll briefly up to 3s for post-condition convergence.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut post_status = plan.post_status.clone();
-    let mut converged = false;
-
-    loop {
-        if let Ok(after_list) = read_services(Some(&svc.id), caller_elevated)
-            && let Some(after) = after_list.first()
-        {
-            post_status = match verb {
-                ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", after.start_mode),
-                ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-                    format!("{:?}", after.status)
-                }
-            };
-            if status_matches_verb(after, verb) {
-                converged = true;
-                break;
-            }
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let outcome = if converged {
-        ReceiptOutcome::converged
-    } else {
-        ReceiptOutcome::timeout_unconverged
-    };
-    let message = if converged {
-        format!(
-            "Converged `{}` to `{}` via `{}` in {} ms",
-            svc.id, post_status, plan.native_action, elapsed_ms
-        )
-    } else {
-        format!(
-            "Executed `{}` but `{}` did not converge to `{}` within 3000 ms (observed `{}`)",
-            plan.native_action, svc.id, plan.expected_status, post_status
-        )
-    };
-
-    Ok(MutationReceipt {
-        dry_run: false,
-        outcome,
-        converged,
-        post_status,
-        elapsed_ms,
-        message,
-        ..plan
-    })
+    Ok(ServiceObservation::Poll)
 }
 
 #[cfg(test)]

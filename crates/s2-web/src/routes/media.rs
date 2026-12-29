@@ -153,6 +153,9 @@ async fn stream_media_pipeline_response(
     };
 
     let byte_stream = futures_util::stream::unfold(init_state, |mut st| async move {
+        if st.sub.rx.closed() {
+            return None;
+        }
         if let Some(init) = st.init_pending.take() {
             return Some((Ok::<Bytes, Infallible>(Bytes::copy_from_slice(&init)), st));
         }

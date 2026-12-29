@@ -152,8 +152,10 @@ pub fn render_response(resp: &S2Response) -> String {
         S2Response::ScalarExists { domain, exists } => format!("EXISTS ({domain}): {exists}"),
         S2Response::Mutation(receipt) => render_mutation(receipt),
         S2Response::NamespaceRead(report) => render_namespace_read(report),
+        S2Response::SelectionActionReceipt(r) => receipt::render_selection(r),
         S2Response::NamespaceReceipt(receipt) => render_namespace_receipt(receipt),
         S2Response::Batch { mode, results } => render_batch(*mode, results),
+        S2Response::ClauseFailure { index, error } => format!("Step {} failed: {error}", index + 1),
         S2Response::WatchRequired(spec) => render_watch_summary(spec),
     }
 }
@@ -272,7 +274,9 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 "caller_ring": denial.caller_ring,
                 "hint": denial.hint,
             }),
-            S2Error::Adapter(msg) => json!({
+            S2Error::Adapter(msg)
+            | S2Error::Peer { message: msg, .. }
+            | S2Error::AudioInterrupted(msg) => json!({
                 "error": msg,
                 "kind": "adapter",
             }),
@@ -326,7 +330,9 @@ pub fn render_error(err: &S2Error, as_json: bool, compact: bool) -> String {
                 denial.caller_ring,
                 denial.hint
             ),
-            S2Error::Adapter(msg) => format!("error: {msg}"),
+            S2Error::Adapter(msg)
+            | S2Error::Peer { message: msg, .. }
+            | S2Error::AudioInterrupted(msg) => format!("error: {msg}"),
         }
     }
 }

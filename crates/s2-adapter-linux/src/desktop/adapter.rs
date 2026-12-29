@@ -15,25 +15,14 @@ impl DesktopAdapter for LinuxAdapter {
         mime_hint: Option<&str>,
     ) -> Result<NamespaceReadReport, S2Error> {
         let host = self.host_label();
-        crate::dispatch::namespace_get(
-            &self.ns_cache,
-            &self.tty_appearance,
-            self.init_system,
-            &host,
-            path,
-            mime_hint,
-        )
+        crate::dispatch::namespace_get(&self.ns_cache, &self.tty_appearance, &host, path, mime_hint)
     }
 
     fn recording_active(&self) -> Option<bool> {
-        use crate::command::{PROBE_TIMEOUT, run_cmd_capture_bounded};
-        let result = run_cmd_capture_bounded(
-            "pactl",
-            &["list", "short", "sources"],
-            PROBE_TIMEOUT,
-            64 * 1024,
-        )
-        .ok()?;
+        use crate::command::PROBE_TIMEOUT;
+        let result = crate::audio::session::Session::current()
+            .run("pactl", &["list", "short", "sources"], PROBE_TIMEOUT)
+            .ok()?;
         if !result.success || result.stdout.len() >= 64 * 1024 {
             return None;
         }
@@ -61,7 +50,6 @@ impl DesktopAdapter for LinuxAdapter {
         crate::dispatch::namespace_set(
             &self.ns_cache,
             &self.tty_appearance,
-            self.init_system,
             &host,
             path,
             args,

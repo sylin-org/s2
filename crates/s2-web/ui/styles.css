@@ -5726,3 +5726,28 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 .transition-row strong { font-weight:600; }
 .transition-row p { margin:0; line-height:1.5; color:var(--ink-2); }
 .transition-row small { font:11px var(--mono); color:var(--ink-3); }
+
+/* Long identities and policy evidence must fit narrow machine panes. */
+.action-commands, .transaction-detail, .selection-receipt, .policy-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.policy-panel h3, .policy-panel p { margin: 0; }
+.policy-panel details code { display: block; padding-block: 3px; }
+.policy-panel summary, .ns-receipt-card summary { cursor: pointer; }
+.transaction-detail { font-size: 12px; }
+.selection-receipt .pkg-table td { white-space: normal; vertical-align: top; }
+.cap-row > *, .ops-update-badges > *, .action-commands code {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+@media (max-width: 760px) {
+  .page-heading { align-items: flex-start; flex-direction: column; }
+  .page-heading-actions { max-width: 100%; justify-content: flex-start; flex-wrap: wrap; }
+  .ns-receipt-head, .ns-receipt-title { flex-wrap: wrap; }
+}

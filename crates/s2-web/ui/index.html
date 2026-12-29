@@ -112,7 +112,7 @@
               </div>
             </div>
             <div class="rail-list" id="wb-domain-list">
-              <div class="rail-empty">Loading domains from /api/describe…</div>
+              <div class="rail-empty">Loading domains…</div>
             </div>
           </aside>
 
@@ -137,13 +137,14 @@
 
               <div class="chip-row" id="wb-presets" style="margin-top: 10px;">
                 <button class="preset-chip" type="button" data-cmd="card">card</button>
-                <button class="preset-chip" type="button" data-cmd="capability.inventory where has_gap=true select namespace,gap,explanation --details">Capability gaps</button>
+                <button class="preset-chip" type="button" data-cmd="capability.inventory where has_gap=true select namespace,gap,explanation details">Capability gaps</button>
                 <button class="preset-chip" type="button" data-cmd="audio">audio</button>
-                <button class="preset-chip" type="button" data-cmd="watch audio.playback.spectrum bins=8 every 33ms">audio spectrum</button>
+                <button class="preset-chip" type="button" data-cmd="power.policy plan awake">Preview awake policy</button>
+                <button class="preset-chip" type="button" data-cmd="suggestions where installable=true plan install">Preview optional packages</button>
+                <button class="preset-chip" type="button" data-cmd="updates plan install" data-windows-cmd="updates where manager=wua plan install">Preview pending updates</button>
+                <button class="preset-chip" type="button" data-cmd="package plan refresh and upgrade">Preview maintenance</button>
                 <button class="preset-chip" type="button" data-cmd="clock">clock</button>
                 <button class="preset-chip" type="button" data-cmd="clipboard.formats">clipboard.formats</button>
-                <button class="preset-chip" type="button" data-cmd="console.screen">console</button>
-                <button class="preset-chip" type="button" data-cmd="console.inventory">console.inventory</button>
                 <button class="preset-chip" type="button" data-cmd="display.inventory">display.inventory</button>
                 <button class="preset-chip" type="button" data-cmd="peer.inventory">peer.inventory</button>
                 <button class="preset-chip" type="button" data-cmd="peer.inventory where trust=verified">verified LAN</button>
@@ -158,7 +159,7 @@
                 <button class="preset-chip" type="button" data-cmd="memory.inventory where medium=vram">GPU VRAM pools</button>
                 <button class="preset-chip" type="button" data-cmd="system.process.inventory orderby working_set_mb desc take 10 select id,name,working_set_mb,threads">top RAM processes</button>
                 <button class="preset-chip" type="button" data-cmd="system.network.socket.inventory where state=listen and exposure ne loopback orderby port asc">exposed ports</button>
-                <button class="preset-chip" type="button" data-cmd="run service[RpcSs].stop --dry-run">dry-run stop RpcSs</button>
+                <button class="preset-chip" type="button" data-cmd="service/RpcSs plan stop">Preview stop RpcSs</button>
               </div>
 
               <div class="watch-bar" id="wb-watch-bar" hidden>
@@ -174,8 +175,6 @@
                     <option value="system.device.inventory">device.inventory</option>
                     <option value="system.metric.inventory">metric.inventory</option>
                     <option value="audio.playback.spectrum">audio.playback.spectrum</option>
-                    <option value="console.screen">console</option>
-                    <option value="display.capture">display.capture</option>
                     <option value="system.events">events</option>
                   </select>
                 </label>
@@ -209,7 +208,7 @@
               <div class="error-strip" id="wb-error" hidden></div>
 
               <div class="results-bar">
-                <span class="results-meta" id="wb-meta">POST /api/v1/s2 — run a query or click any domain field in the rail.</span>
+                <span class="results-meta" id="wb-meta">Reads and previews use GET. Live actions use POST.</span>
                 <div class="seg-row" role="tablist" aria-label="Result format">
                   <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-wb-mode="table">Table</button>
                   <button class="seg-btn" type="button" role="tab" aria-selected="false" data-wb-mode="json">JSON</button>
@@ -281,7 +280,7 @@
             <button class="preset-chip" type="button" data-ask="low ram machines on lan">low ram on LAN</button>
             <button class="preset-chip" type="button" data-ask="which machine is suitable for inference">workload suitability</button>
             <button class="preset-chip" type="button" data-ask="service dependencies RpcSs">depends on RpcSs</button>
-            <button class="preset-chip" type="button" data-ask="restart service dry run">restart service</button>
+            <button class="preset-chip" type="button" data-ask="restart service plan">restart service</button>
             <button class="preset-chip" type="button" data-ask="snapshot diff">snapshot &amp; diff</button>
             <button class="preset-chip" type="button" data-ask="watch system.service.inventory live">live watch</button>
           </div>
@@ -468,7 +467,7 @@
                   </a>
                   <a class="about-link" href="https://github.com/sylin-org/s2/blob/main/docs/HOWTO.md" target="_blank" rel="noopener noreferrer">
                     <span class="about-link-title">How-To</span>
-                    <span class="about-link-blurb">Hardware bottleneck triage, dry-run planning, and Rust embedding.</span>
+                    <span class="about-link-blurb">Hardware bottleneck triage, action previews, and Rust embedding.</span>
                   </a>
                   <a class="about-link" href="https://github.com/sylin-org/s2/blob/main/docs/adapters/README.md" target="_blank" rel="noopener noreferrer">
                     <span class="about-link-title">Adapter Lessons</span>

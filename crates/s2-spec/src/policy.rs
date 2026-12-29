@@ -535,6 +535,26 @@ impl CapabilityPolicy {
                 limit.min(self.provider_ceiling(source, PolicyVerb::Read, read_only_clamp))
             });
         }
+        if matches!(
+            base,
+            "system.power.policy.awake" | "system.power.policy.restore"
+        ) {
+            // Both previews and live receipts expose the current policy.
+            return ceiling.min(self.provider_ceiling(
+                "system.power.policy",
+                PolicyVerb::Read,
+                read_only_clamp,
+            ));
+        }
+        if base == "system.package.updates.install" {
+            return ceiling
+                .min(self.provider_ceiling("system.package.upgrade", verb, read_only_clamp))
+                .min(self.provider_ceiling(
+                    "system.package.updates",
+                    PolicyVerb::Read,
+                    read_only_clamp,
+                ));
+        }
         if base == "system.package.suggestion.install" {
             // A constrained installer must never widen the underlying install grant.
             return ceiling
@@ -574,7 +594,7 @@ impl CapabilityPolicy {
                 format!(
                     "`{verb_str}` on `{namespace}` is disabled because this daemon is running with read-only clamp enabled"
                 ),
-                "Restart the daemon without `--read-only` (or use `--dry-run` where supported)."
+                "Restart the daemon without `--read-only` (or use `plan` where supported)."
                     .to_owned(),
             )
         } else if ceiling == TrustRing::Off {
@@ -649,72 +669,122 @@ impl CapabilityPolicy {
         serde_json::from_str(raw).map_err(|e| format!("invalid capability policy JSON: {e}"))
     }
 
-    /// Loads `~/.s2/policy.json` if present; returns [`CapabilityPolicy::default`] only when
-    /// no policy file exists.
-    ///
-    /// If the policy file exists but cannot be read or fails to parse, logs a warning to
-    /// stderr and fails closed to [`PolicyPosture::LocalOnly`].
+    const MAX_BYTES: usize = 1024 * 1024;
+    pub fn read_file(path: &std::path::Path) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut data = String::new();
+        fs::File::open(path)?
+            .take(Self::MAX_BYTES as u64 + 1)
+            .read_to_string(&mut data)?;
+        if data.len() > Self::MAX_BYTES {
+            return Err(std::io::Error::other("Policy exceeds 1 MiB"));
+        }
+        Ok(data)
+    }
+
+    /// An absent file uses defaults. Invalid startup state fails closed.
     pub fn load_or_default() -> Self {
         let Some(path) = Self::default_policy_path() else {
             return Self::default();
         };
-        let raw = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(err) => {
-                eprintln!(
-                    "s2: warning: failed to read policy file `{}` ({err}); failing closed to `local_only` posture",
-                    path.display()
-                );
-                return Self::for_posture(PolicyPosture::LocalOnly);
-            }
-        };
-        match Self::parse_json_strict(&raw) {
+        match Self::read_file(&path)
+            .and_then(|raw| Self::parse_json_strict(&raw).map_err(std::io::Error::other))
+        {
             Ok(policy) => policy,
-            Err(err) => {
-                eprintln!(
-                    "s2: warning: malformed policy file `{}` ({err}); failing closed to `local_only` posture",
-                    path.display()
-                );
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                eprintln!("Cannot load policy ({e}). Using local only.");
                 Self::for_posture(PolicyPosture::LocalOnly)
             }
         }
     }
 
-    /// Persists this policy as pretty-printed JSON to `~/.s2/policy.json` (`0600` on Unix).
     pub fn save_default(&self) -> Result<(), String> {
-        let path = Self::default_policy_path()
-            .ok_or_else(|| "cannot resolve home directory (USERPROFILE/HOME not set)".to_owned())?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create policy directory `{}`: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("failed to serialize capability policy: {e}"))?;
-        fs::write(&path, json)
-            .map_err(|e| format!("failed to write policy file `{}`: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&path, perms).map_err(|e| {
-                format!(
-                    "failed to set 0600 permissions on policy file `{}`: {e}",
-                    path.display()
-                )
-            })?;
-        }
-        Ok(())
+        let path = Self::default_policy_path().ok_or("No policy directory")?;
+        self.save_to(&path)
     }
+
+    /// Stage a complete replacement beside the destination. A failed write
+    /// leaves the previous file intact, including when rename is refused.
+    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        if data.len() > Self::MAX_BYTES {
+            return Err("Policy exceeds 1 MiB".into());
+        }
+        replace_private_file(path, &data)
+    }
+}
+
+/// Same-directory replacement for private per-user state.
+pub fn replace_private_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or("Missing state directory")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let temp = parent.join(format!(
+        ".s2-{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|_| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("State replacement failed ({error})"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_replace_is_bounded_and_does_not_overwrite_a_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "s2-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("policy.json");
+        let mut policy = CapabilityPolicy::default();
+        policy.save_to(&path).unwrap();
+        policy = CapabilityPolicy::for_posture(PolicyPosture::LocalOnly);
+        policy.save_to(&path).unwrap();
+        let read = || CapabilityPolicy::read_file(&path).unwrap();
+        assert_eq!(
+            CapabilityPolicy::parse_json_strict(&read()).unwrap(),
+            policy
+        );
+        policy
+            .overrides
+            .insert("x".repeat(CapabilityPolicy::MAX_BYTES), Default::default());
+        assert!(policy.save_to(&path).is_err());
+        assert_eq!(
+            CapabilityPolicy::parse_json_strict(&read())
+                .unwrap()
+                .posture,
+            PolicyPosture::LocalOnly
+        );
+        assert!(CapabilityPolicy::default().save_to(&dir).is_err());
+        fs::write(&path, vec![b' '; CapabilityPolicy::MAX_BYTES + 1]).unwrap();
+        assert!(CapabilityPolicy::read_file(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn conditions_respect_read_and_stream_boundaries() {

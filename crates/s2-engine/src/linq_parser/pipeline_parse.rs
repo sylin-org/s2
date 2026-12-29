@@ -41,7 +41,7 @@ fn scan_explicit_as_format(tokens: &[String]) -> Option<S2OutputFormat> {
     let mut i = 0usize;
     while i < tokens.len() {
         let low = tokens[i].to_ascii_lowercase();
-        if matches!(low.as_str(), "as" | "--as" | "format") {
+        if matches!(low.as_str(), "as" | "format") {
             if let Some(val) = tokens.get(i + 1) {
                 return S2OutputFormat::parse(val).ok();
             }
@@ -49,7 +49,6 @@ fn scan_explicit_as_format(tokens: &[String]) -> Option<S2OutputFormat> {
         }
         if let Some(val) = tokens[i]
             .strip_prefix("as=")
-            .or_else(|| tokens[i].strip_prefix("--as="))
             .or_else(|| tokens[i].strip_prefix("format="))
         {
             return S2OutputFormat::parse(val).ok();
@@ -96,11 +95,9 @@ fn has_pipeline_combinator(tokens: &[String]) -> bool {
 fn has_pipeline_encode_clause(tokens: &[String]) -> bool {
     tokens.iter().any(|t| {
         let low = t.to_ascii_lowercase();
-        matches!(low.as_str(), "hw" | "--hw" | "bitrate" | "--bitrate")
+        matches!(low.as_str(), "hw" | "bitrate")
             || low.starts_with("hw=")
-            || low.starts_with("--hw=")
             || low.starts_with("bitrate=")
-            || low.starts_with("--bitrate=")
     })
 }
 
@@ -237,7 +234,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                 while idx < rest.len() {
                     let tok = &rest[idx];
                     let low = tok.to_ascii_lowercase();
-                    if matches!(low.as_str(), "width" | "--width") {
+                    if low == "width" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires a pixel width value"),
@@ -245,13 +242,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         width = Some(parse_display_width_value(val)?);
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("width=")
-                        .or_else(|| tok.strip_prefix("--width="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("width=") {
                         width = Some(parse_display_width_value(val)?);
                         idx += 1;
-                    } else if matches!(low.as_str(), "mode" | "--mode") {
+                    } else if low == "mode" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires a color mode (`rgb` or `gray`)"),
@@ -259,10 +253,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         mode = parse_display_mode_value(val)?;
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("mode=")
-                        .or_else(|| tok.strip_prefix("--mode="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("mode=") {
                         mode = parse_display_mode_value(val)?;
                         idx += 1;
                     } else {
@@ -297,7 +288,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                 while idx < rest.len() {
                     let tok = &rest[idx];
                     let low = tok.to_ascii_lowercase();
-                    if matches!(low.as_str(), "width" | "--width") {
+                    if low == "width" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires a pixel width value"),
@@ -305,13 +296,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         width = Some(parse_display_width_value(val)?);
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("width=")
-                        .or_else(|| tok.strip_prefix("--width="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("width=") {
                         width = Some(parse_display_width_value(val)?);
                         idx += 1;
-                    } else if matches!(low.as_str(), "mode" | "--mode") {
+                    } else if low == "mode" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires a color mode (`rgb` or `gray`)"),
@@ -319,13 +307,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         mode = parse_display_mode_value(val)?;
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("mode=")
-                        .or_else(|| tok.strip_prefix("--mode="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("mode=") {
                         mode = parse_display_mode_value(val)?;
                         idx += 1;
-                    } else if matches!(low.as_str(), "audio" | "--audio") {
+                    } else if low == "audio" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires `on` or `off`"),
@@ -333,13 +318,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         audio_enabled = parse_on_off_value("audio", val)?;
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("audio=")
-                        .or_else(|| tok.strip_prefix("--audio="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("audio=") {
                         audio_enabled = parse_on_off_value("audio", val)?;
                         idx += 1;
-                    } else if matches!(low.as_str(), "video" | "--video") {
+                    } else if low == "video" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires `on` or `off`"),
@@ -347,13 +329,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         video_enabled = parse_on_off_value("video", val)?;
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("video=")
-                        .or_else(|| tok.strip_prefix("--video="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("video=") {
                         video_enabled = parse_on_off_value("video", val)?;
                         idx += 1;
-                    } else if matches!(low.as_str(), "gain" | "--gain") {
+                    } else if low == "gain" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires a numeric gain value"),
@@ -361,16 +340,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         gain = parse_gain_value(val)?;
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("gain=")
-                        .or_else(|| tok.strip_prefix("--gain="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("gain=") {
                         gain = parse_gain_value(val)?;
                         idx += 1;
-                    } else if matches!(
-                        low.as_str(),
-                        "channels" | "--channels" | "layout" | "--layout"
-                    ) {
+                    } else if matches!(low.as_str(), "channels" | "layout") {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires an audio channel layout"),
@@ -380,13 +353,11 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         idx += 1;
                     } else if let Some(val) = tok
                         .strip_prefix("channels=")
-                        .or_else(|| tok.strip_prefix("--channels="))
                         .or_else(|| tok.strip_prefix("layout="))
-                        .or_else(|| tok.strip_prefix("--layout="))
                     {
                         channels = Some(parse_spectrum_layout_value(val)?);
                         idx += 1;
-                    } else if matches!(low.as_str(), "loop" | "--loop") {
+                    } else if low == "loop" {
                         idx += 1;
                         let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                             message: format!("`{tok}` requires `true` or `false`"),
@@ -394,10 +365,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                         })?;
                         loop_media = parse_bool_value("loop", val)?;
                         idx += 1;
-                    } else if let Some(val) = tok
-                        .strip_prefix("loop=")
-                        .or_else(|| tok.strip_prefix("--loop="))
-                    {
+                    } else if let Some(val) = tok.strip_prefix("loop=") {
                         loop_media = parse_bool_value("loop", val)?;
                         idx += 1;
                     } else {
@@ -431,7 +399,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
         while idx < rest.len() {
             let tok = &rest[idx];
             let low = tok.to_ascii_lowercase();
-            if matches!(low.as_str(), "gain" | "--gain") {
+            if low == "gain" {
                 idx += 1;
                 let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires a numeric gain value"),
@@ -439,16 +407,10 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                 })?;
                 gain = parse_gain_value(val)?;
                 idx += 1;
-            } else if let Some(val) = tok
-                .strip_prefix("gain=")
-                .or_else(|| tok.strip_prefix("--gain="))
-            {
+            } else if let Some(val) = tok.strip_prefix("gain=") {
                 gain = parse_gain_value(val)?;
                 idx += 1;
-            } else if matches!(
-                low.as_str(),
-                "channels" | "--channels" | "layout" | "--layout"
-            ) {
+            } else if matches!(low.as_str(), "channels" | "layout") {
                 idx += 1;
                 let val = rest.get(idx).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires an audio channel layout"),
@@ -458,9 +420,7 @@ fn parse_single_pipeline_track(tokens: &[String]) -> Result<PipelineSource, S2Er
                 idx += 1;
             } else if let Some(val) = tok
                 .strip_prefix("channels=")
-                .or_else(|| tok.strip_prefix("--channels="))
                 .or_else(|| tok.strip_prefix("layout="))
-                .or_else(|| tok.strip_prefix("--layout="))
             {
                 channels = Some(parse_spectrum_layout_value(val)?);
                 idx += 1;
@@ -575,6 +535,15 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
                 i += 1;
                 continue;
             }
+            if !passes.is_empty()
+                && low == "and"
+                && tokens.get(i + 1).is_some_and(|s| {
+                    matches!(s.to_ascii_lowercase().as_str(), "duck" | "gate" | "preroll")
+                })
+            {
+                i += 1;
+                continue;
+            }
             if !passes.is_empty() && (tok == "+" || low == "and") {
                 return Err(media_pass::error(
                     "place all source tracks before the passes",
@@ -608,7 +577,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
                 continue;
             }
 
-            if matches!(low.as_str(), "as" | "--as" | "format") {
+            if matches!(low.as_str(), "as" | "format") {
                 i += 1;
                 let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires an output format"),
@@ -622,7 +591,6 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
             }
             if let Some(val) = tok
                 .strip_prefix("as=")
-                .or_else(|| tok.strip_prefix("--as="))
                 .or_else(|| tok.strip_prefix("format="))
             {
                 output = Some(S2OutputFormat::parse(val)?);
@@ -632,7 +600,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
                 continue;
             }
 
-            if matches!(low.as_str(), "hw" | "--hw") {
+            if low == "hw" {
                 i += 1;
                 let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires `auto`, `on`, or `off`"),
@@ -643,17 +611,14 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
                 i += 1;
                 continue;
             }
-            if let Some(val) = tok
-                .strip_prefix("hw=")
-                .or_else(|| tok.strip_prefix("--hw="))
-            {
+            if let Some(val) = tok.strip_prefix("hw=") {
                 hw = parse_hw_accel_value(val)?;
                 in_where = false;
                 i += 1;
                 continue;
             }
 
-            if matches!(low.as_str(), "bitrate" | "--bitrate") {
+            if low == "bitrate" {
                 i += 1;
                 let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires a bitrate value"),
@@ -664,10 +629,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
                 i += 1;
                 continue;
             }
-            if let Some(val) = tok
-                .strip_prefix("bitrate=")
-                .or_else(|| tok.strip_prefix("--bitrate="))
-            {
+            if let Some(val) = tok.strip_prefix("bitrate=") {
                 bitrate_kbps = Some(parse_bitrate_kbps_value(val)?);
                 in_where = false;
                 i += 1;
@@ -695,7 +657,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
                 continue;
             }
 
-            if matches!(low.as_str(), "within" | "--within" | "timeout" | "for") {
+            if matches!(low.as_str(), "within" | "timeout" | "for") {
                 i += 1;
                 let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires a duration value"),
@@ -708,7 +670,6 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
             }
             if let Some(val) = tok
                 .strip_prefix("within=")
-                .or_else(|| tok.strip_prefix("--within="))
                 .or_else(|| tok.strip_prefix("timeout="))
             {
                 within = Some(parse_duration(val)?);
@@ -721,9 +682,7 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
             let current_is_screen = current_track
                 .first()
                 .is_some_and(|h| parse_screen_pipeline_source_token(h).is_some());
-            if (seen_as || !current_is_screen)
-                && matches!(low.as_str(), "every" | "--every" | "interval")
-            {
+            if (seen_as || !current_is_screen) && matches!(low.as_str(), "every" | "interval") {
                 i += 1;
                 let val = tokens.get(i).ok_or_else(|| S2Error::Parse {
                     message: format!("`{tok}` requires a duration or frequency value"),
@@ -737,7 +696,6 @@ pub(super) fn parse_media_pipeline_tokens(tokens: &[String]) -> Result<WatchSpec
             if (seen_as || !current_is_screen)
                 && let Some(val) = tok
                     .strip_prefix("every=")
-                    .or_else(|| tok.strip_prefix("--every="))
                     .or_else(|| tok.strip_prefix("interval="))
             {
                 pipeline_every = Some(parse_duration(val)?);

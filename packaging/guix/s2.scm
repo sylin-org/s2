@@ -1,4 +1,5 @@
 (use-modules (gnu services shepherd) (gnu services)
+             (gnu packages pulseaudio)
              (guix packages) (guix build-system trivial) (guix gexp))
 
 ;; Declare an independently verified static release in the operating system.
@@ -36,8 +37,10 @@
                      "--log-dir" "/var/log/s2")
                #:file-creation-mask #o077
                #:environment-variables
-               '("HOME=/root"
-                 "PATH=/run/current-system/profile/bin:/run/current-system/profile/sbin"
+               (list "HOME=/root"
+                 "S2_STARTUP_SCOPE=machine"
+                 (string-append "PATH=/run/current-system/profile/bin:/run/current-system/profile/sbin:"
+                                #$(file-append pulseaudio "/bin"))
                  "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt")
                #:log-file "/var/log/s2.log"))
      (stop #~(make-kill-destructor))))))

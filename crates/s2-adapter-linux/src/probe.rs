@@ -105,6 +105,7 @@ pub struct LinuxNamespaceProbe {
     pub wayland: bool,
     pub x11: bool,
     pub audio: AudioBackend,
+    pub(crate) session: crate::audio::session::Session,
     pub appearance: AppearanceBackend,
     pub clock: ClockBackend,
     pub clipboard: ClipboardBackend,
@@ -203,6 +204,7 @@ impl LinuxNamespaceProbe {
             wayland,
             x11,
             audio,
+            session: crate::audio::session::Session::Caller,
             appearance,
             clock,
             clipboard,
@@ -230,7 +232,8 @@ pub struct CachedProbe {
 pub fn resolve_probe(cache: &Mutex<Option<CachedProbe>>) -> LinuxNamespaceProbe {
     if let Ok(guard) = cache.lock()
         && let Some(ref entry) = *guard
-        && (entry.pinned || entry.captured_at.elapsed() < PROBE_CACHE_TTL)
+        && (entry.pinned
+            || entry.captured_at.elapsed() < PROBE_CACHE_TTL && entry.probe.session.valid())
     {
         return entry.probe.clone();
     }
@@ -320,8 +323,9 @@ pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
         non_empty_env("XDG_CURRENT_DESKTOP").or_else(detect_running_desktop_from_proc);
     let hyprland_signature = non_empty_env("HYPRLAND_INSTANCE_SIGNATURE");
 
+    let session = crate::audio::session::Session::current();
     let has_pactl_devices = if command_in_path("pactl") {
-        read_audio_devices_pactl()
+        read_audio_devices_pactl(&session)
             .map(|devs| !devs.is_empty())
             .unwrap_or(false)
     } else {
@@ -329,7 +333,7 @@ pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
     };
 
     let has_wpctl_devices = if !has_pactl_devices && command_in_path("wpctl") {
-        read_audio_devices_wpctl()
+        read_audio_devices_wpctl(&session)
             .map(|devs| !devs.is_empty())
             .unwrap_or(false)
     } else {
@@ -345,7 +349,7 @@ pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
     let has_xclip = command_in_path("xclip");
     let has_xsel = command_in_path("xsel");
 
-    LinuxNamespaceProbe::from_signals(&ProbeSignals {
+    let mut probe = LinuxNamespaceProbe::from_signals(&ProbeSignals {
         wayland_display,
         x11_display,
         xdg_current_desktop,
@@ -360,5 +364,7 @@ pub fn probe_host_namespaces() -> LinuxNamespaceProbe {
         has_wl_clipboard,
         has_xclip,
         has_xsel,
-    })
+    });
+    probe.session = session;
+    probe
 }

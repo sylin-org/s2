@@ -9,14 +9,19 @@ pub enum InitSystem {
     OpenRc,
     Runit,
     S6,
+    Shepherd,
     Unknown,
 }
 
 impl InitSystem {
     /// Passive, zero-subprocess detection of the host init system.
     pub fn detect() -> Self {
-        if fs::read_to_string("/proc/1/comm")
-            .is_ok_and(|v| matches!(v.trim(), "s6-svscan" | "s6-linux-init"))
+        let comm = fs::read_to_string("/proc/1/comm").ok();
+        let pid1 = comm.as_deref().map(str::trim);
+        if pid1 == Some("shepherd") {
+            return Self::Shepherd;
+        }
+        if matches!(pid1, Some("s6-svscan" | "s6-linux-init"))
             || Path::new("/run/s6/services").is_dir()
         {
             return Self::S6;
@@ -60,6 +65,7 @@ impl InitSystem {
             Self::OpenRc => "openrc",
             Self::Runit => "runit",
             Self::S6 => "s6",
+            Self::Shepherd => "shepherd",
             Self::Unknown => "unknown",
         }
     }
@@ -120,7 +126,7 @@ pub fn build_adapter_info_with_flags(
         InitSystem::Systemd => capabilities.push("systemd".to_owned()),
         InitSystem::OpenRc => capabilities.push("openrc".to_owned()),
         InitSystem::Runit => capabilities.push("runit".to_owned()),
-        InitSystem::S6 => capabilities.push("s6".to_owned()),
+        InitSystem::S6 | InitSystem::Shepherd => capabilities.push(init.as_str().to_owned()),
         InitSystem::Unknown => {}
     }
     capabilities.push("proc_net_sockets".to_owned());

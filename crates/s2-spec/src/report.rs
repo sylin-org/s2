@@ -67,7 +67,7 @@ pub struct NamespaceReadReport {
     pub value: NamespaceValue,
 }
 
-/// Transactional receipt returned by `s2 set <ns> ...` and `s2 run <ns> ...`.
+/// Transactional receipt returned by `s2 set <ns> ...` and `s2 <ns> plan|do <verb> ...`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceReceipt {
     pub namespace: String,

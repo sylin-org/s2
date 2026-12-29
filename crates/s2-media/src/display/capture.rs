@@ -38,7 +38,7 @@ pub struct DisplayHubKey {
 }
 
 struct ActiveDisplayCapture {
-    tx: broadcast::Sender<Arc<Result<DisplayStreamPacket, S2Error>>>,
+    tx: broadcast::WeakSender<Arc<Result<DisplayStreamPacket, S2Error>>>,
     stop: Arc<AtomicBool>,
     _join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -115,10 +115,20 @@ impl DisplayCaptureHub {
             .streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.retain(|_, weak| {
+            weak.upgrade()
+                .is_some_and(|c| !c.stop.load(Ordering::Acquire) && c.tx.strong_count() > 0)
+        });
 
-        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-            let rx = existing.tx.subscribe();
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade)
+            && let Some(tx) = existing.tx.upgrade()
+            && let Some(rx) = {
+                // Subscribe before checking retirement so a concurrent failure either
+                // reaches this receiver or causes us to start a fresh session.
+                let rx = tx.subscribe();
+                (!existing.stop.load(Ordering::Acquire)).then_some(rx)
+            }
+        {
             return Ok(DisplayCaptureSubscription {
                 _capture: existing,
                 rx,
@@ -128,7 +138,8 @@ impl DisplayCaptureHub {
         let (tx, rx) = broadcast::channel::<Arc<Result<DisplayStreamPacket, S2Error>>>(32);
         let stop = Arc::new(AtomicBool::new(false));
 
-        let worker_tx = tx.clone();
+        let worker_tx = tx;
+        let tx = worker_tx.downgrade();
         let worker_stop = Arc::clone(&stop);
         let worker_adapter = Arc::clone(adapter);
         let worker_monitor = norm_monitor;
@@ -218,6 +229,7 @@ impl DisplayCaptureHub {
                                         let _ = worker_tx.send(Arc::new(Ok(packet)));
                                     }
                                     Err(err) => {
+                                        worker_stop.store(true, Ordering::Release);
                                         let _ = worker_tx.send(Arc::new(Err(err)));
                                         break;
                                     }
@@ -225,6 +237,7 @@ impl DisplayCaptureHub {
                             }
                         }
                         Err(err) => {
+                            worker_stop.store(true, Ordering::Release);
                             let _ = worker_tx.send(Arc::new(Err(err)));
                             break;
                         }
@@ -282,7 +295,10 @@ impl DisplayCaptureHub {
             .streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, weak| weak.strong_count() > 0);
+        guard.retain(|_, weak| {
+            weak.upgrade()
+                .is_some_and(|c| !c.stop.load(Ordering::Acquire) && c.tx.strong_count() > 0)
+        });
         guard.len()
     }
 }

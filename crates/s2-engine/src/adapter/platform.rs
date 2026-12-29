@@ -16,7 +16,7 @@ pub use network::NetworkAdapter;
 mod power;
 pub use power::PowerAdapter;
 mod packages;
-pub use packages::PackagesAdapter;
+pub use packages::*;
 mod desktop;
 pub use desktop::DesktopAdapter;
 mod meta;

@@ -163,21 +163,21 @@ fn capture_system_events_baseline(
 
 // Missing probes leave their category untouched. An empty, successful probe is a real removal.
 struct EventViews {
-    monitors: KeyedView<String, MonitorSnap>,
-    services: KeyedView<String, ServiceSnap>,
-    devices: KeyedView<String, DeviceSnap>,
-    sockets: KeyedView<String, SocketSnap>,
-    audio_devices: KeyedView<String, AudioDeviceSnap>,
+    monitors: (SnapshotIdentity, KeyedView<String, MonitorSnap>),
+    services: (SnapshotIdentity, KeyedView<String, ServiceSnap>),
+    devices: (SnapshotIdentity, KeyedView<String, DeviceSnap>),
+    sockets: (SnapshotIdentity, KeyedView<String, SocketSnap>),
+    audio_devices: (SnapshotIdentity, KeyedView<String, AudioDeviceSnap>),
 }
 
 impl EventViews {
     fn new() -> Self {
         Self {
-            monitors: KeyedView::new(MAX_WATCH_ROWS),
-            services: KeyedView::new(MAX_WATCH_ROWS),
-            devices: KeyedView::new(MAX_WATCH_ROWS),
-            sockets: KeyedView::new(MAX_WATCH_ROWS),
-            audio_devices: KeyedView::new(MAX_WATCH_ROWS),
+            monitors: (SnapshotIdentity::new(0, 0), KeyedView::new(MAX_WATCH_ROWS)),
+            services: (SnapshotIdentity::new(0, 0), KeyedView::new(MAX_WATCH_ROWS)),
+            devices: (SnapshotIdentity::new(0, 0), KeyedView::new(MAX_WATCH_ROWS)),
+            sockets: (SnapshotIdentity::new(0, 0), KeyedView::new(MAX_WATCH_ROWS)),
+            audio_devices: (SnapshotIdentity::new(0, 0), KeyedView::new(MAX_WATCH_ROWS)),
         }
     }
 
@@ -193,7 +193,8 @@ impl EventViews {
                 if let Some(rows) = next.$field
                     && let Some(KeyedChange::Batch(batch)) = self
                         .$field
-                        .refresh(CompleteSnapshot::new(rows))
+                        .1
+                        .refresh(self.$field.0.assert_complete(rows, None))
                         .map_err(|e| query_error($category, e))?
                 {
                     for delta in batch {
@@ -360,6 +361,16 @@ impl EventViews {
 /// Multiplex native arrivals and reconciled OS transitions per cadence.
 /// Each arrival is a fresh insert, even when two projections are identical.
 pub fn stream_system_events(engine: Arc<S2Engine>, spec: WatchSpec) -> WatchStream {
+    let revision = engine.policy_revision();
+    let owner = engine.policy_revision.clone();
+    crate::watch::until_replaced(
+        owner,
+        revision,
+        stream_system_events_authorized(engine, spec),
+    )
+}
+
+fn stream_system_events_authorized(engine: Arc<S2Engine>, spec: WatchSpec) -> WatchStream {
     let start = || {
         engine.check_policy(
             "system.events",
@@ -457,6 +468,19 @@ async fn system_pump(
 /// notifications wake the diff loop immediately without busy-polling, and dispatches
 /// `system.events` to the multiplexed [`stream_system_events`] stream.
 pub fn stream_namespace_events(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    let revision = engine.policy_revision();
+    let owner = engine.policy_revision.clone();
+    crate::watch::until_replaced(
+        owner,
+        revision,
+        stream_namespace_events_authorized(engine, spec),
+    )
+}
+
+fn stream_namespace_events_authorized(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {

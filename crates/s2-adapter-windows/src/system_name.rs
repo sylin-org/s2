@@ -3,7 +3,7 @@ use crate::win32_util::to_wide;
 use s2_engine::S2Error;
 use s2_spec::{
     NamespaceAccess, NamespaceKind, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity,
-    NamespaceValue, validate_hostname,
+    NamespaceValue,
 };
 use std::time::Instant;
 use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
@@ -46,30 +46,11 @@ fn set_physical_dns_hostname(target: &str) -> Result<(), S2Error> {
     }
 }
 
-pub(super) fn set_system_name(args: &[String], dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
-    if args.is_empty() {
-        return Err(S2Error::Parse {
-            message: "missing hostname value for `system.host.name`".into(),
-            hint: "Example: `s2 set system.host.name node-01 --dry-run`".into(),
-        });
-    }
-    if args.len() > 1 {
-        return Err(S2Error::Query {
-            domain: "system.host.name".into(),
-            message: format!(
-                "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
-                args.join(" ")
-            ),
-            hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
-        });
-    }
-    let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
-        domain: "system.host.name".into(),
-        message: msg,
-        hint:
-            "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`)."
-                .into(),
-    })?;
+pub(super) fn set_system_name(
+    name: &s2_engine::intent::HostName,
+    dry_run: bool,
+) -> Result<NamespaceReceipt, S2Error> {
+    let target = name.as_str().to_owned();
 
     let native_action =
         format!("SetComputerNameExW(ComputerNamePhysicalDnsHostname, \"{target}\")");

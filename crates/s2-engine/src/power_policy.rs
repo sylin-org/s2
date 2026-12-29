@@ -16,25 +16,6 @@ pub enum Request {
     Awake(bool),
     Restore(bool),
 }
-impl Request {
-    pub fn parse(args: &[String], dry: bool) -> Result<Self, S2Error> {
-        let name = match args {
-            [s] if dry => Some(s),
-            [s, flag] if !dry && flag == "--apply" => Some(s),
-            [flag, s] if !dry && flag == "--apply" => Some(s),
-            _ => None,
-        };
-        match name.map(String::as_str) {
-            Some("awake") => Ok(Self::Awake(!dry)),
-            Some("restore") => Ok(Self::Restore(!dry)),
-            _ => Err(S2Error::Parse {
-                message: "Expected awake or restore, with explicit --apply for changes".into(),
-                hint: "s2 set power.policy awake".into(),
-            }),
-        }
-    }
-}
-
 /// Scope binds the checkpoint to the plan / session that produced it.
 /// Only fields in desired are writable. The other settings are observations.
 #[derive(Default)]
@@ -152,7 +133,7 @@ fn transaction(p: &dyn Provider, request: Request) -> Result<PowerPolicyReport, 
     let dir = p.directory();
     if live && !p.elevated() {
         return Err(
-            "Administrator privileges required on this machine. Preview without --apply.".into(),
+            "Administrator privileges required on this machine. Use power.policy plan awake to preview.".into(),
         );
     }
     let _guard = if live { Some(lock(dir)?) } else { None };

@@ -13,6 +13,7 @@ const HOST_NAME_PARAMS: &[StaticParam] = &[StaticParam {
 }];
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[],
     name: "host",
     nodes: &[
         node("system.host", Shape::Root, &[Read], "ThisRollup", Access::Shared, None, "Host facts, coverage, totals, exposure, health and findings. A leading this stays a scope."),

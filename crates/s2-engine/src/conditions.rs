@@ -344,7 +344,7 @@ mod tests {
         let ids: std::collections::HashSet<_> =
             all.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids.len(), all.len());
-        let one = rows("condition.inventory where id=maintenance.reboot --details");
+        let one = rows("condition.inventory where id=maintenance.reboot details");
         assert_eq!(one.len(), 1);
         assert_eq!(one[0]["state"], "required");
         assert_eq!(

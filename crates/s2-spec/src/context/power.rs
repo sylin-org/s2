@@ -8,30 +8,19 @@ pub use projection::*;
 
 use crate::PolicyVerb::*;
 use crate::catalog::*;
-const POLICY_NEXT: &[&str] = &[POWER_POLICY_OPS[1].name, POWER_POLICY_OPS[2].name];
-const POWER_POLICY_OPS: &[OperationSpec] = &[
-    OperationSpec::new("inspect", Read, "Inspect sleep settings and overrides."),
-    OperationSpec::new(
-        "awake",
-        Write,
-        "Keep this machine awake and save its previous settings.",
-    )
-    .admin()
-    .preview(true),
-    OperationSpec::new(
-        "restore",
-        Write,
-        "Restore the saved settings on this machine.",
-    )
-    .admin()
-    .preview(false),
-];
 const POWER_REBOOT_PARAMS: &[StaticParam] = &[StaticParam {
     name: "delay",
     value_type: ParamType::String,
     required: false,
     default: Some("2s"),
     description: "Optional handoff delay before execution (default 2s; e.g. `delay=15s`, `delay=5m`).",
+}];
+const POWER_CANCEL_PARAMS: &[StaticParam] = &[StaticParam {
+    name: "scope",
+    value_type: ParamType::String,
+    required: false,
+    default: Some("local"),
+    description: "Cancel only this service's timer by default. scope=os requests a native shutdown abort where supported.",
 }];
 const POWER_WAKE_PARAMS: &[StaticParam] = &[StaticParam {
     name: "target",
@@ -42,12 +31,23 @@ const POWER_WAKE_PARAMS: &[StaticParam] = &[StaticParam {
 }];
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[
+        ActionBinding::direct("system.power.policy", "awake", "system.power.policy.awake", TargetCardinality::Singleton),
+        ActionBinding::direct("system.power.policy", "restore", "system.power.policy.restore", TargetCardinality::Singleton),
+        ActionBinding::direct("system.power", "reboot", "system.power.reboot", TargetCardinality::Singleton),
+        ActionBinding::direct("system.power", "shutdown", "system.power.shutdown", TargetCardinality::Singleton),
+        ActionBinding::direct("system.power", "suspend", "system.power.suspend", TargetCardinality::Singleton),
+        ActionBinding::direct("system.power", "cancel", "system.power.cancel", TargetCardinality::Singleton),
+        ActionBinding::direct("system.power", "wake", "system.power.wake", TargetCardinality::Singleton),
+    ],
     name: "power",
     nodes: &[
         node("system.power", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<Power>()), "Unified summary of status, plan, supply, sleep, battery and pending operations. Preserve a queryable projection.").native().watch(WatchContract::new(WatchKind::State)),
         node("system.power.source", Shape::Read, &[Read], "enum", Access::Shared, None, "External, battery or mixed. Unknown when unresolved. Protect draining loads even when an adapter is online.").native(),
         node("system.power.external.online", Shape::Read, &[Read], "bool", Access::Shared, None, "External supply reported online. Keep physical connection separate if observable.").inherit("system.power.source"),
-        node("system.power.policy", Shape::Control, &[Read,Write], "PowerPolicyReport", Access::Shared, None, "Inspect unattended sleep settings. Preview with set power.policy awake or restore. Add --apply to change this machine.").ops(POWER_POLICY_OPS).next(POLICY_NEXT).native(),
+        node("system.power.policy", Shape::Read, &[Read], "PowerPolicyReport", Access::Shared, None, "Inspect unattended sleep settings.").next(&["awake","restore"]).native(),
+        node("system.power.policy.awake",Shape::Action,&[Run],"receipt",Access::Shared,None,"Keep this machine awake and save its previous settings.").admin().native(),
+        node("system.power.policy.restore",Shape::Action,&[Run],"receipt",Access::Shared,None,"Restore the saved settings on this machine.").admin().native(),
         node("system.power.plan", Shape::Read, &[Read], "string", Access::Shared, None, "Selected OS power plan.").inherit("system.power.source"),
         node("system.power.governor", Shape::Read, &[Read], "string", Access::Shared, None, "Report governor only when identifiable.").inherit("system.power.source"),
         node("system.power.sleep.states", Shape::Read, &[Read], "set", Access::Shared, None, "Advertised sleep modes with documented OS mapping.").inherit("system.power.source"),
@@ -66,8 +66,8 @@ pub const MODULE: ContextModule = ContextModule {
         node("system.power.wake_on_lan.cache", Shape::Table, &[Read], "WolCacheEntry", Access::Shared, Some(crate::catalog::bind::<crate::WolCacheEntry>()), "Last-seen targets, age and origin. Never authority for peer trust.").watch(WatchContract::new(WatchKind::State)),
         node("system.power.reboot", Shape::Action, &[Run], "receipt", Access::Shared, None, "Schedule a host reboot. Preserve delay and cancellation.").params(POWER_REBOOT_PARAMS).admin().native().setup(&["priv.sudo", "privileges.uac"]),
         node("system.power.shutdown", Shape::Action, &[Run], "receipt", Access::Shared, None, "Schedule shutdown.").params(POWER_REBOOT_PARAMS).admin().native().setup(&["priv.sudo", "privileges.uac"]),
-        node("system.power.suspend", Shape::Action, &[Run], "receipt", Access::Shared, None, "Suspend action. sleep is the proposed observation branch.").native().setup(&["priv.sudo", "privileges.uac"]),
-        node("system.power.cancel", Shape::Action, &[Run], "receipt", Access::Shared, None, "Cancel a pending power action.").admin().native().setup(&["priv.sudo", "privileges.uac"]),
+        node("system.power.suspend", Shape::Action, &[Run], "receipt", Access::Shared, None, "Suspend action. sleep is the proposed observation branch.").params(POWER_REBOOT_PARAMS).native().setup(&["priv.sudo", "privileges.uac"]),
+        node("system.power.cancel", Shape::Action, &[Run], "receipt", Access::Shared, None, "Cancel a pending power action.").params(POWER_CANCEL_PARAMS).admin().native().setup(&["priv.sudo", "privileges.uac"]),
         node("system.power.wake", Shape::Action, &[Run], "receipt", Access::Shared, None, "Send a Wake-on-LAN packet to an explicit or resolved target.").params(POWER_WAKE_PARAMS).native().setup(&["priv.sudo", "privileges.uac"]),
         node("system.thermal", Shape::Root, &[Read], "object", Access::Shared, None, "Temperature coverage and pressure summary across CPU, GPU and zones.").inherit("system.thermal.readings"),
         node("system.thermal.readings", Shape::Table, &[Read], "ThermalReading", Access::Shared, Some(crate::catalog::bind::<crate::ThermalReading>()), "Temperature, limits, headroom, throttling and component. Sensor labels need not be unique.").native().watch(WatchContract::new(WatchKind::State)),

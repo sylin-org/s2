@@ -15,81 +15,172 @@ pub fn substrate_backend_for(init: InitSystem) -> &'static str {
         InitSystem::Systemd => "linux/systemd-unit",
         InitSystem::OpenRc => "linux/openrc-service",
         InitSystem::Runit => "linux/runit-sv",
+        InitSystem::Shepherd => "linux/shepherd",
         InitSystem::S6 | InitSystem::Unknown => "linux/foreground",
     }
 }
 
-/// Detects whether an OS supervisor unit manages S² from injectable filesystem paths.
-pub fn detect_substrate_supervisor_from(
-    init: InitSystem,
-    systemd_etc_unit: &Path,
-    systemd_lib_unit: &Path,
-    runit_service: &Path,
-    openrc_init: &Path,
-) -> (String, bool) {
-    match init {
-        InitSystem::Systemd if systemd_etc_unit.exists() || systemd_lib_unit.exists() => {
-            ("systemd (s2.service)".into(), true)
+use s2_engine::registration::{self as reg, Scope};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Registration {
+    Systemd(Scope),
+    OpenRc,
+    Runit,
+    Shepherd(u32),
+}
+
+impl Registration {
+    fn plan(self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::Systemd(Scope::Machine) => {
+                ("systemd (s2.service)", "systemctl restart s2.service", true)
+            }
+            Self::Systemd(Scope::User) => (
+                "systemd --user (s2.service)",
+                "systemctl --user restart s2.service",
+                false,
+            ),
+            Self::OpenRc => ("openrc (s2)", "rc-service s2 restart", true),
+            Self::Shepherd(_) => (
+                "Shepherd (s2)",
+                "/run/current-system/profile/bin/herd -n 0 -s /var/run/shepherd/socket -- restart s2",
+                true,
+            ),
+            Self::Runit => ("runit (s2)", "sv restart s2", true),
         }
-        InitSystem::Runit if runit_service.exists() => ("runit (s2)".into(), true),
-        InitSystem::OpenRc if openrc_init.exists() => ("openrc (s2)".into(), true),
-        _ => ("foreground".into(), false),
     }
 }
 
-/// Detects the OS supervisor managing S² on the live Linux host.
-pub fn detect_substrate_supervisor(init: InitSystem) -> (String, bool) {
-    if init == InitSystem::Systemd
-        && std::env::var_os("HOME").is_some_and(|home| {
-            Path::new(&home)
-                .join(".config/systemd/user/s2.service")
-                .is_file()
-        })
-    {
-        return ("systemd --user (s2.service)".into(), true);
+fn resolve(
+    init: InitSystem,
+    scope: Option<Scope>,
+    home: Option<&Path>,
+    owned: impl Fn(&Path) -> bool,
+) -> Option<Registration> {
+    match (scope?, init) {
+        (Scope::User, InitSystem::Systemd)
+            if home.is_some_and(|h| h.is_absolute() && owned(&h.join(reg::USER_UNIT))) =>
+        {
+            Some(Registration::Systemd(Scope::User))
+        }
+        (Scope::Machine, InitSystem::Systemd)
+            if owned(Path::new(reg::SYSTEM_UNIT)) || owned(Path::new(reg::NIXOS)) =>
+        {
+            Some(Registration::Systemd(Scope::Machine))
+        }
+        (Scope::Machine, InitSystem::OpenRc) if owned(Path::new(reg::OPENRC)) => {
+            Some(Registration::OpenRc)
+        }
+        (Scope::Machine, InitSystem::Runit) if owned(Path::new(reg::RUNIT)) => {
+            Some(Registration::Runit)
+        }
+        _ => None,
     }
-    detect_substrate_supervisor_from(
+}
+
+fn shepherd_owner(
+    scope: Option<Scope>,
+    one_shot: bool,
+    pid: u32,
+    caller: u32,
+    environment: &[u8],
+) -> Option<Registration> {
+    let allowed = match scope {
+        Some(Scope::Machine) => pid == caller,
+        None => one_shot && pid != caller,
+        Some(Scope::User) => false,
+    };
+    (allowed
+        && environment
+            .split(|b| *b == 0)
+            .any(|entry| entry == b"S2_STARTUP_SCOPE=machine"))
+    .then_some(Registration::Shepherd(pid))
+}
+
+fn shepherd_registration(one_shot: bool) -> Option<Registration> {
+    use std::io::Read;
+    let scope = Scope::active();
+    if !one_shot && scope != Some(Scope::Machine) {
+        return None;
+    }
+    let pid = crate::services::shepherd::daemon_pid()?;
+    // A local administration CLI must be running the installed daemon's
+    // exact executable. A serving process must itself be the registered PID.
+    let proc = Path::new("/proc").join(pid.to_string());
+    if std::fs::read_link(proc.join("exe")).ok()? != std::env::current_exe().ok()? {
+        return None;
+    }
+    let mut environment = Vec::new();
+    std::fs::File::open(proc.join("environ"))
+        .ok()?
+        .take(65536)
+        .read_to_end(&mut environment)
+        .ok()?;
+    shepherd_owner(scope, one_shot, pid, std::process::id(), &environment)
+}
+
+#[cfg(unix)]
+fn schedule_shepherd(pid: u32, action: &str) -> std::io::Result<std::process::Child> {
+    const BIN: &str = "/run/current-system/profile/bin";
+    // Detach before stopping our own process group. Recheck the pinned PID
+    // after flushing the receipt so a concurrent replacement is left alone.
+    let script = format!(
+        "{BIN}/sleep 0.5 && {BIN}/timeout 5 {BIN}/herd -n 0 -s {} -- status s2 | \
+         {BIN}/grep -Fxq '  Main PID: {pid}' && exec {BIN}/timeout 30 {action}",
+        crate::services::shepherd::SOCKET
+    );
+    Command::new(format!("{BIN}/setsid"))
+        .args([&format!("{BIN}/sh"), "-c", &script])
+        .env_clear()
+        .env("PATH", BIN)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+fn active(init: InitSystem) -> Option<Registration> {
+    if init == InitSystem::Shepherd {
+        return shepherd_registration(false);
+    }
+    let home = std::env::var_os("HOME");
+    resolve(
         init,
-        Path::new("/etc/systemd/system/s2.service"),
-        Path::new("/usr/lib/systemd/system/s2.service"),
-        Path::new("/var/service/s2"),
-        Path::new("/etc/init.d/s2"),
+        Scope::active(),
+        home.as_deref().map(Path::new),
+        |path| {
+            reg::managed(path).unwrap_or(false)
+                && (path != Path::new(reg::RUNIT)
+                    || Path::new(reg::RUNIT_LINK)
+                        .join("run")
+                        .canonicalize()
+                        .is_ok_and(|p| p == path))
+        },
     )
 }
 
-/// Native supervisor restart command for [`InitSystem`].
-pub fn native_substrate_restart_command(init: InitSystem) -> Option<&'static str> {
-    match init {
-        InitSystem::Systemd => Some("systemctl restart s2.service"),
-        InitSystem::Runit => Some("sv restart s2"),
-        InitSystem::OpenRc => Some("rc-service s2 restart"),
-        InitSystem::S6 | InitSystem::Unknown => None,
-    }
+pub fn detect_substrate_supervisor(init: InitSystem) -> (String, bool) {
+    active(init).map_or_else(
+        || ("foreground".into(), false),
+        |value| (value.plan().0.into(), true),
+    )
 }
 
-/// Pure/injectable implementation of `system.substrate.restart`.
-pub fn execute_substrate_restart_with_supervisor(
+fn execute_substrate_restart_with_supervisor(
     init: InitSystem,
-    supervisor: &str,
-    restart_supported: bool,
+    registration: Option<Registration>,
     elevated: bool,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    let Some(native_cmd) = native_substrate_restart_command(init).filter(|_| restart_supported)
-    else {
+    let Some((supervisor, native_cmd, needs_admin)) = registration.map(Registration::plan) else {
         return Err(S2Error::CapabilityUnavailable {
             namespace: "system.substrate.restart".into(),
             host: "linux".into(),
-            reason: "S² is running in foreground mode without a managed OS supervisor (expected /etc/systemd/system/s2.service, /var/service/s2, or /etc/init.d/s2)".into(),
+            reason: "No matching managed startup registration in this process scope".into(),
             siblings: vec!["system.substrate".into()],
         });
-    };
-
-    let user = init == InitSystem::Systemd && supervisor == "systemd --user (s2.service)";
-    let native_cmd = if user {
-        "systemctl --user restart s2.service"
-    } else {
-        native_cmd
     };
     let backend = substrate_backend_for(init).to_owned();
 
@@ -100,7 +191,7 @@ pub fn execute_substrate_restart_with_supervisor(
             dry_run: true,
             outcome: "planned_dry_run".into(),
             backend,
-            elevation_required: !user,
+            elevation_required: needs_admin,
             elapsed_ms: 0,
             previous: None,
             current: Some(json!({ "supervisor": supervisor, "delay_ms": 500 })),
@@ -112,7 +203,7 @@ pub fn execute_substrate_restart_with_supervisor(
         });
     }
 
-    if !elevated && !user {
+    if !elevated && needs_admin {
         return Err(S2Error::Adapter(
             "elevation required: `system.substrate.restart` requires root/sudo privileges to restart the OS supervisor unit".into(),
         ));
@@ -121,7 +212,9 @@ pub fn execute_substrate_restart_with_supervisor(
     #[cfg(unix)]
     {
         let script = format!("sleep 0.5 && exec {native_cmd}");
-        let spawn_res = if command_in_path("setsid") {
+        let spawn_res = if let Some(Registration::Shepherd(pid)) = registration {
+            schedule_shepherd(pid, native_cmd)
+        } else if command_in_path("setsid") {
             Command::new("setsid")
                 .args(["sh", "-c", &script])
                 .stdin(Stdio::null())
@@ -146,9 +239,9 @@ pub fn execute_substrate_restart_with_supervisor(
             namespace: "system.substrate.restart".into(),
             verb: "run".into(),
             dry_run: false,
-            outcome: "applied".into(),
+            outcome: "scheduled".into(),
             backend,
-            elevation_required: !user,
+            elevation_required: needs_admin,
             elapsed_ms: 0,
             previous: None,
             current: Some(json!({ "supervisor": supervisor, "delay_ms": 500 })),
@@ -179,8 +272,21 @@ pub fn execute_substrate_restart(
     elevated: bool,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    let (supervisor, supported) = detect_substrate_supervisor(init);
-    execute_substrate_restart_with_supervisor(init, &supervisor, supported, elevated, dry_run)
+    restart(init, elevated, dry_run, false)
+}
+
+pub(crate) fn restart(
+    init: InitSystem,
+    elevated: bool,
+    dry_run: bool,
+    one_shot: bool,
+) -> Result<NamespaceReceipt, S2Error> {
+    let registration = if init == InitSystem::Shepherd && one_shot && elevated {
+        shepherd_registration(true)
+    } else {
+        active(init)
+    };
+    execute_substrate_restart_with_supervisor(init, registration, elevated, dry_run)
 }
 
 #[cfg(test)]

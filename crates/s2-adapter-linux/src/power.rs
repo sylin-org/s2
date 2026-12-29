@@ -20,7 +20,7 @@ pub fn power_backend_for(init: InitSystem) -> &'static str {
         InitSystem::Systemd => "linux/systemd-power",
         InitSystem::OpenRc => "linux/openrc-power",
         InitSystem::Runit => "linux/runit-power",
-        InitSystem::S6 | InitSystem::Unknown => "linux/posix-power",
+        InitSystem::Shepherd | InitSystem::S6 | InitSystem::Unknown => "linux/posix-power",
     }
 }
 
@@ -459,6 +459,7 @@ pub fn read_power_status(scheduler: &PowerActionScheduler) -> PowerStatus {
         supports_suspend,
         wol_nics,
         pending_action: scheduler.pending(),
+        last_dispatch: scheduler.last_dispatch(),
     }
 }
 
@@ -501,7 +502,6 @@ pub fn native_power_command(
                 None
             }
         }
-        (_, "cancel") => Some(("shutdown", &["-c"], "shutdown -c")),
         _ => None,
     }
 }
@@ -515,21 +515,30 @@ pub fn execute_power_action(
     delay_secs: u64,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    execute_with_lifetime(
-        init, elevated, scheduler, action, delay_secs, dry_run, false,
-    )
-}
-
-fn execute_with_lifetime(
-    init: InitSystem,
-    elevated: bool,
-    scheduler: &PowerActionScheduler,
-    action: &str,
-    delay_secs: u64,
-    dry_run: bool,
-    foreground_suspend: bool,
-) -> Result<NamespaceReceipt, S2Error> {
     let norm = action.trim().to_ascii_lowercase();
+    let backend = power_backend_for(init).to_owned();
+    if norm == "cancel" {
+        return scheduler.cancel_request(&backend, elevated, dry_run, None);
+    }
+    if norm == "cancel_os" {
+        #[cfg(unix)]
+        if command_in_path("shutdown") {
+            return scheduler.cancel_request(
+                &backend,
+                elevated,
+                dry_run,
+                Some(("shutdown -c", || {
+                    run_cmd_capture("shutdown", &["-c"], IP_ADDR_TIMEOUT).is_ok_and(|o| o.success)
+                })),
+            );
+        }
+        return Err(S2Error::CapabilityUnavailable {
+            namespace: "system.power.cancel".into(),
+            host: "linux".into(),
+            reason: "Native shutdown abort is unavailable".into(),
+            siblings: vec!["system.power".into()],
+        });
+    }
     let Some((prog, cmd_args, native_cmd)) = native_power_command(init, &norm) else {
         return Err(S2Error::CapabilityUnavailable {
             namespace: format!("system.power.{norm}"),
@@ -546,36 +555,19 @@ fn execute_with_lifetime(
         });
     };
 
-    let backend = power_backend_for(init).to_owned();
-    let elevation_required = matches!(norm.as_str(), "reboot" | "shutdown" | "cancel")
+    let elevation_required = matches!(norm.as_str(), "reboot" | "shutdown")
         || matches!(prog, "zzz" | "pm-suspend" | "/sys/power/state");
-
     if dry_run {
         let prev = scheduler.pending();
-        let (current, message) = if norm == "cancel" {
-            let msg = match &prev {
-                Some(p) => format!(
-                    "[dry-run] Would cancel pending `{}` (native: `{native_cmd}`)",
-                    p.action
-                ),
-                None => format!(
-                    "[dry-run] Would run `{native_cmd}` to cancel any pending host shutdown/reboot."
-                ),
-            };
-            (json!({ "cancelled": true }), msg)
-        } else {
-            (
-                json!({ "action": norm, "delay_secs": delay_secs }),
-                format!(
-                    "[dry-run] Would schedule `{norm}` in {delay_secs}s via `{native_cmd}`{}",
-                    if elevation_required {
-                        " (requires elevation)"
-                    } else {
-                        ""
-                    }
-                ),
-            )
-        };
+        let current = json!({ "action": norm, "delay_secs": delay_secs });
+        let message = format!(
+            "[dry-run] Would schedule {norm} in {delay_secs}s via {native_cmd}{}",
+            if elevation_required {
+                " (requires elevation)"
+            } else {
+                ""
+            }
+        );
         return Ok(NamespaceReceipt {
             namespace: format!("system.power.{norm}"),
             verb: "run".into(),
@@ -598,67 +590,7 @@ fn execute_with_lifetime(
         )));
     }
 
-    if norm == "cancel" {
-        let prev = scheduler.cancel();
-        #[cfg(unix)]
-        let os_cancelled = if command_in_path("shutdown") {
-            run_cmd_capture("shutdown", &["-c"], IP_ADDR_TIMEOUT)
-                .map(|o| o.success)
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        #[cfg(not(unix))]
-        let os_cancelled = false;
-
-        let cancelled = prev.is_some() || os_cancelled;
-        let message = match &prev {
-            Some(p) => format!("Cancelled pending `{}` power action.", p.action),
-            None if os_cancelled => "Cancelled pending OS-level shutdown via `shutdown -c`.".into(),
-            None => "No pending power action was scheduled.".into(),
-        };
-        return Ok(NamespaceReceipt {
-            namespace: "system.power.cancel".into(),
-            verb: "run".into(),
-            dry_run: false,
-            outcome: if cancelled {
-                "applied".into()
-            } else {
-                "no_op".into()
-            },
-            backend,
-            elevation_required: true,
-            elapsed_ms: 0,
-            previous: prev.map(|p| json!(p)),
-            current: Some(json!({ "cancelled": cancelled })),
-            message,
-            native_action: Some(native_cmd.to_owned()),
-            inspect_cmd: Some("s2 get power".into()),
-        });
-    }
-
     let prev = scheduler.pending();
-    if norm == "suspend" && (delay_secs == 0 || foreground_suspend) {
-        let started = std::time::Instant::now();
-        if delay_secs > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
-        }
-        run_power_command(prog, cmd_args)?;
-        return Ok(NamespaceReceipt {
-            namespace: "system.power.suspend".into(),
-            verb: "run".into(),
-            dry_run: false,
-            outcome: "applied".into(),
-            backend,
-            elevation_required,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            previous: prev.map(|p| json!(p)),
-            current: None,
-            message: "Suspend request completed.".into(),
-            native_action: Some(native_cmd.into()),
-            inspect_cmd: Some("s2 get power".into()),
-        });
-    }
     let scheduled = scheduler.schedule(&norm, delay_secs, native_cmd, move || {
         run_power_command(prog, cmd_args)
     })?;

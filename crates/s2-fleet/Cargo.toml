@@ -14,7 +14,6 @@ categories = ["network-programming", "os"]
 
 [dependencies]
 koi-wire.workspace = true
-linqr-wire.workspace = true
 s2-spec.workspace = true
 s2-engine.workspace = true
 # mdns-sd's 0.13 interface snapshots omit operational status. The safe

@@ -2,7 +2,7 @@
 
 S² is a single executable for inspecting and operating Windows, Linux and FreeBSD machines. Run it once for a host summary, keep a query open to watch changes, or ask the same question across a fleet. The CLI, Web Console and MCP tools use the same [resource catalog](docs/namespaces/MANIFEST.md).
 
-**[Prelude](VISION.md#prelude) · 0.4.1** · Rust 1.92+ · MIT or Apache-2.0
+**[Prelude](VISION.md#prelude) · 0.6.0** · Rust 1.92+ · MIT or Apache-2.0
 
 ## Quick start
 
@@ -10,7 +10,7 @@ Download a [native release](https://github.com/sylin-org/s2/releases) or use the
 [registry installation instructions](packaging/README.md#first-publication-and-installation)
 for `@sylin-org/s2` on npm and `sylin-s2` on crates.io. Both install the `s2` command.
 
-Build from the repository root. Cargo fetches LinqR 0.3.1 and koi-wire 2.2.0 from crates.io. The [locked dependencies](Cargo.lock) are sufficient for a standalone checkout.
+Build from the repository root. Cargo fetches LinqR 0.4.0 and koi-wire 2.3.1 from crates.io. The [locked dependencies](Cargo.lock) are sufficient for a standalone checkout.
 
 ```sh
 cargo build --release --locked -p s2-cli
@@ -37,7 +37,7 @@ Bare `s2` shows a snapshot of this host. `doctor` reports findings and coverage 
 | Which physical devices are bottlenecked? | `s2 device.inventory where bus.bottlenecked` |
 | What storage is available? | `s2 storage.volume.inventory` |
 | Can I change the output level? | `s2 describe playback.volume` |
-| What did the adapter actually observe? | `s2 capability.inventory where has_gap=true --details` |
+| What did the adapter actually observe? | `s2 capability.inventory where has_gap=true details` |
 | Which peers are visible? | `s2 peer.inventory` |
 | Which hosts need attention? | `s2 fleet/all doctor` |
 
@@ -56,9 +56,12 @@ The microphone controls the volume. Only playback goes into the WAV. To include 
 ## Preview a change
 
 ```sh
-s2 run service[Spooler].restart --dry-run
-s2 set hostname lab-node --dry-run
-s2 setup --check
+s2 service/Spooler plan restart
+s2 service.inventory where status=down plan start
+s2 suggestions where installable=true plan install
+s2 updates plan install
+s2 plan set hostname lab-node
+s2 setup plan
 ```
 
 Review the affected resources, privileges and proposed operation before applying anything. A preview cannot establish that a live operation will succeed. The adapter runs under the OS permissions of the invoking account or service.

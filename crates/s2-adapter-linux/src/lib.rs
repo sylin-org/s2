@@ -21,7 +21,6 @@ pub mod identity;
 pub mod media;
 pub mod memory;
 mod meta;
-pub mod metrics;
 pub mod packages;
 pub mod power;
 pub mod probe;
@@ -54,10 +53,10 @@ use s2_engine::{
 use s2_spec::{
     AdapterInfo, AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, ConsoleScreen,
     ConsoleVtRecord, DeviceExport, DeviceRecord, DisplayCaptureOptions, DisplayMonitorRecord,
-    MemoryPool, MetricSample, MutationReceipt, NamespaceDescriptor, NamespacePath,
-    NamespaceReadReport, NamespaceReceipt, PackageManagerInfo, PackageRecord, PowerStatus,
-    ProcessRecord, ServiceDependency, ServiceRecord, ServiceVerb, SessionOverview, SetupReport,
-    SocketBinding, StorageVolume, SystemEventRecord, SystemUpdateStatus, UpdateScope,
+    MemoryPool, MetricSample, NamespaceDescriptor, NamespacePath, NamespaceReadReport,
+    NamespaceReceipt, PackageManagerInfo, PackageRecord, PowerStatus, ProcessRecord,
+    ServiceDependency, ServiceRecord, ServiceVerb, SessionOverview, SetupReport, SocketBinding,
+    StorageVolume, SystemEventRecord, SystemUpdateStatus, UpdateScope,
 };
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -77,12 +76,12 @@ struct HelperProbes {
 /// and `systemd` / `OpenRC` / `runit` service management.
 pub struct LinuxAdapter {
     init_system: InitSystem,
+    one_shot: bool,
     cpu_sample: Mutex<Option<CpuStatSample>>,
     ns_cache: Mutex<Option<CachedProbe>>,
     tty_appearance: Mutex<TtyAppearanceState>,
     helpers: Mutex<Arc<HelperProbes>>,
     power_scheduler: Arc<PowerActionScheduler>,
-    foreground_suspend: bool,
     update_jobs: UpdateJobManager,
 }
 
@@ -108,9 +107,9 @@ impl LinuxAdapter {
     /// A one-shot CLI exits after the receipt, so it must wait for suspend.
     /// Long-lived services keep the cancellable scheduler.
     pub fn with_foreground_actions(mut self) -> Self {
+        self.one_shot = true;
         self.update_jobs = UpdateJobManager::foreground();
         self.power_scheduler = Arc::new(PowerActionScheduler::foreground());
-        self.foreground_suspend = true;
         self
     }
 
@@ -118,12 +117,12 @@ impl LinuxAdapter {
     pub fn with_init_system(init_system: InitSystem) -> Self {
         Self {
             init_system,
+            one_shot: false,
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(None),
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             helpers: Mutex::default(),
             power_scheduler: Arc::new(PowerActionScheduler::new()),
-            foreground_suspend: false,
             update_jobs: UpdateJobManager::new(),
         }
     }
@@ -133,6 +132,7 @@ impl LinuxAdapter {
     pub fn with_namespace_probe(init_system: InitSystem, probe: LinuxNamespaceProbe) -> Self {
         Self {
             init_system,
+            one_shot: false,
             cpu_sample: Mutex::new(None),
             ns_cache: Mutex::new(Some(CachedProbe {
                 probe,
@@ -142,7 +142,6 @@ impl LinuxAdapter {
             tty_appearance: Mutex::new(TtyAppearanceState::default()),
             helpers: Mutex::default(),
             power_scheduler: Arc::new(PowerActionScheduler::new()),
-            foreground_suspend: false,
             update_jobs: UpdateJobManager::new(),
         }
     }
@@ -166,6 +165,17 @@ impl Default for LinuxAdapter {
 }
 
 impl HostAdapter for LinuxAdapter {
+    fn host_name(&self) -> Result<s2_spec::NamespaceReadReport, S2Error> {
+        Ok(hostname::get_system_name(self.init_system))
+    }
+    fn rename_host(
+        &self,
+        name: &s2_engine::intent::HostName,
+        dry: bool,
+    ) -> Result<s2_spec::NamespaceReceipt, S2Error> {
+        hostname::set_system_name(self.init_system, &self.host_label(), name, dry)
+    }
+
     fn info(&self) -> AdapterInfo {
         identity::read_adapter_info(self.init_system)
     }

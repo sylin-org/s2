@@ -184,8 +184,7 @@ fn live_service_dependencies_targets_rpcss() {
 #[test]
 fn live_service_verb_rpcss_stop_reports_blast_radius() {
     let adapter = WindowsAdapter::new();
-    let receipt = adapter
-        .service_verb("RpcSs", ServiceVerb::stop, true)
+    let receipt = s2_engine::adapter::invoke_service(&adapter, "RpcSs", ServiceVerb::stop, true)
         .expect("RpcSs stop dry-run");
     assert!(receipt.dry_run);
     assert_eq!(receipt.outcome, ReceiptOutcome::planned_dry_run);
@@ -199,9 +198,9 @@ fn live_service_verb_rpcss_stop_reports_blast_radius() {
 #[test]
 fn live_service_verb_spooler_disable_dry_run() {
     let adapter = WindowsAdapter::new();
-    let receipt = adapter
-        .service_verb("Spooler", ServiceVerb::disable, true)
-        .expect("Spooler disable dry-run");
+    let receipt =
+        s2_engine::adapter::invoke_service(&adapter, "Spooler", ServiceVerb::disable, true)
+            .expect("Spooler disable dry-run");
     assert!(receipt.dry_run);
     assert_eq!(receipt.outcome, ReceiptOutcome::planned_dry_run);
     assert_eq!(receipt.verb, "disable");
@@ -375,9 +374,9 @@ fn live_metrics_normalized() {
 #[test]
 fn live_service_verb_dry_run_is_safe() {
     let adapter = WindowsAdapter::new();
-    let receipt = adapter
-        .service_verb("EventLog", ServiceVerb::restart, true)
-        .expect("dry-run receipt");
+    let receipt =
+        s2_engine::adapter::invoke_service(&adapter, "EventLog", ServiceVerb::restart, true)
+            .expect("dry-run receipt");
     assert!(receipt.dry_run);
     assert_eq!(receipt.outcome, ReceiptOutcome::planned_dry_run);
     assert_eq!(receipt.backend, "windows/win32-scm");
@@ -401,9 +400,13 @@ fn live_wait_service_event_respects_timeout() {
 #[test]
 fn live_service_verb_not_found_returns_err() {
     let adapter = WindowsAdapter::new();
-    let err = adapter
-        .service_verb("__s2_nonexistent_service_9999__", ServiceVerb::start, true)
-        .expect_err("expected NotFound");
+    let err = s2_engine::adapter::invoke_service(
+        &adapter,
+        "__s2_nonexistent_service_9999__",
+        ServiceVerb::start,
+        true,
+    )
+    .expect_err("expected NotFound");
     assert!(matches!(err, S2Error::NotFound { .. }));
 }
 

@@ -218,6 +218,7 @@ fn s2_04_structured_wire_query_transport_and_failure_classification() {
 #[test]
 fn s2_04_verified_peer_wire_query_uses_verified_https_without_downgrade() {
     struct WireVerifiedTransport {
+        limits: Mutex<Vec<(Duration, Duration)>>,
         calls: Mutex<Vec<(String, ResourceWireQuery)>>,
     }
 
@@ -236,9 +237,13 @@ fn s2_04_verified_peer_wire_query_uses_verified_https_without_downgrade() {
             &self,
             https_url: &str,
             req: &ResourceWireQuery,
-            _connect_timeout: Duration,
-            _read_timeout: Duration,
+            connect_timeout: Duration,
+            read_timeout: Duration,
         ) -> Result<S2Response, (FleetFailureKind, String)> {
+            self.limits
+                .lock()
+                .unwrap()
+                .push((connect_timeout, read_timeout));
             self.calls
                 .lock()
                 .unwrap()
@@ -268,6 +273,7 @@ fn s2_04_verified_peer_wire_query_uses_verified_https_without_downgrade() {
     peer.https_url = "https://s2.verified-wire-peer.internal".into();
 
     let transport = Arc::new(WireVerifiedTransport {
+        limits: Mutex::default(),
         calls: Mutex::new(Vec::new()),
     });
     let provider = MdnsFleetProvider::with_config(Duration::ZERO, vec![])
@@ -292,7 +298,17 @@ fn s2_04_verified_peer_wire_query_uses_verified_https_without_downgrade() {
             count: 2,
         }
     );
-    assert_eq!(transport.calls.lock().unwrap().len(), 1);
+    let custom =
+        provider.with_exec_timeouts(Duration::from_millis(100), Duration::from_millis(125));
+    custom.remote_wire_query(&peer, &req).unwrap();
+    assert_eq!(
+        *transport.limits.lock().unwrap(),
+        vec![
+            (Duration::from_secs(8), Duration::from_secs(20)),
+            (Duration::from_millis(100), Duration::from_millis(125)),
+        ]
+    );
+    assert_eq!(transport.calls.lock().unwrap().len(), 2);
     assert_eq!(
         ambient_server.hit_count(),
         0,

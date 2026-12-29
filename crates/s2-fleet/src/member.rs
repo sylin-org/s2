@@ -135,6 +135,10 @@ pub fn suggestion_read(body: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let command = s2_engine::parse_command_str(&request.cmd).ok()?;
+    let plan = command.plan().ok()?;
+    if plan.mutates() || plan.streams() {
+        return None;
+    }
     let resource = match command {
         s2_engine::S2Command::NamespaceGet {
             path,
@@ -143,11 +147,17 @@ pub fn suggestion_read(body: &[u8]) -> Option<Vec<u8>> {
             capture_opts: None,
             ..
         } => s2_spec::Catalog::resolve(&path)?.path,
-        s2_engine::S2Command::NamespaceSet {
-            path,
-            dry_run: true,
-            ..
-        } if path.canonical == "system.power.policy" => "system.power.policy",
+        s2_engine::S2Command::ActionInvoke {
+            subject,
+            mode: s2_engine::ActionMode::Plan,
+            steps,
+            output_format: None,
+        } if subject.canonical == "system.power.policy"
+            && steps.len() == 1
+            && matches!(steps[0].verb.as_str(), "awake" | "restore") =>
+        {
+            "system.power.policy"
+        }
         s2_engine::S2Command::Query(q) if q.having.is_none() && q.output_format.is_none() => {
             q.domain.name()
         }
@@ -167,14 +177,23 @@ fn broker_admits_only_supported_read_collections() {
             "system.condition.inventory where severity=warning select id,state",
             true,
         ),
-        ("condition[thermal.pressure] --details", true),
-        ("conditions; run power.suspend", false),
+        ("condition[thermal.pressure] details", true),
+        ("conditions; power do suspend", false),
         ("run conditions", false),
+        ("power.policy plan awake", true),
+        ("power.policy plan restore", true),
+        ("power.policy do awake", false),
+        ("power.policy plan restore and awake", false),
+        (
+            "power.policy plan awake then power.policy do restore",
+            false,
+        ),
+        ("service/Spooler do restart", false),
         ("power select source", true),
         ("power.coverage select capability,state", true),
         ("thermal.readings select temperature_c", true),
         ("power.battery.inventory select health", true),
-        ("run power.battery.inventory", false),
+        ("power do battery.inventory", false),
         ("battery.inventory select charge", true),
         ("battery.present", true),
         ("recording.inventory", false),
@@ -183,22 +202,22 @@ fn broker_admits_only_supported_read_collections() {
         ("power.inhibitors where effect=delay", true),
         ("power.history take 5", true),
         ("power.readiness select sleep,wake,workload", true),
-        ("power.readiness; run power.suspend", false),
-        ("run power.readiness", false),
-        ("power.history; run power.reboot", false),
+        ("power.readiness; power do suspend", false),
+        ("power do readiness", false),
+        ("power.history; power do reboot", false),
         ("diagnostics where category=storage", true),
-        ("run power.suspend", false),
-        ("diagnostics; run power.shutdown", false),
+        ("power do suspend", false),
+        ("diagnostics; power do shutdown", false),
         (
             "package.suggestion.inventory where category=media select id",
             true,
         ),
         (
-            "package.suggestion.inventory; run package.install foo",
+            "package.suggestion.inventory; package do install foo",
             false,
         ),
-        ("run package.suggestion.install --dry-run", false),
-        ("run package.suggestion.install", false),
+        ("package.suggestion plan install", false),
+        ("package.suggestion do install", false),
         ("fleet/all package.suggestion.inventory", false),
         ("packages", false),
     ] {
@@ -256,6 +275,13 @@ async fn dial(
     member::dial_with(fqdn, pin, s2_adapter_windows::koi_pipe::open).await
 }
 
+fn deadline_error(stage: &str, limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("Koi {stage} timed out after {} ms", limit.as_millis()),
+    )
+}
+
 async fn exchange(
     #[cfg(windows)] koi: &KoiBridge,
     fqdn: &str,
@@ -265,11 +291,14 @@ async fn exchange(
     read_timeout: Duration,
 ) -> io::Result<http_client::HttpResponse> {
     #[cfg(unix)]
-    let stream = tokio::time::timeout(connect_timeout, dial(fqdn, pin)).await??;
+    let stream = tokio::time::timeout(connect_timeout, dial(fqdn, pin))
+        .await
+        .map_err(|_| deadline_error("member connection", connect_timeout))??;
     #[cfg(windows)]
     let stream = {
-        let opened =
-            tokio::time::timeout(connect_timeout, s2_adapter_windows::koi_pipe::open()).await?;
+        let opened = tokio::time::timeout(connect_timeout, s2_adapter_windows::koi_pipe::open())
+            .await
+            .map_err(|_| deadline_error("pipe open", connect_timeout))?;
         // Only a denied open (before a Koi request exists) can use the broker.
         // Never retry a failed handshake, failed proof or transmitted query.
         if opened.as_ref().is_err_and(|e| e.raw_os_error() == Some(5))
@@ -283,7 +312,8 @@ async fn exchange(
             let host = format!("127.0.0.1:{port}");
             let local =
                 tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&host))
-                    .await??;
+                    .await
+                    .map_err(|_| deadline_error("broker connection", connect_timeout))??;
             if !s2_adapter_windows::local_relay::verified(local.local_addr()?, port) {
                 return Err(denied());
             }
@@ -291,7 +321,9 @@ async fn exchange(
             return request(local, &host, &path, body, read_timeout).await;
         }
         let mut stream = opened?;
-        tokio::time::timeout(connect_timeout, member::connect_on(&mut stream, fqdn, pin)).await??;
+        tokio::time::timeout(connect_timeout, member::connect_on(&mut stream, fqdn, pin))
+            .await
+            .map_err(|_| deadline_error("member handshake", connect_timeout))??;
         stream
     };
     request(stream, fqdn, "/api/v1/s2", body, read_timeout).await
@@ -457,5 +489,37 @@ mod tests {
             );
             assert_eq!(result.is_ok(), ok);
         }
+    }
+}
+
+#[test]
+fn broker_refuses_every_live_catalog_binding() {
+    use s2_spec::catalog::TargetCardinality::*;
+    for b in s2_spec::Catalog::bindings() {
+        let suffix = match b.cardinality {
+            KeyedItem => "/Spooler",
+            Selection if b.subject == "system.service.inventory" => " where id=Spooler",
+            Selection if b.subject == "system.package.suggestion.inventory" => {
+                " where installable=true"
+            }
+            _ => "",
+        };
+        let args = match (b.action, b.cardinality) {
+            ("system.power.wake", _) => " sample",
+            ("system.package.suggestion.install", Singleton) => " preview-jpeg",
+            ("system.package.install" | "system.package.remove", _) => " example",
+            _ => "",
+        };
+        let cmd = format!("{}{suffix} do {}{args}", b.subject, b.verb);
+        assert!(
+            s2_engine::parse_command_str(&cmd)
+                .unwrap()
+                .plan()
+                .unwrap()
+                .mutates(),
+            "{cmd}"
+        );
+        let body = serde_json::to_vec(&serde_json::json!({"cmd": cmd})).unwrap();
+        assert!(suggestion_read(&body).is_none(), "{cmd}");
     }
 }

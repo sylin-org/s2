@@ -35,6 +35,28 @@ Declared cold (no hardware probing) in `crates/s2-adapter-linux/src/identity.rs`
 | `linux_media_pipeline` | Media encoders (`as mp4`/`aac`/`mp3`/`wav`) | Pure-Rust `Fmp4Muxer` + `WavEncoder` paired with low-latency `ffmpeg` H.264/AAC/MP3/decode ladder and pure-Rust PPM P6 decoder (`media.rs`) |
 | `linux_push_events` | stream (`system.events`) | `#![forbid(unsafe_code)]` `pactl subscribe` audio topology push bridge into the `SystemEventRecord` bus (`events.rs`) |
 
+## Machine audio and active desktop sessions
+
+For a machine registration, the [audio session selector](../../crates/s2-adapter-linux/src/audio/session.rs) checks root-owned logind or elogind seat and session records. It requires a single seat, a matching active local X11 or Wayland user, a private runtime directory and a socket owned by that user. Greeters, ambiguous seats and missing endpoints do not qualify. Helpers run with the session UID and GID and a clean environment. The daemon never borrows a cookie or changes socket permissions.
+
+Device reads, control previews and actions, subscriptions and capture use the same selection. Helpers recheck the session before launch. A session change invalidates the cached probe and stops active capture and event helpers. Existing trust rings still apply. No background session agent is installed. Test with `s2 playback.inventory`, `s2 get playback.volume` and `s2 plan set playback.muted toggle` against the managed server. The login CLI runs in its own session.
+
+If inventory is unavailable, check the local desktop first. An ALSA card or PCM node alone cannot supply a session endpoint. Check the active user's `wpctl status` or `pactl list short sinks` and confirm the corresponding client is on the service PATH. On Alpine, `pulseaudio-utils` supplies `pactl`. The [Guix service](../../packaging/guix/s2.scm) includes the PulseAudio tools through a store reference. It leaves the user's choice of sound server unchanged. A machine service must never attach to a greeter socket or start a root sound server.
+
+## Guix System and GNU Shepherd
+
+When PID 1 is `shepherd`, the [Shepherd adapter](../../crates/s2-adapter-linux/src/services/shepherd.rs) reads `/run/current-system/profile/bin/herd -n 0 -s /var/run/shepherd/socket -- detailed-status` in the C locale. Use the system daemon or a caller with permission to read this socket. The adapter never elevates the caller or falls back to the per-user Shepherd. An inaccessible socket returns `capability_unavailable` with a process inventory hint.
+
+Shepherd emits multi-line native records. The adapter decodes those blocks and resolves required provision names to primary service IDs before LinqR applies row filters and projections. One bounded call covers the whole graph. A missing state, duplicate provision, incomplete block or invalid PID fails the read. Command lines, running values and log paths stay out of the response.
+
+An active timer can be up without a PID. Stopped one-shots remain down. Enabled maps to `manual` because eligibility alone cannot establish boot activation. Only an explicit main PID enables process enrichment. Use `s2 service.inventory select id,status,pid,depends_on_count` and `s2 doctor` for validation. Guix System owns the persistent service declaration.
+
+The five service verbs use bounded `herd` calls on the system socket. The adapter checks the canonical provision and uses separate arguments after `--`. The Shepherd root service, reserved names and unsafe arguments are excluded. Use `substrate.restart` for the serving process itself. Normal service commands return a plan, an already-satisfied result or a dispatch result with fresh readback. A restart of a service with a main PID requires a different PID. The executable path comes from the running process and can disappear on stop or appear on start. Two known paths must agree.
+
+Runtime `enable` and `disable` affect Shepherd eligibility. Receipts use `enabled` and `disabled` for those verbs. Inventory still uses `manual` for an enabled service with unknown boot activation. Use Guix System configuration for changes that must survive reconfiguration or reboot.
+
+The [packaged service](../../packaging/guix/s2.scm) sets `S2_STARTUP_SCOPE=machine`. The [restart provider](../../crates/s2-adapter-linux/src/substrate.rs) checks the system socket for the running, enabled `s2` provision, verifies the machine marker and matches the executable. The daemon must match its registered main PID. The privileged one-shot CLI also supports managing that daemon from the same installed executable. An unrelated foreground server cannot claim this registration. A detached helper waits 500 ms for the receipt, checks that Shepherd still reports the pinned PID and requests a restart. Confirm readiness with a new PID and an API read. The packaged HTTP server remains read-only.
+
 ## Recorded lessons
 
 ### 1. Btrfs multi-subvolume mounts inflating storage 7x
@@ -254,7 +276,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-linux/src/identity.rs`
   2. Enumerate installed services from `/etc/sv/*` (directories containing `run`) and enabled autostart services from `/var/service/*`.
   3. Parse `/etc/sv/<name>/run` for the final `exec` binary (skipping `exec 2>&1`) and `sv check <dep>` / `sv start <dep>` dependency edges (such as `NetworkManager` and `lightdm` depending on `dbus`).
   4. Resolve live PID, `working_set_mb`, and `up`/`down` state through `/proc` (`resolve_runit_from_proc`: match `runsv <svc>` supervisors to their direct non-logger child, skipping `vlogger`/`svlogd`/`multilog`), use `sv status` when elevated, and plan `sv start|stop|restart <id>`, `ln -s /etc/sv/<id> /var/service/<id>`, and `rm -f /var/service/<id>` with transitive blast radius.
-  5. Verified live on `node-void` (`void`): `13/33` services up with exact PIDs and RAM, `s2 run service[dbus].stop --dry-run` reporting `blast_radius: 2 [NetworkManager, lightdm]`, `s2 doctor` = `OK (5/5 domains complete)`, and `s2 setup --check` emitting `/etc/sv/s2/run` and `xbps-install`.
+  5. Verified live on `node-void` (`void`): `13/33` services up with exact PIDs and RAM, `s2 service/dbus plan stop` reporting `blast_radius: 2 [NetworkManager, lightdm]`, `s2 doctor` = `OK (5/5 domains complete)`, and `s2 setup plan` emitting `/etc/sv/s2/run` and `xbps-install`.
 - Capability handle: `runit`
 - Code and test anchor:
   - `crates/s2-adapter-linux/src/identity.rs`: `InitSystem::Runit`, `detect_from_paths`
@@ -278,7 +300,7 @@ Declared cold (no hardware probing) in `crates/s2-adapter-linux/src/identity.rs`
 
 - OS quirk / trap: Linux kernels `>= 4.19` expose virtual consoles through `/dev/vcsa<N>` (4-byte header `[rows, cols, cursor_x, cursor_y]` plus 2-byte `(char, vga_attr)` cells) and `/dev/vcsu<N>` (4-byte little-endian UTF-32 Unicode code points), with the active VT at `/sys/class/tty/tty0/active`. Across distros these device nodes are `crw-rw---- root:tty`, so unprivileged users get `EACCES` until added to the `tty` group.
 - Observed live symptom: live probing across all 6 Linux distros in the test flotilla (CachyOS, Bluefin, Alpine, NixOS, Pop!_OS, Void) confirmed both `/dev/vcsa*` and `/dev/vcsu*` were present with `crw-rw---- root:tty` permissions, while `tty0/active` varied by distro (`tty1`, `tty7` on Void LightDM, `tty8` on Alpine).
-- Adapter decision: implement pure-Rust `crates/s2-adapter-linux/src/console.rs` zipping `/dev/vcsa*` (dimensions, cursor, 16-color VGA attributes) with `/dev/vcsu*` (UTF-32 Unicode characters), with 1-byte fallback. Default `system.console` to `TrustRing::Local` + `Secret`, list `system.console.inventory` metadata even when unreadable (`readable: false`), and emit a read-only `priv-tty-console` item in `s2 setup --check` (`usermod -aG tty`, Alpine `addgroup`, or NixOS `users.users.<user>.extraGroups = [ "tty" ];`).
+- Adapter decision: implement pure-Rust `crates/s2-adapter-linux/src/console.rs` zipping `/dev/vcsa*` (dimensions, cursor, 16-color VGA attributes) with `/dev/vcsu*` (UTF-32 Unicode characters), with 1-byte fallback. Default `system.console` to `TrustRing::Local` + `Secret`, list `system.console.inventory` metadata even when unreadable (`readable: false`), and emit a read-only `priv-tty-console` item in `s2 setup plan` (`usermod -aG tty`, Alpine `addgroup`, or NixOS `users.users.<user>.extraGroups = [ "tty" ];`).
 - Capability handle: `linux/vcsa+vcsu` *(`system.console`)*
 - Code and test anchor:
   - `crates/s2-spec/src/context/desktop/console.rs`: `ConsoleScreen`, `ConsoleVtRecord`, `format_vga_console_row`, `rasterize_console_rgb`
@@ -333,6 +355,6 @@ When one definition and one binding leave occupancy unknown, an explicit detaile
 ### Minimal Linux desktops and services
 
 - Probe `loginctl` and the login1 system bus independently of PID 1. Both OpenRC and runit desktops can use elogind. `busctl` returns typed inhibitor records on these systems. Keep application-provided reasons private.
-- Read the zone name from `/etc/localtime` when it links into `zoneinfo`. A running OpenRC `ntpd` can coexist with the kernel's `STA_UNSYNC` flag. Check `adjtimex` before reporting sync. `s2 run clock.sync --dry-run` previews the available action.
-- `ip -4 addr show` exposes broadcast addresses on BusyBox. For suspend, inspect `/sys/power/state` and available providers. Use `s2 run power.suspend --dry-run` to inspect the chosen backend without suspending the host.
+- Read the zone name from `/etc/localtime` when it links into `zoneinfo`. A running OpenRC `ntpd` can coexist with the kernel's `STA_UNSYNC` flag. Check `adjtimex` before reporting sync. `s2 clock plan sync` previews the available action.
+- `ip -4 addr show` exposes broadcast addresses on BusyBox. For suspend, inspect `/sys/power/state` and available providers. Use `s2 power plan suspend` to inspect the chosen backend without suspending the host.
 - Audio and clipboard commands inherit session variables through the shared command runner. The event hub starts `pactl subscribe` on demand, retries failed connections with bounded backoff, and stops the reader on last disconnect.

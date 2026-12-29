@@ -297,42 +297,11 @@ fn find_audio_device<'a>(
     })
 }
 
-fn parse_volume_token(namespace: &str, raw: &str) -> Result<f64, S2Error> {
-    let trimmed = raw.trim();
-    let val = if let Some(pct) = trimmed.strip_suffix('%') {
-        pct.trim().parse::<f64>().map(|v| v / 100.0)
-    } else {
-        trimmed.parse::<f64>()
-    }
-    .map_err(|_| S2Error::Query {
-        domain: namespace.to_owned(),
-        message: format!(
-            "invalid volume `{raw}` (expected float 0.0..=1.0 or percentage 0%..=100%)"
-        ),
-        hint: "Example: `s2 set audio.volume 0.5` or `s2 set audio.volume 50%`.".into(),
-    })?;
+use s2_engine::intent::mute as parse_mute_token;
 
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return Err(S2Error::Query {
-            domain: namespace.to_owned(),
-            message: format!("volume `{raw}` out of range (expected 0.0..=1.0)"),
-            hint: "Use a scalar between 0.0 and 1.0 (e.g. `0.75`).".into(),
-        });
-    }
-    Ok((val * 100.0).round() / 100.0)
-}
-
-fn parse_mute_token(namespace: &str, raw: &str, current: bool) -> Result<bool, S2Error> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "on" | "yes" | "mute" => Ok(true),
-        "false" | "0" | "off" | "no" | "unmute" => Ok(false),
-        "toggle" => Ok(!current),
-        other => Err(S2Error::Query {
-            domain: namespace.to_owned(),
-            message: format!("invalid mute value `{other}`"),
-            hint: "Expected: `true`, `false`, `on`, `off`, or `toggle`.".into(),
-        }),
-    }
+// Quantize only at the native boundary.
+fn parse_volume_token(ns: &str, raw: &str) -> Result<f64, S2Error> {
+    Ok((s2_engine::intent::volume(ns, raw)? * 100.0).round() / 100.0)
 }
 
 /// Pure dry-run/plan builder for FreeBSD OSS mixer mutations (used in tests and live execution).
@@ -461,7 +430,7 @@ pub fn plan_oss_audio_set(
             let def = default_device(devices, AudioDirection::Playback);
             let unit = def.map(|d| d.native_id.as_str()).unwrap_or("0");
             let prev = def.map(|d| d.muted);
-            let muted = parse_mute_token("system.audio.playback.muted", raw, prev.unwrap_or(false))?;
+            let muted = s2_engine::intent::mute_observed("system.audio.playback.muted",raw,prev)?;
             let flag = if muted { "1" } else { "0" };
             let cmd_args = vec![
                 "-f".into(),

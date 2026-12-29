@@ -133,7 +133,7 @@ pub struct ItemPropertySpec {
 /// Reconciled runtime availability state for a host capability namespace.
 ///
 /// Distinguishes implementation support, backing hardware presence, interactive session
-/// availability, and caller permission so `describe`, `capabilities`, `setup --check`,
+/// availability, and caller permission so `describe`, `capabilities`, `setup plan`,
 /// and `MachineCard` agree on why a capability is usable or blocked.
 #[derive(Queryable, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[linqr(rename_all = "snake_case")]
@@ -164,9 +164,13 @@ fn default_cap_true() -> bool {
 }
 
 /// Structured availability breakdown reconciled against host hardware, desktop session,
-/// capability policy, and `s2 setup --check` prerequisites (never auto-applying setup).
+/// capability policy, and `s2 setup plan` prerequisites (never auto-applying setup).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityAvailability {
+    #[serde(default)]
+    pub supported_verbs: Vec<crate::PolicyVerb>,
+    #[serde(default)]
+    pub permitted_verbs: Vec<crate::PolicyVerb>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::ObservationEvidence>,
     #[serde(default)]
@@ -195,6 +199,8 @@ impl CapabilityAvailability {
     pub fn available() -> Self {
         Self {
             status: CapabilityStatus::Available,
+            supported_verbs: Vec::new(),
+            permitted_verbs: Vec::new(),
             evidence: None,
             implemented: true,
             hardware_present: None,
@@ -227,6 +233,10 @@ impl CapabilityAvailability {
 /// Flat `LinqR`-queryable row representation of a [`NamespaceDescriptor`] backing `s2 capability.inventory`.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceCapabilityRow {
+    #[serde(default)]
+    pub supported_verbs: String,
+    #[serde(default)]
+    pub permitted_verbs: String,
     #[serde(default)]
     pub has_gap: bool,
     #[serde(default)]
@@ -283,6 +293,8 @@ pub struct NamespaceCapabilityRow {
 /// Full cold descriptor for a host capability namespace node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceDescriptor {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<crate::VerbDescriptor>,
     pub namespace: String,
     pub monikers: String,
     #[serde(rename = "node_kind")]
@@ -313,6 +325,20 @@ impl NamespaceDescriptor {
         let previous = evidence.and_then(|e| e.last_known.as_ref());
         let gap = evidence.and_then(|e| e.gap.as_deref());
         NamespaceCapabilityRow {
+            supported_verbs: self
+                .availability
+                .supported_verbs
+                .iter()
+                .map(crate::PolicyVerb::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
+            permitted_verbs: self
+                .availability
+                .permitted_verbs
+                .iter()
+                .map(crate::PolicyVerb::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
             has_gap: gap.is_some(),
             gap: gap.map(|g| g.code.clone()),
             explanation: gap.map(|g| g.explanation.clone()),

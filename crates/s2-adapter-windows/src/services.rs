@@ -1,12 +1,16 @@
 use crate::processes;
 use crate::sockets;
 use crate::win32_util::{OwnedScHandle, from_pwstr, from_wide_slice, to_wide};
-use s2_engine::S2Error;
+use s2_engine::{
+    S2Error,
+    adapter::{
+        ServiceDispatch, ServiceFailure, ServiceObservation, ServiceOperation, ServiceStartupProof,
+    },
+};
 use s2_spec::{
-    CoverageState, DependencyRelation, ExposureScope, MutationReceipt, RawServiceAtom,
-    ReceiptOutcome, ServiceDependency, ServiceExposure, ServiceImpactPlan, ServiceKind,
-    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
-    plan_service_impact,
+    DependencyRelation, ExposureScope, RawServiceAtom, ReceiptOutcome, ServiceDependency,
+    ServiceExposure, ServiceImpactPlan, ServiceKind, ServiceRecord, ServiceRecoveryAction,
+    ServiceStartMode, ServiceStatus, ServiceVerb, plan_service_impact,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -193,27 +197,22 @@ pub fn collect_service_dependencies() -> Result<Vec<ServiceDependency>, S2Error>
     Ok(deps)
 }
 
-pub fn execute_service_verb(
-    id: &str,
+pub(crate) fn prepare(
+    svc: &ServiceRecord,
     verb: ServiceVerb,
-    dry_run: bool,
     caller_elevated: bool,
-) -> Result<MutationReceipt, S2Error> {
-    let svcs = collect_services(Some(id), caller_elevated)?;
-    let Some(svc) = svcs.into_iter().next() else {
-        return Err(S2Error::NotFound {
-            domain: "services".into(),
-            id: id.to_owned(),
-        });
-    };
+) -> ServiceOperation {
+    // Compute cycle-safe cross-platform impact plan using native SCM EnumDependentServicesW
+    // with honest fallback to reverse-BFS over SCM dependency edges.
+    let impact = plan_windows_service_impact(svc, verb, caller_elevated);
+    operation(svc, verb, impact)
+}
 
-    let expected = verb.expected_post_state_label().to_owned();
-    let pre_status = match verb {
-        ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
-        ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-            format!("{:?}", svc.status)
-        }
-    };
+pub(crate) fn operation(
+    svc: &ServiceRecord,
+    verb: ServiceVerb,
+    impact: s2_spec::ServiceImpactPlan,
+) -> ServiceOperation {
     let native_action = match verb {
         ServiceVerb::start => format!("sc.exe start {}", svc.id),
         ServiceVerb::stop => format!("sc.exe stop {}", svc.id),
@@ -223,135 +222,18 @@ pub fn execute_service_verb(
     };
     let inspect_native = format!("sc.exe qc {}", svc.id);
 
-    // Compute cycle-safe cross-platform impact plan using native SCM EnumDependentServicesW
-    // with honest fallback to reverse-BFS over SCM dependency edges.
-    let impact = plan_windows_service_impact(&svc, verb, caller_elevated);
-    let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
-    const BLAST_RADIUS_PREVIEW_LIMIT: usize = 10;
-    let blast_radius_count = blast_radius.len();
-    let blast_suffix = if impact.coverage != CoverageState::Available {
-        impact
-            .summary_clause()
-            .map(|clause| format!("; {clause}"))
-            .unwrap_or_default()
-    } else if blast_radius_count > 0 {
-        let preview = if blast_radius_count <= BLAST_RADIUS_PREVIEW_LIMIT {
-            blast_radius.join(", ")
-        } else {
-            format!(
-                "{}, ... (+{} more)",
-                blast_radius[..BLAST_RADIUS_PREVIEW_LIMIT].join(", "),
-                blast_radius_count - BLAST_RADIUS_PREVIEW_LIMIT
-            )
-        };
-        let label = match verb {
-            ServiceVerb::disable => "autostart dependent(s) at next boot",
-            _ => "running dependent(s)",
-        };
-        format!("; blast radius: {blast_radius_count} {label} [{preview}]")
-    } else {
-        String::new()
-    };
-
-    if dry_run {
-        return Ok(MutationReceipt {
-            domain: "services".into(),
-            entity_id: svc.id.clone(),
-            verb: verb.as_str().into(),
-            dry_run: true,
-            outcome: ReceiptOutcome::planned_dry_run,
-            converged: false,
-            backend: "windows/win32-scm".into(),
-            elevation_required: svc.elevation_required,
-            pre_status: pre_status.clone(),
-            post_status: pre_status,
-            expected_status: expected,
-            elapsed_ms: 0,
-            blast_radius_count,
-            blast_radius,
-            impact: Some(impact),
-            horizontal_routes: Vec::new(),
-            message: format!(
-                "Dry-run plan: would invoke Win32 SCM `{}` on `{}` ({}){}",
-                verb.as_str(),
-                svc.id,
-                if svc.elevation_required {
-                    "requires administrator elevation"
-                } else {
-                    "authorized under current token"
-                },
-                blast_suffix
-            ),
-            native_action,
-            inspect_native,
-        });
+    ServiceOperation {
+        backend: "windows/win32-scm".into(),
+        native_action,
+        inspect_native,
+        impact,
+        supported: true,
+        startup_proof: ServiceStartupProof::StartMode,
     }
+}
 
-    if !caller_elevated {
-        return Ok(MutationReceipt {
-            domain: "services".into(),
-            entity_id: svc.id.clone(),
-            verb: verb.as_str().into(),
-            dry_run: false,
-            outcome: ReceiptOutcome::elevation_required,
-            converged: false,
-            backend: "windows/win32-scm".into(),
-            elevation_required: true,
-            pre_status: pre_status.clone(),
-            post_status: pre_status,
-            expected_status: expected,
-            elapsed_ms: 0,
-            blast_radius_count,
-            blast_radius,
-            impact: Some(impact),
-            horizontal_routes: Vec::new(),
-            message: format!(
-                "Caller is running with a standard token; mutating Win32 SCM service `{}` requires administrator elevation.{}",
-                svc.id, blast_suffix
-            ),
-            native_action,
-            inspect_native,
-        });
-    }
-
-    let already = match verb {
-        ServiceVerb::start => svc.status == ServiceStatus::up,
-        ServiceVerb::stop => svc.status == ServiceStatus::down,
-        ServiceVerb::restart => false,
-        ServiceVerb::enable => {
-            matches!(
-                svc.start_mode,
-                ServiceStartMode::auto | ServiceStartMode::delayed_auto
-            )
-        }
-        ServiceVerb::disable => svc.start_mode == ServiceStartMode::disabled,
-    };
-    if already {
-        return Ok(MutationReceipt {
-            domain: "services".into(),
-            entity_id: svc.id.clone(),
-            verb: verb.as_str().into(),
-            dry_run: false,
-            outcome: ReceiptOutcome::already_satisfied,
-            converged: true,
-            backend: "windows/win32-scm".into(),
-            elevation_required: false,
-            pre_status: pre_status.clone(),
-            post_status: pre_status.clone(),
-            expected_status: expected,
-            elapsed_ms: 0,
-            blast_radius_count,
-            blast_radius,
-            impact: Some(impact),
-            horizontal_routes: Vec::new(),
-            message: format!("Service `{}` is already `{}`.", svc.id, pre_status),
-            native_action,
-            inspect_native,
-        });
-    }
-
-    let started = Instant::now();
-    let scm = open_scm(SC_MANAGER_CONNECT)?;
+pub(crate) fn dispatch(svc: &ServiceRecord, verb: ServiceVerb) -> ServiceDispatch {
+    let scm = open_scm(SC_MANAGER_CONNECT).map_err(|e| ServiceFailure::Dispatch(e.to_string()))?;
     let name_w = to_wide(&svc.id);
     let desired = match verb {
         ServiceVerb::start => SERVICE_START | SERVICE_QUERY_STATUS,
@@ -363,53 +245,18 @@ pub fn execute_service_verb(
     let svc_handle = match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_w.as_ptr()), desired) } {
         Ok(h) if !h.is_invalid() => OwnedScHandle(h),
         Ok(_) => {
-            return Ok(MutationReceipt {
-                domain: "services".into(),
-                entity_id: svc.id.clone(),
-                verb: verb.as_str().into(),
-                dry_run: false,
-                outcome: ReceiptOutcome::failed,
-                converged: false,
-                backend: "windows/win32-scm".into(),
-                elevation_required: false,
-                pre_status: pre_status.clone(),
-                post_status: pre_status,
-                expected_status: expected,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                blast_radius_count,
-                blast_radius,
-                impact: Some(impact),
-                horizontal_routes: Vec::new(),
-                message: format!("OpenServiceW returned invalid handle for `{}`", svc.id),
-                native_action,
-                inspect_native,
-            });
+            return Err(ServiceFailure::Dispatch(format!(
+                "OpenServiceW returned invalid handle for {}",
+                svc.id
+            )));
         }
         Err(e) => {
-            return Ok(MutationReceipt {
-                domain: "services".into(),
-                entity_id: svc.id.clone(),
-                verb: verb.as_str().into(),
-                dry_run: false,
-                outcome: ReceiptOutcome::failed,
-                converged: false,
-                backend: "windows/win32-scm".into(),
-                elevation_required: false,
-                pre_status: pre_status.clone(),
-                post_status: pre_status,
-                expected_status: expected,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                blast_radius_count,
-                blast_radius,
-                impact: Some(impact),
-                horizontal_routes: Vec::new(),
-                message: format!("OpenServiceW failed for `{}`: {e}", svc.id),
-                native_action,
-                inspect_native,
-            });
+            return Err(ServiceFailure::Dispatch(format!(
+                "OpenServiceW failed for {}: {e}",
+                svc.id
+            )));
         }
     };
-
     let action_result: Result<(), (ReceiptOutcome, String)> = (|| match verb {
         ServiceVerb::stop => {
             let mut ctrl_status = SERVICE_STATUS::default();
@@ -420,22 +267,20 @@ pub fn execute_service_verb(
                         format!("ControlService(STOP) failed: {e}"),
                     )
                 })?;
-            let _ = wait_for_service_state(
+            confirm_wait(wait_for_service_state(
                 svc_handle.raw(),
                 ServiceStatus::down,
                 Duration::from_secs(10),
-            );
-            Ok(())
+            ))
         }
         ServiceVerb::start => {
             unsafe { StartServiceW(svc_handle.raw(), None) }
                 .map_err(|e| (ReceiptOutcome::failed, format!("StartServiceW failed: {e}")))?;
-            let _ = wait_for_service_state(
+            confirm_wait(wait_for_service_state(
                 svc_handle.raw(),
                 ServiceStatus::up,
                 Duration::from_secs(10),
-            );
-            Ok(())
+            ))
         }
         ServiceVerb::restart => {
             if svc.status != ServiceStatus::down {
@@ -468,12 +313,11 @@ pub fn execute_service_verb(
                     format!("StartServiceW during restart failed: {e}"),
                 )
             })?;
-            let _ = wait_for_service_state(
+            confirm_wait(wait_for_service_state(
                 svc_handle.raw(),
                 ServiceStatus::up,
                 Duration::from_secs(10),
-            );
-            Ok(())
+            ))
         }
         ServiceVerb::enable => change_service_start_type(svc_handle.raw(), SERVICE_AUTO_START)
             .map_err(|e| {
@@ -491,91 +335,16 @@ pub fn execute_service_verb(
             }),
     })();
 
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let (post_status, converged) = match verb {
+    action_result.map_err(|(outcome, message)| match outcome {
+        ReceiptOutcome::timeout_unconverged => ServiceFailure::Timeout(message),
+        _ => ServiceFailure::Dispatch(message),
+    })?;
+    Ok(match verb {
         ServiceVerb::enable | ServiceVerb::disable => {
-            let post_mode = query_start_mode_only(svc_handle.raw()).unwrap_or(svc.start_mode);
-            let ok = match verb {
-                ServiceVerb::enable => matches!(
-                    post_mode,
-                    ServiceStartMode::auto | ServiceStartMode::delayed_auto
-                ),
-                ServiceVerb::disable => post_mode == ServiceStartMode::disabled,
-                _ => false,
-            };
-            (format!("{post_mode:?}"), ok)
+            ServiceObservation::Startup(query_start_mode_only(svc_handle.raw()))
         }
-        ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-            let post_status_enum = query_status_only(svc_handle.raw()).unwrap_or(svc.status);
-            let ok = verb
-                .expected_post_status()
-                .is_some_and(|exp| post_status_enum == exp);
-            (format!("{post_status_enum:?}"), ok)
-        }
-    };
-
-    match action_result {
-        Err((outcome, err_msg)) => Ok(MutationReceipt {
-            domain: "services".into(),
-            entity_id: svc.id.clone(),
-            verb: verb.as_str().into(),
-            dry_run: false,
-            outcome,
-            converged: false,
-            backend: "windows/win32-scm".into(),
-            elevation_required: false,
-            pre_status,
-            post_status,
-            expected_status: expected,
-            elapsed_ms,
-            blast_radius_count,
-            blast_radius,
-            impact: Some(impact),
-            horizontal_routes: Vec::new(),
-            message: err_msg,
-            native_action,
-            inspect_native,
-        }),
-        Ok(()) => {
-            let outcome = if converged {
-                ReceiptOutcome::converged
-            } else {
-                ReceiptOutcome::timeout_unconverged
-            };
-            let message = if converged {
-                format!(
-                    "Service `{}` converged to `{}` in {}ms.{}",
-                    svc.id, post_status, elapsed_ms, blast_suffix
-                )
-            } else {
-                format!(
-                    "Service `{}` is `{}` (expected `{}`) after {}ms.{}",
-                    svc.id, post_status, expected, elapsed_ms, blast_suffix
-                )
-            };
-            Ok(MutationReceipt {
-                domain: "services".into(),
-                entity_id: svc.id.clone(),
-                verb: verb.as_str().into(),
-                dry_run: false,
-                outcome,
-                converged,
-                backend: "windows/win32-scm".into(),
-                elevation_required: false,
-                pre_status,
-                post_status,
-                expected_status: expected,
-                elapsed_ms,
-                blast_radius_count,
-                blast_radius,
-                impact: Some(impact),
-                horizontal_routes: Vec::new(),
-                message,
-                native_action,
-                inspect_native,
-            })
-        }
-    }
+        _ => ServiceObservation::State(query_status_only(svc_handle.raw())),
+    })
 }
 
 fn change_service_start_type(
@@ -1523,6 +1292,15 @@ fn query_status_only(svc: SC_HANDLE) -> Option<ServiceStatus> {
     query_status_process(svc).map(|ssp| map_service_status(ssp.dwCurrentState))
 }
 
+fn confirm_wait(reached: bool) -> Result<(), (ReceiptOutcome, String)> {
+    reached.then_some(()).ok_or_else(|| {
+        (
+            ReceiptOutcome::timeout_unconverged,
+            "Timed out waiting for SCM to reach the requested service state.".into(),
+        )
+    })
+}
+
 fn wait_for_service_state(svc: SC_HANDLE, target: ServiceStatus, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -1628,6 +1406,28 @@ fn map_service_kind(kind: ENUM_SERVICE_TYPE) -> ServiceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use s2_spec::CoverageState;
+
+    #[test]
+    fn contract_scm_requires_both_completed_wait_and_fresh_observation() {
+        for (reached, status, expected) in [
+            (true, None, false),
+            (false, Some(ServiceStatus::up), false),
+            (true, Some(ServiceStatus::down), false),
+            (true, Some(ServiceStatus::up), true),
+        ] {
+            let (label, confirmed) = ServiceObservation::State(status).proof(ServiceVerb::restart);
+            assert_eq!(confirm_wait(reached).is_ok() && confirmed, expected);
+            if status.is_none() {
+                assert_eq!(label, "unknown");
+            }
+        }
+        assert!(
+            !ServiceObservation::Startup(None)
+                .proof(ServiceVerb::enable)
+                .1
+        );
+    }
 
     fn test_svc(id: &str, status: ServiceStatus, start_mode: ServiceStartMode) -> ServiceRecord {
         ServiceRecord::from_atom(RawServiceAtom {

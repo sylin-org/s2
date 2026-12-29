@@ -57,7 +57,7 @@ impl S2Engine {
         }
     }
     /// Returns all host capability namespace descriptors reconciled against active capability
-    /// policy, caller trust ring, read-only clamp, read-only `setup --check` prerequisites,
+    /// policy, caller trust ring, read-only clamp, read-only `setup plan` prerequisites,
     /// and adapter hardware/session cues.
     pub fn reconciled_capabilities(
         &self,
@@ -106,7 +106,14 @@ impl S2Engine {
         caller_ring: TrustRing,
         read_only: bool,
     ) -> Result<NamespaceDescriptor, S2Error> {
-        if let Some(desc) = self.reconciled_capability_descriptor(path, caller_ring, read_only) {
+        if let Some(mut desc) = self.reconciled_capability_descriptor(path, caller_ring, read_only)
+        {
+            desc.actions = self.actions_for(
+                path,
+                caller_ring,
+                read_only,
+                &self.adapter.namespace_capabilities(),
+            );
             return Ok(desc);
         }
         Err(
@@ -270,6 +277,9 @@ fn descriptor(n: &ResourceNode, providers: &[NamespaceDescriptor]) -> NamespaceD
     );
     if let Some(p) = provider {
         d.availability = p.availability.clone();
+        if p.access == s2_spec::NamespaceAccess::Ro && d.access == s2_spec::NamespaceAccess::Rw {
+            d.access = s2_spec::NamespaceAccess::Ro;
+        }
         if p.namespace == n.path {
             d.item_properties = p.item_properties.clone();
         }
@@ -289,7 +299,12 @@ impl S2Engine {
         value: NamespaceValue,
     ) -> Result<S2Response, S2Error> {
         let n = Catalog::resolve(path).ok_or_else(|| err(path, "Unknown resource"))?;
-        let d = descriptor(n, &self.adapter.namespace_capabilities());
+        // Built-in summaries have no native descriptor to discover.
+        let d = if n.provider.require_explicit_provider {
+            descriptor(n, &self.adapter.namespace_capabilities())
+        } else {
+            descriptor(n, &[])
+        };
         Ok(S2Response::NamespaceRead(NamespaceReadReport {
             namespace: path.canonical.clone(),
             kind: d.kind,
@@ -350,6 +365,47 @@ impl S2Engine {
     }
 
     /// The field catalog and the wire schema are built from the same caller grants.
+    fn actions_for(
+        &self,
+        path: &NamespacePath,
+        ring: TrustRing,
+        read_only: bool,
+        providers: &[NamespaceDescriptor],
+    ) -> Vec<s2_spec::VerbDescriptor> {
+        use s2_spec::catalog::TargetCardinality;
+        if path.member.is_some() {
+            return vec![];
+        }
+        let subject = path.collection.as_deref().unwrap_or(&path.canonical);
+        let policy = self.policy();
+        let mut actions = s2_spec::declared_actions(subject, path.item_key.is_some());
+        for verb in &mut actions {
+            let binding = Catalog::binding(subject, verb.cardinality.unwrap(), &verb.verb)
+                .expect("declared action");
+            let target = binding.target(path).expect("validated selector");
+            verb.action = Some(target.canonical.clone());
+            let source = binding.cardinality == TargetCardinality::Selection;
+            let supported = |name: &str| {
+                let d = descriptor(Catalog::lookup(name).expect("catalog node"), providers);
+                d.availability.implemented
+                    && d.availability.hardware_present != Some(false)
+                    && d.availability.session_available != Some(false)
+            };
+            verb.provider_supported =
+                Some(supported(binding.action) && (!source || supported(subject)));
+            verb.caller_permitted = Some(
+                ring != TrustRing::Lan
+                    && policy
+                        .check(&target.canonical, PolicyVerb::Run, ring, read_only)
+                        .is_ok()
+                    && (!source
+                        || policy
+                            .check(subject, PolicyVerb::Read, ring, read_only)
+                            .is_ok()),
+            );
+        }
+        actions
+    }
     pub fn permitted_domain(&self, domain: ResourcePath) -> s2_spec::DomainDescriptor {
         self.domain_from_tool(domain, self.describe_tool(domain).as_ref())
     }
@@ -360,7 +416,12 @@ impl S2Engine {
         tool: Option<&Value>,
     ) -> s2_spec::DomainDescriptor {
         let mut desc = s2_spec::describe_domain(domain, &self.adapter_info());
-        desc.backend = descriptor(domain.node(), &self.adapter.namespace_capabilities()).backend;
+        let providers = self.adapter.namespace_capabilities();
+        desc.backend = descriptor(domain.node(), &providers).backend;
+        if let Ok(path) = NamespacePath::parse(domain.name()) {
+            desc.verbs =
+                self.actions_for(&path, self.caller_ring, self.caller_read_only, &providers);
+        }
         if tool.is_none() && domain.node().schema.is_some() {
             desc.fields.clear();
             desc.sub_collections.clear();
@@ -460,15 +521,10 @@ mod discovery_tests {
         for domain in ResourcePath::all() {
             for example in s2_spec::describe_domain(domain, &adapter).examples {
                 let command = example.cli.strip_prefix("s2 ").unwrap();
-                if command.ends_with("--dry-run") {
-                    let body = example.web.strip_prefix("POST /api/v1/s2 ").unwrap();
-                    assert_eq!(serde_json::from_str::<Value>(body).unwrap()["c"], command);
-                } else {
-                    assert_eq!(
-                        example.web,
-                        format!("GET /api/v1/s2?c={}", command.replace(' ', "%20"))
-                    );
-                }
+                assert_eq!(
+                    example.web,
+                    format!("GET /api/v1/s2?c={}", command.replace(' ', "%20"))
+                );
             }
         }
     }

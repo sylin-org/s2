@@ -386,10 +386,62 @@ pub struct MediaPipelineSubscription {
     pub init_segment: Arc<Vec<u8>>,
     pub mime: &'static str,
     pub encoder: String,
-    pub rx: broadcast::Receiver<Arc<Result<MediaPipelineChunk, S2Error>>>,
+    pub rx: PipelineReceiver,
+}
+
+pub struct PipelineReceiver {
+    inner: broadcast::Receiver<Arc<Result<MediaPipelineChunk, S2Error>>>,
+    revision: Option<tokio::sync::watch::Receiver<()>>,
+    closed: bool,
+}
+
+impl PipelineReceiver {
+    fn new(inner: broadcast::Receiver<Arc<Result<MediaPipelineChunk, S2Error>>>) -> Self {
+        Self {
+            inner,
+            revision: None,
+            closed: false,
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed
+            || self
+                .revision
+                .as_ref()
+                .is_some_and(|r| r.has_changed().unwrap_or(true))
+    }
+
+    pub async fn recv(
+        &mut self,
+    ) -> Result<Arc<Result<MediaPipelineChunk, S2Error>>, broadcast::error::RecvError> {
+        use broadcast::error::RecvError;
+        if self.closed() {
+            return Err(RecvError::Closed);
+        }
+        let Some(revision) = &mut self.revision else {
+            return self.inner.recv().await;
+        };
+        tokio::select! {
+            biased;
+            _=revision.changed()=>{},
+            result=self.inner.recv()=>{
+                if matches!(revision.has_changed(),Ok(false)){return result;}
+            }
+        }
+        self.closed = true;
+        Err(RecvError::Closed)
+    }
 }
 
 impl MediaPipelineSubscription {
+    pub fn bind_revision(mut self, revision: tokio::sync::watch::Receiver<()>) -> Self {
+        if self.rx.revision.is_none() {
+            self.rx.revision = Some(revision);
+        }
+        self
+    }
+
     /// Returns the number of concurrent subscribers sharing this running encoder pipeline.
     pub fn shared_subscriber_count(&self) -> usize {
         Arc::strong_count(&self._pipeline)
@@ -514,7 +566,7 @@ impl MediaPipelineHub {
                     mime: existing.mime,
                     encoder: existing.encoder.clone(),
                     _pipeline: existing,
-                    rx,
+                    rx: PipelineReceiver::new(rx),
                 };
                 sub.request_keyframe();
                 return Ok(sub);
@@ -574,7 +626,7 @@ impl MediaPipelineHub {
             init_segment: init_arc,
             mime,
             encoder,
-            rx,
+            rx: PipelineReceiver::new(rx),
         })
     }
 }

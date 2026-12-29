@@ -149,7 +149,7 @@ pub fn namespace_capabilities(cache: &Mutex<Option<CachedProbe>>) -> Vec<Namespa
                 d.availability.implemented = false;
                 d.availability.unavailable_reason = Some(if input.is_none() {
                     "Cannot verify OSS inputs. Check access to /dev/sndstat."
-                } else { "Preview the required codec installation with s2 setup media --enable media-codecs." }.into());
+                } else { "Preview the required codec installation with s2 setup media plan media-codecs." }.into());
             }
         }
         out.push(d);

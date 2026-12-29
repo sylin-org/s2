@@ -13,13 +13,13 @@ A resource has one canonical `system.*` address. That address identifies its own
 | Runtime | `process`, `service`, `session`, `substrate` | — |
 | Network | `network`, `peer` | `socket` → `network.socket` |
 | Power | `power`, `thermal` | `battery` → `power.battery` |
-| Packages | `package`, `update` | — |
+| Packages | `package`, `update` | `suggestions` for `package.suggestion.inventory`, `updates` for `package.updates` |
 | Desktop | `audio`, `display`, `console`, `appearance`, `clipboard`, `clock` | `playback` → `audio.playback`, `recording` → `audio.recording` |
 | Meta | `capability`, `condition`, `metric`, `diagnostics`, `events` | — |
 
 In commands, omit `system.` or replace a listed nested prefix with its moniker. Preserve the suffix. For example, `system.audio.playback.volume`, `audio.playback.volume` and `playback.volume` select one control. Storage uses `storage.volume` and `storage.volume.inventory`. A structural prefix need not support a read.
 
-The two scopes are `this` and `fleet/<target>`. Omitting the scope addresses this host. `fleet/all` fans out to peers. Scope names, command verbs, first-level heads and the ten monikers are disjoint. An unknown name fails before dispatch. Corrective suggestions never execute.
+The two scopes are `this` and `fleet/<target>`. Omitting the scope addresses this host. `fleet/all` fans out to peers. Scope names, command verbs, first-level heads and the twelve monikers are disjoint. An unknown name fails before dispatch. Corrective suggestions never execute.
 
 ## Shapes and supported operations
 
@@ -29,11 +29,21 @@ The two scopes are `this` and `fleet/<target>`. Omitting the scope addresses thi
 | Inventory | Rows with identities | `service.inventory` |
 | Table | Rows without a general point lookup guarantee | `thermal.readings` |
 | Read | One property or result | `host.uptime` |
-| Control | Read or assign a value | `set playback.volume 0.4 --dry-run` |
-| Action | Invoke an operation | `run session.lock --dry-run` |
+| Control | Read or assign a value | `plan set playback.volume 0.4` |
+| Action | Invoke an operation | `session plan lock` |
 | Stream | Subscribe to a source | `watch events take 2 within 5s` |
 
-The catalog declares verbs independently of shape. A watch contract supplies the source, keying and cadence. A multi-operation control publishes its operations, parameters, elevation hints and commit modes. Check `describe` for the actual fields, parameters and supported watch behavior. A typed summary may support projection, but a row filter never implicitly selects a summary's inventory.
+The catalog declares verbs independently of shape. A watch contract supplies the source, keying and cadence. Action bindings specify the subject, public verb, target cardinality, and execution strategy. Each action node owns the permission, elevation and parameter contract. Check `describe` for the actual fields, parameters and supported watch behavior. A typed summary may support projection, but a row filter never implicitly selects a summary's inventory.
+
+## Actions on selected rows
+
+An invocation has an optional scope, a subject with an optional `where` filter, `plan` or `do` followed by one or more actions, and an optional `as` output format. Use `and` inside a predicate for conjunction. After the action router it chains verbs on the same subject. Use `then` between full commands. For scalar and blob assignments use `plan set` to preview and `set` to write.
+
+Only a filter can precede an action on an inventory. Projection, sorting, pagination, grouping, aggregation, watches and global fleet merges cannot feed actions. Service and suggestion selections require a filter. A complete observation with zero matches returns `no_change`. An incomplete observation, an ambiguous identity or more than 4,096 matches prevents execution.
+
+A selection always returns the same `selection_action_receipt` shape on successful admission and preflight, including one match. The counts refer to targets. Inspect `items` for step results and `transaction_receipt` for a shared installation. A failed or changed service stops the sequence. Earlier effects remain in place.
+
+A pending update is identified by the ordered tuple `manager`, `name`, `arch`, `origin`. Empty optional dimensions retain their positions in the JSON array encoded in the item key. The target also pins the installed and available versions. `updates plan install` allows an optional filter. Selected installs require inventory read permission and the narrower of the selected install and package upgrade grants. Providers must prove the native candidate set and its dependencies before execution. See [install specific pending updates](../HOWTO.md#install-specific-pending-updates).
 
 ## Keys and projections
 

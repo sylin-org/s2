@@ -1,6 +1,6 @@
 //! Agnostic cross-OS software package & whole-machine update orchestration specs:
 //! - `system.package.inventory` / `system.package.updates` / `system.package.manager.inventory`
-//! - `system.update` / `system.update.check` / `system.update.apply`
+//! - `system.update` / `system.update.check` / `system.update.install`
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero third-party dependencies beyond `serde` + `linqr`.
 
@@ -80,7 +80,7 @@ pub struct PackageSuggestion {
     pub installable: bool,
 }
 
-/// Scope selector for `system.update.apply` (`scope=all|software|security|firmware`).
+/// Scope selector for `system.update.install` (`scope=all|software|security|firmware`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateScope {
@@ -147,6 +147,23 @@ pub struct UpdateJobSnapshot {
     pub error: Option<String>,
 }
 
+impl UpdateJobSnapshot {
+    /// Terminal failures must survive the merge with pending and reboot observations.
+    pub fn failure_outcome(&self) -> Option<&'static str> {
+        if self.finished_at_ms.is_none() {
+            None
+        } else if self.state == "incomplete" {
+            Some("incomplete")
+        } else if self.error.is_some() || self.state == "failed" {
+            Some("failed")
+        } else if matches!(self.state.as_str(), "completed" | "reboot_required") {
+            None
+        } else {
+            Some("incomplete")
+        }
+    }
+}
+
 /// Whole-machine software + firmware auto-update status (`system.update`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemUpdateStatus {
@@ -202,11 +219,11 @@ pub fn validate_package_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Parses optional arguments for `system.update.apply` (`scope=all|software|security|firmware`,
+/// Parses optional arguments for `system.update.install` (`scope=all|software|security|firmware`,
 /// `reboot=never|if_needed`).
 pub fn parse_update_run_args(args: &[String]) -> Result<(UpdateScope, bool), String> {
-    let mut scope = UpdateScope::All;
-    let mut auto_reboot = false;
+    let mut scope = None;
+    let mut auto_reboot = None;
 
     for raw in args {
         let token = raw.trim();
@@ -217,16 +234,18 @@ pub fn parse_update_run_args(args: &[String]) -> Result<(UpdateScope, bool), Str
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             match key.as_str() {
+                "scope" if scope.is_some() => return Err("duplicate update scope".into()),
+                "reboot" if auto_reboot.is_some() => return Err("duplicate reboot policy".into()),
                 "scope" => {
-                    scope = UpdateScope::parse_str(val).ok_or_else(|| {
+                    scope = Some(UpdateScope::parse_str(val).ok_or_else(|| {
                         format!(
                             "invalid update scope `{val}` (expected: all | software | security | firmware)"
                         )
-                    })?;
+                    })?);
                 }
                 "reboot" => match val.to_ascii_lowercase().as_str() {
-                    "never" | "false" | "no" | "off" => auto_reboot = false,
-                    "if_needed" | "auto" | "true" | "yes" => auto_reboot = true,
+                    "never" | "false" | "no" | "off" => auto_reboot = Some(false),
+                    "if_needed" | "auto" | "true" | "yes" => auto_reboot = Some(true),
                     other => {
                         return Err(format!(
                             "invalid reboot policy `{other}` (expected: never | if_needed)"
@@ -235,20 +254,22 @@ pub fn parse_update_run_args(args: &[String]) -> Result<(UpdateScope, bool), Str
                 },
                 other => {
                     return Err(format!(
-                        "unsupported parameter `{other}` for `system.update.apply` (supported: `scope=all|software|security|firmware`, `reboot=never|if_needed`)"
+                        "unsupported parameter `{other}` for `system.update.install` (supported: `scope=all|software|security|firmware`, `reboot=never|if_needed`)"
                     ));
                 }
             }
         } else if let Some(parsed_scope) = UpdateScope::parse_str(token) {
-            scope = parsed_scope;
+            if scope.replace(parsed_scope).is_some() {
+                return Err("duplicate update scope".into());
+            }
         } else {
             return Err(format!(
-                "unrecognized argument `{token}` for `system.update.apply` (expected `scope=all|software|security|firmware` or `reboot=never|if_needed`)"
+                "unrecognized argument `{token}` for `system.update.install` (expected `scope=all|software|security|firmware` or `reboot=never|if_needed`)"
             ));
         }
     }
 
-    Ok((scope, auto_reboot))
+    Ok((scope.unwrap_or_default(), auto_reboot.unwrap_or_default()))
 }
 
 #[cfg(test)]

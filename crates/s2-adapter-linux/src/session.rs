@@ -36,9 +36,11 @@ pub fn session_backend_for(init: InitSystem) -> &'static str {
     }
     match init {
         InitSystem::Systemd => "linux/loginctl",
-        InitSystem::OpenRc | InitSystem::Runit | InitSystem::S6 | InitSystem::Unknown => {
-            "linux/utmp-who"
-        }
+        InitSystem::OpenRc
+        | InitSystem::Runit
+        | InitSystem::Shepherd
+        | InitSystem::S6
+        | InitSystem::Unknown => "linux/utmp-who",
     }
 }
 

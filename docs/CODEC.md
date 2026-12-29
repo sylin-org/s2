@@ -9,7 +9,7 @@ The HTTP resource endpoint is `/api/v1/s2`. The route is fixed. The structured b
 **Command**
 
 ```json
-{"cmd":"run service[Spooler].restart","dry_run":true}
+{"cmd":"service/Spooler plan restart"}
 ```
 
 **Resource query**

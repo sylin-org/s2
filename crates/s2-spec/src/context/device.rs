@@ -7,6 +7,7 @@ use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[],
     name: "device",
     nodes: &[
         node("system.device", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Hardware discovery summary by class and coverage."),

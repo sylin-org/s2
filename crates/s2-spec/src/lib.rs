@@ -42,7 +42,8 @@ pub use crate::context::device::{
 };
 pub use crate::context::host::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, CardHealth, CardMode, CardTrust, DoctorReport,
-    ElevationLevel, HostDiff, HostSnapshot, MachineCard, ServiceDelta, ThisRollup,
+    ElevationLevel, HostDiff, HostSnapshot, MachineCard, ServiceDelta, SnapshotMemorySource,
+    ThisRollup,
 };
 pub use crate::context::meta::MetricSample;
 pub use crate::context::meta::{
@@ -542,6 +543,16 @@ mod tests {
         use std::collections::BTreeMap;
 
         let base = HostSnapshot {
+            coverage: crate::ObservationCoverage::from_sources(vec![
+                crate::SourceObservation::available(
+                    "system.process.inventory",
+                    "fixture",
+                    2,
+                    1000,
+                    None,
+                ),
+            ]),
+            memory_sources: BTreeMap::new(),
             timestamp_ms: 1_000,
             hostname: "node-zero".into(),
             dram_used_mb: 8_000,
@@ -555,11 +566,32 @@ mod tests {
             anomaly_keys: vec!["services:SERVICE_NOT_CRASHED:Spooler".into()],
         };
 
-        let clean = HostDiff::between(&base, &base);
+        let mut stale = base.clone();
+        stale.coverage.sources[0].state = CoverageState::Stale;
+        assert!(HostDiff::between(&stale, &base).is_err());
+        let mut foreign = base.clone();
+        foreign.hostname = "different".into();
+        assert!(HostDiff::between(&foreign, &base).is_err());
+        let mut replaced = base.clone();
+        replaced.process_names.insert(100, "replacement".into());
+        let change = HostDiff::between(&base, &replaced).unwrap();
+        assert_eq!(change.processes_removed, ["init (pid 100)"]);
+        assert_eq!(change.processes_added, ["replacement (pid 100)"]);
+        let clean = HostDiff::between(&base, &base).unwrap();
         assert!(clean.clean);
         assert_eq!(clean.dram_delta_mb, 0);
 
         let next = HostSnapshot {
+            coverage: crate::ObservationCoverage::from_sources(vec![
+                crate::SourceObservation::available(
+                    "system.process.inventory",
+                    "fixture",
+                    2,
+                    1000,
+                    None,
+                ),
+            ]),
+            memory_sources: BTreeMap::new(),
             timestamp_ms: 2_000,
             hostname: "node-zero".into(),
             dram_used_mb: 8_512,
@@ -576,7 +608,7 @@ mod tests {
             anomaly_keys: Vec::new(),
         };
 
-        let diff = HostDiff::between(&base, &next);
+        let diff = HostDiff::between(&base, &next).unwrap();
         assert!(!diff.clean);
         assert_eq!(diff.dram_delta_mb, 512);
         assert_eq!(diff.vram_delta_mb, -500);

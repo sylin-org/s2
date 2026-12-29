@@ -278,10 +278,7 @@ pub fn can_conclusively_prune_peer_for_vram(card: &MachineCard) -> Option<String
         return None;
     }
     let gpu_label = card.gpu.trim();
-    let gpu_absent = gpu_label.is_empty()
-        || gpu_label.eq_ignore_ascii_case("none")
-        || gpu_label.eq_ignore_ascii_case("n/a");
-    if gpu_absent {
+    if gpu_label.eq_ignore_ascii_case("none") {
         Some("confirmed no dedicated VRAM (vram_mb=0, complete card coverage)".to_owned())
     } else {
         // Peer advertises a GPU label with vram_mb=0 (e.g. integrated or unmeasured DRM counter);
@@ -292,6 +289,22 @@ pub fn can_conclusively_prune_peer_for_vram(card: &MachineCard) -> Option<String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn contract_missing_card_evidence_cannot_prune() {
+        let mut txt = vec![
+            ("os".into(), "linux".into()),
+            ("arch".into(), "x86_64".into()),
+        ];
+        for (key, value) in [("cov", "available"), ("gpu", "none"), ("vram", "0")] {
+            let card = super::MachineCard::from_mdns_txt("fixture", "", 1, &txt).unwrap();
+            assert!(super::can_conclusively_prune_peer_for_vram(&card).is_none());
+            assert_eq!(card.health, crate::CardHealth::Indeterminate);
+            txt.push((key.into(), value.into()));
+        }
+        let card = super::MachineCard::from_mdns_txt("fixture", "", 1, &txt).unwrap();
+        assert!(super::can_conclusively_prune_peer_for_vram(&card).is_some());
+    }
+
     #[test]
     fn resource_wire_contract_is_canonical_and_unambiguous() {
         let q = serde_json::json!({"resource":"system.service.inventory","wire_query":{}});
@@ -454,6 +467,10 @@ mod tests {
 
         // Complete coverage, vram_mb == 0, but non-empty GPU name (unmeasured VRAM) -> must NOT prune
         card.coverage = CoverageState::Available;
+        for missing in ["", "n/a", "unknown"] {
+            card.gpu = missing.into();
+            assert!(can_conclusively_prune_peer_for_vram(&card).is_none());
+        }
         card.gpu = "AMD Radeon RX 7900 XTX".into();
         assert!(can_conclusively_prune_peer_for_vram(&card).is_none());
     }

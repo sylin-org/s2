@@ -9,16 +9,30 @@ use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[
+        ActionBinding::direct("system.service", "start", "system.service/k.start", TargetCardinality::KeyedItem),
+        ActionBinding::selection("system.service.inventory", "start", "system.service/k.start", ExecutionStrategy::PerItemSequential,SelectionRequirement::FilterRequired,&["id"]),
+        ActionBinding::direct("system.service", "stop", "system.service/k.stop", TargetCardinality::KeyedItem),
+        ActionBinding::selection("system.service.inventory", "stop", "system.service/k.stop", ExecutionStrategy::PerItemSequential,SelectionRequirement::FilterRequired,&["id"]),
+        ActionBinding::direct("system.service", "restart", "system.service/k.restart", TargetCardinality::KeyedItem),
+        ActionBinding::selection("system.service.inventory", "restart", "system.service/k.restart", ExecutionStrategy::PerItemSequential,SelectionRequirement::FilterRequired,&["id"]),
+        ActionBinding::direct("system.service", "enable", "system.service/k.enable", TargetCardinality::KeyedItem),
+        ActionBinding::selection("system.service.inventory", "enable", "system.service/k.enable", ExecutionStrategy::PerItemSequential,SelectionRequirement::FilterRequired,&["id"]),
+        ActionBinding::direct("system.service", "disable", "system.service/k.disable", TargetCardinality::KeyedItem),
+        ActionBinding::selection("system.service.inventory", "disable", "system.service/k.disable", ExecutionStrategy::PerItemSequential,SelectionRequirement::FilterRequired,&["id"]),
+        ActionBinding::direct("system.session", "lock", "system.session.lock", TargetCardinality::Singleton),
+        ActionBinding::direct("system.substrate", "restart", "system.substrate.restart", TargetCardinality::Singleton),
+    ],
     name: "runtime",
     nodes: &[
         node("system.process", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Current count. PID lifetime is bounded by the observation."),
         node("system.process.inventory", Shape::Inventory, &[Read], "ProcessRecord", Access::Shared, Some(crate::catalog::bind::<crate::ProcessRecord>()), "PID, parent, status and working set. Keep PID reuse visible.").with_fields(process_record_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","name","working_set_mb","private_mb","threads","memory_share","parent_pid"]),
         node("system.service", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Running and total counts. No implicit default service."),
-        node("system.service.inventory", Shape::Inventory, &[Read], "ServiceRecord", Access::Shared, Some(crate::catalog::bind::<crate::ServiceRecord>()), "Service IDs, state, configuration, exposure and dependency evidence.").with_fields(service_record_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","status","category","pid","working_set_mb","exposure","dependents_running","description"]),
+        node("system.service.inventory", Shape::Inventory, &[Read], "ServiceRecord", Access::Shared, Some(crate::catalog::selectable!(crate::ServiceRecord, id => F_ID)), "Service IDs, state, configuration, exposure and dependency evidence.").with_fields(service_record_field).watch(WatchContract::new(WatchKind::Keyed)).columns(&["id","status","category","pid","working_set_mb","exposure","dependents_running","description"]),
         node("system.service/k.dependencies", Shape::Table, &[Read], "ServiceDependency", Access::Shared, Some(crate::catalog::bind::<crate::ServiceDependency>()), "Retain having dependencies. Direct dependency edges differ from the transitive impact returned by explain.").with_fields(service_dependency_field),
         node("system.service/k.start", Shape::Action, &[Run], "receipt", Access::Shared, None, "Explicit target."),
         node("system.service/k.stop", Shape::Action, &[Run], "receipt", Access::Shared, None, "Explicit target."),
-        node("system.service/k.restart", Shape::Action, &[Run], "receipt", Access::Shared, None, "Preserve dry-run, impact and receipt."),
+        node("system.service/k.restart", Shape::Action, &[Run], "receipt", Access::Shared, None, "Restart with an impact plan and a convergence receipt."),
         node("system.service/k.enable", Shape::Action, &[Run], "receipt", Access::Shared, None, "Change startup configuration."),
         node("system.service/k.disable", Shape::Action, &[Run], "receipt", Access::Shared, None, "Change startup configuration."),
         node("system.session", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Interactive sessions, primary user, lock state, active count and start time.").native(),
@@ -95,7 +109,7 @@ fn service_record_field(name: &str) -> (bool, &'static str) {
         "depends_on_count" => (false, "Direct declared upstream service dependencies"),
         "dependents_running" => (
             false,
-            "Transitive count of active downstream services impacted if stopped/restarted — matches dry-run blast_radius_count",
+            "Transitive count of active downstream services impacted if stopped/restarted — matches preview blast_radius_count",
         ),
         "working_set_mb" => (
             false,

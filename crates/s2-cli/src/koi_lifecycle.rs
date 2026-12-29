@@ -4,8 +4,7 @@ use futures_util::{
     Stream, StreamExt,
     stream::{self, BoxStream},
 };
-use koi_wire::{ClientError, DaemonLifecycle, QueryRequest, Source, StreamEvent};
-use linqr_wire::{WireFilter, WireOp};
+use koi_wire::{ClientError, DaemonLifecycle, Source, StreamEvent};
 use s2_engine::{S2Engine, assemble_machine_card};
 use s2_fleet::{KoiBridge, KoiRegistrar};
 use s2_spec::CardMode;
@@ -150,12 +149,11 @@ async fn invalidations(bridge: &KoiBridge) -> BoxStream<'static, ()> {
     let Some(client) = bridge.client() else {
         return stream::empty().boxed();
     };
-    let mut query = QueryRequest::rows(Source::DnsRecords);
-    query.query.filter = Some(WireFilter::Predicate {
-        field: "owner".into(),
-        op: WireOp::Eq,
-        value: Some("certmesh".into()),
-    });
+    let Some(mut query) =
+        s2_fleet::koi::filtered_rows(Source::DnsRecords, "owner", "certmesh".into())
+    else {
+        return stream::empty().boxed();
+    };
     query.query.select = Some(vec!["fqdn".into()]);
     let limit = Duration::from_secs(1);
     let (dns, activity) = tokio::join!(
@@ -342,7 +340,7 @@ mod tests {
                         if watches {
                             socket.write_all(SSE.as_bytes()).await.unwrap();
                             if path == "/v1/watch" {
-                                let query:QueryRequest=serde_json::from_slice(&buf).unwrap();
+                                let query:koi_wire::QueryRequest=serde_json::from_slice(&buf).unwrap();
                                 assert_eq!(query.source,Source::DnsRecords);
                                 dns=Some(socket);
                             } else {

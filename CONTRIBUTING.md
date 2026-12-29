@@ -14,7 +14,7 @@ cargo build --locked -p s2-cli
 
 ### Local LinqR development
 
-The [workspace](Cargo.toml) consumes LinqR 0.3.1 and koi-wire 2.2.0 from crates.io. A normal build needs no sibling checkout. Reproduce a suspected upstream issue in isolation with the locked version. Keep local experiments and path overrides out of submissions. Review lockfile changes for accidental source or feature changes.
+The [workspace](Cargo.toml) consumes LinqR 0.4.0 and koi-wire 2.3.1 from crates.io. A normal build needs no sibling checkout. Reproduce a suspected upstream issue in isolation with the locked version. Keep local experiments and path overrides out of submissions. Review lockfile changes for accidental source or feature changes.
 
 ## Choose the owner
 

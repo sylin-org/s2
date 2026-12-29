@@ -328,6 +328,7 @@ impl Drop for CountingHttpServer {
 }
 
 struct RecordingVerifiedTransport {
+    limits: Mutex<Vec<(Duration, Duration)>>,
     calls: Mutex<Vec<(String, String)>>,
     fail_with: Option<String>,
 }
@@ -336,6 +337,7 @@ impl RecordingVerifiedTransport {
     fn succeeding() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            limits: Mutex::default(),
             fail_with: None,
         }
     }
@@ -343,6 +345,7 @@ impl RecordingVerifiedTransport {
     fn failing(msg: &str) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            limits: Mutex::default(),
             fail_with: Some(msg.to_owned()),
         }
     }
@@ -357,9 +360,13 @@ impl VerifiedHttpsTransport for RecordingVerifiedTransport {
         &self,
         https_url: &str,
         cmd: &str,
-        _connect_timeout: Duration,
-        _read_timeout: Duration,
+        connect_timeout: Duration,
+        read_timeout: Duration,
     ) -> Result<S2Response, S2Error> {
+        self.limits
+            .lock()
+            .unwrap()
+            .push((connect_timeout, read_timeout));
         self.calls
             .lock()
             .expect("lock calls")

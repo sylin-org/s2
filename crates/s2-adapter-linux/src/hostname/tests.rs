@@ -60,7 +60,7 @@ fn plan_linux_set_hostname_covers_systemd_openrc_runit_nixos_and_validation() {
         false,
         "old-box",
         "old-box",
-        &["new-box".into()],
+        &s2_engine::intent::HostName::parse(&["new-box".into()]).unwrap(),
         true,
     )
     .expect("dry-run receipt");
@@ -85,7 +85,7 @@ fn plan_linux_set_hostname_covers_systemd_openrc_runit_nixos_and_validation() {
         true,
         "nixos-old",
         "nixos-old",
-        &["nixos-01".into()],
+        &s2_engine::intent::HostName::parse(&["nixos-01".into()]).unwrap(),
         false,
     )
     .expect_err("NixOS live mutation must fail honestly");
@@ -106,36 +106,17 @@ fn plan_linux_set_hostname_covers_systemd_openrc_runit_nixos_and_validation() {
         false,
         "same-box",
         "same-box",
-        &["same-box".into()],
+        &s2_engine::intent::HostName::parse(&["same-box".into()]).unwrap(),
         false,
     )
     .expect("no-op receipt");
     assert!(!noop.dry_run);
     assert_eq!(noop.outcome, "no_op");
 
-    // 9. Invalid hostnames rejected cleanly
     for bad in ["bad;rm -rf /", "-bad", "bad-", "a.b", ""] {
-        let err = set_system_name_with_context(
-            InitSystem::Systemd,
-            false,
-            "old-box",
-            "old-box",
-            &[bad.into()],
-            true,
-        )
-        .expect_err(&format!("expected `{bad}` to be rejected"));
-        assert!(matches!(err, S2Error::Query { .. }));
+        assert!(s2_engine::intent::HostName::parse(&[bad.into()]).is_err());
     }
-    let multi_err = set_system_name_with_context(
-        InitSystem::Systemd,
-        false,
-        "old-box",
-        "old-box",
-        &["foo".into(), "bar".into()],
-        true,
-    )
-    .expect_err("multiple args must be rejected");
-    assert!(matches!(multi_err, S2Error::Query { .. }));
+    assert!(s2_engine::intent::HostName::parse(&["foo".into(), "bar".into()]).is_err());
 
     // 10. Adapter capability advertisement matches init system
     let sd_adapter = LinuxAdapter::with_namespace_probe(

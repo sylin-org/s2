@@ -7,6 +7,7 @@ use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[],
     name: "network",
     nodes: &[
         node("system.peer", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Observer's discovery status and counts. Discovery can include the observer."),

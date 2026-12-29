@@ -2,7 +2,6 @@ use super::media::{
     build_multipart_display_response, dispatch_media_pipeline_response, media_format_from_accept,
 };
 use super::query::{encode_document, proto_schema_response};
-use crate::auth::watch_policy_target;
 use crate::sse::sse_watch_response;
 use crate::{ApiError, AppState};
 use axum::body::{Body, Bytes};
@@ -14,132 +13,10 @@ use s2_engine::{
     HardwareAccel, PipelineSource, PipelineSpec, S2Engine, S2OutputFormat, WatchSpec, WireFormat,
     default_pipeline_video_interval, s2_codec,
 };
-use s2_spec::{AudioDirection, DisplayCompression, PolicyVerb, TrustRing};
+use s2_spec::{AudioDirection, TrustRing};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
-
-pub(crate) fn build_watch_url(spec: &WatchSpec) -> String {
-    let mut parts = Vec::new();
-    if let Some(ref pipeline) = spec.pipeline {
-        let src_parts: Vec<String> = pipeline
-            .sources
-            .iter()
-            .map(|src| match src {
-                PipelineSource::ScreenCapture { monitor_key, .. } => match monitor_key {
-                    Some(id) => format!("display[{id}].capture"),
-                    None => "display.capture".to_owned(),
-                },
-                PipelineSource::FileImage { path, .. } | PipelineSource::FileMedia { path, .. } => {
-                    format!("'{path}'")
-                }
-                PipelineSource::Audio {
-                    device_key,
-                    direction,
-                    ..
-                } => match (device_key, direction) {
-                    (Some(id), AudioDirection::Recording) => format!("recording[{id}].samples"),
-                    (None, AudioDirection::Recording) => "recording.samples".to_owned(),
-                    (Some(id), AudioDirection::Playback) => format!("playback[{id}].samples"),
-                    (None, AudioDirection::Playback) => "playback.samples".to_owned(),
-                },
-            })
-            .collect();
-        parts.push(src_parts.join(" + "));
-    } else if let Some(ref sp) = spec.spectrum {
-        let target = match (&sp.device_key, sp.direction) {
-            (Some(id), AudioDirection::Playback) => {
-                format!("playback[{id}].spectrum")
-            }
-            (Some(id), AudioDirection::Recording) => {
-                format!("recording[{id}].spectrum")
-            }
-            (None, AudioDirection::Recording) => "recording.spectrum".into(),
-            (None, AudioDirection::Playback) => "audio.playback.spectrum".into(),
-        };
-        parts.push(target);
-        parts.push(format!("bins={}", sp.options.bins));
-        parts.push(format!("layout={}", sp.options.layout.as_str()));
-        if spec.interval != s2_engine::default_spectrum_interval() {
-            parts.push(format!("every {}ms", spec.interval.as_millis()));
-        }
-    } else if let Some(ref disp) = spec.display {
-        let target = match (&disp.monitor_key, disp.is_preview) {
-            (Some(id), false) => format!("display[{id}].capture"),
-            (Some(id), true) => format!("display[{id}].preview"),
-            (None, false) => "display.capture".into(),
-            (None, true) => "display.preview".into(),
-        };
-        parts.push(target);
-        if let Some(w) = disp.options.width {
-            parts.push(format!("width={w}"));
-        }
-        parts.push(format!("mode={}", disp.options.mode.as_str()));
-        if disp.options.compression != DisplayCompression::Auto {
-            parts.push(format!("compression={}", disp.options.compression.as_str()));
-        }
-        if spec.interval != s2_engine::default_display_watch_interval() {
-            parts.push(format!("every {}ms", spec.interval.as_millis()));
-        }
-    } else if let Some(ref con) = spec.console {
-        let target = match &con.vt_key {
-            Some(id) => format!("console[{id}].screen"),
-            None => "console.screen".into(),
-        };
-        parts.push(target);
-        if spec.interval != s2_engine::default_console_watch_interval() {
-            parts.push(format!("every {}ms", spec.interval.as_millis()));
-        }
-    } else if let Some(ref ns) = spec.namespace {
-        parts.push(ns.canonical.clone());
-        let default_iv = spec
-            .domain
-            .node()
-            .watch
-            .map_or_else(s2_engine::default_watch_interval, |c| c.interval);
-        if spec.interval != default_iv {
-            parts.push(format!("every {}ms", spec.interval.as_millis()));
-        }
-    } else {
-        let name = spec.domain.name();
-        parts.push(match &spec.point_key {
-            Some(key) => format!("{}[{key}]", name.strip_suffix(".inventory").unwrap_or(name)),
-            None => name.to_owned(),
-        });
-        if spec.interval != s2_engine::default_watch_interval() {
-            parts.push(format!("every {}ms", spec.interval.as_millis()));
-        }
-    }
-
-    if let Some(take) = spec.take {
-        parts.push(format!("take {take}"));
-    }
-    if let Some(within) = spec.within {
-        parts.push(format!("within {}ms", within.as_millis()));
-    }
-    if spec.no_initial {
-        parts.push("changes_only".into());
-    }
-    if let Some(fmt) = spec.output_format {
-        parts.push(format!("as {}", fmt.as_mime()));
-    }
-    let cmd = format!("watch {}", parts.join(" "));
-    format!("/api/v1/s2?c={}", percent_encode_query_component(&cmd))
-}
-
-pub(crate) fn percent_encode_query_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push_str("%20");
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
 
 fn watch_codec_entity(spec: &WatchSpec) -> Option<&'static str> {
     if let Some(ref spectrum) = spec.spectrum {
@@ -356,15 +233,6 @@ pub(super) async fn dispatch_watch_spec_response(
             "Use watch playback.samples as wav or watch display.capture as mp4.",
         ));
     }
-
-    // Enforce Stream capability policy BEFORE opening ANY stream (SSE, Multipart, CBOR-Seq, or Protobuf).
-    let policy_target = watch_policy_target(&spec);
-    state.engine.check_policy(
-        &policy_target,
-        PolicyVerb::Stream,
-        caller_ring,
-        state.is_effective_read_only(),
-    )?;
 
     let resolved_wire = spec
         .output_format

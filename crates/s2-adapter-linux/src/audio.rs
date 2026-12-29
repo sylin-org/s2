@@ -1,12 +1,13 @@
 pub mod capture;
 pub mod devices;
+pub(crate) mod session;
 
 use crate::audio::devices::{
     default_device, find_audio_device, read_audio_devices_for_backend, read_audio_devices_pactl,
     read_audio_devices_wpctl,
 };
 use crate::capabilities::capability_unavailable;
-use crate::command::{CMD_TIMEOUT, run_cmd_capture};
+use crate::command::CMD_TIMEOUT;
 use crate::probe::{AudioBackend, CachedProbe, LinuxNamespaceProbe, resolve_probe};
 use s2_engine::S2Error;
 use s2_spec::{
@@ -45,61 +46,22 @@ pub fn namespace_audio_devices(
             &probe,
             host,
             "system.audio.inventory",
-            "no reachable PipeWire or PulseAudio server with active endpoints on this host",
+            probe.session.unavailable_reason(),
         )),
-        AudioBackend::PulsePactl => read_audio_devices_pactl().map_err(S2Error::Adapter),
-        AudioBackend::WirePlumber => read_audio_devices_wpctl().map_err(S2Error::Adapter),
+        AudioBackend::PulsePactl => {
+            read_audio_devices_pactl(&probe.session).map_err(S2Error::Adapter)
+        }
+        AudioBackend::WirePlumber => {
+            read_audio_devices_wpctl(&probe.session).map_err(S2Error::Adapter)
+        }
     }
 }
 
-/// Parses a volume token (`0.0..=1.0` or `0%..=100%`) into normalized `0.0..=1.0`.
+pub use s2_engine::intent::mute as parse_mute_token;
+
+// Quantize only at the native boundary.
 pub fn parse_volume_token(ns: &str, raw: &str) -> Result<f64, S2Error> {
-    let trimmed = raw.trim();
-    let val = if let Some(pct_str) = trimmed.strip_suffix('%') {
-        let pct: f64 = pct_str.trim().parse().map_err(|_| S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid percentage `{raw}` for `{ns}`"),
-            hint: "Expected `0.0..=1.0` (e.g. `0.5`) or percentage `0%..=100%` (e.g. `50%`)."
-                .into(),
-        })?;
-        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-            return Err(S2Error::Query {
-                domain: ns.to_owned(),
-                message: format!("percentage `{raw}` out of range for `{ns}`"),
-                hint: "Expected a percentage between `0%` and `100%`.".into(),
-            });
-        }
-        (pct / 100.0 * 100.0).round() / 100.0
-    } else {
-        let v: f64 = trimmed.parse().map_err(|_| S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid float `{raw}` for `{ns}`"),
-            hint: "Expected `0.0..=1.0` (e.g. `0.5`) or percentage `50%`.".into(),
-        })?;
-        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-            return Err(S2Error::Query {
-                domain: ns.to_owned(),
-                message: format!("value `{raw}` out of range for `{ns}`"),
-                hint: "Expected a float in `0.0..=1.0` (e.g. `0.0`, `0.5`, `1.0`) or `50%`.".into(),
-            });
-        }
-        (v * 100.0).round() / 100.0
-    };
-    Ok(val)
-}
-
-/// Parses a mute token (`true|false|1|0|yes|no|on|off|toggle`).
-pub fn parse_mute_token(ns: &str, raw: &str, current: bool) -> Result<bool, S2Error> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        "toggle" => Ok(!current),
-        _ => Err(S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid mute value `{raw}` for `{ns}`"),
-            hint: "Expected `true`, `false`, `on`, `off`, or `toggle`.".into(),
-        }),
-    }
+    Ok((s2_engine::intent::volume(ns, raw)? * 100.0).round() / 100.0)
 }
 
 pub(crate) fn get_audio_device_item(
@@ -421,7 +383,10 @@ pub(crate) fn set_audio_device_item(
 
     let started = Instant::now();
     let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
-    let out = run_cmd_capture(prog, &refs, CMD_TIMEOUT).map_err(S2Error::Adapter)?;
+    let out = probe
+        .session
+        .run(prog, &refs, CMD_TIMEOUT)
+        .map_err(S2Error::Adapter)?;
     receipt.elapsed_ms = started.elapsed().as_millis() as u64;
     if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -445,7 +410,7 @@ pub(crate) fn set_audio_namespace(
             probe,
             host,
             &path.canonical,
-            "no reachable PipeWire or PulseAudio server with active endpoints on this host",
+            probe.session.unavailable_reason(),
         ));
     }
 
@@ -490,7 +455,10 @@ pub(crate) fn set_audio_namespace(
             if !dry_run {
                 let started = Instant::now();
                 let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
-                let out = run_cmd_capture(prog, &refs, CMD_TIMEOUT).map_err(S2Error::Adapter)?;
+                let out = probe
+                    .session
+                    .run(prog, &refs, CMD_TIMEOUT)
+                    .map_err(S2Error::Adapter)?;
                 if !out.success {
                     return Err(S2Error::Adapter(format!(
                         "`{native_action}` failed: {}",
@@ -535,11 +503,8 @@ pub(crate) fn set_audio_namespace(
             let prev = read_audio_devices_for_backend(probe, host, &path.canonical)
                 .ok()
                 .and_then(|devs| default_device(&devs, AudioDirection::Playback).map(|d| d.muted));
-            let muted = parse_mute_token(
-                "system.audio.playback.muted",
-                raw_val,
-                prev.unwrap_or(false),
-            )?;
+            let muted =
+                s2_engine::intent::mute_observed("system.audio.playback.muted", raw_val, prev)?;
             let flag = if muted { "1" } else { "0" };
 
             let (prog, cmd_args): (&str, Vec<String>) = match probe.audio {
@@ -560,7 +525,10 @@ pub(crate) fn set_audio_namespace(
             if !dry_run {
                 let started = Instant::now();
                 let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
-                let out = run_cmd_capture(prog, &refs, CMD_TIMEOUT).map_err(S2Error::Adapter)?;
+                let out = probe
+                    .session
+                    .run(prog, &refs, CMD_TIMEOUT)
+                    .map_err(S2Error::Adapter)?;
                 if !out.success {
                     return Err(S2Error::Adapter(format!(
                         "`{native_action}` failed: {}",
@@ -653,7 +621,10 @@ pub(crate) fn set_audio_namespace(
             if !dry_run {
                 let started = Instant::now();
                 let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
-                let out = run_cmd_capture(prog, &refs, CMD_TIMEOUT).map_err(S2Error::Adapter)?;
+                let out = probe
+                    .session
+                    .run(prog, &refs, CMD_TIMEOUT)
+                    .map_err(S2Error::Adapter)?;
                 if !out.success {
                     return Err(S2Error::Adapter(format!(
                         "`{native_action}` failed: {}",

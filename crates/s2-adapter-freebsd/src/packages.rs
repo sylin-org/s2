@@ -2,27 +2,29 @@
 //! orchestration backing:
 //! - `system.package.inventory` / `system.package.updates` / `system.package.manager.inventory`
 //! - `system.package.refresh` / `upgrade` / `install` / `remove`
-//! - `system.update` / `system.update.check` / `system.update.apply`
+//! - `system.update` / `system.update.check` / `system.update.install`
 //!
 //! Backed by FreeBSD `pkg(8)`, `freebsd-update(8)`, `freebsd-version(1)`, `/etc/crontab`,
 //! and `/etc/periodic.conf`. Zero `unsafe`, zero third-party dependencies beyond workspace
 //! crates, and compiles + unit-tests cleanly on both Windows and FreeBSD.
 
 mod adapter;
+mod security;
 
 use crate::cmd::{CMD_TIMEOUT, PROBE_TIMEOUT, command_in_path, run_cmd_capture};
 use crate::power::{parse_freebsd_version_reboot, read_power_status};
-use s2_engine::{PowerActionScheduler, S2Error, UpdateJobHandle, UpdateJobManager};
+use s2_engine::{
+    PowerActionScheduler, S2Error, UpdateJobHandle, UpdateJobManager, UpdatePlan, UpdateProof,
+    UpdateStep,
+};
 use s2_spec::{
     NamespaceReceipt, PackageManagerInfo, PackageParadigm, PackageRecord, SystemUpdateStatus,
     UpdateScope, validate_package_name,
 };
 use serde_json::json;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -416,7 +418,7 @@ pub fn execute_package_action(
         "install" => {
             let invalid = |message| S2Error::Parse {
                 message,
-                hint: "Example: `s2 run package.install ripgrep --dry-run`.".into(),
+                hint: "Example: `s2 package plan install ripgrep`.".into(),
             };
             if args.is_empty() {
                 return Err(invalid("missing package name".into()));
@@ -435,7 +437,7 @@ pub fn execute_package_action(
             let raw = args.first().map(String::as_str).unwrap_or("");
             let pkg = validate_package_name(raw).map_err(|message| S2Error::Parse {
                 message,
-                hint: "Example: `s2 run package.remove ripgrep --dry-run`.".into(),
+                hint: "Example: `s2 package plan remove ripgrep`.".into(),
             })?;
             let native = format!("pkg delete -y {pkg}");
             (
@@ -724,17 +726,17 @@ pub fn read_system_update_status(
             "running".to_owned(),
         ),
         Some(job) => {
-            let outcome = if job.error.is_some() || job.state == "failed" {
-                "failed".to_owned()
+            let failure = job.failure_outcome();
+            let state = failure.unwrap_or(if reboot_required {
+                "reboot_required"
             } else {
-                "ok".to_owned()
-            };
-            let st = if reboot_required {
-                "reboot_required".to_owned()
-            } else {
-                "idle".to_owned()
-            };
-            (st, job.finished_at_ms, outcome)
+                "idle"
+            });
+            (
+                state.into(),
+                job.finished_at_ms,
+                failure.unwrap_or("ok").into(),
+            )
         }
         None => {
             let st = if reboot_required {
@@ -845,94 +847,9 @@ fn run_streaming_command(
     handle: &UpdateJobHandle,
 ) -> Result<(bool, Option<String>), String> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env_vars {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let last_err_line: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    let out_handle = {
-        let log_handle = handle.clone();
-        thread::spawn(move || {
-            if let Some(pipe) = stdout_pipe {
-                let reader = BufReader::new(pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        log_handle.push_log(trimmed);
-                    }
-                }
-            }
-        })
-    };
-
-    let err_handle = {
-        let log_handle = handle.clone();
-        let err_slot = Arc::clone(&last_err_line);
-        thread::spawn(move || {
-            if let Some(pipe) = stderr_pipe {
-                let reader = BufReader::new(pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        log_handle.push_log(trimmed);
-                        let mut guard = err_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *guard = Some(trimmed.to_owned());
-                    }
-                }
-            }
-        })
-    };
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!(
-                        "`{program}` timed out after {}s",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(format!("failed waiting for `{program}`: {e}"));
-            }
-        }
-    };
-
-    let _ = out_handle.join();
-    let _ = err_handle.join();
-
-    let last_err = last_err_line
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-
-    Ok((status.success(), last_err))
+    cmd.args(args).envs(env_vars.iter().copied());
+    let (status, detail) = handle.run_command(cmd, timeout)?;
+    Ok((status.success(), detail))
 }
 
 fn check_kernel_userland_reboot_required() -> bool {
@@ -948,6 +865,18 @@ fn check_kernel_userland_reboot_required() -> bool {
     needed
 }
 
+fn verify_os_track(result: Option<Result<(bool, Option<String>), String>>) -> Result<(), String> {
+    match result {
+        Some(Ok((true, _))) => Ok(()),
+        Some(Ok((false, detail))) => Err(format!(
+            "freebsd-update failed: {}",
+            detail.unwrap_or_else(|| "non-zero exit".into())
+        )),
+        Some(Err(reason)) => Err(format!("freebsd-update failed: {reason}")),
+        None => Err("freebsd-update unavailable, OS patches were not applied".into()),
+    }
+}
+
 fn freebsd_update_available() -> bool {
     command_in_path("freebsd-update") || Path::new("/usr/sbin/freebsd-update").is_file()
 }
@@ -956,7 +885,7 @@ fn freebsd_update_available() -> bool {
 /// [`UpdateJobManager`]:
 /// - Checks upfront elevation for `!dry_run`.
 /// - Executes `pkg upgrade -y` streaming output to [`UpdateJobHandle`].
-/// - For `UpdateScope::All | UpdateScope::Security`, also runs best-effort
+/// - For `UpdateScope::All`, also requires
 ///   `freebsd-update fetch install --not-running-from-cron` when non-interactive.
 pub fn execute_system_update_run(
     elevated: bool,
@@ -965,57 +894,86 @@ pub fn execute_system_update_run(
     auto_reboot: bool,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if scope == UpdateScope::Firmware {
-        return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.apply".into(),
-            host: "freebsd".into(),
-            reason: "firmware capsule updates (`scope=firmware`) are not supported on FreeBSD; use `scope=all`, `scope=software`, or `scope=security`".into(),
-            siblings: vec!["system.update".into(), "system.update.check".into()],
+    if dry_run && !auto_reboot && scope == UpdateScope::Security && command_in_path("pkg") {
+        let start = Instant::now();
+        return security::preview(start).ok_or_else(|| S2Error::CapabilityUnavailable{
+            namespace:"system.update.install".into(),host:"freebsd".into(),
+            reason:"Cannot verify the local pkg audit or repository catalog. Check the VuXML database and package indexes.".into(),
+            siblings:vec!["system.update.check".into()],
         });
     }
+    freebsd_update_run(
+        elevated,
+        job_mgr,
+        scope,
+        auto_reboot,
+        dry_run,
+        command_in_path("pkg"),
+        freebsd_update_available(),
+    )
+}
 
-    let include_os_track = matches!(scope, UpdateScope::All | UpdateScope::Security);
-    let (native_action, tracks): (String, Vec<&'static str>) = if include_os_track {
-        (
-            "pkg upgrade -y && freebsd-update fetch install --not-running-from-cron".into(),
-            vec!["packages", "os"],
-        )
-    } else {
-        ("pkg upgrade -y".into(), vec!["packages"])
+enum FreeBsdStep {
+    Packages,
+    Os,
+}
+fn freebsd_update_run(
+    elevated: bool,
+    job_mgr: &UpdateJobManager,
+    scope: UpdateScope,
+    auto_reboot: bool,
+    dry_run: bool,
+    pkg: bool,
+    os: bool,
+) -> Result<NamespaceReceipt, S2Error> {
+    let unavailable = |reason: &str| S2Error::CapabilityUnavailable {
+        namespace: "system.update.install".into(),
+        host: "freebsd".into(),
+        reason: reason.into(),
+        siblings: vec!["system.update.check".into()],
     };
-
-    if dry_run {
-        return Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: true,
-            outcome: "planned_dry_run".into(),
-            backend: UPDATE_BACKEND.into(),
-            elevation_required: true,
-            elapsed_ms: 0,
-            previous: job_mgr
-                .snapshot()
-                .as_ref()
-                .and_then(|s| serde_json::to_value(s).ok()),
-            current: Some(json!({
-                "scope": scope.as_str(),
-                "auto_reboot": auto_reboot,
-                "tracks": tracks,
-                "native_action": native_action,
-            })),
-            message: format!(
-                "Dry-run plan: would start async FreeBSD update job (scope={}, reboot={}) via `{native_action}` (requires elevation).",
-                scope.as_str(),
-                if auto_reboot { "if_needed" } else { "never" }
-            ),
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 watch update".into()),
+    if matches!(scope, UpdateScope::Firmware | UpdateScope::Security) {
+        return Err(unavailable(
+            "FreeBSD installs only all and software scopes. Security review requires a dry run without reboot.",
+        ));
+    }
+    if !pkg {
+        return Err(unavailable("FreeBSD package updates require pkg."));
+    }
+    let mut steps = vec![UpdateStep {
+        track: "packages",
+        display: "pkg upgrade -y".into(),
+        command: FreeBsdStep::Packages,
+        proof: UpdateProof::Completed,
+    }];
+    if scope == UpdateScope::All {
+        if !os {
+            return Err(unavailable(
+                "The required OS track needs freebsd-update. Choose software for packages only.",
+            ));
+        }
+        steps.push(UpdateStep {
+            track: "os",
+            display: "freebsd-update fetch install --not-running-from-cron".into(),
+            command: FreeBsdStep::Os,
+            proof: UpdateProof::Completed,
         });
     }
+    let plan = UpdatePlan {
+        scope,
+        steps,
+        backend: UPDATE_BACKEND.into(),
+        elevation_required: true,
+        reboot: auto_reboot.then(|| "shutdown -r now (delay=5s)".into()),
+    };
+    if dry_run {
+        return Ok(plan.preview(job_mgr));
+    }
+    let native_action = plan.native_action();
 
     if !elevated {
         return Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
+            namespace: "system.update.install".into(),
             verb: "run".into(),
             dry_run: false,
             outcome: "elevation_required".into(),
@@ -1035,152 +993,54 @@ pub fn execute_system_update_run(
         });
     }
 
-    let initial_phase = "Starting FreeBSD `pkg upgrade -y`";
-    let start_res = job_mgr.start_job(scope, initial_phase, move |handle| {
-        handle.set_phase("applying", "Upgrading FreeBSD packages (`pkg upgrade -y`)", Some(20));
-        handle.push_log("$ pkg upgrade -y");
-
-        let pkg_env = [("ASSUME_ALWAYS_YES", "yes"), ("PAGER", "cat")];
-        match run_streaming_command(
-            "pkg",
-            &["upgrade", "-y"],
-            &pkg_env,
-            PKG_ACTION_TIMEOUT,
-            &handle,
-        ) {
-            Ok((true, _)) => {
-                handle.push_log("FreeBSD package upgrade (`pkg upgrade -y`) finished.");
-                handle.set_phase("applying", "FreeBSD package upgrade completed", Some(60));
-            }
-            Ok((false, last_err)) => {
-                let reason = last_err.unwrap_or_else(|| "non-zero exit code".into());
-                handle.finish_err(format!("`pkg upgrade -y` failed: {reason}"));
-                return;
-            }
-            Err(e) => {
-                handle.finish_err(format!("`pkg upgrade -y` failed: {e}"));
-                return;
-            }
-        }
-
-        if include_os_track {
-            if freebsd_update_available() {
-                handle.set_phase(
-                    "applying",
-                    "Applying FreeBSD OS patches (`freebsd-update fetch install --not-running-from-cron`)",
-                    Some(70),
-                );
-                handle.push_log("$ freebsd-update fetch install --not-running-from-cron");
-
-                let os_env = [("PAGER", "cat")];
-                match run_streaming_command(
+    Ok(plan.run(
+        job_mgr,
+        |step, handle| match step {
+            FreeBsdStep::Packages => match run_streaming_command(
+                "pkg",
+                &["upgrade", "-y"],
+                &[("ASSUME_ALWAYS_YES", "yes"), ("PAGER", "cat")],
+                PKG_ACTION_TIMEOUT,
+                handle,
+            )? {
+                (true, _) => Ok(()),
+                (false, reason) => Err(reason.unwrap_or_else(|| "non-zero exit".into())),
+            },
+            FreeBsdStep::Os => verify_os_track(freebsd_update_available().then(|| {
+                run_streaming_command(
                     "freebsd-update",
                     &["fetch", "install", "--not-running-from-cron"],
-                    &os_env,
+                    &[("PAGER", "cat")],
                     FREEBSD_UPDATE_TIMEOUT,
-                    &handle,
-                ) {
-                    Ok((true, _)) => {
-                        handle.push_log("`freebsd-update` completed successfully.");
-                    }
-                    Ok((false, last_err)) => {
-                        let detail = last_err
-                            .unwrap_or_else(|| "no OS updates installed or unsupported host".into());
-                        handle.push_log(format!(
-                            "`freebsd-update` best-effort notice: {detail}"
-                        ));
-                    }
-                    Err(e) => {
-                        handle.push_log(format!(
-                            "`freebsd-update` best-effort skipped: {e}"
-                        ));
-                    }
-                }
-            } else {
-                handle.push_log("`freebsd-update` binary not found; skipped OS patch track.");
-            }
-        }
-
-        handle.set_phase(
-            "applying",
-            "Verifying kernel/userland reboot status",
-            Some(92),
-        );
-        let reboot_required = check_kernel_userland_reboot_required();
-
-        if reboot_required && auto_reboot {
-            handle.push_log(
-                "Reboot required and `reboot=if_needed` requested; executing `shutdown -r now` in 5s.",
-            );
-            thread::sleep(Duration::from_secs(5));
-            if run_cmd_capture("shutdown", &["-r","now"], CMD_TIMEOUT).is_ok_and(|out|out.success) {
-                handle.finish_ok("Update completed and reboot requested",true);
-            } else { handle.finish_err("Update completed but reboot request failed"); }
-        } else if reboot_required {
-            handle.finish_ok(
-                "Update completed; reboot required to activate updated kernel",
-                true,
-            );
-        } else {
-            handle.finish_ok("FreeBSD system update completed", false);
-        }
-    });
-
-    match start_res {
-        Ok(snap) => Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: false,
-            outcome: if snap.error.is_some() {
-                "failed"
-            } else if snap.finished_at_ms.is_some() {
-                "applied"
-            } else {
-                "started"
-            }
-            .into(),
-            backend: UPDATE_BACKEND.into(),
-            elevation_required: true,
-            elapsed_ms: 0,
-            previous: None,
-            current: serde_json::to_value(&snap).ok(),
-            message: if let Some(error) = &snap.error {
-                format!("Update {} failed. {error}", snap.job_id)
-            } else if snap.finished_at_ms.is_some() {
-                snap.phase.clone()
-            } else {
-                format!(
-                    "Started update {}. Follow it on this service with watch update.",
-                    snap.job_id
+                    handle,
                 )
-            },
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 watch update".into()),
-        }),
-        Err(active) => Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: false,
-            outcome: "already_running".into(),
-            backend: UPDATE_BACKEND.into(),
-            elevation_required: true,
-            elapsed_ms: 0,
-            previous: serde_json::to_value(&active).ok(),
-            current: serde_json::to_value(&active).ok(),
-            message: format!(
-                "FreeBSD update job `{}` is already running (state={}, phase={}); follow progress with `s2 watch update`.",
-                active.job_id, active.state, active.phase
-            ),
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 watch update".into()),
-        }),
-    }
+            })),
+        },
+        check_kernel_userland_reboot_required,
+        || {
+            thread::sleep(Duration::from_secs(5));
+            if run_cmd_capture("shutdown", &["-r", "now"], CMD_TIMEOUT).is_ok_and(|out| out.success)
+            {
+                Ok(())
+            } else {
+                Err("shutdown failed".into())
+            }
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::FreeBsdAdapter;
+
+    #[test]
+    fn contract_required_os_track_needs_positive_completion() {
+        for failure in [None, Some(Err("timeout".into())), Some(Ok((false, None)))] {
+            assert!(verify_os_track(failure).is_err());
+        }
+        assert!(verify_os_track(Some(Ok((true, None)))).is_ok());
+    }
     use crate::probe::FreeBsdNamespaceProbe;
     use s2_engine::SystemAdapter;
 
@@ -1415,8 +1275,14 @@ Number of packages to be upgraded: 3
         );
         assert!(!check_dry.elevation_required);
 
+        for (pkg, os) in [(true, false), (false, true)] {
+            assert!(matches!(
+                freebsd_update_run(false, &mgr, UpdateScope::All, false, true, pkg, os),
+                Err(S2Error::CapabilityUnavailable { .. })
+            ));
+        }
         let run_all_dry =
-            execute_system_update_run(false, &mgr, UpdateScope::All, false, true).unwrap();
+            freebsd_update_run(false, &mgr, UpdateScope::All, false, true, true, true).unwrap();
         assert_eq!(run_all_dry.outcome, "planned_dry_run");
         assert_eq!(
             run_all_dry.native_action.as_deref(),
@@ -1424,13 +1290,14 @@ Number of packages to be upgraded: 3
         );
 
         let run_sw_dry =
-            execute_system_update_run(false, &mgr, UpdateScope::Software, true, true).unwrap();
+            freebsd_update_run(false, &mgr, UpdateScope::Software, false, true, true, false)
+                .unwrap();
         assert_eq!(run_sw_dry.outcome, "planned_dry_run");
         assert_eq!(run_sw_dry.native_action.as_deref(), Some("pkg upgrade -y"));
 
         // Live unprivileged update.run returns elevation_required upfront
         let run_unpriv =
-            execute_system_update_run(false, &mgr, UpdateScope::All, false, false).unwrap();
+            freebsd_update_run(false, &mgr, UpdateScope::All, false, false, true, true).unwrap();
         assert_eq!(run_unpriv.outcome, "elevation_required");
         assert!(!mgr.is_running());
 
@@ -1458,7 +1325,7 @@ Number of packages to be upgraded: 3
             "system.package.remove",
             "system.update",
             "system.update.check",
-            "system.update.apply",
+            "system.update.install",
         ] {
             assert!(
                 caps.iter().any(|c| c.namespace == expected),
@@ -1484,10 +1351,10 @@ Number of packages to be upgraded: 3
         let check_dry = dyn_ref.system_update_check(true).unwrap();
         assert_eq!(check_dry.outcome, "planned_dry_run");
 
-        let run_dry = dyn_ref
-            .system_update_run(UpdateScope::Security, false, true)
-            .unwrap();
-        assert_eq!(run_dry.outcome, "planned_dry_run");
+        assert!(matches!(
+            dyn_ref.system_update_run(UpdateScope::Security, false, false),
+            Err(S2Error::CapabilityUnavailable { .. })
+        ));
 
         let pkg_dry = dyn_ref
             .package_action("install", &["ripgrep".into()], true)

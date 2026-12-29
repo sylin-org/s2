@@ -1,4 +1,8 @@
+use super::pinned;
 use crate::*;
+use s2_engine::adapter::{
+    SelectedPackageUpdatePlan, UpdateReadback, UpdateTarget, unsupported_updates,
+};
 
 impl PackagesAdapter for LinuxAdapter {
     fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
@@ -15,6 +19,53 @@ impl PackagesAdapter for LinuxAdapter {
 
     fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
         packages::list_package_updates()
+    }
+
+    fn pinned_update_managers(&self) -> &'static [&'static str] {
+        &["apt"]
+    }
+
+    fn plan_selected_updates(
+        &self,
+        targets: &[UpdateTarget],
+    ) -> Result<SelectedPackageUpdatePlan, S2Error> {
+        if targets.is_empty() || targets.iter().any(|t| t.manager != "apt") {
+            return Err(unsupported_updates("linux"));
+        }
+        pinned(serde_json::json!({"targets":targets}))
+    }
+
+    fn install_selected_updates(
+        &self,
+        plan: &SelectedPackageUpdatePlan,
+    ) -> Result<UpdateReadback, S2Error> {
+        if plan.targets.is_empty()
+            || !plan.blocked.is_empty()
+            || plan.targets.iter().any(|t| t.manager != "apt")
+        {
+            return Err(unsupported_updates("linux"));
+        }
+        pinned(serde_json::json!({"execute":plan}))
+    }
+    fn selected_update_inventory(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        let signals = packages::probe_package_signals();
+        let managers = packages::detect_package_managers_from_signals(&signals);
+        if !signals.has_python_apt || !managers.iter().any(|p| p.name == "apt") {
+            let manager = match managers.first().map(|p| p.name.as_str()) {
+                None | Some("flatpak")
+                    if self.init_system == crate::identity::InitSystem::Shepherd
+                        && std::path::Path::new("/run/current-system/profile/bin/guix")
+                            .is_file() =>
+                {
+                    "guix"
+                }
+                Some("apt") => "apt without python3-apt",
+                Some(name) => name,
+                None => "Linux",
+            };
+            return Err(unsupported_updates(manager));
+        }
+        self.namespace_package_updates()
     }
 
     fn package_action(

@@ -8,7 +8,7 @@ Use `s2 describe <path>` for the local backend and `s2 capability.inventory` for
 - The last column lists the node's declared ceilings in **read / stream / write / run** order. The active posture, explicit overrides, source checks and safety lock determine effective access. A stream ceiling alone does not imply a watch implementation.
 - See the [shape and addressing rules](STANDARD.md), [examples](USAGE.md) and [security model](../../SECURITY.md).
 
-Use `s2 describe power.policy --json` to see an operation contract. Both `awake` and `restore` return previews unless explicitly committed with `--apply`. A machine may permit inspection while denying changes. Each destination checks the caller, active policy, safety lock and native privileges before it changes settings.
+Use `s2 describe power.policy --json` to see an operation contract. Use `power.policy plan awake` or `power.policy plan restore` to preview. Replace `plan` with `do` to commit. A machine may permit inspection while denying changes. Each destination checks the caller, active policy, safety lock and native privileges before it changes settings.
 
 ## Host
 
@@ -96,7 +96,9 @@ Nested monikers include `battery` → `system.power.battery`.
 | `system.power` | Root | `object` | mesh / mesh / off / off |
 | `system.power.source` | Read | `enum` | mesh / mesh / off / off |
 | `system.power.external.online` | Read | `bool` | mesh / mesh / off / off |
-| `system.power.policy` | Control | `PowerPolicyReport` | mesh / mesh / local / off |
+| `system.power.policy` | Read | `PowerPolicyReport` | mesh / mesh / off / off |
+| `system.power.policy.awake` | Action | `receipt` | off / off / off / local |
+| `system.power.policy.restore` | Action | `receipt` | off / off / off / local |
 | `system.power.plan` | Read | `string` | mesh / mesh / off / off |
 | `system.power.governor` | Read | `string` | mesh / mesh / off / off |
 | `system.power.sleep.states` | Read | `set` | mesh / mesh / off / off |
@@ -147,6 +149,7 @@ Nested monikers include `battery` → `system.power.battery`.
 | `system.package` | Root | `object` | mesh / mesh / off / off |
 | `system.package.inventory` | Inventory | `PackageRecord` | mesh / mesh / off / off |
 | `system.package.updates` | Table | `PackageRecord` | mesh / mesh / off / off |
+| `system.package.updates.install` | Action | `receipt` | off / off / off / local |
 | `system.package.manager` | Root | `object` | mesh / mesh / off / off |
 | `system.package.manager.inventory` | Inventory | `PackageManagerInfo` | mesh / mesh / off / off |
 | `system.package.suggestion` | Root | `object` | mesh / mesh / off / off |
@@ -158,7 +161,7 @@ Nested monikers include `battery` → `system.power.battery`.
 | `system.package.remove` | Action | `receipt` | off / off / off / local |
 | `system.update` | Root | `SystemUpdateStatus` | mesh / mesh / off / off |
 | `system.update.check` | Action | `receipt` | off / off / off / local |
-| `system.update.apply` | Action | `receipt` | off / off / off / local |
+| `system.update.install` | Action | `receipt` | off / off / off / local |
 
 ## Desktop
 

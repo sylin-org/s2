@@ -5,7 +5,7 @@ use crate::probe::{AudioBackend, CachedProbe, resolve_probe};
 use s2_engine::{AudioCaptureInfo, FFT_SIZE, RawAudioChunk, S2Error};
 use s2_spec::AudioDirection;
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -162,7 +162,7 @@ pub fn start_audio_capture(
             &probe,
             host,
             &ns,
-            "no reachable PipeWire or PulseAudio server with active endpoints on this host",
+            probe.session.unavailable_reason(),
         ));
     }
 
@@ -217,14 +217,12 @@ pub fn start_audio_capture(
         native_channels,
     );
 
-    let mut cmd = Command::new(program);
+    let session = probe.session;
+    let mut cmd = session.command(program).map_err(S2Error::Adapter)?;
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for (key, val) in crate::desktop::display_child_env() {
-        cmd.env(key, val);
-    }
     let mut child = cmd
         .spawn()
         .map_err(|e| S2Error::Adapter(format!("failed to spawn `{program}`: {e}")))?;
@@ -251,8 +249,13 @@ pub fn start_audio_capture(
     let watchdog = thread::Builder::new()
         .name("s2-linux-audio-wd".into())
         .spawn(move || {
+            let mut checked = std::time::Instant::now();
             while !wd_done.load(Ordering::Acquire) {
-                if wd_stop.load(Ordering::Acquire) {
+                let expired = checked.elapsed() >= Duration::from_millis(500) && {
+                    checked = std::time::Instant::now();
+                    !session.valid()
+                };
+                if expired || wd_stop.load(Ordering::Acquire) {
                     if let Ok(mut guard) = wd_child.lock()
                         && let Some(ref mut proc_child) = *guard
                     {

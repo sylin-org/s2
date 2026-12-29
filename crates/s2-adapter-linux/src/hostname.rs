@@ -3,7 +3,7 @@ use crate::identity::InitSystem;
 use s2_engine::S2Error;
 use s2_spec::{
     NamespaceAccess, NamespaceKind, NamespaceReadReport, NamespaceReceipt, NamespaceSensitivity,
-    NamespaceValue, validate_hostname,
+    NamespaceValue,
 };
 use serde_json::json;
 use std::fs;
@@ -31,7 +31,7 @@ pub fn hostname_backend_for(init: InitSystem, is_nixos: bool) -> &'static str {
             InitSystem::Systemd => "linux/hostnamectl",
             InitSystem::OpenRc => "linux/openrc-hostname",
             InitSystem::Runit => "linux/runit-hostname",
-            InitSystem::S6 | InitSystem::Unknown => "linux/hostname",
+            InitSystem::Shepherd | InitSystem::S6 | InitSystem::Unknown => "linux/hostname",
         }
     }
 }
@@ -57,7 +57,7 @@ pub fn plan_linux_set_hostname(
         InitSystem::OpenRc => {
             format!("printf '%s\\n' {target} > /etc/hostname && hostname -F /etc/hostname")
         }
-        InitSystem::Runit | InitSystem::S6 | InitSystem::Unknown => {
+        InitSystem::Runit | InitSystem::Shepherd | InitSystem::S6 | InitSystem::Unknown => {
             format!("printf '%s\\n' {target} > /etc/hostname && hostname {target}")
         }
     };
@@ -82,32 +82,10 @@ pub(crate) fn set_system_name_with_context(
     is_nixos: bool,
     host: &str,
     current: &str,
-    args: &[String],
+    name: &s2_engine::intent::HostName,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if args.is_empty() {
-        return Err(S2Error::Parse {
-            message: "missing hostname value for `system.host.name`".into(),
-            hint: "Example: `s2 set system.host.name node-01 --dry-run`".into(),
-        });
-    }
-    if args.len() > 1 {
-        return Err(S2Error::Query {
-            domain: "system.host.name".into(),
-            message: format!(
-                "invalid hostname `{}`: expected a single RFC-1123 label without whitespace",
-                args.join(" ")
-            ),
-            hint: "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`).".into(),
-        });
-    }
-    let target = validate_hostname(&args[0]).map_err(|msg| S2Error::Query {
-        domain: "system.host.name".into(),
-        message: msg,
-        hint:
-            "Use a single RFC-1123 label (1..=63 ASCII letters, digits, and `-`, e.g. `node-01`)."
-                .into(),
-    })?;
+    let target = name.as_str().to_owned();
 
     let (backend, native_action, is_declarative) =
         plan_linux_set_hostname(init, is_nixos, current, &target);
@@ -219,7 +197,7 @@ pub(crate) fn set_system_name_with_context(
                 }
             }
         }
-        InitSystem::Runit | InitSystem::S6 | InitSystem::Unknown => {
+        InitSystem::Runit | InitSystem::Shepherd | InitSystem::S6 | InitSystem::Unknown => {
             fs::write("/etc/hostname", format!("{target}\n")).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     S2Error::Adapter(
@@ -263,12 +241,12 @@ pub(crate) fn set_system_name_with_context(
 pub(crate) fn set_system_name(
     init: InitSystem,
     host: &str,
-    args: &[String],
+    name: &s2_engine::intent::HostName,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
     let current = crate::host::read_hostname();
     let is_nixos = detect_is_nixos();
-    set_system_name_with_context(init, is_nixos, host, &current, args, dry_run)
+    set_system_name_with_context(init, is_nixos, host, &current, name, dry_run)
 }
 
 #[cfg(test)]

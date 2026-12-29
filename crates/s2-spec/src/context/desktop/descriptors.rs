@@ -93,6 +93,8 @@ pub fn wave1_namespace_descriptors(
         },
         resource_descriptor("system.audio.playback.default", audio_backend),
         resource_descriptor("system.audio.recording.default", audio_backend),
+        resource_descriptor("system.audio.recording.volume", audio_backend),
+        resource_descriptor("system.audio.recording.muted", audio_backend),
         resource_descriptor("system.audio.playback.spectrum", audio_backend),
         // ---- system.appearance ----
         resource_descriptor("system.appearance", appearance_backend),
@@ -110,6 +112,7 @@ pub fn wave1_namespace_descriptors(
         resource_descriptor("system.clock.sync", clock_backend),
         // ---- system.clipboard ----
         resource_descriptor("system.clipboard", clipboard_backend),
+        resource_descriptor("system.clipboard.content", clipboard_backend),
         resource_descriptor("system.clipboard.formats", clipboard_backend),
         resource_descriptor("system.clipboard.clear", clipboard_backend),
     ]

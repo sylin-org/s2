@@ -1,34 +1,12 @@
 use crate::{ApiError, ErrorBody};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, StatusCode, header};
-pub(super) use s2_engine::mcp::{
-    check_command_policy, check_pipeline_policy, command_contains_mutation, watch_policy_target,
-};
-use s2_engine::{S2Command, S2Engine, parse_command_str, parse_fleet_scope_prefix};
+use s2_engine::S2Engine;
+pub(super) use s2_engine::admission::check_pipeline_policy;
 use s2_spec::{KoiSpaceSummary, TrustRing};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-
-pub(super) fn force_dry_run(cmd: &mut S2Command) {
-    match cmd {
-        S2Command::NamespaceSet { dry_run, .. } | S2Command::NamespaceRun { dry_run, .. } => {
-            *dry_run = true;
-        }
-        S2Command::Batch { clauses, .. } => {
-            for clause in clauses {
-                force_dry_run(clause);
-            }
-        }
-        S2Command::FleetExec { inner_cmd, .. } => {
-            let (_, stripped) = parse_fleet_scope_prefix(inner_cmd);
-            if parse_command_str(stripped).is_ok_and(|inner| command_contains_mutation(&inner)) {
-                inner_cmd.push_str(" --dry-run");
-            }
-        }
-        _ => {}
-    }
-}
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -283,17 +261,9 @@ impl PolicyWatch {
 
     async fn refresh(&mut self, engine: &S2Engine) -> bool {
         let path = self.path.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut raw = String::new();
-            let mut file = std::fs::File::open(path)?.take(1024 * 1024 + 1);
-            file.read_to_string(&mut raw)?;
-            if raw.len() > 1024 * 1024 {
-                return Err(std::io::Error::other("Policy exceeds size limit"));
-            }
-            Ok(raw)
-        })
-        .await;
+        let revision = engine.policy_revision();
+        let read =
+            tokio::task::spawn_blocking(move || s2_spec::CapabilityPolicy::read_file(&path)).await;
         let raw = match read {
             Ok(Ok(raw)) => raw,
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -318,7 +288,13 @@ impl PolicyWatch {
         if engine.policy() == policy {
             return false;
         }
-        engine.set_policy(policy);
+        if engine
+            .commit_policy(Some(&revision), policy, |_| Ok(()))
+            .is_err()
+        {
+            self.previous = None;
+            return false;
+        }
         true
     }
 

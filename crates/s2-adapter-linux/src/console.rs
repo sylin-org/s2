@@ -332,7 +332,7 @@ pub fn probe_console_availability(dev_root: &Path, sys_root: &Path) -> ConsolePr
 
     let reason = if let Some(name) = denied_name {
         Some(format!(
-            "permission denied reading /dev/{name} (add user to the `tty` group; run `s2 setup --check --category privileges`)"
+            "permission denied reading /dev/{name} (add user to the `tty` group; run `s2 setup privileges plan`)"
         ))
     } else if let Some((name, err)) = other_err {
         Some(format!("unable to open /dev/{name}: {err}"))
@@ -526,7 +526,7 @@ pub fn read_console_screen_from(
                 namespace: namespace_label,
                 host: "linux".to_owned(),
                 reason: format!(
-                    "permission denied reading {device_label} — add your user to the `tty` group (see `s2 setup --check --category privileges`)"
+                    "permission denied reading {device_label} — add your user to the `tty` group (see `s2 setup privileges plan`)"
                 ),
                 siblings: vec!["system.console.inventory".to_owned()],
             });

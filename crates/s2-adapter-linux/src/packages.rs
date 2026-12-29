@@ -3,16 +3,37 @@
 //! - `system.update.*` (auto-update timer/stamp probes, `fwupdmgr` firmware JSON, read-only checks,
 //!   and single-flight async orchestrated upgrades via [`UpdateJobManager`])
 //!
-//! All parsers, planners, capability detectors, and dry-run/declarative guards are pure Rust
-//! and unit-tested cross-platform on both Windows and Linux.
+//! Cross-platform Rust planners use isolated system python3-apt helpers for
+//! transactions that require native cache and repository proofs.
 
 mod adapter;
+
+fn pinned<T: serde::de::DeserializeOwned>(request: serde_json::Value) -> Result<T, S2Error> {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .args(["-I", "-c", include_str!("packages/apt_selected.py")])
+            .envs(C_LOCALE_ENV.iter().copied());
+        s2_engine::adapter::update_probe(command, s2_engine::finite::unix_pipe, request)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        Err(s2_engine::adapter::unsupported_updates("apt"))
+    }
+}
+
+#[cfg(any(unix, test))]
+mod security;
 
 #[cfg(unix)]
 use crate::command::command_in_path;
 use crate::identity::InitSystem;
 use crate::power::{detect_reboot_required_from, native_power_command};
-use s2_engine::{PowerActionScheduler, S2Error, UpdateJobManager};
+use s2_engine::{
+    PowerActionScheduler, S2Error, UpdateJobManager, UpdatePlan, UpdateProof, UpdateStep,
+};
 use s2_spec::{
     FirmwareUpdateItem, NamespaceReceipt, PackageManagerInfo, PackageParadigm, PackageRecord,
     SystemUpdateStatus, UpdateScope, validate_package_name,
@@ -25,11 +46,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
-#[cfg(unix)]
 use std::process::{Command, Stdio};
-#[cfg(unix)]
-use std::thread;
 #[cfg(unix)]
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -66,7 +83,7 @@ pub struct PackageProbeSignals {
     pub has_flatpak: bool,
     pub has_fwupdmgr: bool,
     pub has_checkupdates: bool,
-    pub has_unattended_upgrade: bool,
+    pub has_python_apt: bool,
 }
 
 /// Pure deterministic mapping from [`PackageProbeSignals`] to detected [`PackageManagerInfo`]s.
@@ -194,7 +211,8 @@ pub fn probe_package_signals() -> PackageProbeSignals {
         let has_flatpak = command_in_path("flatpak");
         let has_fwupdmgr = command_in_path("fwupdmgr");
         let has_checkupdates = command_in_path("checkupdates");
-        let has_unattended_upgrade = command_in_path("unattended-upgrade");
+        let has_python_apt = std::path::Path::new("/usr/bin/python3").is_file()
+            && std::path::Path::new("/usr/lib/python3/dist-packages/apt/__init__.py").is_file();
         PackageProbeSignals {
             has_rpm_ostree,
             is_nixos,
@@ -205,7 +223,7 @@ pub fn probe_package_signals() -> PackageProbeSignals {
             has_flatpak,
             has_fwupdmgr,
             has_checkupdates,
-            has_unattended_upgrade,
+            has_python_apt,
         }
     }
     #[cfg(not(unix))]
@@ -261,7 +279,7 @@ pub fn primary_mutation_support(managers: &[PackageManagerInfo]) -> (bool, bool)
     }
 }
 
-/// Returns whether `system.update.apply` is supported on this host.
+/// Returns whether `system.update.install` is supported on this host.
 ///
 /// Declarative NixOS reports `false` honestly because whole-machine updates are managed via
 /// `/etc/nixos/configuration.nix` and `nixos-rebuild`.
@@ -911,11 +929,7 @@ pub fn parse_rpm_ostree_check(output: &str, default_arch: &str) -> Vec<PackageRe
 
     let has_security = sec_advisories.is_some();
     if !pkg_records.is_empty() {
-        if has_security {
-            for rec in &mut pkg_records {
-                rec.security = true;
-            }
-        }
+        // Image advisories have no package-level attribution in this diff.
         return pkg_records;
     }
 
@@ -1443,6 +1457,12 @@ pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
 
         for mgr in &managers {
             let (program, args, empty): (&str, &[&str], Option<i32>) = match mgr.name.as_str() {
+                "apt" if sig.has_python_apt => {
+                    updates.extend(pinned::<Vec<PackageRecord>>(
+                        serde_json::json!({"inventory":true}),
+                    )?);
+                    continue;
+                }
                 "apt" => ("apt", &["list", "--upgradable"], None),
                 "pacman" if sig.has_checkupdates => ("checkupdates", &[], Some(2)),
                 "pacman" => ("pacman", &["-Qu"], Some(1)),
@@ -1569,13 +1589,13 @@ pub fn plan_package_action(
         if args.is_empty() {
             return Err(S2Error::Parse {
                 message: format!("missing package name for `system.package.{norm}`"),
-                hint: format!("Example: `s2 run package.{norm} ripgrep --dry-run`"),
+                hint: format!("Example: `s2 package plan {norm} ripgrep`"),
             });
         }
         for raw in args {
             let clean = validate_package_name(raw).map_err(|message| S2Error::Parse {
                 message,
-                hint: format!("Example: `s2 run package.{norm} ripgrep --dry-run`"),
+                hint: format!("Example: `s2 package plan {norm} ripgrep`"),
             })?;
             validated_pkgs.push(clean);
         }
@@ -2229,8 +2249,8 @@ pub fn assemble_system_update_status(
     let last_outcome = if let Some(ref job) = active_job {
         if job.finished_at_ms.is_none() {
             "in_progress".into()
-        } else if job.error.is_some() {
-            "failed".into()
+        } else if let Some(failure) = job.failure_outcome() {
+            failure.into()
         } else {
             "ok".into()
         }
@@ -2240,8 +2260,10 @@ pub fn assemble_system_update_status(
         "unknown".into()
     };
 
-    let state = if let Some(ref job) = active_job
-        && matches!(job.state.as_str(), "checking" | "downloading" | "applying")
+    let state = if let Some(failure) = active_job.as_ref().and_then(|job| job.failure_outcome()) {
+        failure.into()
+    } else if let Some(ref job) = active_job
+        && job.finished_at_ms.is_none()
     {
         job.state.clone()
     } else if effective_reboot {
@@ -2424,7 +2446,7 @@ pub fn read_system_update_status(
 // SYSTEM.UPDATE.CHECK (READ-ONLY) & SYSTEM.UPDATE.RUN (ASYNC ORCHESTRATION)
 // ============================================================================
 
-/// Pure list of read-only check command display strings for `system.update.check --dry-run`.
+/// Pure list of read-only check command display strings for `update plan check`.
 pub fn plan_system_update_check_commands(
     managers: &[PackageManagerInfo],
     has_checkupdates: bool,
@@ -2524,24 +2546,40 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
     })
 }
 
-/// Pure planner for `system.update.apply` step sequences across all Linux ecosystems and scopes.
+/// Pure planner for `system.update.install` step sequences across all Linux ecosystems and scopes.
 pub fn plan_system_update_steps(
     managers: &[PackageManagerInfo],
     has_fwupd: bool,
-    has_unattended_upgrade: bool,
+    has_python_apt: bool,
     host: &str,
     scope: UpdateScope,
-) -> Result<(Vec<PlannedCommand>, bool), S2Error> {
+) -> Result<Vec<PlannedCommand>, S2Error> {
     let primary = managers.first();
-    let is_declarative = primary.is_some_and(|m| m.paradigm == PackageParadigm::Declarative);
-    if is_declarative {
-        return Ok((Vec::new(), true));
+    if primary.is_some_and(|m| m.paradigm == PackageParadigm::Declarative) {
+        return Err(S2Error::CapabilityUnavailable {
+            namespace: "system.update.install".into(), host: host.to_owned(),
+            reason: "NixOS requires declarative updates via nixos-rebuild. No imperative update is planned.".into(),
+            siblings: vec!["system.update.check".into()],
+        });
     }
-
-    let wants_software = matches!(
-        scope,
-        UpdateScope::All | UpdateScope::Software | UpdateScope::Security
-    );
+    if scope == UpdateScope::Security {
+        if !primary.is_some_and(|p| p.name == "apt") || !has_python_apt {
+            return Err(S2Error::CapabilityUnavailable {
+                namespace: "system.update.install".into(), host: host.into(),
+                reason: "No supported native security-only selector. APT requires the system python3-apt binding and trusted security indexes.".into(),
+                siblings: vec!["system.update.check".into()],
+            });
+        }
+        return Ok(vec![PlannedCommand {
+            label:"APT security updates".into(),
+            program:"/usr/bin/python3".into(),
+            args:vec!["-I".into(),"-c".into(),include_str!("packages/apt_security.py").into(),"preview".into()],
+            extra_env:vec![("DEBIAN_FRONTEND".into(),"noninteractive".into()),("LC_ALL".into(),"C".into())],
+            display:"APT: upgrade only installed candidates from trusted Debian or Ubuntu security indexes".into(),
+            elevation_required:true,allow_exit_code_2:false,
+        }]);
+    }
+    let wants_software = matches!(scope, UpdateScope::All | UpdateScope::Software);
     let wants_firmware = matches!(scope, UpdateScope::All | UpdateScope::Firmware);
 
     let mut steps = Vec::new();
@@ -2553,7 +2591,7 @@ pub fn plan_system_update_steps(
     if wants_software {
         let Some(p) = primary else {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: "system.update.apply".into(),
+                namespace: "system.update.install".into(),
                 host: host.to_owned(),
                 reason: "no supported Linux package manager detected for software updates".into(),
                 siblings: vec![
@@ -2573,27 +2611,15 @@ pub fn plan_system_update_steps(
                     elevation_required: true,
                     allow_exit_code_2: false,
                 });
-                if scope == UpdateScope::Security && has_unattended_upgrade {
-                    steps.push(PlannedCommand {
-                        label: "Applying APT security upgrades".into(),
-                        program: "unattended-upgrade".into(),
-                        args: vec!["-v".into()],
-                        extra_env: noninteractive_env.clone(),
-                        display: "unattended-upgrade -v".into(),
-                        elevation_required: true,
-                        allow_exit_code_2: false,
-                    });
-                } else {
-                    steps.push(PlannedCommand {
-                        label: "Upgrading APT packages".into(),
-                        program: "apt-get".into(),
-                        args: vec!["-y".into(), "upgrade".into()],
-                        extra_env: noninteractive_env,
-                        display: "DEBIAN_FRONTEND=noninteractive apt-get -y upgrade".into(),
-                        elevation_required: true,
-                        allow_exit_code_2: false,
-                    });
-                }
+                steps.push(PlannedCommand {
+                    label: "Upgrading APT packages".into(),
+                    program: "apt-get".into(),
+                    args: vec!["-y".into(), "upgrade".into()],
+                    extra_env: noninteractive_env,
+                    display: "DEBIAN_FRONTEND=noninteractive apt-get -y upgrade".into(),
+                    elevation_required: true,
+                    allow_exit_code_2: false,
+                });
             }
             "pacman" => {
                 steps.push(PlannedCommand {
@@ -2661,10 +2687,10 @@ pub fn plan_system_update_steps(
             }
             other => {
                 return Err(S2Error::CapabilityUnavailable {
-                    namespace: "system.update.apply".into(),
+                    namespace: "system.update.install".into(),
                     host: host.to_owned(),
                     reason: format!(
-                        "package manager `{other}` does not support `system.update.apply`"
+                        "package manager `{other}` does not support `system.update.install`"
                     ),
                     siblings: vec!["system.update".into()],
                 });
@@ -2701,7 +2727,7 @@ pub fn plan_system_update_steps(
             });
         } else if scope == UpdateScope::Firmware {
             return Err(S2Error::CapabilityUnavailable {
-                namespace: "system.update.apply".into(),
+                namespace: "system.update.install".into(),
                 host: host.to_owned(),
                 reason: "firmware update scope requires `fwupdmgr` (fwupd), which is not installed on this host".into(),
                 siblings: vec!["system.update".into()],
@@ -2711,7 +2737,7 @@ pub fn plan_system_update_steps(
 
     if steps.is_empty() {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.apply".into(),
+            namespace: "system.update.install".into(),
             host: host.to_owned(),
             reason: format!(
                 "no executable update steps available for scope `{}`",
@@ -2721,10 +2747,10 @@ pub fn plan_system_update_steps(
         });
     }
 
-    Ok((steps, false))
+    Ok(steps)
 }
 
-/// Pure/injectable implementation of `system.update.apply` supporting dry-run plans, NixOS
+/// Pure/injectable implementation of `system.update.install` supporting dry-run plans, NixOS
 /// declarative boundaries, upfront elevation checks, and single-flight async execution.
 // Inject detected managers separately so tests can exercise the live execution plan.
 #[allow(clippy::too_many_arguments)]
@@ -2732,7 +2758,7 @@ pub fn execute_system_update_run_with_managers(
     init: InitSystem,
     managers: &[PackageManagerInfo],
     has_fwupd: bool,
-    has_unattended_upgrade: bool,
+    has_python_apt: bool,
     host: &str,
     elevated: bool,
     job_mgr: &UpdateJobManager,
@@ -2742,76 +2768,98 @@ pub fn execute_system_update_run_with_managers(
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
     let backend = update_backend_for(managers, has_fwupd);
-    let (steps, is_declarative) =
-        plan_system_update_steps(managers, has_fwupd, has_unattended_upgrade, host, scope)?;
-
-    if is_declarative {
-        let reason = "NixOS manages OS updates declaratively and refuses imperative `system.update.apply`; update `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch --upgrade`".to_owned();
-        if dry_run {
+    #[cfg(unix)]
+    if dry_run
+        && !auto_reboot
+        && scope == UpdateScope::Security
+        && let Some(review) = security::review(init, managers, host)
+    {
+        return review;
+    }
+    let steps = plan_system_update_steps(managers, has_fwupd, has_python_apt, host, scope)?;
+    #[cfg(unix)]
+    let steps = if scope == UpdateScope::Security {
+        let mut checked = steps;
+        let step = &mut checked[0];
+        let args: Vec<_> = step.args.iter().map(String::as_str).collect();
+        let output = run_pkg_cmd(
+            &step.program,
+            &args,
+            &[("LC_ALL", "C")],
+            Duration::from_secs(45),
+            4096,
+        )
+        .map_err(S2Error::Adapter)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let proof = text.trim().split_once(' ').and_then(|(n, token)| {
+            (output.success && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some((n.parse::<usize>().ok()?, token))
+        });
+        let Some((count, token)) = proof else {
+            return Err(S2Error::CapabilityUnavailable{namespace:"system.update.install".into(), host:host.into(),
+                reason:"APT could not verify a closed security-only upgrade. Check trusted security indexes, holds and dependencies.".into(),
+                siblings:vec!["system.update.check".into()]});
+        };
+        step.display
+            .push_str(&format!(" ({count} selected from local indexes)"));
+        step.args[3] = token.into();
+        if !dry_run && count == 0 {
             return Ok(NamespaceReceipt {
-                namespace: "system.update.apply".into(),
+                namespace: "system.update.install".into(),
                 verb: "run".into(),
-                dry_run: true,
-                outcome: "planned_dry_run".into(),
+                dry_run: false,
+                outcome: "already_satisfied".into(),
                 backend,
-                elevation_required: true,
+                elevation_required: false,
                 elapsed_ms: 0,
                 previous: None,
-                current: Some(json!({
-                    "scope": scope.as_str(),
-                    "auto_reboot": auto_reboot,
-                    "paradigm": "declarative",
-                    "commands": ["nixos-rebuild switch --upgrade"],
-                })),
-                message: format!("[dry-run] {reason}"),
-                native_action: Some("nixos-rebuild switch --upgrade".into()),
+                current: Some(json!({"scope":"security","selected":0})),
+                message: "No eligible security upgrades in the local APT indexes.".into(),
+                native_action: None,
                 inspect_cmd: Some("s2 get update".into()),
             });
         }
-        return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.apply".into(),
-            host: host.to_owned(),
-            reason,
-            siblings: vec!["system.update".into(), "system.package.inventory".into()],
-        });
-    }
-
-    let mut command_list: Vec<String> = steps.iter().map(|s| s.display.clone()).collect();
-    if auto_reboot && let Some((_, _, reboot_cmd)) = native_power_command(init, "reboot") {
-        command_list.push(format!("if reboot_required: {reboot_cmd} (delay=5s)"));
-    }
-    let native_action = command_list.join(" && ");
+        checked
+    } else {
+        steps
+    };
     let elevation_required = steps.iter().any(|s| s.elevation_required) || auto_reboot;
-
-    if dry_run {
-        return Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: true,
-            outcome: "planned_dry_run".into(),
-            backend,
-            elevation_required,
-            elapsed_ms: 0,
-            previous: None,
-            current: Some(json!({
-                "scope": scope.as_str(),
-                "auto_reboot": auto_reboot,
-                "commands": command_list,
-                "state": "idle",
-            })),
-            message: format!(
-                "[dry-run] Would start async system update (scope={}, reboot={}) on `{host}`: `{native_action}`.",
-                scope.as_str(),
-                if auto_reboot { "if_needed" } else { "never" }
-            ),
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 watch update".into()),
+    let reboot = native_power_command(init, "reboot").filter(|_| auto_reboot);
+    if auto_reboot && reboot.is_none() {
+        return Err(S2Error::CapabilityUnavailable {
+            namespace: "system.update.install".into(),
+            host: host.into(),
+            reason: "No reboot command is available for this init system".into(),
+            siblings: vec!["system.update.check".into()],
         });
+    }
+    let plan = UpdatePlan {
+        scope,
+        backend,
+        elevation_required,
+        reboot: reboot.map(|(_, _, action)| format!("{action} (delay=5s)")),
+        steps: steps
+            .into_iter()
+            .map(|step| UpdateStep {
+                track: match step.program.as_str() {
+                    "fwupdmgr" => "firmware",
+                    "flatpak" => "flatpak",
+                    "rpm-ostree" => "os",
+                    _ => "packages",
+                },
+                display: step.display.clone(),
+                command: step,
+                proof: UpdateProof::Completed,
+            })
+            .collect(),
+    };
+    if dry_run {
+        return Ok(plan.preview(job_mgr));
     }
 
     if elevation_required && !elevated {
         return Err(S2Error::Adapter(format!(
-            "elevation required: `system.update.apply` (scope={}) requires root/sudo privileges on Linux",
+            "elevation required: `system.update.install` (scope={}) requires root/sudo privileges on Linux",
             scope.as_str()
         )));
     }
@@ -2819,131 +2867,52 @@ pub fn execute_system_update_run_with_managers(
     #[cfg(unix)]
     {
         let power_sched = Arc::clone(power_scheduler);
-        let initial_phase = format!("Starting {} update", scope.as_str());
-        let start_res = job_mgr.start_job(scope, initial_phase, move |handle| {
-            let total = steps.len().max(1);
-            for (idx, step) in steps.iter().enumerate() {
-                let pct = (10 + (idx * 80 / total)).min(95) as u8;
-                handle.set_phase("applying", step.label.clone(), Some(pct));
-                handle.push_log(format!("$ {}", step.display));
-
-                let arg_refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
-                let env_refs: Vec<(&str, &str)> = step
+        Ok(plan.run(
+            job_mgr,
+            |step, handle| {
+                let args: Vec<_> = step.args.iter().map(String::as_str).collect();
+                let env: Vec<_> = step
                     .extra_env
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-
-                match run_pkg_cmd_streaming(
-                    &step.program,
-                    &arg_refs,
-                    &env_refs,
-                    UPDATE_STEP_TIMEOUT,
-                    &handle,
-                ) {
-                    Ok(code) => {
-                        let ok = code == Some(0) || (step.allow_exit_code_2 && code == Some(2));
-                        if !ok {
-                            handle.finish_err(format!(
-                                "`{}` failed with exit code {:?}",
-                                step.display, code
-                            ));
-                            return;
+                let code =
+                    run_pkg_cmd_streaming(&step.program, &args, &env, UPDATE_STEP_TIMEOUT, handle)
+                        .map_err(|e| e.to_string())?;
+                if code == Some(0) || (step.allow_exit_code_2 && code == Some(2)) {
+                    Ok(())
+                } else {
+                    Err(format!("exit code {code:?}"))
+                }
+            },
+            || live_reboot_required().0,
+            move || {
+                let (prog, args, action) = reboot.ok_or("No reboot command")?;
+                power_sched
+                    .schedule("reboot", 5, action, move || {
+                        let result = Command::new(prog)
+                            .args(args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        if result.is_ok_and(|s| s.success()) {
+                            Ok(())
+                        } else {
+                            Err(S2Error::Adapter("Reboot request failed".into()))
                         }
-                    }
-                    Err(err) => {
-                        handle.finish_err(format!("`{}` failed: {err}", step.display));
-                        return;
-                    }
-                }
-            }
-
-            let (reboot_required, reasons) = live_reboot_required();
-            if reboot_required {
-                if let Some(first) = reasons.first() {
-                    handle.push_log(format!("Reboot required: {first}"));
-                }
-                if auto_reboot
-                    && let Some((prog, cmd_args, reboot_display)) =
-                        native_power_command(init, "reboot")
-                {
-                    handle.push_log(format!(
-                        "Scheduling automatic reboot in 5s via `{reboot_display}` (cancelable via `s2 run power.cancel`)."
-                    ));
-                    if let Err(error) = power_sched.schedule("reboot",5,reboot_display,move || {
-                        let result = Command::new(prog).args(cmd_args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-                        if result.is_ok_and(|s|s.success()) {Ok(())} else {Err(S2Error::Adapter("Reboot request failed".into()))}
-                    }) {
-                        handle.finish_err(error.to_string());
-                        return;
-                    }
-                }
-            }
-            handle.finish_ok(
-                if reboot_required {
-                    "System update completed (reboot required)"
-                } else {
-                    "System update completed"
-                },
-                reboot_required,
-            );
-        });
-
-        match start_res {
-            Ok(snap) => Ok(NamespaceReceipt {
-                namespace: "system.update.apply".into(),
-                verb: "run".into(),
-                dry_run: false,
-                outcome: if snap.error.is_some() {
-                    "failed"
-                } else if snap.finished_at_ms.is_some() {
-                    "applied"
-                } else {
-                    "started"
-                }
-                .into(),
-                backend,
-                elevation_required,
-                elapsed_ms: 0,
-                previous: None,
-                current: Some(json!(snap)),
-                message: if let Some(error) = &snap.error {
-                    format!("Update {} failed. {error}", snap.job_id)
-                } else if snap.finished_at_ms.is_some() {
-                    snap.phase.clone()
-                } else {
-                    format!(
-                        "Started update {}. Follow it on this service with watch update.",
-                        snap.job_id
-                    )
-                },
-                native_action: Some(native_action),
-                inspect_cmd: Some("s2 watch update".into()),
-            }),
-            Err(active) => Ok(NamespaceReceipt {
-                namespace: "system.update.apply".into(),
-                verb: "run".into(),
-                dry_run: false,
-                outcome: "already_running".into(),
-                backend,
-                elevation_required,
-                elapsed_ms: 0,
-                previous: None,
-                current: Some(json!(active)),
-                message: format!(
-                    "Update job `{}` is already running (phase: {}); follow with `s2 watch update`.",
-                    active.job_id, active.phase
-                ),
-                native_action: Some(native_action),
-                inspect_cmd: Some("s2 watch update".into()),
-            }),
-        }
+                    })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        ))
     }
     #[cfg(not(unix))]
     {
         let _ = (job_mgr, power_scheduler);
+        let native_action = plan.native_action();
         Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.apply".into(),
+            namespace: "system.update.install".into(),
             host: host.to_owned(),
             reason: format!(
                 "live Linux system update execution (`{native_action}`) is only available on Linux hosts"
@@ -2953,7 +2922,7 @@ pub fn execute_system_update_run_with_managers(
     }
 }
 
-/// Live entrypoint for `system.update.apply`.
+/// Live entrypoint for `system.update.install`.
 // Keep the scheduler and job manager separate from the public update options.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_system_update_run(
@@ -2972,7 +2941,7 @@ pub fn execute_system_update_run(
         init,
         &managers,
         sig.has_fwupdmgr,
-        sig.has_unattended_upgrade,
+        sig.has_python_apt,
         host,
         elevated,
         job_mgr,
@@ -3004,70 +2973,22 @@ fn run_pkg_cmd(
     max_stdout_bytes: usize,
 ) -> Result<PkgCmdOutput, String> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.take(max_stdout_bytes as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(128 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!(
-                        "`{program}` timed out after {}ms",
-                        timeout.as_millis()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(format!("failed waiting for `{program}`: {e}"));
-            }
-        }
-    };
-
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-
+    cmd.args(args).envs(extra_env.iter().copied());
+    let out = s2_engine::finite::unix_capture(
+        cmd,
+        s2_engine::finite::Limits {
+            timeout,
+            stdout: max_stdout_bytes,
+            stderr: 128 * 1024,
+        },
+        |_, _| {},
+    )
+    .map_err(|e| format!("{program} failed ({e})"))?;
     Ok(PkgCmdOutput {
-        success: status.success(),
-        exit_code: status.code(),
-        stdout,
-        stderr,
+        success: out.status.success(),
+        exit_code: out.status.code(),
+        stdout: out.stdout,
+        stderr: out.stderr,
     })
 }
 
@@ -3080,69 +3001,10 @@ fn run_pkg_cmd_streaming(
     handle: &s2_engine::UpdateJobHandle,
 ) -> Result<Option<i32>, String> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let h_out = handle.clone();
-    let out_thread = thread::spawn(move || {
-        if let Some(pipe) = stdout_pipe {
-            let reader = BufReader::new(pipe);
-            for line in reader.lines().map_while(Result::ok) {
-                h_out.push_log(line);
-            }
-        }
-    });
-    let h_err = handle.clone();
-    let err_thread = thread::spawn(move || {
-        if let Some(pipe) = stderr_pipe {
-            let reader = BufReader::new(pipe);
-            for line in reader.lines().map_while(Result::ok) {
-                h_err.push_log(line);
-            }
-        }
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
-                    return Err(format!(
-                        "`{program}` timed out after {}s",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_thread.join();
-                let _ = err_thread.join();
-                return Err(format!("failed waiting for `{program}`: {e}"));
-            }
-        }
-    };
-
-    let _ = out_thread.join();
-    let _ = err_thread.join();
-    Ok(status.code())
+    cmd.args(args).envs(extra_env.iter().copied());
+    handle
+        .run_command(cmd, timeout)
+        .map(|(exit, _)| exit.code())
 }
 
 // ============================================================================
@@ -3810,11 +3672,20 @@ org.mozilla.firefox\t133.0.3\tx86_64\tFast, Private & Safe Web Browser\n";
             vec!["apt list --upgradable", "fwupdmgr get-updates --json"]
         );
 
-        let (sec_steps, is_decl) =
-            plan_system_update_steps(&apt, true, true, "ubuntu", UpdateScope::Security).unwrap();
-        assert!(!is_decl);
-        assert_eq!(sec_steps.len(), 2);
-        assert_eq!(sec_steps[1].display, "unattended-upgrade -v");
+        assert!(matches!(
+            plan_system_update_steps(&apt, true, false, "fixture", UpdateScope::Security),
+            Err(S2Error::CapabilityUnavailable { .. })
+        ));
+        let only =
+            plan_system_update_steps(&apt, true, true, "fixture", UpdateScope::Security).unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].program, "/usr/bin/python3");
+        assert_eq!(only[0].args.last().unwrap(), "preview");
+        let mut other = apt.clone();
+        other[0].name = "pacman".into();
+        assert!(
+            plan_system_update_steps(&other, true, true, "fixture", UpdateScope::Security).is_err()
+        );
 
         // Pacman without checkupdates falls back cleanly to read-only `pacman -Qu` (never `-Sy`)
         let pac = detect_package_managers_from_signals(&PackageProbeSignals {
@@ -3840,7 +3711,7 @@ AvailableUpdate:\n\
         let diff_pkgs = parse_rpm_ostree_check(ostree_diff, "x86_64");
         assert_eq!(diff_pkgs.len(), 2);
         assert_eq!(diff_pkgs[0].name, "kernel");
-        assert!(diff_pkgs[0].security);
+        assert!(diff_pkgs.iter().all(|p| !p.security));
         assert_eq!(diff_pkgs[1].name, "openssl");
 
         // Active running job overrides idle state in assemble_system_update_status

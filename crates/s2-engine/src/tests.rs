@@ -6,8 +6,8 @@ use futures_util::StreamExt;
 use s2_spec::{Archetype, DEFAULT_FLEET_MAX_CONCURRENCY, FleetPeerStatus, ResourceWireQuery};
 use s2_spec::{
     BusFamily, DeviceClass, DeviceExport, DeviceRecord, KoiRouteInfo, MemoryPool, MetricSample,
-    PortForm, ProcessRecord, RawDeviceAtom, RawServiceAtom, ServiceExposure, ServiceKind,
-    ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb,
+    PortForm, ProcessRecord, RawDeviceAtom, RawServiceAtom, ReceiptOutcome, ServiceExposure,
+    ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode, ServiceStatus,
     SocketBinding, StorageVolume, StreamEventKind,
 };
 use serde_json::json;
@@ -286,12 +286,12 @@ fn shell_native_linq_queries_across_domains() {
 }
 
 #[test]
-fn service_mutation_dry_run_both_word_orders_and_then_watch_gating() {
+fn service_plan_key_spellings_and_then_watch_gating() {
     let engine = fixture_engine();
 
-    // `<id> <verb> --dry-run`
+    // Slash keys are the short spelling.
     match engine
-        .execute_str("this run service/Spooler.restart --dry-run")
+        .execute_str("this service/Spooler plan restart")
         .unwrap()
     {
         S2Response::Mutation(r) => {
@@ -310,7 +310,7 @@ fn service_mutation_dry_run_both_word_orders_and_then_watch_gating() {
 
     // `start` and `stop` native_action formatting
     match engine
-        .execute_str("this run service/Spooler.start --dry-run")
+        .execute_str("this service/Spooler plan start")
         .unwrap()
     {
         S2Response::Mutation(r) => {
@@ -320,7 +320,7 @@ fn service_mutation_dry_run_both_word_orders_and_then_watch_gating() {
         other => panic!("expected Mutation, got {other:?}"),
     }
     match engine
-        .execute_str("this run service/Spooler.stop --dry-run")
+        .execute_str("this service/Spooler plan stop")
         .unwrap()
     {
         S2Response::Mutation(r) => {
@@ -330,9 +330,9 @@ fn service_mutation_dry_run_both_word_orders_and_then_watch_gating() {
         other => panic!("expected Mutation, got {other:?}"),
     }
 
-    // `<verb> <id> plan`
+    // Bracket keys address the same service.
     match engine
-        .execute_str("this run service/Spooler.restart plan")
+        .execute_str("this service[Spooler] plan restart")
         .unwrap()
     {
         S2Response::Mutation(r) => {
@@ -344,10 +344,10 @@ fn service_mutation_dry_run_both_word_orders_and_then_watch_gating() {
         other => panic!("expected Mutation, got {other:?}"),
     }
 
-    // `service <id> <verb> --dry-run then watch ...` skips WatchRequired when dry_run
+    // `service/<id> plan <verb> then watch ...` skips WatchRequired when dry_run
     match engine
         .execute_str(
-            "this run service/Spooler.restart --dry-run then watch service/Spooler where status=up within 5s",
+            "this service/Spooler plan restart then watch service/Spooler where status=up within 5s",
         )
         .unwrap()
     {
@@ -569,39 +569,19 @@ impl RuntimeAdapter for FlappingServiceAdapter {
         FixtureAdapter.processes()
     }
 
-    fn service_verb(
+    fn service_operation(
         &self,
-        id: &str,
-        verb: ServiceVerb,
-        dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
-        Ok(MutationReceipt {
-            domain: "system.service.inventory".into(),
-            entity_id: id.to_owned(),
-            verb: verb.as_str().into(),
-            dry_run,
-            outcome: ReceiptOutcome::converged,
-            converged: true,
-            backend: "mock".into(),
-            elevation_required: false,
-            pre_status: "down".into(),
-            post_status: "up".into(),
-            expected_status: verb.expected_post_state_label().into(),
-            elapsed_ms: 5,
-            blast_radius_count: 0,
-            blast_radius: Vec::new(),
-            impact: None,
-            horizontal_routes: Vec::new(),
-            message: "restarted".into(),
-            native_action: match verb {
-                ServiceVerb::start => format!("sc.exe start {id}"),
-                ServiceVerb::stop => format!("sc.exe stop {id}"),
-                ServiceVerb::restart => format!("sc.exe stop {id} && sc.exe start {id}"),
-                ServiceVerb::enable => format!("sc.exe config {id} start= auto"),
-                ServiceVerb::disable => format!("sc.exe config {id} start= disabled"),
-            },
-            inspect_native: format!("sc.exe qc {id}"),
-        })
+        svc: &s2_spec::ServiceRecord,
+        verb: s2_spec::ServiceVerb,
+    ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+        FixtureAdapter.service_operation(svc, verb)
+    }
+    fn dispatch_service(
+        &self,
+        _: &s2_spec::ServiceRecord,
+        _: s2_spec::ServiceVerb,
+    ) -> crate::adapter::ServiceDispatch {
+        Ok(crate::adapter::ServiceObservation::Poll)
     }
 
     fn wait_service_event(&self, _timeout: Duration) -> bool {
@@ -643,7 +623,7 @@ async fn watch_stream_detects_changed_fields_and_mutate_then_watch_converges() {
     // Non-dry-run elevated mutation followed by convergence watch produces Mutation + WatchRequired
     let resp = engine
         .execute_str(
-            "this run service/Spooler.restart then watch service/Spooler where status=up within 2s every 20ms",
+            "this service/Spooler do restart then watch service/Spooler where status=up within 2s every 20ms",
         )
         .unwrap();
     match resp {
@@ -656,7 +636,11 @@ async fn watch_stream_detects_changed_fields_and_mutate_then_watch_converges() {
         other => panic!("expected Batch with Mutation + WatchRequired, got {other:?}"),
     }
 
-    // Watch with --no-initial detects exact changed_fields when status transitions down -> up
+    // Begin a separate replay. Inspection and convergence consumed the first transition.
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FlappingServiceAdapter {
+        polls: AtomicUsize::new(0),
+    })));
+    // Watch with no_initial detects exact changed_fields when status transitions down -> up
     let spec = WatchSpec {
         temporal: None,
         domain: ResourcePath::SERVICE_INVENTORY,
@@ -728,9 +712,9 @@ fn where_precedence_parens_string_ops_in_null_and_json_roundtrip() {
         other => panic!("expected QueryResult, got {other:?}"),
     }
 
-    // Suffix watch form `[this] <domain> watch ...` & duration parsing & `--changes-only` alias
+    // Suffix watch form `[this] <domain> watch ...` & duration parsing & `changes_only` alias
     match parse_command_str(
-        "this system.service.inventory watch where status=up select status,pid take 2 within 1m every 500ms --changes-only",
+        "this system.service.inventory watch where status=up select status,pid take 2 within 1m every 500ms changes_only",
     )
     .unwrap()
     {
@@ -838,9 +822,9 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
         other => panic!("expected QueryResult, got {other:?}"),
     }
 
-    // 2. `enable` and `disable` `--dry-run` in both word orders + `blast_radius` on RpcSs
+    // 2. `enable` and `disable` previews + `blast_radius` on RpcSs
     match engine
-        .execute_str("this run service/RpcSs.disable --dry-run")
+        .execute_str("this service/RpcSs plan disable")
         .unwrap()
     {
         S2Response::Mutation(r) => {
@@ -868,7 +852,7 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
         other => panic!("expected Mutation, got {other:?}"),
     }
     match engine
-        .execute_str("this run service/Spooler.enable --dry-run")
+        .execute_str("this service/Spooler plan enable")
         .unwrap()
     {
         S2Response::Mutation(r) => {
@@ -882,10 +866,7 @@ fn services_having_dependencies_enable_disable_blast_radius_and_enriched_doctor(
         }
         other => panic!("expected Mutation, got {other:?}"),
     }
-    match engine
-        .execute_str("this run service/RpcSs.stop --dry-run")
-        .unwrap()
-    {
+    match engine.execute_str("this service/RpcSs plan stop").unwrap() {
         S2Response::Mutation(r) => {
             assert_eq!(r.blast_radius_count, 1);
             assert_eq!(r.blast_radius, vec!["Dhcp".to_owned()]);
@@ -1180,6 +1161,18 @@ fn host_snapshot_and_diff_end_to_end() {
         other => panic!("expected Diff, got {other:?}"),
     }
 
+    let mut legacy = serde_json::to_value(&snap).unwrap();
+    legacy.as_object_mut().unwrap().remove("coverage");
+    fs::write(&tmp_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let legacy_error = engine
+        .execute_str(&format!("this diff \"{path_str}\""))
+        .unwrap_err();
+    assert!(legacy_error.to_string().contains("Capture a new baseline"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&tmp_path).unwrap()).unwrap(),
+        legacy
+    );
+
     // Mutate baseline file slightly to verify drift reporting
     let mut modified = snap;
     modified.dram_used_mb -= 512;
@@ -1333,10 +1326,7 @@ fn implicit_and_explicit_this_parse_and_execute_identically() {
             "system.service.inventory having dependencies where target=RpcSs",
             "this system.service.inventory having dependencies where target=RpcSs",
         ),
-        (
-            "run service/RpcSs.stop --dry-run",
-            "this run service/RpcSs.stop --dry-run",
-        ),
+        ("service/RpcSs plan stop", "this service/RpcSs plan stop"),
         (
             "watch system.service.inventory where status=up take 2 within 3s",
             "this watch system.service.inventory where status=up take 2 within 3s",
@@ -1370,10 +1360,7 @@ fn implicit_and_explicit_this_parse_and_execute_identically() {
             "system.device.inventory where bus.bottlenecked orderby id asc",
             "this system.device.inventory where bus.bottlenecked orderby id asc",
         ),
-        (
-            "run service/RpcSs.stop --dry-run",
-            "this run service/RpcSs.stop --dry-run",
-        ),
+        ("service/RpcSs plan stop", "this service/RpcSs plan stop"),
     ] {
         let mut resp_clean = engine.execute_str(clean).unwrap();
         let mut resp_explicit = engine.execute_str(explicit).unwrap();
@@ -1423,6 +1410,7 @@ fn roster_self_query_never_opens_a_member_tunnel() {
     for cmd in [
         "fleet/all system.metric.inventory select id,current_value",
         "fleet/garden card",
+        "fleet/all service.inventory where id=Spooler plan restart",
     ] {
         let S2Response::FleetResult {
             results, failures, ..
@@ -1433,26 +1421,43 @@ fn roster_self_query_never_opens_a_member_tunnel() {
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(results.len(), 1);
     }
-    for (cmd, reason) in [
-        (
-            "fleet/all set power.policy awake",
-            s2_spec::FleetFailureKind::CapabilityUnavailable,
-        ),
-        (
-            "fleet/garden set power.policy restore --apply",
-            s2_spec::FleetFailureKind::PolicyDenied,
-        ),
-    ] {
-        let S2Response::FleetResult { failures, .. } = engine
-            .for_caller(TrustRing::Local, true)
-            .execute_str(cmd)
-            .unwrap()
-        else {
-            panic!("expected fleet result")
-        };
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, reason);
-    }
+    let scoped = engine.for_caller(TrustRing::Local, true);
+    let S2Response::FleetResult {
+        results, failures, ..
+    } = scoped
+        .execute_str("fleet/all update plan install scope=security")
+        .unwrap()
+    else {
+        panic!("expected fleet preview")
+    };
+    assert!(failures.is_empty());
+    assert_eq!(results.len(), 1);
+    let S2Response::NamespaceReceipt(receipt) = &results[0].response else {
+        panic!("expected local receipt")
+    };
+    assert!(receipt.dry_run);
+    assert_eq!(receipt.current.as_ref().unwrap()["scope"], "security");
+    assert!(matches!(
+        scoped.execute_str("fleet/all update do install scope=security"),
+        Err(S2Error::PolicyDenied(_))
+    ));
+    let preview = scoped
+        .execute_str("fleet/all power.policy plan awake")
+        .unwrap();
+    assert!(preview.action_failed());
+    let S2Response::FleetResult { failures, .. } = preview else {
+        panic!("expected fleet result")
+    };
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].kind,
+        s2_spec::FleetFailureKind::CapabilityUnavailable
+    );
+    // A caller-level denial precedes discovery, including a verified self slot.
+    assert!(matches!(
+        scoped.execute_str("fleet/garden power.policy do restore"),
+        Err(S2Error::PolicyDenied(_))
+    ));
     let report = engine
         .recommend_workload("all", WorkloadSpec::for_profile(WorkloadProfile::Build))
         .unwrap();
@@ -1577,40 +1582,12 @@ impl RuntimeAdapter for SocketServiceAdapter {
         FixtureAdapter.processes()
     }
 
-    fn service_verb(
+    fn service_operation(
         &self,
-        id: &str,
-        verb: ServiceVerb,
-        dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
-        let svcs = self.services(Some(id))?;
-        let Some(svc) = svcs.first() else {
-            return Err(S2Error::NotFound {
-                domain: "system.service.inventory".into(),
-                id: id.to_owned(),
-            });
-        };
-        Ok(MutationReceipt {
-            domain: "system.service.inventory".into(),
-            entity_id: svc.id.clone(),
-            verb: verb.as_str().into(),
-            dry_run,
-            outcome: ReceiptOutcome::planned_dry_run,
-            converged: false,
-            backend: "mock/scm".into(),
-            elevation_required: true,
-            pre_status: format!("{:?}", svc.status),
-            post_status: format!("{:?}", svc.status),
-            expected_status: verb.expected_post_state_label().into(),
-            elapsed_ms: 0,
-            blast_radius_count: 0,
-            blast_radius: Vec::new(),
-            impact: None,
-            horizontal_routes: Vec::new(),
-            message: "dry-run".into(),
-            native_action: format!("sc.exe {} {}", verb.as_str(), svc.id),
-            inspect_native: format!("sc.exe qc {}", svc.id),
-        })
+        svc: &s2_spec::ServiceRecord,
+        verb: s2_spec::ServiceVerb,
+    ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+        FixtureAdapter.service_operation(svc, verb)
     }
 }
 
@@ -1853,10 +1830,7 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
     }
 
     // 4. MutationReceipt.horizontal_routes populated for runtime service (`docker`) -> all local routes
-    match engine
-        .execute_str("run service/docker.restart --dry-run")
-        .unwrap()
-    {
+    match engine.execute_str("service/docker plan restart").unwrap() {
         S2Response::Mutation(receipt) => {
             assert_eq!(receipt.horizontal_routes.len(), 2);
             assert!(
@@ -1876,10 +1850,7 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
     }
 
     // 5. MutationReceipt.horizontal_routes populated via listening socket PID match (`my-api` owns PID 4242 -> port 7722)
-    match engine
-        .execute_str("run service/my-api.stop --dry-run")
-        .unwrap()
-    {
+    match engine.execute_str("service/my-api plan stop").unwrap() {
         S2Response::Mutation(receipt) => {
             assert_eq!(receipt.horizontal_routes.len(), 1);
             assert!(receipt.horizontal_routes[0].contains("https://substrate.node-zero.internal"));
@@ -1888,10 +1859,7 @@ fn explain_and_card_and_mutation_blast_radius_with_koi_connected() {
     }
 
     // 6. Unrelated service (`EventLog`) has empty horizontal_routes
-    match engine
-        .execute_str("run service/EventLog.restart --dry-run")
-        .unwrap()
-    {
+    match engine.execute_str("service/EventLog plan restart").unwrap() {
         S2Response::Mutation(receipt) => {
             assert!(receipt.horizontal_routes.is_empty());
         }
@@ -2041,7 +2009,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         other => panic!("expected NamespaceRead, got {other:?}"),
     }
     match engine
-        .execute_str("set playback[stereo-mix].volume 0.45 --dry-run")
+        .execute_str("plan set playback[stereo-mix].volume 0.45")
         .unwrap()
     {
         S2Response::NamespaceReceipt(rec) => {
@@ -2067,7 +2035,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         other => panic!("expected Query Ref validation error, got {other:?}"),
     }
     match engine
-        .execute_str("this set audio.playback.default stereo-mix --dry-run")
+        .execute_str("this plan set audio.playback.default stereo-mix")
         .unwrap()
     {
         S2Response::NamespaceReceipt(rec) => {
@@ -2105,7 +2073,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
 
     // 6. Clock action with dry-run & elevation_required
     match engine
-        .execute_str("run clock.sync ntp.service.org --dry-run")
+        .execute_str("clock plan sync ntp.service.org")
         .unwrap()
     {
         S2Response::NamespaceReceipt(rec) => {
@@ -2174,7 +2142,7 @@ fn tier0_namespaces_get_set_run_describe_and_collections() {
         }
         other => panic!("expected NamespaceReceipt, got {other:?}"),
     }
-    match engine.execute_str("run clipboard.clear").unwrap() {
+    match engine.execute_str("clipboard do clear").unwrap() {
         S2Response::NamespaceReceipt(rec) => {
             assert_eq!(rec.namespace, "system.clipboard.clear");
             assert_eq!(rec.outcome, "applied");
@@ -2215,7 +2183,7 @@ fn capability_unavailable_enriches_siblings_and_fleet_routes_namespaces() {
             matches!(engine.execute_str(&format!("get {target}")),Err(S2Error::Parse{message,hint}) if message.contains(target)&&hint.contains("describe"))
         );
     }
-    // Fleet routing for `fleet/all get clock` and `fleet/test-01 set audio.playback.volume 0.5 --dry-run`
+    // Fleet routing for `fleet/all get clock` and `fleet/test-01 plan set audio.playback.volume 0.5`
     match engine.execute_str("fleet/all get clock").unwrap() {
         S2Response::FleetResult {
             queried_hosts,
@@ -2231,7 +2199,7 @@ fn capability_unavailable_enriches_siblings_and_fleet_routes_namespaces() {
         other => panic!("expected FleetResult, got {other:?}"),
     }
     match engine
-        .execute_str("fleet/test-01 set audio.playback.volume 0.5 --dry-run")
+        .execute_str("fleet/test-01 plan set audio.playback.volume 0.5")
         .unwrap()
     {
         S2Response::FleetResult {
@@ -2480,13 +2448,12 @@ fn audio_tap_hub_shares_single_tap_and_stops_on_last_drop() {
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -3387,13 +3354,12 @@ async fn stream_watch_namespace_os_pushed_deltas_via_wait_namespace_event() {
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -3617,13 +3583,12 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -3692,9 +3657,7 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
             }
 
             if attempt == 1 {
-                return Err(S2Error::Adapter(
-                    "AUDCLNT_E_DEVICE_INVALIDATED: audio device invalidated".into(),
-                ));
+                return Err(S2Error::AudioInterrupted("capture interrupted".into()));
             }
 
             let info = AudioCaptureInfo {
@@ -3916,13 +3879,12 @@ async fn system_events_stream_filters_os_push_events_with_low_latency_and_take()
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -4121,13 +4083,12 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -4264,13 +4225,12 @@ async fn system_events_reconciles_live_diffs_without_initial_flood_and_recovers_
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
-            v: s2_spec::ServiceVerb,
-            d: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, v, d)
+            svc: &s2_spec::ServiceRecord,
+            verb: s2_spec::ServiceVerb,
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -4446,13 +4406,12 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
-            verb: ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+            svc: &s2_spec::ServiceRecord,
+            verb: s2_spec::ServiceVerb,
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -4480,8 +4439,20 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
                 "linux/timedatectl",
                 "linux/wl-clipboard",
             );
-            caps.extend(display_namespace_descriptors("linux/headless"));
+            caps.extend(display_namespace_descriptors("fixture/display"));
+            for d in &mut caps {
+                if d.namespace.starts_with("system.display")
+                    || d.namespace.starts_with("system.audio")
+                {
+                    d.availability.session_available = Some(false);
+                }
+                if d.namespace.starts_with("system.appearance") {
+                    d.availability.implemented = false;
+                    d.backend = "fixture/appearance".into();
+                }
+            }
             caps.push(NamespaceDescriptor {
+                actions: vec![],
                 ops: Vec::new(),
                 namespace: "system.power.reboot".into(),
                 monikers: "power".into(),
@@ -4494,7 +4465,7 @@ fn s2_04_capability_reconciliation_unifies_describe_capabilities_setup_and_card(
                 backend: "linux/logind".into(),
                 summary: "Reboot host".into(),
                 elevation_required: true,
-                example: "s2 run power.reboot --dry-run".into(),
+                example: "s2 power plan reboot".into(),
                 params: Vec::new(),
                 item_properties: Vec::new(),
             });
@@ -5547,13 +5518,12 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -5673,10 +5643,10 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
         }
     }
 
-    // 3. `set system.host.name new-node --dry-run` and moniker `set hostname new-node --dry-run`
+    // 3. `plan set system.host.name new-node` and moniker `plan set hostname new-node`
     for cmd in [
-        "set system.host.name new-node --dry-run",
-        "set hostname new-node --dry-run",
+        "plan set system.host.name new-node",
+        "plan set hostname new-node",
     ] {
         let resp = engine.execute_str(cmd).expect(cmd);
         match resp {
@@ -5710,7 +5680,7 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
         other => panic!("expected NamespaceReceipt, got {other:?}"),
     }
     let noop_dry = engine
-        .execute_str("set system.host.name node-zero --dry-run")
+        .execute_str("plan set system.host.name node-zero")
         .expect("no-op dry-run");
     match noop_dry {
         S2Response::NamespaceReceipt(rec) => {
@@ -5722,12 +5692,12 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
 
     // 5. Invalid hostnames rejected cleanly (RFC-1123 + shell metacharacters + extra args)
     for bad_cmd in [
-        "set system.host.name \"bad;rm -rf /\" --dry-run",
-        "set system.host.name \"-bad\" --dry-run",
+        "plan set system.host.name \"bad;rm -rf /\"",
+        "plan set system.host.name \"-bad\"",
         "set system.host.name -bad",
         "set system.host.name a.b",
-        "set system.host.name bad- --dry-run",
-        "set system.host.name foo bar --dry-run",
+        "plan set system.host.name bad-",
+        "plan set system.host.name foo bar",
     ] {
         let err = engine
             .execute_str(bad_cmd)
@@ -5761,7 +5731,8 @@ fn isolated_engines_share_wake_targets_only_with_their_own_clones() {
     let first = S2Engine::isolated(Arc::new(FixtureAdapter));
     first
         .wol_cache()
-        .record_host_nics("peer", None, &first.adapter().wol_nics().unwrap());
+        .record_host_nics("peer", None, &first.adapter().wol_nics().unwrap())
+        .unwrap();
     assert!(first.clone().wol_cache().lookup_hostname("peer").is_some());
     let second = S2Engine::isolated(Arc::new(FixtureAdapter));
     assert!(second.wol_cache().list().is_empty());
@@ -5773,7 +5744,8 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
     assert!(engine.wol_cache().list().is_empty());
     engine
         .wol_cache()
-        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap());
+        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap())
+        .unwrap();
 
     // 1. Power status, reboot_required, and WoL NICs
     match engine.execute_str("get power").unwrap() {
@@ -5807,12 +5779,12 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
 
     // 2. Power dry-run actions (reboot, shutdown, suspend, cancel, wake by cached hostname)
     for cmd in [
-        "run power.reboot delay=15s --dry-run",
-        "run power.shutdown delay=5s --dry-run",
-        "run power.suspend --dry-run",
-        "run power.cancel --dry-run",
-        "run power.wake node-zero --dry-run",
-        "run power.wake aa:bb:cc:dd:ee:01 --dry-run",
+        "power plan reboot delay=15s",
+        "power plan shutdown delay=5s",
+        "power plan suspend",
+        "power plan cancel",
+        "power plan wake node-zero",
+        "power plan wake aa:bb:cc:dd:ee:01",
     ] {
         match engine.execute_str(cmd).expect(cmd) {
             S2Response::NamespaceReceipt(rec) => {
@@ -5832,7 +5804,7 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
         other => panic!("expected NamespaceRead, got {other:?}"),
     }
     assert!(matches!(
-        engine.execute_str("run session.lock --dry-run").unwrap(),
+        engine.execute_str("session plan lock").unwrap(),
         S2Response::NamespaceReceipt(_)
     ));
 
@@ -5854,9 +5826,7 @@ fn slice1_power_session_substrate_and_wol_end_to_end() {
         other => panic!("expected NamespaceRead, got {other:?}"),
     }
     assert!(matches!(
-        engine
-            .execute_str("run substrate.restart --dry-run")
-            .unwrap(),
+        engine.execute_str("substrate plan restart").unwrap(),
         S2Response::NamespaceReceipt(_)
     ));
 }
@@ -5868,10 +5838,10 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
 
     // 1. `fleet/<target>` canonical prefix parses identically to `fleet/<target>`
     assert_eq!(
-        parse_command_str("fleet/all run update.apply --dry-run").unwrap(),
+        parse_command_str("fleet/all update plan install").unwrap(),
         S2Command::FleetExec {
             target_host: "all".into(),
-            inner_cmd: "run update.apply --dry-run".into(),
+            inner_cmd: "update plan install".into(),
         }
     );
     assert_eq!(
@@ -5927,12 +5897,12 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
 
     // 4. Dry-run package & update actions
     for cmd in [
-        "run package.refresh --dry-run",
-        "run package.upgrade --dry-run",
-        "run package.install ripgrep --dry-run",
-        "run package.remove ripgrep --dry-run",
-        "run update.check --dry-run",
-        "run update.apply scope=software --dry-run",
+        "package plan refresh",
+        "package plan upgrade",
+        "package plan install ripgrep",
+        "package plan remove ripgrep",
+        "update plan check",
+        "update plan install scope=software",
     ] {
         match engine.execute_str(cmd).expect(cmd) {
             S2Response::NamespaceReceipt(rec) => {

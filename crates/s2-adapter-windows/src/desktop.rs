@@ -1,6 +1,4 @@
-use crate::{
-    HOST_LABEL, WindowsAdapter, appearance, audio, clipboard, clock, display, events, system_name,
-};
+use crate::{HOST_LABEL, WindowsAdapter, appearance, audio, clipboard, clock, display, events};
 use s2_engine::{DesktopAdapter, S2Error};
 use s2_spec::{
     AudioDeviceRecord, AudioDirection, ClipboardMimeEntry, DisplayMonitorRecord, NamespaceAccess,
@@ -25,9 +23,6 @@ pub fn namespace_get(
     }
 
     match path.canonical.as_str() {
-        // ---- system.host.name ----
-        "system.host.name" => Ok(system_name::get_system_name_report()),
-
         // ---- system.audio ----
         "system.audio" => audio::get_audio_subtree(),
         "system.audio.playback.volume" => audio::get_default_volume(),
@@ -85,9 +80,6 @@ pub fn namespace_set(
     }
 
     match path.canonical.as_str() {
-        // ---- system.host.name ----
-        "system.host.name" => system_name::set_system_name(args, dry_run),
-
         // ---- system.audio ----
         "system.audio.playback.volume" => audio::set_default_volume(args, dry_run),
         "system.audio.playback.muted" => audio::set_default_muted(args, dry_run),

@@ -766,34 +766,9 @@ const AUDIO_REATTACH_MAX_ATTEMPTS: usize = 5;
 const AUDIO_REATTACH_BACKOFF: Duration = Duration::from_millis(250);
 const AUDIO_REATTACH_POLL_STEP: Duration = Duration::from_millis(25);
 
-/// Returns `true` when an audio capture error looks transient and recoverable via re-attach
-/// (e.g. Bluetooth headset disconnect, default endpoint switch, `AUDCLNT_E_DEVICE_INVALIDATED`,
-/// or `pw-record`/`parec` broken pipe / EOF).
+/// Retry only a missing endpoint or an explicit provider interruption.
 pub fn is_recoverable_audio_error(err: &S2Error) -> bool {
-    match err {
-        S2Error::CapabilityUnavailable { .. } | S2Error::PolicyDenied(_) => false,
-        S2Error::NotFound { .. } => true,
-        other => {
-            let msg = other.to_string().to_ascii_lowercase();
-            if msg.contains("permission denied")
-                || msg.contains("access denied")
-                || msg.contains("not supported")
-                || msg.contains("unauthorized")
-            {
-                return false;
-            }
-            msg.contains("invalidated")
-                || msg.contains("disconnected")
-                || msg.contains("re-attach")
-                || msg.contains("reattach")
-                || msg.contains("endpoint")
-                || msg.contains("broken pipe")
-                || msg.contains("eof")
-                || msg.contains("device")
-                || msg.contains("not found")
-                || msg.contains("busy")
-        }
-    }
+    matches!(err, S2Error::NotFound { .. } | S2Error::AudioInterrupted(_))
 }
 
 fn sleep_interruptible(total: Duration, step: Duration, stop: &AtomicBool) -> bool {

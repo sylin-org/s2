@@ -4,7 +4,6 @@ use crate::audio::{get_audio_namespace, set_audio_namespace};
 use crate::capabilities::{build_capabilities, capability_unavailable};
 use crate::clock::{get_clock_namespace, run_clock_sync, set_clock_namespace};
 use crate::console::TtyAppearanceState;
-use crate::hostname::{get_system_name, set_system_name};
 use crate::probe::{CachedProbe, resolve_probe};
 use s2_engine::S2Error;
 use s2_spec::{NamespacePath, NamespaceReadReport, NamespaceReceipt};
@@ -16,10 +15,6 @@ pub fn namespace_get(
     host: &str,
     path: &NamespacePath,
 ) -> Result<NamespaceReadReport, S2Error> {
-    if matches!(path.canonical.as_str(), "system.host.name") {
-        return get_system_name();
-    }
-
     let probe = resolve_probe(cache);
     if crate::clipboard::owns(&path.canonical) {
         return Err(crate::clipboard::unavailable(&probe, host, &path.canonical));
@@ -63,10 +58,6 @@ pub fn namespace_set(
     args: &[String],
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if matches!(path.canonical.as_str(), "system.host.name") {
-        return set_system_name(host, args, dry_run);
-    }
-
     let probe = resolve_probe(cache);
     if crate::clipboard::owns(&path.canonical) {
         return Err(crate::clipboard::unavailable(&probe, host, &path.canonical));

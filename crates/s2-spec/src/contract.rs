@@ -4,7 +4,7 @@ pub use linqr_codec::WireFormat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Error, Clone, Serialize, Deserialize)]
+#[derive(Debug, Error, Clone, PartialEq, Serialize, Deserialize)]
 pub enum S2Error {
     #[error("parse error: {message} (hint: {hint})")]
     Parse { message: String, hint: String },
@@ -35,6 +35,15 @@ pub enum S2Error {
 
     #[error("policy denied `{}` on `{}`: {} (hint: {})", .0.verb, .0.namespace, .0.message, .0.hint)]
     PolicyDenied(Box<PolicyDenial>),
+
+    #[error("{message}")]
+    Peer {
+        kind: crate::FleetFailureKind,
+        message: String,
+    },
+
+    #[error("audio interrupted: {0}")]
+    AudioInterrupted(String),
 
     #[error("adapter error: {0}")]
     Adapter(String),

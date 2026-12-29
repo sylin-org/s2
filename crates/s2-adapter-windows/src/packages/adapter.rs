@@ -1,4 +1,8 @@
+use super::pinned;
 use crate::*;
+use s2_engine::adapter::{
+    SelectedPackageUpdatePlan, UpdateReadback, UpdateTarget, unsupported_updates,
+};
 
 impl PackagesAdapter for WindowsAdapter {
     fn package_managers(&self) -> Result<Vec<PackageManagerInfo>, S2Error> {
@@ -33,7 +37,38 @@ impl PackagesAdapter for WindowsAdapter {
     }
 
     fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
-        packages::list_package_updates()
+        let mut rows: Vec<PackageRecord> = pinned(serde_json::json!({"inventory":true}))?;
+        if packages::find_winget_exe().is_some() {
+            rows.extend(packages::list_package_updates()?);
+        }
+        Ok(rows)
+    }
+
+    fn pinned_update_managers(&self) -> &'static [&'static str] {
+        &["wua"]
+    }
+
+    fn plan_selected_updates(
+        &self,
+        targets: &[UpdateTarget],
+    ) -> Result<SelectedPackageUpdatePlan, S2Error> {
+        if targets.is_empty() || targets.iter().any(|t| t.manager != "wua") {
+            return Err(unsupported_updates("windows"));
+        }
+        pinned(serde_json::json!({"targets":targets}))
+    }
+
+    fn install_selected_updates(
+        &self,
+        plan: &SelectedPackageUpdatePlan,
+    ) -> Result<UpdateReadback, S2Error> {
+        if plan.targets.is_empty()
+            || !plan.blocked.is_empty()
+            || plan.targets.iter().any(|t| t.manager != "wua")
+        {
+            return Err(unsupported_updates("windows"));
+        }
+        pinned(serde_json::json!({"execute":plan}))
     }
 
     fn package_action(

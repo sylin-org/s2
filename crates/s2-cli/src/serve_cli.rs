@@ -433,7 +433,14 @@ async fn start_mdns_background(
                         mode,
                         u64::from(addr.port()),
                     ) {
-                        Ok(card) => Some(card),
+                        Ok(card) => {
+                            let member = if use_koi {
+                                source.fleet().local_fleet_id()
+                            } else {
+                                None
+                            };
+                            Some(publication_card(card, member))
+                        }
                         Err(err) => {
                             eprintln!("warning: mDNS card unavailable: {err}");
                             None
@@ -469,4 +476,25 @@ async fn start_mdns_background(
         let _ = tokio::task::spawn_blocking(move || drop(advertiser)).await;
     });
     Some((stop_tx, handle))
+}
+
+// Use the same key as authenticated discovery so an OS hostname alias does
+// not create a second ambient target. A publication never grants trust.
+fn publication_card(
+    mut card: s2_spec::MachineCard,
+    member: Option<String>,
+) -> s2_spec::MachineCard {
+    if let Some(id) = member.filter(|id| !id.is_empty()) {
+        card.id = id;
+    }
+    card
+}
+
+#[test]
+fn publication_uses_local_membership_without_changing_trust() {
+    let card = s2_engine::FixtureFleetProvider::sample_cards().remove(0);
+    assert_eq!(publication_card(card.clone(), None), card);
+    let mut expected = card.clone();
+    expected.id = "roster-member".into();
+    assert_eq!(publication_card(card, Some(expected.id.clone())), expected);
 }

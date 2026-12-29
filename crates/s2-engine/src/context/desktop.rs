@@ -351,6 +351,7 @@ impl S2Engine {
         let n = Catalog::resolve(path).ok_or_else(|| missing(path))?;
         let mut target = path.clone();
         let mut bound = None;
+        let mut endpoint = None;
         if n.path.starts_with(REC) || n.path.starts_with(PLAY) {
             let input = n.path.starts_with(REC);
             let direction = if input {
@@ -379,6 +380,11 @@ impl S2Engine {
             if devices.iter().filter(|r| r.id == key).count() != 1 {
                 return Err(err(path, "Endpoint absent or ambiguous in this direction"));
             }
+            let device = devices
+                .iter()
+                .find(|dev| dev.id == key)
+                .expect("unique endpoint checked");
+            endpoint = Some((direction, key.clone(), device.native_id.clone()));
             if !is_default {
                 bound = Some(key.clone());
                 let role = direction.as_str();
@@ -390,6 +396,18 @@ impl S2Engine {
             target = provider("system.clipboard")?;
         }
         self.validate_namespace_ref_arg(&target, args)?;
+        if !dry && let Some((direction, id, native)) = endpoint {
+            let fresh = self.adapter.namespace_audio_devices()?;
+            let mut matches = fresh
+                .iter()
+                .filter(|dev| dev.direction == direction && dev.id == id);
+            if native.is_empty()
+                || !matches.next().is_some_and(|dev| dev.native_id == native)
+                || matches.next().is_some()
+            {
+                return Err(err(path, "Audio endpoint changed before dispatch"));
+            }
+        }
         self.adapter
             .namespace_set(&target, args, blob, dry)
             .map(|mut r| {

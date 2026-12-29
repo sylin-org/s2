@@ -27,7 +27,7 @@ use args::{ParseResult, option_value};
 use std::{fs, path::PathBuf};
 
 pub const USAGE: &str = "s2 install [--user|--machine] [--read-only] [--port N|--bind HOST:PORT] [--posture NAME] [--open-firewall (NixOS)] [--check|--apply]\ns2 uninstall [--user|--machine] [--apply]";
-const MARKER: &str = "# Managed by s2 install";
+use s2_engine::registration::{self, MARKER, managed};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -121,13 +121,16 @@ struct Plan {
 fn windows(opts: &Options, exe: &str, vars: &[(&str, String)]) -> String {
     let (name, trigger, principal) = if opts.machine {
         (
-            "'S2-Machine'",
+            &format!("'{}'", registration::MACHINE_TASK),
             "New-ScheduledTaskTrigger -AtStartup",
             "New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
         )
     } else {
         (
-            "('S2-' + $identity.User.Value)",
+            &format!(
+                "('{}' + $identity.User.Value)",
+                registration::USER_TASK_PREFIX
+            ),
             "New-ScheduledTaskTrigger -AtLogOn -User $identity.Name",
             "New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive",
         )
@@ -142,8 +145,8 @@ $name = {name}
         script.push_str("if (!([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run as Administrator for --machine' }\n");
     }
     script.push_str(
-        r#"$old = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
-if ($old -and $old.Description -ne 'Managed by s2 install') { throw 'Task name already in use' }
+        &r#"$old = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+if ($old -and $old.Description -cne '__DESCRIPTION__') { throw 'Task name already in use' }
 function Stop-ManagedServer {
     # Task Scheduler can leave the native child of the environment wrapper
     # alive. Pin handles before stopping the exact registered launcher.
@@ -155,7 +158,7 @@ function Stop-ManagedServer {
             if ($parent.ExecutablePath -ne $action.Execute -or !$parent.CommandLine -or
                 !$parent.CommandLine.EndsWith($action.Arguments)) { continue }
             $owner = (Invoke-CimMethod -InputObject $parent -MethodName GetOwnerSid).Sid
-            $expected = if ($name -eq 'S2-Machine') { 'S-1-5-18' } else { $identity.User.Value }
+            $expected = if ($name -eq '__MACHINE__') { 'S-1-5-18' } else { $identity.User.Value }
             if ($owner -ne $expected) { continue }
             foreach ($child in Get-CimInstance Win32_Process -Filter "ParentProcessId=$($parent.ProcessId)") {
                 if (!$child.ExecutablePath -or $child.CreationDate -lt $parent.CreationDate) { continue }
@@ -173,7 +176,7 @@ function Stop-ManagedServer {
         if (!$server.WaitForExit(1000)) { $server.Kill(); $server.WaitForExit(5000) | Out-Null }
     }
 }
-"#,
+"#.replace("__DESCRIPTION__", registration::TASK_DESCRIPTION).replace("__MACHINE__", registration::MACHINE_TASK),
     );
     if opts.remove {
         script.push_str(
@@ -197,9 +200,10 @@ $trigger = {trigger}
 $principal = {principal}
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 if ($old) {{ Stop-ManagedServer }}
-Register-ScheduledTask -TaskPath '\' -TaskName $name -Description 'Managed by s2 install' -Action $action -Principal $principal -Settings $settings -Trigger $trigger -Force | Start-ScheduledTask
+Register-ScheduledTask -TaskPath '\' -TaskName $name -Description '{}' -Action $action -Principal $principal -Settings $settings -Trigger $trigger -Force | Start-ScheduledTask
 "#,
-            powershell(&action)
+            powershell(&action),
+            registration::TASK_DESCRIPTION
         );
     }
     script
@@ -213,6 +217,14 @@ fn plan(
     vars: &[(&str, String)],
 ) -> io::Result<Plan> {
     let machine = opts.machine;
+    let mut environment = vars.to_vec();
+    if os != "nixos" {
+        environment.push((
+            registration::SCOPE,
+            if machine { "machine" } else { "user" }.into(),
+        ));
+    }
+    let vars = environment.as_slice();
     if opts.open_firewall && os != "nixos" {
         return Err(io::Error::other(
             "--open-firewall is for the NixOS module only",
@@ -232,19 +244,31 @@ fn plan(
                     "Set Koi overrides in the NixOS configuration, not in a public Nix store derivation",
                 ));
             }
-            let mut module = format!("{MARKER}\n{{ lib, ... }}:\n{{\n");
+            let mut module = format!("{MARKER}\n{{ lib, pkgs, ... }}:\n{{\n");
             if !opts.remove {
+                let release = exe
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace("${", "\\${");
                 let command = format!("{} {server}", systemd(exe));
                 let escaped = command
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"")
                     .replace('$', "\\$");
                 module += &format!(
-                    r#"  systemd.services.s2 = {{
+                    r#"  environment.systemPackages = [
+    (pkgs.runCommandLocal "s2-cli" {{
+      src = builtins.path {{ path = /. + "{release}"; name = "s2-release"; }};
+    }} ''
+      install -Dm0555 "$src" "$out/bin/s2"
+    '')
+  ];
+  systemd.services.s2 = {{
     description = "S2 Semantic Substrate daemon";
     after = [ "network-online.target" "koi.service" ];
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
+    environment.S2_STARTUP_SCOPE = "machine";
     environment.PATH = lib.mkForce "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin";
     serviceConfig = {{
       ExecStart = "{escaped}";
@@ -265,7 +289,7 @@ fn plan(
                 }
             }
             module += "}\n";
-            ("/etc/nixos/s2.nix".into(), module)
+            (registration::NIXOS.into(), module)
         }
         "openrc" | "runit" => {
             if !machine {
@@ -299,7 +323,7 @@ fn plan(
                     "s2".into(),
                     "default".into(),
                 ]);
-                ("/etc/init.d/s2".into(), body)
+                (registration::OPENRC.into(), body)
             } else {
                 body += &format!("exec {} {server}\n", quoted(exe));
                 commands.push(vec![
@@ -307,16 +331,16 @@ fn plan(
                     "-w".into(),
                     "15".into(),
                     if opts.remove { "down" } else { "restart" }.into(),
-                    "/var/service/s2".into(),
+                    registration::RUNIT_LINK.into(),
                 ]);
-                ("/etc/sv/s2/run".into(), body)
+                (registration::RUNIT.into(), body)
             }
         }
         "linux" => {
             let path = if machine {
-                "/etc/systemd/system/s2.service".into()
+                registration::SYSTEM_UNIT.into()
             } else {
-                home.join(".config/systemd/user/s2.service")
+                home.join(registration::USER_UNIT)
             };
             let target = if machine { "multi-user" } else { "default" };
             let mut unit = format!(
@@ -352,9 +376,9 @@ fn plan(
         }
         "freebsd" => {
             let path = if machine {
-                "/usr/local/etc/rc.d/s2".into()
+                registration::RC_SYSTEM.into()
             } else {
-                home.join(".local/etc/rc.d/s2")
+                home.join(registration::RC_USER)
             };
             let pid = if machine {
                 "/var/run/s2.pid".into()
@@ -478,22 +502,6 @@ fn tool(name: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other(format!("Missing supervisor utility {name}")))
 }
 
-fn managed(path: &Path) -> io::Result<bool> {
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-        Ok(m)
-            if m.is_file()
-                && fs::read_to_string(path)?
-                    .lines()
-                    .take(2)
-                    .any(|l| l == MARKER) =>
-        {
-            Ok(true)
-        }
-        _ => Err(io::Error::other("Refusing to change an unmanaged file")),
-    }
-}
 fn write_unit(plan: &Plan) -> io::Result<()> {
     let path = &plan.file;
     fs::create_dir_all(path.parent().unwrap())?;
@@ -538,7 +546,7 @@ fn platform(machine: bool) -> io::Result<&'static str> {
         InitSystem::Systemd => Ok("linux"),
         InitSystem::OpenRc => Ok("openrc"),
         InitSystem::Runit => Ok("runit"),
-        InitSystem::S6 | InitSystem::Unknown => Err(io::Error::other(
+        InitSystem::Shepherd | InitSystem::S6 | InitSystem::Unknown => Err(io::Error::other(
             "No supported init detected. Configure s2 serve with the native supervisor.",
         )),
     }
@@ -584,7 +592,7 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
     if opts.machine && !opts.remove {
         unix::prepare(source, target)?;
     }
-    if plan.file == Path::new("/etc/nixos/s2.nix") {
+    if plan.file == Path::new(registration::NIXOS) {
         write_unit(plan)?;
         if !json {
             println!(
@@ -593,8 +601,8 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
         }
         return Ok(());
     }
-    let runit = plan.file == Path::new("/etc/sv/s2/run");
-    let link = Path::new("/var/service/s2");
+    let runit = plan.file == Path::new(registration::RUNIT);
+    let link = Path::new(registration::RUNIT_LINK);
     if runit
         && link.symlink_metadata().is_ok()
         && link.canonicalize()? != Path::new("/etc/sv/s2").canonicalize()?
@@ -629,7 +637,7 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
     if let Some(entry) = &plan.cron {
         update_cron(entry, opts.remove)?;
     }
-    for (index, args) in plan.commands.iter().enumerate() {
+    activate(plan, opts.remove, |args| {
         checked(
             Command::new(tool(&args[0])?)
                 .args(&args[1..])
@@ -639,13 +647,30 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
                     Stdio::inherit()
                 })
                 .status()?,
-        )?;
-        if opts.remove
+        )
+    })
+}
+
+fn activate(
+    plan: &Plan,
+    remove: bool,
+    mut run: impl FnMut(&[String]) -> io::Result<()>,
+) -> io::Result<()> {
+    for (index, args) in plan.commands.iter().enumerate() {
+        run(args).map_err(|error| io::Error::new(error.kind(),format!(
+            "Startup step {} ({}) failed. Registration may have changed. Check the supervisor before retrying. {error}", index + 1, args[0]
+        )))?;
+        if remove
             && (index == 0 && args[0] == "systemctl"
                 || index + 1 == plan.commands.len() && args[0] != "systemctl")
         {
-            if runit {
-                fs::remove_file(link)?;
+            if !managed(&plan.file)? {
+                return Err(io::Error::other(
+                    "Managed registration disappeared during removal",
+                ));
+            }
+            if plan.file == Path::new(registration::RUNIT) {
+                fs::remove_file(registration::RUNIT_LINK)?;
             }
             fs::remove_file(&plan.file)?;
         }
@@ -754,7 +779,7 @@ pub fn run(opts: Options, json: bool) -> io::Result<()> {
             "{}",
             json!({"action":if opts.remove{"uninstall"}else{"install"},"scope":if opts.machine{"machine"}else{"user"},"applied":opts.apply,"executable":(!opts.remove).then_some(exe),"stage_executable":staged,
         "definition":if opts.remove && !cfg!(windows){None}else{Some(&plan.definition)},"file":plan.file,"commands":plan.commands,"cron":plan.cron,
-        "activation":(plan.file==Path::new("/etc/nixos/s2.nix")).then_some("nixos-rebuild switch")})
+        "activation":(plan.file==Path::new(registration::NIXOS)).then_some("nixos-rebuild switch")})
         );
         return Ok(());
     }
@@ -810,6 +835,13 @@ mod tests {
             };
             let preview = render("--check");
             assert!(preview.contains(exe), "{os}");
+            if os == "nixos" {
+                assert!(preview.contains("environment.systemPackages"));
+                assert!(
+                    preview.contains("builtins.path { path = /. + \"/usr/local/libexec/s2/s2\"")
+                );
+                assert!(preview.contains("$out/bin/s2"));
+            }
             assert_eq!(preview, render("--apply"));
         }
     }
@@ -873,6 +905,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&p.file).unwrap(), p.definition);
         fs::write(&p.file, "unmanaged").unwrap();
         assert!(write_unit(&p).is_err());
+        fs::remove_file(p.file).unwrap();
+    }
+    #[test]
+    fn interruption_and_foreign_replacement_are_not_reported_as_success() {
+        let opts = parse(false, &["--user".into()]).unwrap();
+        let mut p = plan("linux", &opts, "/bin/s2", Path::new("/"), &[]).unwrap();
+        p.file = crate::test_support::unique_path("activation.service");
+        assert!(p.definition.contains("S2_STARTUP_SCOPE=user"));
+        write_unit(&p).unwrap();
+        let mut count = 0;
+        let error = activate(&p, false, |_| {
+            count += 1;
+            if count == 2 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(count, 2);
+        assert!(managed(&p.file).unwrap());
+        assert!(activate(&p, true, |_| fs::write(&p.file, "foreign")).is_err());
+        assert_eq!(fs::read_to_string(&p.file).unwrap(), "foreign");
         fs::remove_file(p.file).unwrap();
     }
     #[test]

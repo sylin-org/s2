@@ -21,7 +21,7 @@ Start with the card for capacity. Use the inventories to separate memory pools, 
 
 ```sh
 s2 battery.present
-s2 battery.inventory --details
+s2 battery.inventory details
 s2 thermal.readings
 s2 diagnostics where category=storage
 s2 power select source,battery.charge,external.online
@@ -36,14 +36,14 @@ If battery evidence is missing, inspect `power.coverage`. A desktop might have n
 
 ## Keep a machine available unattended
 
-Run `s2 describe power.policy --json` to see the operations, elevation hints and commit modes. Inspect the active policy and preview the exact changes before writing. The preview does not create a checkpoint.
+Run `s2 describe power.policy --json` to see the actions and caller permissions. Inspect the active policy and preview the exact changes before writing. The preview does not create a checkpoint.
 
 ```sh
 s2 power.policy
-s2 set power.policy awake
-s2 set power.policy awake --apply
-s2 set power.policy restore
-s2 set power.policy restore --apply
+s2 power.policy plan awake
+s2 power.policy do awake
+s2 power.policy plan restore
+s2 power.policy do restore
 ```
 
 Use administrator privileges to apply or restore. The first successful apply keeps the prior values on that host. Reapplying preserves them. Restore verifies the original values before clearing the checkpoint. If a plan, session or managed setting changed independently, resolve the reported conflict first. Keep portable machines ventilated and on external power.
@@ -52,12 +52,12 @@ For an authenticated fleet, inspect everyone and start with one verified target.
 
 ```sh
 s2 fleet/all power.policy --json
-s2 fleet/all set power.policy awake --json
-s2 fleet/member set power.policy awake --apply
-s2 fleet/member set power.policy restore --apply
+s2 fleet/all power.policy plan awake --json
+s2 fleet/member power.policy do awake
+s2 fleet/member power.policy do restore
 ```
 
-Use `fleet/all` for a reviewed fleet-wide change. Check each receipt and failure independently. Targets enforce their own policy, read-only mode and native privileges. No caller can change an ambient peer. The same commands work through the HTTP command endpoint and MCP `s2_exec`. A checkpoint belongs to one machine, with no distributed rollback.
+Use `fleet/all` for a reviewed fleet-wide change. For an explicit `plan`, the verified initiating member uses the caller's local policy and privileges. Other verified members use their own policy over Koi. Check each receipt and failure independently. Targets enforce their own policy, read-only mode and native privileges. No caller can change an ambient peer. The same commands work through the HTTP command endpoint and MCP `s2_exec`. A checkpoint belongs to one machine, with no distributed rollback.
 
 Use `s2 power.policy --json` to inspect `value.entries.evidence`. Each component reports its scope, whether it was observed, warnings and blockers. An inactive account remains unknown. For GNOME the `.source` entries distinguish inherited defaults from explicit values. Restore resets inherited keys and verifies both the value and its source. Keep the same desktop session active through restoration. Even an already compliant policy can create a checkpoint on apply.
 
@@ -78,11 +78,21 @@ s2 explain Spooler
 ```sh
 s2 "service[Spooler].dependencies"
 s2 service.inventory having dependencies where target=RpcSs
-s2 run "service[Spooler].restart" --dry-run
+s2 service[Spooler] plan restart
 s2 watch service.inventory where id=Spooler take 2 within 15s
 ```
 
-Inspect the dry-run receipt for dependents, required privileges and native actions. On a machine you administer, remove `--dry-run` only after reviewing the expected interruption. Check the resulting state. A submitted request and a converged service state are separate observations.
+Inspect the dry-run receipt for dependents, required privileges and native actions. On a machine you administer, replace `plan` with `do` only after reviewing the expected interruption. Check the resulting state. A submitted request and a converged service state are separate observations.
+
+### Filter a service action
+
+```sh
+s2 service/nginx plan restart
+s2 service[nginx.service] plan restart
+s2 service.inventory where status=down plan start and enable as json
+```
+
+Review the selected IDs and impact plans. Replace `plan` with `do` to execute. Each service completes its steps before the next service starts. S2 checks every target before starting, then checks identity, policy and the filter again before each item. A conflict stops the remaining work without retries or rollback.
 
 ### Group and rank
 
@@ -108,17 +118,39 @@ s2 service.inventory orderby id take 1 cursor "$cursor" --json
 
 Keep the resource, filter, ordering and caller fixed. An empty cursor ends traversal. Requery for a fresh view if the host changes during inspection.
 
+## Metrics and comparable snapshots
+
+`s2 metric.inventory` uses percent for CPU and MiB for memory, GPU memory and peak writable storage. The GPU sample covers all reported dedicated pools. If a pool reports capacity alone, the engine omits the utilization sample. An acquisition error fails the query. A successful empty storage inventory simply has no peak sample.
+
+Create a local baseline with `s2 snapshot baseline.json`. Compare with `s2 diff baseline.json`. Capture a fresh file after changing the host, measurement sources or memory pool population. Earlier snapshot files lack the required source coverage. Keep them as historical records and choose a new filename for the replacement. A snapshot requires complete sources and measured usage for each reported DRAM and VRAM pool.
+
+## Batches, previews and local input
+
+Use `then` for sequential steps and `also` for independent work. A command can contain up to 128 clauses. The engine runs at most eight concurrent clauses at a time and returns results in input order. For example, `s2 get cpu also get storage then get memory` runs the first two reads together.
+
+The engine checks selectors, action arguments, caller permissions and delivery before starting a batch. Native failures can still happen after work begins. A sequential batch stops at a failed step. Concurrent steps can finish independently. Look for `kind: "clause_failure"` with a zero-based `index` and a typed `error` in the batch results. Earlier receipts describe work already performed. Check them before retrying.
+
+The CLI accepts a single watch as the final sequential step. For example, `s2 get cpu then watch service.inventory take 1` delivers the read before the stream. Watches cannot act as barriers or run under `also` or `fleet/`. HTTP streaming uses a standalone GET. POST and MCP reject a watch anywhere in the command before executing it. For sensitive or compound watches, repeat your original watch options in a streaming client.
+
+Use `plan` for action previews and `plan set` for assignment previews. A live action requires `do`. A file-producing snapshot needs a writable local caller. Omit the destination for an in-memory snapshot. Comparing a baseline requires file-read permission.
+
+For one-shot CLI clipboard writes, `--in FILE` supplies the file and `--in -` reads stdin. Use a single optional MIME type. Input is limited to 16 MiB. An existing image or other recognized file can also be supplied directly. Add `text/plain` to treat its name as literal text or `text/uri-list` to send a file URI. Only the CLI performs local input resolution.
+
+### Interpreting action responses
+
+Receipt responses include a `disposition` computed from the evidence. A `preview` made no live change. An `accepted` job has been enrolled or scheduled. Check status to confirm completion. A `pending_reboot` operation needs a restart. A `complete` receipt reports success or a verified no-op. A `failed` or `unknown` result requires inspection. CLI exits with failure and MCP sets `isError` for either. A fleet response keeps each result and failure, including partial reads. Any failed destination fails automation. A capability-based skip alone is a known exclusion. A response with no replies, failures or explicit skips has no proof of success.
+
 ## Watch a typed inventory
 
 ```sh
 s2 watch service.inventory select id,status take 5 within 30s
-s2 watch package.inventory select name,version every 30s --changes-only within 5m
+s2 watch package.inventory select name,version every 30s changes_only within 5m
 s2 watch capability.transitions take 3 within 15s
 s2 watch events window 10m at_least 3 take 1 within 15m
 s2 watch metric.inventory where current_value gt 80 for 10s within 1m
 ```
 
-- An inventory starts from a baseline. `--changes-only` suppresses the initial rows. The engine reconciles identities before applying the event limit.
+- An inventory starts from a baseline. `changes_only` suppresses the initial rows. The engine reconciles identities before applying the event limit.
 - An event window counts separate arrivals. A sustained predicate requires one key to remain matched for the requested time. A quiet source can therefore produce no output.
 - `within` bounds the subscription. Ctrl+C cancels it. A shared source ends when its last subscriber leaves. A change hidden by the caller's projection or field mask produces no event.
 
@@ -130,6 +162,9 @@ curl -N -G http://127.0.0.1:7722/api/v1/s2 -H "Accept: text/event-stream" --data
 
 ## Desktop and media
 
+For volume, supply a ratio from `0` to `1` or an explicit percentage such as `50%`. Windows rounds ratios to three decimal places. Linux and FreeBSD round to two. Use `true`, `false` or `toggle` for mute. A toggle requires a measured starting state. If a selected device disappears or its native identity changes, refresh the inventory before retrying.
+
+
 Enumerate authorized sources first. Display capture, recording devices and clipboard contents can contain private material. Use a private output directory and remove captures when finished.
 
 ```sh
@@ -137,7 +172,7 @@ s2 display.inventory
 s2 playback.inventory
 s2 recording.inventory
 s2 describe playback.volume
-s2 set playback.volume 0.4 --dry-run
+s2 plan set playback.volume 0.4
 s2 clipboard.formats
 s2 console.inventory
 s2 describe display.virtual
@@ -153,9 +188,9 @@ s2 watch display.capture width=640 every 10hz take 20 as mjpeg --out frames.mjpe
 s2 watch display.capture + playback.samples within 5s as mp4 --out clip.mp4
 ```
 
-[The media crate](../crates/s2-media/src/) manages shared capture, DSP and muxing. Native backends and installed encoders determine the formats available. Requested cadence is a target. Inspect the [compression ladder](CODEC.md#display-compression-ladder-compression) and `s2 setup --check` if the requested output is unavailable.
+[The media crate](../crates/s2-media/src/) manages shared capture, DSP and muxing. Native backends and installed encoders determine the formats available. Requested cadence is a target. Inspect the [compression ladder](CODEC.md#display-compression-ladder-compression) and `s2 setup plan` if the requested output is unavailable.
 
-Use `s2 get clipboard.content --out clipboard.bin` only after checking its MIME type. To preview setting an image, use `s2 set clipboard.content --in preview.png --dry-run`. Clipboard streaming defaults to off.
+Use `s2 get clipboard.content --out clipboard.bin` only after checking its MIME type. To preview setting an image, use `s2 plan set clipboard.content --in preview.png`. Clipboard streaming defaults to off.
 
 On a Linux virtual terminal, `s2 console.screen` reads the active VT and `s2 watch console.screen take 3 within 10s` follows changes. Permissions on the virtual console devices matter. A Windows session listing or a FreeBSD TTY listing does not establish that screen cells can be read.
 
@@ -205,43 +240,103 @@ Use `--data-urlencode` so the `+` in a mix reaches the server intact. See [pipel
 ## Host setup and software
 
 ```sh
-s2 setup --check
-s2 setup --check --category privileges
+s2 setup plan
+s2 setup privileges plan
 s2 get hostname
-s2 set hostname lab-node --dry-run
+s2 plan set hostname lab-node
 s2 package.manager.inventory
 s2 package.inventory where name ~ ripgrep
 s2 package.updates
 s2 package.suggestion.inventory
-s2 run package.install ripgrep --dry-run
-s2 run update.apply scope=software --dry-run
+s2 package plan install ripgrep
+s2 update plan install scope=software
+s2 update plan install scope=security
 ```
+
+### Interpreting update results
+
+Preview the scope on the target host. On Windows, `software` requires winget and excludes Windows Update. The `all` scope dispatches Windows Update requests. Dispatch alone leaves the job `incomplete` and suppresses automatic restart. Verify installation in Windows Update. On FreeBSD, `software` runs pkg and `all` also requires a successful freebsd-update track. FreeBSD supports security review with a dry run. Neither platform supports firmware-only requests. On NixOS use the declarative workflow. Executable plans use the same ordered tracks for preview and execution. A failed step stops the job and prevents an automatic reboot. Job history lasts only for the lifetime of the running instance.
+
+For `scope=security`, inspect the selection in the preview.
+
+- On Debian and Ubuntu-family APT hosts, the system [`python3-apt` binding](https://apt-team.pages.debian.net/python-apt/library/apt.package.html) reads the current local package indexes. A package must already be installed, have an eligible upgrade from a trusted Debian or Ubuntu security archive, and be free of holds. Ordinary upgrades and new dependencies are excluded. If the selection breaks dependencies or changes before commit, the operation fails. An empty selection describes the local indexes only. Refresh the indexes separately when needed.
+- On Windows, the preview [searches the local Windows Update Agent cache](https://learn.microsoft.com/windows/win32/api/wuapi/nf-wuapi-iupdatesearcher-search) for Security Updates. Execution performs an online search against the configured update service and can find newer results. The selector excludes drivers, hidden updates, winget and general UsoClient requests. Items requiring interaction or new license consent block installation.
+- A [security review](../crates/s2-engine/src/update.rs) has `current.plan_kind=advisory_review`, `executable=false`, no commands or install tracks and a null security candidate count. Read `evidence`, `coverage` and `review_steps`. The preview describes what needs checking. A review cannot start an update job. Live requests and automatic reboot requests for review-only scopes fail.
+- [Linux reviews](../crates/s2-adapter-linux/src/packages/security.rs) count installed packages and unclassified local changes on APK, pacman and XBPS. Zero changes can reflect old indexes. Compare package versions against [Alpine SecDB](https://secdb.alpinelinux.org/), the [Arch security tracker](https://security.archlinux.org/) and derivative advisories, or [Void package information](https://docs.voidlinux.org/xbps/). Follow the [Arch system upgrade guidance](https://wiki.archlinux.org/title/Upgrade) before making changes.
+- Atomic and declarative reviews identify the booted rpm-ostree image and cached advisory information, the active NixOS store closure size or the Guix system profile size. Compare the target generation and its security fixes separately. A whole image or profile replacement can include unrelated changes.
+- [FreeBSD](../crates/s2-adapter-freebsd/src/packages/security.rs) uses local `pkg audit` and, for 1 to 32 affected packages, checks cached catalog versions with `pkg version -t`. Only unambiguous newer versions that pass a second audit are listed. Review dependencies, database freshness and base system advisories separately. A missing catalog check or empty list cannot establish patch status.
+- Unknown backends and missing required evidence report `capability_unavailable`. A preview never grants permission to install.
+
+A `started` receipt acknowledges a job. Follow `s2 watch update` on the same service for its outcome. An `already_running` receipt identifies the existing job and rejects the new request. Inspect failed or incomplete jobs before retrying, since an earlier step may already have taken effect.
 
 ### Optional package suggestions
 
-A suggestion names a missing helper, the capability it could improve and the observed reason. Use `s2 package.suggestion.inventory --details` on the target host. Confirm the manager recognizes it and check whether the adapter marks the suggestion installable. If the list contains `preview-jpeg`, preview that specific ID.
+A suggestion names a missing helper, the capability it could improve and the observed reason. Use `s2 package.suggestion.inventory details` on the target host. Confirm the manager recognizes it and check whether the adapter marks the suggestion installable. If the list contains `preview-jpeg`, preview that specific ID.
 
 ```sh
-s2 run package.suggestion.install preview-jpeg --dry-run
+s2 package.suggestion plan install preview-jpeg
+s2 suggestions where installable=true plan install
+s2 package.suggestion.inventory where installable=true and category=media plan install
 ```
+
+Direct installation requires explicit suggestion IDs. Selection installation resolves the filter on the destination, verifies eligibility and manager compatibility, and deduplicates package names into one transaction. Review the preview before using `do`. Zero matches install nothing. A changed mapping requires a fresh review.
 
 Suggestion installation requires both permission to read the suggestions and permission to install software. Recheck availability after any approved installation.
 
 ### When a media feature is missing
 
-Start with `s2 setup media --check` and `s2 get recording.available`. A codec can enable transcoding even on a headless machine. It cannot provide a microphone, a playback monitor or access to another person's desktop.
+Start with `s2 setup media plan` and `s2 get recording.available`. A codec can enable transcoding even on a headless machine. It cannot provide a microphone, a playback monitor or access to another person's desktop.
 
-On a supported Linux or FreeBSD host, preview just the optional encoder with `s2 setup media --enable media-codecs`. Check the package name, size and dependencies. On FreeBSD, `pkg install -n -U ffmpeg` shows the transaction against the local catalogue. With approval and the required privilege run `s2 setup media --enable media-codecs --apply --yes`. Run the check again and try the original operation. Repeating the selection with FFmpeg present skips installation. For declarative hosts, review the system configuration instead.
+On a supported Linux or FreeBSD host, preview just the optional encoder with `s2 setup media plan media-codecs`. Check the package name, size and dependencies. On FreeBSD, `pkg install -n -U ffmpeg` shows the transaction against the local catalogue. With approval and the required privilege run `s2 setup media do media-codecs`. Run the check again and try the original operation. Repeating the selection with FFmpeg present skips installation. For declarative hosts, review the system configuration instead.
 
-The selected operation supports `--json`. Generic setup JSON is inspection only. A negative or incomplete receipt has a nonzero exit status and sets the MCP tool error flag. Inspect its message even if the command produced structured output.
+The `--json` flag changes the output format. Use `plan` to guarantee inspection only, even on a terminal. A negative or incomplete receipt has a nonzero exit status and sets the MCP tool error flag. Inspect its message even if the command produced structured output.
 
 ### Updates and delayed actions
 
-An unknown pending software count is JSON null. Review the manager-specific detail and try `s2 package.updates` under the intended identity. The one-shot CLI stays open for native dispatch or update completion. To schedule cancellable work, use the managed service. Submit `run power.cancel` to that same service before dispatch and confirm the pending action has cleared with `get power`. An accepted schedule and a completed operation have different receipts.
+```sh
+s2 package plan refresh and upgrade
+s2 update plan check and install scope=security
+```
 
-Review the native package manager, selected package names and reboot implications. `setup --apply` is for selected, supported local changes. Follow the printed manual instructions for declarative systems. Use [the playbook](adapters/ADAPTER_PLAYBOOK.md) to report an adapter gap.
+`update do install scope=security` starts a host update.
+
+### Install specific pending updates
+
+```sh
+s2 updates plan install
+s2 updates where manager=apt and security=true plan install as json
+s2 updates where manager=wua plan install as json
+```
+
+Without a filter the selection includes every pending row. Use one manager at a time. Review `transaction_receipt.current` for the exact targets, dependencies, blocked items and reboot requirement. A null reboot requirement means it is unknown. An empty selection returns `no_change`.
+
+- APT requires system `python3-apt` and local repository indexes. The preview checks trusted origins and simulates architecture-qualified version pins. Holds and additional dependencies block execution. Review the dependency list and explicitly include any required updates before trying again.
+- Windows exposes pending software from the local WUA cache alongside WinGet inventory when available. WUA uses the UpdateID as `name`, `not_installed` for the previous state and the revision as `available_version`. The title is in `summary`. Review bundled revisions and any requirements for interaction or consent.
+- Other managers, including WinGet, return `unsupported_backend` for selected installs. There is no fallback to a broad upgrade.
+
+For an approved installation, replace `plan` with `do`. Each invocation creates a fresh plan. To constrain it to a reviewed candidate, include its name and available version in the predicate. The executor checks membership and versions again before dispatch, then reports the observed versions under `current.readback`. It does not reboot the host.
+
+### Inspect or cancel delayed actions
+
+An unknown pending software count is JSON null. Review the manager-specific detail and try `s2 package.updates` under the intended identity. The one-shot CLI stays open for native dispatch or update completion. To schedule cancellable work, use the managed service. Submit `power do cancel` to that same service before dispatch and confirm the pending action has cleared with `get power`. An accepted schedule and a completed operation have different receipts.
+
+By default `power.cancel` affects only the current service's pending timer. Once the service claims the action, inspect `last_dispatch` in `get power`. A dispatched request confirms native acceptance only. On Linux and Windows, `power plan cancel scope=os` previews a separate OS shutdown abort. That scope can affect a countdown started outside S2 and leaves the service's local timer intact. FreeBSD supports local cancellation only.
+
+Review the native package manager, selected package names and reboot implications. Use `s2 setup network plan` for a read-only preview. Plain `s2 setup network` prompts only on a terminal with eligible changes. `s2 setup network do` executes every automatic `action_needed` item in scope without prompting, including with `--json`. Optional helpers require explicit selection. Follow the printed manual instructions for declarative systems. Use [the playbook](adapters/ADAPTER_PLAYBOOK.md) to report an adapter gap.
 
 ## Fleet queries
+
+### Remembering a Wake-on-LAN address
+
+A complete verified peer read can update the local Wake-on-LAN cache automatically. This applies to CLI, HTTP and MCP reads, including read-only sessions. Use an unfiltered command such as `s2 fleet/member get power.wake_on_lan.inventory` or `s2 fleet/member get power`. Inspect remembered addresses with `s2 get power.wake_on_lan.cache`.
+
+The peer must have a unique verified identity, available coverage and one usable enabled interface. The caller needs read access to both inventory and cache. Projected results, partial replies, ambiguous names and unverified peers leave the previous record alone. Each peer qualifies independently. A stored address grants no trust or permission to send a wake packet.
+
+The last qualifying address stays in `wol-cache.json` in the S² state directory until replaced or manually cleared. To clear all addresses, stop processes using the file and remove it. There is no time-based expiration. Review the address before waking a device if hardware or network ownership has changed.
+
+### Selecting peers
+
+Verified fleet reads allow eight seconds for each connection stage and 20 seconds for the HTTP exchange. Verified security update previews allow 50 seconds for that exchange. Live operations and ambient calls retain two-second connection and six-second exchange defaults. Client overrides take precedence. When checking a fleet response, compare the queried members with the expected roster as well as checking failures and skips. A disconnected machine may be absent from discovery.
 
 ```sh
 s2 peer.inventory select id,trust,caps,storage_buses
@@ -326,6 +421,10 @@ For a command, pass `{"cmd":"doctor"}` as the arguments to `s2_exec`. Check `res
 
 Inspect `GET /api/v1/policy` from the local server. Change one canonical policy key at a time in the Web Console. Keep `--read-only` enabled for observation. A safety lock can be lifted by an authorized local operator. The startup read-only clamp cannot.
 
+Compare `supported_verbs` with `permitted_verbs` to see what the provider supports and what this caller may do. The policy response includes server-computed `effective_ceilings`. A failed save leaves the previous policy active. Refresh before retrying a conflicting edit. Policy files are limited to 1 MiB. With `S2_NO_PERSIST_POLICY` set, the server reports `runtime_only` and changes last only for that process.
+
+Replacing the policy closes existing engine subscriptions, including quiet streams. Reconnect to authorize a new subscription. Clients may still have bytes from before the replacement.
+
 Set `S2_POLICY_HOT_RELOAD=1` before startup to follow file changes. A malformed replacement leaves the last valid policy active. Review [file permissions, defaults and source restrictions](../SECURITY.md) before granting other callers access.
 
 ## Automatic startup and server logs
@@ -371,6 +470,8 @@ to uninstall. Rerun the installer with the full set of desired options to update
 managed definition. Review and retire any independently managed definition first.
 Removing startup leaves the binary, policy, logs and history in place.
 
+After upgrading an earlier installation, refresh its managed registration in the same scope and start the new instance before using `substrate do restart`. A managed launch supplies `S2_STARTUP_SCOPE`. A foreground process cannot select a restart target just because another instance is registered. A `scheduled` receipt confirms handoff to the restart helper. Check the supervisor and reconnect to verify the successor. If activation is interrupted, inspect the installed definition and supervisor state before retrying.
+
 For an existing single-seat wlroots installation, pass `S2_WLROOTS_USER=UID:GID`
 explicitly to the Linux machine installer on each install or update. Both IDs
 must be nonzero. This preserves the active, unlocked local seat checks and
@@ -379,19 +480,22 @@ does not export the user's runtime directory or session bus to the daemon.
 On NixOS keep the verified binary at a persistent, root-owned path. Preview
 `s2 install --machine`, then run it with `--apply` as root. Review the generated
 module and include `./s2.nix` in the system's `imports` once. Activate the
-configuration with `nixos-rebuild switch`. This lets NixOS manage the unit
-across rebuilds. The optional `--open-firewall` adds a TCP rule for the chosen
+configuration with `nixos-rebuild switch`. The module installs a CLI-only
+copy of the verified executable in the system profile. It keeps the service
+executable, state directory and policy separate. Check `command -v s2` and
+`s2 get cpu.usage` as an ordinary login after activation. Regenerate older
+modules to add the package, preserving any local customizations. The optional `--open-firewall` adds a TCP rule for the chosen
 port. Uninstall writes an empty module so the import still resolves. Switch
 again to deactivate the service. No manual unit or Nix store edits are needed.
 
 On Guix System use [the packaged Shepherd service](../packaging/guix/s2.scm).
 Keep the module and verified static release at root-owned paths. For example,
-with the module at `/etc/s2/s2.scm` and a matching 0.4.1 release, add these
+with the module at `/etc/s2/s2.scm` and a matching 0.6.0 release, add these
 forms before `operating-system` in the system configuration.
 
 ```scheme
 (include "/etc/s2/s2.scm")
-(define s2 (s2-package (local-file "/etc/s2/releases/0.4.1/s2") "0.4.1"))
+(define s2 (s2-package (local-file "/etc/s2/releases/0.6.0/s2") "0.6.0"))
 ```
 
 Add `s2` to the system packages and `(s2-service s2)` to the services.
@@ -401,6 +505,38 @@ Run `guix system reconfigure /etc/config.scm` as root, then check
 `herd status s2`. On upgrades, update the release path and version, reconfigure
 and restart with `herd restart s2`. Remove both entries and reconfigure to
 uninstall. Keep policy and logs outside the store.
+
+### Managing Shepherd services
+
+Run these checks as a local administrator using the installed Guix profile.
+Substitute the primary provision of a disposable service for `example`.
+
+```sh
+s2 service.inventory where id=example select id,status,pid,start_mode
+s2 service[example] plan restart
+herd -n 0 -s /var/run/shepherd/socket status example
+```
+
+Use `start`, `stop`, `restart`, `enable` or `disable`. Replace `plan` with `do`
+only after reviewing the impact. Enablement controls whether Shepherd can
+start the service in this session. Declare boot behavior in Guix System.
+
+For a managed S² restart, use the current module, which sets the machine
+scope marker. Older installations need the updated module, a reconfigure
+and one native restart before using this path. The default HTTP service
+accepts previews and denies live mutations. Run the following locally as
+root with the same executable that Shepherd is running.
+
+```sh
+s2 substrate plan restart
+s2 substrate do restart
+herd -n 0 -s /var/run/shepherd/socket status s2
+```
+
+A `scheduled` receipt means dispatch is pending. After the delay, confirm
+a different main PID and query `get substrate` on the running HTTP service.
+The foreground CLI's own `get substrate` describes the CLI process.
+See [Guix verification and ownership](adapters/linux.md#guix-system-and-gnu-shepherd).
 
 `s2 serve` writes startup and HTTP status events to `~/.s2/s2.log` under
 the interactive account. Linux and FreeBSD machine installs use `/var/log/s2`.

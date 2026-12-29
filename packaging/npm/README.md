@@ -73,7 +73,7 @@ s2 fleet/all suitable inference vram=12GiB ram=16GiB
 | --- | --- | --- |
 | Windows | `x64` | `s2-windows-x86_64.exe` |
 | Linux (glibc & musl) | `x64` | Static `s2-linux-x86_64-musl` |
-| Linux | ia32 | Static s2-linux-i686-musl from the next release |
+| Linux | `ia32` | Static `s2-linux-i686-musl` in releases with an i686 checksum |
 | FreeBSD | `x64` | `s2-freebsd-x86_64` |
 
 ## Downloads, Integrity & Offline Use

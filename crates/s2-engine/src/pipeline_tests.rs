@@ -437,6 +437,11 @@ async fn graph_sidechain_authorization_precedes_acquisition_and_sharing() {
     let remaining = engine.media_inventory();
     assert_eq!(remaining[0].id, rows[0].id);
     assert_eq!(remaining[0].subscriber_count, 1);
+    engine.set_policy(engine.policy());
+    assert!(matches!(
+        sub.rx.recv().await,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
     drop(sub);
     assert!(engine.media_inventory().is_empty());
     assert_eq!(engine.active_tap_summary().total, 0);

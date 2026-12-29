@@ -4,6 +4,11 @@ use super::*;
 pub struct FixtureFleetProvider;
 
 impl FixtureFleetProvider {
+    fn peer_engine(peer: &MachineCard) -> crate::S2Engine {
+        crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }))
+            .for_caller(TrustRing::Mesh, true)
+    }
+
     pub fn sample_cards() -> Vec<MachineCard> {
         vec![
             MachineCard {
@@ -97,6 +102,29 @@ struct PeerFixtureAdapter {
 }
 
 impl HostAdapter for PeerFixtureAdapter {
+    fn host_name(&self) -> Result<NamespaceReadReport, S2Error> {
+        Ok(NamespaceReadReport {
+            namespace: "system.host.name".into(),
+            kind: NamespaceKind::Property,
+            access: NamespaceAccess::Rw,
+            sensitivity: NamespaceSensitivity::Privileged,
+            backend: format!("fixture-peer/{}/hostname", self.card.os),
+            value: NamespaceValue::String {
+                value: self.card.id.clone(),
+            },
+        })
+    }
+    fn rename_host(
+        &self,
+        name: &crate::intent::HostName,
+        dry_run: bool,
+    ) -> Result<NamespaceReceipt, S2Error> {
+        let mut receipt = FixtureAdapter.rename_host(name, dry_run)?;
+        receipt.backend = format!("fixture-peer/{}", self.card.os);
+        receipt.previous = Some(serde_json::json!(self.card.id));
+        Ok(receipt)
+    }
+
     fn info(&self) -> AdapterInfo {
         AdapterInfo {
             adapter_id: format!("fixture-peer/{}", self.card.os),
@@ -231,6 +259,14 @@ impl DeviceAdapter for PeerFixtureAdapter {
 }
 
 impl RuntimeAdapter for PeerFixtureAdapter {
+    fn service_operation(
+        &self,
+        row: &ServiceRecord,
+        verb: ServiceVerb,
+    ) -> Result<ServiceOperation, S2Error> {
+        FixtureAdapter.service_operation(row, verb)
+    }
+
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error> {
         let mut rows = vec![ServiceRecord::from_atom(RawServiceAtom {
             id: "s2d".into(),
@@ -296,23 +332,13 @@ impl RuntimeAdapter for PeerFixtureAdapter {
             host_total_dram_mb: self.card.dram_mb,
         })])
     }
-
-    fn service_verb(
-        &self,
-        id: &str,
-        verb: ServiceVerb,
-        dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
-        Err(S2Error::Adapter(format!(
-            "simulated peer `{}` is read-only ({} {}, dry_run={dry_run})",
-            self.card.id,
-            verb.as_str(),
-            id
-        )))
-    }
 }
 
 impl NetworkAdapter for PeerFixtureAdapter {
+    fn wol_nics(&self) -> Result<Vec<s2_spec::WolNicInfo>, S2Error> {
+        FixtureAdapter.wol_nics()
+    }
+
     fn sockets(&self) -> Result<Vec<SocketBinding>, S2Error> {
         Ok(vec![SocketBinding::from_atom(RawSocketAtom {
             protocol: SocketProto::tcp,
@@ -335,18 +361,6 @@ impl DesktopAdapter for PeerFixtureAdapter {
         path: &NamespacePath,
         mime_hint: Option<&str>,
     ) -> Result<NamespaceReadReport, S2Error> {
-        if path.canonical == "system.host.name" {
-            return Ok(NamespaceReadReport {
-                namespace: "system.host.name".into(),
-                kind: NamespaceKind::Property,
-                access: NamespaceAccess::Rw,
-                sensitivity: NamespaceSensitivity::Privileged,
-                backend: format!("fixture-peer/{}/hostname", self.card.os),
-                value: NamespaceValue::String {
-                    value: self.card.id.clone(),
-                },
-            });
-        }
         let mut report = FixtureAdapter.namespace_get(path, mime_hint)?;
         report.backend = format!("fixture-peer/{}", self.card.os);
         Ok(report)
@@ -428,9 +442,7 @@ impl FleetProvider for FixtureFleetProvider {
         if cmd.trim().eq_ignore_ascii_case("card") || cmd.trim().eq_ignore_ascii_case("this card") {
             return Ok(S2Response::Card(peer.clone()));
         }
-        let peer_engine =
-            crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
-        peer_engine.execute_str(cmd)
+        Self::peer_engine(peer).execute_str(cmd)
     }
 
     fn supports_wire_query(&self) -> bool {
@@ -442,10 +454,7 @@ impl FleetProvider for FixtureFleetProvider {
         peer: &MachineCard,
         req: &ResourceWireQuery,
     ) -> Result<S2Response, (FleetFailureKind, String)> {
-        let peer_engine =
-            crate::S2Engine::isolated(Arc::new(PeerFixtureAdapter { card: peer.clone() }));
-        peer_engine
-            .for_caller(s2_spec::TrustRing::Mesh, true)
+        Self::peer_engine(peer)
             .execute_wire_query_with_details(
                 req.resource,
                 req.wire_query.clone(),

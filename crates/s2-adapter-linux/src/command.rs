@@ -8,7 +8,35 @@ use std::time::{Duration, Instant};
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub(crate) const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) use s2_media::ffmpeg::process::{CmdOutput, run_prepared_capture_bounded};
+pub(crate) struct CmdOutput {
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub(crate) fn run_prepared_capture_bounded(
+    command: Command,
+    program: &str,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<CmdOutput, String> {
+    let out = s2_engine::finite::unix_capture(
+        command,
+        s2_engine::finite::Limits {
+            timeout,
+            stdout: max_stdout_bytes,
+            stderr: 65536,
+        },
+        |_, _| {},
+    )
+    .map_err(|e| format!("{program} failed ({e})"))?;
+    Ok(CmdOutput {
+        success: out.status.success(),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
 pub(crate) fn non_empty_env(key: &str) -> Option<String> {
     // Desktop and service fixtures must never probe the operator's configuration.
     if cfg!(test) && matches!(key, "HOME" | "XDG_CONFIG_HOME") {

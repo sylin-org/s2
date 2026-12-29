@@ -1,8 +1,16 @@
 # Releasing S²
 
 The [release workflow](../.github/workflows/release.yml) runs the full CI checks
-on pushes to `main`. For a new version it builds x64 Windows, Linux musl and
-FreeBSD binaries, then uploads those three executables and `SHA256SUMS.txt`.
+on pushes to `main`. For a new version it uploads four executables and
+`SHA256SUMS.txt`. The local release script builds the same set by default.
+
+| Platform | Artifact |
+|---|---|
+| Windows x64 | `s2-windows-x86_64.exe` |
+| Linux x64 (musl) | `s2-linux-x86_64-musl` |
+| Linux i686 (musl) | `s2-linux-i686-musl` |
+| FreeBSD x64 | `s2-freebsd-x86_64` |
+
 Merge the version change through normal review. Do not create a tag manually.
 
 ### Registry setup

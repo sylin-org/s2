@@ -520,7 +520,7 @@ pub(crate) fn set_clock_namespace(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| S2Error::Parse {
                     message: "missing timezone value for `system.clock.timezone`".into(),
-                    hint: "Example: `s2 set clock.timezone UTC --dry-run`".into(),
+                    hint: "Example: `s2 plan set clock.timezone UTC`".into(),
                 })?;
             if !is_valid_timezone_token(tz) {
                 return Err(S2Error::Query {

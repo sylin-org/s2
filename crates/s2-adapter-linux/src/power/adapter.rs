@@ -68,14 +68,13 @@ impl PowerAdapter for LinuxAdapter {
         dry_run: bool,
     ) -> Result<NamespaceReceipt, S2Error> {
         let elevated = self.info().elevation.is_privileged();
-        crate::power::execute_with_lifetime(
+        crate::power::execute_power_action(
             self.init_system,
             elevated,
             &self.power_scheduler,
             action,
             delay_secs,
             dry_run,
-            self.foreground_suspend,
         )
     }
 }

@@ -1,9 +1,5 @@
-use super::fleet::harvest_wol_nics_from_response;
 use super::watch::dispatch_watch_spec_response;
-use crate::auth::{
-    MaybeConnectInfo, check_command_policy, command_contains_mutation, force_dry_run,
-    resolve_caller_ring_and_validate,
-};
+use crate::auth::{MaybeConnectInfo, resolve_caller_ring_and_validate};
 use crate::{ApiError, AppState, ErrorBody, run_engine_blocking};
 use axum::Json;
 use axum::body::Body;
@@ -315,13 +311,23 @@ async fn execute_parsed_command_response(
     explicit_as: Option<&str>,
     explicit_mime: Option<&str>,
     accept: Option<&str>,
-    allow_watch_stream: bool,
+    post_cmd: Option<&str>,
     allow_raw_blob: bool,
 ) -> Result<Response, ApiError> {
     let explicit_trimmed = explicit_as.map(str::trim).filter(|s| !s.is_empty());
     let explicit_mime_trimmed = explicit_mime.map(str::trim).filter(|s| !s.is_empty());
 
-    if allow_watch_stream && let S2Command::Watch(mut spec) = parsed {
+    let read_only = state.is_effective_read_only();
+    let plan = parsed.plan()?;
+    // Caller policy takes precedence over the local safety lock.
+    if read_only && plan.mutates() {
+        plan.authorize(&state.engine, caller_ring, false)?;
+        return Err(state.mutation_blocked_error());
+    }
+    plan.authorize(&state.engine, caller_ring, read_only)?;
+    if post_cmd.is_none()
+        && let S2Command::Watch(mut spec) = parsed
+    {
         if let Some(raw_fmt) = explicit_trimmed {
             let fmt = S2OutputFormat::parse(raw_fmt)?;
             spec.output_format = Some(fmt);
@@ -332,10 +338,11 @@ async fn execute_parsed_command_response(
         return dispatch_watch_spec_response(state, spec, caller_ring, accept).await;
     }
 
-    let read_only = state.is_effective_read_only();
-    check_command_policy(state.engine.as_ref(), &parsed, caller_ring, read_only)?;
-    if read_only && command_contains_mutation(&parsed) {
-        return Err(state.mutation_blocked_error());
+    if plan.streams() {
+        let url = post_cmd
+            .filter(|_| explicit_trimmed.is_none())
+            .and_then(|text| parsed.watch_url(text));
+        return Err(ApiError::watch_required(url));
     }
 
     let mut explicit_wire_str: Option<&str> = None;
@@ -405,6 +412,8 @@ async fn execute_parsed_command_response(
     }
 
     let cmd_output_format = match &parsed {
+        S2Command::ActionInvoke { output_format, .. }
+        | S2Command::SelectAction { output_format, .. } => *output_format,
         S2Command::Query(dq) => dq.output_format,
         S2Command::NamespaceGet { output_format, .. } => *output_format,
         _ => None,
@@ -436,15 +445,9 @@ async fn execute_parsed_command_response(
             || (wire_fmt.is_none() && accept_wants_blob));
 
     let resp = run_engine_blocking(Arc::clone(&state.engine), move |eng| {
-        let resp = execute_command_for_caller(eng, parsed, caller_ring, read_only)?;
-        harvest_wol_nics_from_response(eng, "", &resp);
-        Ok(resp)
+        execute_command_for_caller(eng, parsed, caller_ring, read_only)
     })
     .await?;
-
-    if let S2Response::WatchRequired(spec) = resp {
-        return Err(ApiError::watch_required(&spec));
-    }
 
     if wants_raw_blob
         && let S2Response::NamespaceRead(ref report) = resp
@@ -489,10 +492,10 @@ pub(crate) async fn s2_get_handler(
     let parsed = parse_command_str(cmd_str)?;
 
     // Strict CSRF safety: HTTP GET must never execute live state mutations.
-    if command_contains_mutation(&parsed) {
+    if parsed.plan()?.mutates() {
         return Err(ApiError::method_not_allowed(
             "live mutations are not allowed via GET /api/v1/s2",
-            "GET /api/v1/s2 only executes reads, queries, --dry-run plans, and watch streams. Use POST /api/v1/s2 with JSON body {\"cmd\": \"...\"} for live mutations.",
+            "GET /api/v1/s2 only executes reads, queries, plans, and watch streams. Use POST /api/v1/s2 with JSON body {\"cmd\": \"...\"} for live mutations.",
         ));
     }
 
@@ -513,7 +516,7 @@ pub(crate) async fn s2_get_handler(
         explicit_as,
         explicit_mime,
         accept,
-        true,
+        None,
         true,
     )
     .await
@@ -552,7 +555,7 @@ pub(crate) async fn s2_post_handler(
         }
         let mut parsed = parse_command_str(command.cmd.trim())?;
         if command.dry_run {
-            force_dry_run(&mut parsed);
+            parsed.preview()?;
         }
         return execute_parsed_command_response(
             &state,
@@ -561,7 +564,7 @@ pub(crate) async fn s2_post_handler(
             format.as_deref(),
             None,
             accept,
-            false,
+            Some(command.cmd.trim()),
             true,
         )
         .await;

@@ -17,7 +17,7 @@ use futures_util::{StreamExt, stream};
 use linqr::entity::Queryable;
 use linqr::ir::Delta;
 use linqr::prelude::{LinqSource, Permit};
-use linqr_stream::{CompleteSnapshot, KeyedChange, KeyedView};
+use linqr_stream::{KeyedChange, KeyedView, SnapshotIdentity};
 #[cfg(feature = "media")]
 use linqr_wire::AuthorizedRule;
 use linqr_wire::WireQuery;
@@ -374,6 +374,36 @@ use std::collections::HashMap;
 use std::sync::{Mutex, Weak};
 use tokio::sync::mpsc;
 
+/// Watch delivery belongs to one policy generation. Wake quiet streams
+/// and discard data that became ready while the policy was changing.
+fn until_replaced<T: Send + 'static>(
+    owner: tokio::sync::watch::Sender<()>,
+    revision: tokio::sync::watch::Receiver<()>,
+    input: Pin<Box<dyn Stream<Item = Result<T, S2Error>> + Send>>,
+) -> Pin<Box<dyn Stream<Item = Result<T, S2Error>> + Send>> {
+    Box::pin(stream::unfold(
+        Some((owner, revision, input)),
+        |state| async move {
+            let (owner, mut revision, mut input) = state?;
+            tokio::select! {
+                biased;
+                _=revision.changed()=>{},
+                result=input.next()=>{
+                    if matches!(revision.has_changed(),Ok(false)) {
+                        return Some((result?,Some((owner,revision,input))));
+                    }
+                }
+            }
+            Some((
+                Err(S2Error::Adapter(
+                    "Policy changed. Reopen the subscription.".into(),
+                )),
+                None,
+            ))
+        },
+    ))
+}
+
 pub(super) type WatchStream = Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>>;
 fn watch_error(e: S2Error) -> WatchStream {
     Box::pin(stream::once(async move { Err(e) }))
@@ -385,13 +415,20 @@ pub fn stream_watch(
     engine: Arc<S2Engine>,
     spec: WatchSpec,
 ) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
+    let revision = engine.policy_revision();
+    let owner = engine.policy_revision.clone();
+    crate::watch::until_replaced(owner, revision, stream_watch_authorized(engine, spec))
+}
+
+fn stream_watch_authorized(
+    engine: Arc<S2Engine>,
+    spec: WatchSpec,
+) -> Pin<Box<dyn Stream<Item = Result<S2StreamEvent, S2Error>> + Send>> {
     // The direct streaming entry point also accepts programmatically built specs.
-    if let Err(e) = crate::mcp::check_command_policy(
-        &engine,
-        &crate::S2Command::Watch(spec.clone()),
-        engine.caller_ring,
-        engine.caller_read_only,
-    ) {
+    if let Err(e) = crate::S2Command::Watch(spec.clone())
+        .plan()
+        .and_then(|p| p.authorize(&engine, engine.caller_ring, engine.caller_read_only))
+    {
         return watch_error(e);
     }
     #[cfg(not(feature = "media"))]

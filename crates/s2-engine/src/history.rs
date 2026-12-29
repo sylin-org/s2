@@ -146,7 +146,12 @@ impl History {
                 let keep = counts.iter().find(|(s,_)|s==ResourcePath::$domain.name()).map_or(0,|(_,n)|*n);
                 if self.$name.count().map_err(failure)? > keep as u64 {
                     if keep == 0 {
-                        self.db.clear_table_named(name).map_err(failure)?;
+                        // LinqR 0.4 restricts clear_table_named to live tables and
+                        // MaxRows rejects zero. count() verified this archive in
+                        // the same transaction. Delete only observations, keeping
+                        // its schema, sequence and history catalog entry intact.
+                        self.db.execute_batch(concat!("DELETE FROM main.", stringify!($name)))
+                            .map_err(failure)?;
                     } else {
                         self.trim(&self.$name, name, keep as usize)?;
                     }
@@ -533,9 +538,13 @@ mod tests {
         let snapshot = crate::capture_host_snapshot(adapter).unwrap();
         history.record_snapshot(&snapshot).unwrap();
         let service = adapter.services(None).unwrap().remove(0);
-        let receipt = adapter
-            .service_verb(&service.id, s2_spec::ServiceVerb::restart, true)
-            .unwrap();
+        let receipt = crate::adapter::invoke_service(
+            adapter,
+            &service.id,
+            s2_spec::ServiceVerb::restart,
+            true,
+        )
+        .unwrap();
         history.record_receipt(&receipt).unwrap();
         let event = S2StreamEvent {
             seq: 1,
@@ -565,6 +574,10 @@ mod tests {
                 .unwrap(),
             S2Response::ScalarCount { count: 0, .. }
         ));
+        // A later sample must reuse the same verified history table.
+        history.capture(&engine, PROCESSES).unwrap();
+        assert!(history.processes.count().unwrap() > 0);
+        assert_eq!(history.records().unwrap().len(), 3);
     }
 
     #[test]

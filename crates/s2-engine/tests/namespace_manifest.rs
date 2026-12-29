@@ -34,16 +34,48 @@ fn verbs_match_the_manifest_without_starting_a_stream_or_performing_a_write() {
     for node in Catalog::nodes() {
         let target = node.path;
         match node.shape {
-            Shape::Action => assert!(
-                matches!(
-                    parse_command_str(&format!("run {target} --dry-run")),
-                    Ok(S2Command::NamespaceRun { dry_run: true, .. })
-                ),
-                "{target}"
-            ),
+            Shape::Action => {
+                for b in Catalog::bindings().filter(|b| b.action == target) {
+                    use s2_spec::catalog::TargetCardinality::*;
+                    let suffix = match b.cardinality {
+                        Singleton => "",
+                        KeyedItem => "/Spooler",
+                        Selection if b.subject == "system.service.inventory" => " where id=Spooler",
+                        Selection if b.subject == "system.package.suggestion.inventory" => {
+                            " where installable=true"
+                        }
+                        Selection => "",
+                    };
+                    let args = match (target, b.cardinality) {
+                        ("system.power.wake", _) => " node-zero",
+                        ("system.package.install" | "system.package.remove", _) => " ripgrep",
+                        ("system.package.suggestion.install", Singleton) => " preview-jpeg",
+                        _ => "",
+                    };
+                    for mode in ["plan", "do"] {
+                        let text = format!("{}{suffix} {mode} {}{args}", b.subject, b.verb);
+                        let cmd =
+                            parse_command_str(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+                        assert_eq!(cmd.plan().unwrap().mutates(), mode == "do", "{text}");
+                        let steps = match cmd {
+                            S2Command::ActionInvoke { steps, .. } if b.cardinality != Selection => {
+                                steps
+                            }
+                            S2Command::SelectAction { steps, .. } if b.cardinality == Selection => {
+                                steps
+                            }
+                            _ => panic!("{text}"),
+                        };
+                        assert_eq!(
+                            Catalog::resolve(&steps[0].action_path).unwrap().path,
+                            target
+                        );
+                    }
+                }
+            }
             Shape::Control => assert!(
                 matches!(
-                    parse_command_str(&format!("set {target} example --dry-run")),
+                    parse_command_str(&format!("plan set {target} example")),
                     Ok(S2Command::NamespaceSet { dry_run: true, .. })
                 ),
                 "{target}"
@@ -104,33 +136,20 @@ fn normalized_policy_preserves_privacy_and_provider_restrictions() {
 
 #[test]
 fn unattended_policy_requires_explicit_commit_and_a_writable_caller() {
-    use s2_engine::power_policy::Request;
     for profile in ["awake", "restore"] {
-        for (flag, dry) in [("", true), (" --dry-run", true), (" --apply", false)] {
-            let text = format!("set power.policy {profile}{flag}");
-            let S2Command::NamespaceSet {
-                path,
-                args,
-                dry_run,
-            } = parse_command_str(&text).unwrap()
-            else {
-                panic!("{text}")
-            };
-            assert_eq!(path.canonical, "system.power.policy");
-            assert_eq!(dry_run, dry);
-            assert!(Request::parse(&args, dry_run).is_ok());
-            assert!(Request::parse(&args, !dry_run).is_err());
+        for mode in ["plan", "do"] {
+            let cmd = parse_command_str(&format!("power.policy {mode} {profile}")).unwrap();
+            assert_eq!(cmd.plan().unwrap().mutates(), mode == "do");
         }
+        assert!(parse_command_str(&format!("set power.policy {profile}")).is_err());
     }
-    assert!(parse_command_str("set power.policy awake --dry-run --apply").is_err());
-    assert!(Request::parse(&["awake".into(), "--apply".into(), "--apply".into()], false).is_err());
     let p = CapabilityPolicy::default();
     assert_eq!(
-        p.effective_ceiling("system.power.policy", PolicyVerb::Write, true),
+        p.effective_ceiling("system.power.policy.awake", PolicyVerb::Run, true),
         TrustRing::Off
     );
     assert_eq!(
-        p.effective_ceiling("system.power.policy", PolicyVerb::Write, false),
+        p.effective_ceiling("system.power.policy.awake", PolicyVerb::Run, false),
         TrustRing::Local
     );
 }

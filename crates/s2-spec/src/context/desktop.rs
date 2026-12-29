@@ -162,11 +162,16 @@ const DISPLAY_PREVIEW_PARAMS: &[StaticParam] = &[StaticParam {
     description: "Output PNG color mode (rgb | gray, default rgb)",
 }];
 const CAPTURE: &[OperationSpec] = &[
-    OperationSpec::new("capture", Read, "Read one image.").params(DISPLAY_CAPTURE_PARAMS),
-    OperationSpec::new("watch", Stream, "Stream captured images.").params(DISPLAY_CAPTURE_PARAMS),
+    OperationSpec::on_path("capture", Read, "Read one image.").params(DISPLAY_CAPTURE_PARAMS),
+    OperationSpec::on_path("watch", Stream, "Stream captured images.")
+        .params(DISPLAY_CAPTURE_PARAMS),
 ];
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[
+        ActionBinding::direct("system.clipboard", "clear", "system.clipboard.clear", TargetCardinality::Singleton),
+        ActionBinding::direct("system.clock", "sync", "system.clock.sync", TargetCardinality::Singleton),
+    ],
     name: "desktop",
     nodes: &[
         node("system.media.pipeline", Shape::Root, &[Read], "object", Access::Private, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Active pipelines in this engine permitted for the caller.").feature("media"),

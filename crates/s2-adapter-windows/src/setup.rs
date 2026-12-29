@@ -9,10 +9,8 @@ use s2_engine::HostFacts;
 use s2_spec::{
     AdapterInfo, ElevationLevel, SetupCategory, SetupCheckItem, SetupItemStatus, SetupReport,
 };
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const RULE_NAME_TCP_7722: &str = "S2 Semantic Substrate (TCP 7722)";
 const RULE_NAME_MDNS_5353: &str = "S2 Semantic Substrate (mDNS UDP 5353)";
@@ -50,6 +48,7 @@ pub struct WindowsSetupProbe {
     pub daemon_detail: Option<String>,
     /// True if at least one active physical monitor or WDDM Indirect Display (IDD) virtual driver is detected.
     pub has_display_or_virtual_driver: bool,
+    pub has_ffmpeg: bool,
 }
 
 /// Parses `netsh advfirewall show allprofiles state` output and returns `true`
@@ -269,7 +268,7 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
             status: SetupItemStatus::satisfied,
             requires_elevation: false,
             elevation_tool: "uac".into(),
-            impact_without: "Read-only telemetry, DXGI 60Hz capture, WASAPI audio, Media Foundation hardware H.264/AAC, and `--dry-run` plans work as a standard user.".into(),
+            impact_without: "Read-only telemetry, DXGI 60Hz capture, WASAPI audio, Media Foundation hardware H.264/AAC, and action previews with `plan` work as a standard user.".into(),
             unlocks: "Live Win32 SCM service mutations (`start`/`stop`/`restart`) and privileged EventLog queries.".into(),
             detected_detail: format!(
                 "Caller `{}` is running with an elevated UAC Administrator token.",
@@ -287,7 +286,7 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
             status: SetupItemStatus::optional,
             requires_elevation: true,
             elevation_tool: "uac".into(),
-            impact_without: "Read-only telemetry, DXGI 60Hz capture, WASAPI audio, Media Foundation hardware H.264/AAC, and `--dry-run` plans work as a standard user.".into(),
+            impact_without: "Read-only telemetry, DXGI 60Hz capture, WASAPI audio, Media Foundation hardware H.264/AAC, and action previews with `plan` work as a standard user.".into(),
             unlocks: "Live Win32 SCM service mutations (`start`/`stop`/`restart`) and privileged EventLog queries.".into(),
             detected_detail: format!(
                 "Caller `{}` is running with a standard (non-elevated) Windows token.",
@@ -316,6 +315,24 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
         auto_applicable: false,
     });
 
+    // Mirror the suggestion provider so an already installed optional helper is idempotent.
+    if probe.has_ffmpeg {
+        items.push(SetupCheckItem {
+            id: "media.ffmpeg".into(),
+            category: SetupCategory::media_desktop,
+            title: "Optional FFmpeg encoder".into(),
+            status: SetupItemStatus::satisfied,
+            requires_elevation: false,
+            elevation_tool: String::new(),
+            impact_without: "Optional MP3 encoding is unavailable.".into(),
+            unlocks: "MP3 encoding for an accessible audio source.".into(),
+            detected_detail: "FFmpeg is on the current process PATH.".into(),
+            native_commands: Vec::new(),
+            config_snippet: None,
+            auto_applicable: false,
+        });
+    }
+
     if !probe.has_display_or_virtual_driver {
         items.push(SetupCheckItem {
             id: "media-virtual-display".into(),
@@ -333,7 +350,7 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
         });
     }
 
-    // 4. Daemon & Autostart: Scheduled Task `S2Daemon` or Startup entry
+    // 4. Daemon & Autostart: Managed scheduled task or Startup entry
     let daemon_item = if probe.daemon_autostart_configured {
         SetupCheckItem {
             id: "daemon.schtasks".into(),
@@ -345,7 +362,7 @@ pub fn synthesize_windows_setup(probe: &WindowsSetupProbe) -> SetupReport {
             impact_without: "Start on demand anytime with `s2 launch` or `s2 serve`.".into(),
             unlocks: "Managed service startup at Windows logon.".into(),
             detected_detail: probe.daemon_detail.clone().unwrap_or_else(|| {
-                "Scheduled Task `S2Daemon` or Windows Startup entry is configured.".into()
+                "Managed scheduled task or Windows Startup entry is configured.".into()
             }),
             native_commands: Vec::new(),
             config_snippet: None,
@@ -513,6 +530,10 @@ pub fn collect_windows_setup(info: &AdapterInfo, facts: &HostFacts) -> SetupRepo
         daemon_autostart_configured,
         daemon_detail,
         has_display_or_virtual_driver,
+        #[cfg(windows)]
+        has_ffmpeg: crate::media::is_ffmpeg_available(),
+        #[cfg(not(windows))]
+        has_ffmpeg: false,
     };
 
     synthesize_windows_setup(&probe)
@@ -548,10 +569,8 @@ fn probe_named_firewall_rule(rule_name: &str) -> bool {
 fn probe_daemon_autostart() -> (bool, Option<String>) {
     #[cfg(windows)]
     if let Some(name) = crate::substrate::task() {
-        let scope = if name == "S2-Machine" {
+        let scope = if name == s2_engine::registration::MACHINE_TASK {
             "machine"
-        } else if name == "S2Daemon" {
-            "legacy"
         } else {
             "user"
         };
@@ -614,72 +633,40 @@ struct CommandResult {
     stdout: String,
 }
 
-/// Runs an external command with a strict wall-clock timeout while draining stdout/stderr
-/// concurrently so large outputs (like `netsh show rule name=all`) can never pipe-deadlock.
 fn run_bounded_command(program: &str, args: &[&str], timeout: Duration) -> Option<CommandResult> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = crate::packages::run_bounded_output(program.as_ref(), args, timeout)?;
+        (!output.timed_out && output.exit_code.is_some()).then_some(CommandResult {
+            success: output.success,
+            stdout: output.stdout,
+        })
     }
-
-    let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let stderr_handle = std::thread::spawn(move || {
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-        }
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let _ = stderr_handle.join();
-
-    status.map(|s| CommandResult {
-        success: s.success(),
-        stdout,
-    })
+    #[cfg(not(windows))]
+    {
+        let _ = (program, args, timeout);
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_codec_is_satisfied_only_with_local_evidence() {
+        let mut probe = base_probe();
+        for present in [false, true] {
+            probe.has_ffmpeg = present;
+            let report = synthesize_windows_setup(&probe);
+            let item = report.items.iter().find(|i| i.id == "media.ffmpeg");
+            assert_eq!(item.is_some(), present);
+            if let Some(item) = item {
+                assert_eq!(item.status, SetupItemStatus::satisfied);
+                assert!(!item.auto_applicable);
+            }
+        }
+    }
 
     fn base_probe() -> WindowsSetupProbe {
         WindowsSetupProbe {
@@ -696,6 +683,7 @@ mod tests {
             daemon_autostart_configured: false,
             daemon_detail: None,
             has_display_or_virtual_driver: true,
+            has_ffmpeg: false,
         }
     }
 
@@ -974,7 +962,7 @@ Action:                               Allow
         full_probe.tcp_7722_allowed = true;
         full_probe.mdns_5353_allowed = true;
         full_probe.daemon_autostart_configured = true;
-        full_probe.daemon_detail = Some("Scheduled Task `S2Daemon` is registered.".into());
+        full_probe.daemon_detail = Some("Managed scheduled task is registered.".into());
 
         let full_report = synthesize_windows_setup(&full_probe);
         assert!(full_report.caller_elevated);

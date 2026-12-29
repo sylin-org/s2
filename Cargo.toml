@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Sylin <hello@sylin.org>"]
@@ -22,7 +22,7 @@ repository = "https://github.com/sylin-org/s2"
 homepage = "https://sylin.org/s2"
 
 [workspace.dependencies]
-koi-wire = "2.2.0"
+koi-wire = "2.3.1"
 s2-spec = { path = "crates/s2-spec" }
 s2-adapter-windows = { path = "crates/s2-adapter-windows" }
 s2-adapter-linux = { path = "crates/s2-adapter-linux" }
@@ -33,13 +33,13 @@ s2-fleet = { path = "crates/s2-fleet" }
 s2-web = { path = "crates/s2-web" }
 
 # For local LinqR/Koi development, see .cargo/config.toml.example.
-linqr = { version = "0.3.1", features = ["policy", "guard", "router"] }
-linqr-sqlite = "0.3.1"
-linqr-wire = { version = "0.3.1", features = ["router"] }
-linqr-fs = "0.3.1"
-linqr-stream = "0.3.1"
-linqr-codec = "0.3.1"
-linqr-tracing = "0.3.1"
+linqr = { version = "0.4.0", features = ["policy", "guard", "router"] }
+linqr-sqlite = "0.4.0"
+linqr-wire = { version = "0.4.0", features = ["router"] }
+linqr-fs = "0.4.0"
+linqr-stream = "0.4.0"
+linqr-codec = "0.4.0"
+linqr-tracing = "0.4.0"
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }

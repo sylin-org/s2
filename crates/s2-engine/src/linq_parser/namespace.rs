@@ -81,20 +81,13 @@ pub(super) fn parse_namespace_get_tail(
             let low = tok.to_ascii_lowercase();
             if matches!(
                 low.as_str(),
-                "as" | "--as"
-                    | "format"
-                    | "width"
-                    | "--width"
-                    | "mode"
-                    | "--mode"
-                    | "compression"
-                    | "--compression"
+                "as" | "format" | "width" | "mode" | "compression"
             ) {
                 folded.push(tok.clone());
                 if let Some(val) = tail.get(idx + 1) {
-                    if matches!(low.as_str(), "width" | "--width") {
+                    if low == "width" {
                         set_width = true;
-                    } else if matches!(low.as_str(), "mode" | "--mode") {
+                    } else if low == "mode" {
                         set_mode = true;
                     }
                     folded.push(val.clone());
@@ -102,11 +95,11 @@ pub(super) fn parse_namespace_get_tail(
                 } else {
                     idx += 1;
                 }
-            } else if low.starts_with("width=") || low.starts_with("--width=") {
+            } else if low.starts_with("width=") {
                 set_width = true;
                 folded.push(tok.clone());
                 idx += 1;
-            } else if low.starts_with("mode=") || low.starts_with("--mode=") {
+            } else if low.starts_with("mode=") {
                 set_mode = true;
                 folded.push(tok.clone());
                 idx += 1;
@@ -148,7 +141,7 @@ pub(super) fn parse_namespace_get_tail(
         });
     }
 
-    if tail.is_empty() || (tail == ["--details"] && node.shape == Shape::Root) {
+    if tail.is_empty() || (tail == ["details"] && node.shape == Shape::Root) {
         return Ok(S2Command::NamespaceGet {
             path,
             mime_hint: None,
@@ -181,10 +174,10 @@ pub(super) fn parse_namespace_get_tail(
     while idx < tail.len() {
         let tok = &tail[idx];
         let low = tok.to_ascii_lowercase();
-        if matches!(low.as_str(), "details" | "--details") {
+        if low == "details" {
             details = true;
             idx += 1;
-        } else if matches!(low.as_str(), "as" | "--as" | "format") {
+        } else if matches!(low.as_str(), "as" | "format") {
             idx += 1;
             let val = tail.get(idx).ok_or_else(|| S2Error::Parse {
                 message: format!("`{tok}` requires an output format or MIME type"),
@@ -206,7 +199,6 @@ pub(super) fn parse_namespace_get_tail(
             idx += 1;
         } else if let Some(val) = tok
             .strip_prefix("as=")
-            .or_else(|| tok.strip_prefix("--as="))
             .or_else(|| tok.strip_prefix("format="))
         {
             let fmt = S2OutputFormat::parse(val)?;
@@ -223,18 +215,7 @@ pub(super) fn parse_namespace_get_tail(
                 mime_hint = Some(fmt.as_mime().to_owned());
             }
             idx += 1;
-        } else if low == "--mime" {
-            idx += 1;
-            let val = tail.get(idx).ok_or_else(|| S2Error::Parse {
-                message: "`--mime` requires a media type value".into(),
-                hint: "Example: `s2 get clipboard.content --mime image/png`.".into(),
-            })?;
-            mime_hint = Some(val.clone());
-            idx += 1;
-        } else if let Some(val) = tok
-            .strip_prefix("--mime=")
-            .or_else(|| tok.strip_prefix("mime="))
-        {
+        } else if let Some(val) = tok.strip_prefix("mime=") {
             if val.trim().is_empty() {
                 return Err(S2Error::Parse {
                     message: "empty MIME hint value".into(),
@@ -273,7 +254,7 @@ pub(super) fn parse_namespace_get_tail(
     })
 }
 
-pub(super) fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error> {
+pub(super) fn parse_namespace_set(tail: &[String], dry_run: bool) -> Result<S2Command, S2Error> {
     let Some(raw_ns) = tail.first() else {
         return Err(S2Error::Parse {
             message: "`set` requires a capability namespace path and value".into(),
@@ -282,15 +263,13 @@ pub(super) fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error>
         });
     };
     let path = parse_namespace_path(raw_ns)?;
-    let mut dry_run = false;
-    let mut args = Vec::new();
-    for tok in &tail[1..] {
-        if is_dry_run_flag(tok) {
-            dry_run = true;
-        } else {
-            args.push(tok.clone());
-        }
+    if !Catalog::resolve(&path).is_some_and(|n| n.shape == Shape::Control) {
+        return Err(S2Error::Parse {
+            message: "Expected a writable property".into(),
+            hint: "Use plan or do for actions, for example power.policy plan awake.".into(),
+        });
     }
+    let args: Vec<_> = tail[1..].iter().map(|t| actions::literal(t)).collect();
     if args.is_empty() {
         return Err(S2Error::Parse {
             message: format!(
@@ -300,56 +279,11 @@ pub(super) fn parse_namespace_set(tail: &[String]) -> Result<S2Command, S2Error>
             hint: format!("Inspect parameters with `s2 describe {}`.", path.canonical),
         });
     }
-    dry_run = commit_preview(&path, s2_spec::PolicyVerb::Write, &args, dry_run)?;
     Ok(S2Command::NamespaceSet {
         path,
         args,
         dry_run,
     })
-}
-
-pub(super) fn parse_namespace_run(tail: &[String]) -> Result<S2Command, S2Error> {
-    let Some(raw_ns) = tail.first() else {
-        return Err(S2Error::Parse {
-            message: "`run` requires an executable capability action path".into(),
-            hint: "Example: `s2 run clock.sync ntp.service.org --dry-run` or `s2 run clipboard.clear`.".into(),
-        });
-    };
-    let path = parse_namespace_path(raw_ns)?;
-    let mut dry_run = false;
-    let mut args = Vec::new();
-    for tok in &tail[1..] {
-        if is_dry_run_flag(tok) {
-            dry_run = true;
-        } else {
-            args.push(tok.clone());
-        }
-    }
-    dry_run = commit_preview(&path, s2_spec::PolicyVerb::Run, &args, dry_run)?;
-    Ok(S2Command::NamespaceRun {
-        path,
-        args,
-        dry_run,
-    })
-}
-
-fn commit_preview(
-    path: &NamespacePath,
-    verb: s2_spec::PolicyVerb,
-    args: &[String],
-    dry: bool,
-) -> Result<bool, S2Error> {
-    if !Catalog::resolve(path).is_some_and(|n| n.requires_apply(verb, args)) {
-        return Ok(dry);
-    }
-    let apply = args.iter().any(|s| s == "--apply");
-    if dry && apply {
-        return Err(S2Error::Parse {
-            message: "Choose either preview or --apply".into(),
-            hint: format!("s2 describe {}", path.canonical),
-        });
-    }
-    Ok(!apply)
 }
 
 fn parse_schema_query_clauses(

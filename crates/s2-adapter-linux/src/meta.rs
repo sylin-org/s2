@@ -2,10 +2,7 @@ use crate::*;
 
 impl MetaAdapter for LinuxAdapter {
     fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
-        let facts = self.host_facts()?;
-        let mem = self.memory_pools()?;
-        let stor = self.storage_volumes().unwrap_or_default();
-        Ok(metrics::build_metrics(&facts, &mem, &stor))
+        s2_engine::adapter::standard_metrics(self)
     }
 
     fn subscribe_system_events(&self) -> Option<broadcast::Receiver<SystemEventRecord>> {

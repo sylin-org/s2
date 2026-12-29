@@ -1,7 +1,7 @@
+pub(crate) mod actions;
 mod namespace;
 use namespace::{
-    parse_namespace_get, parse_namespace_get_tail, parse_namespace_path, parse_namespace_run,
-    parse_namespace_set,
+    parse_namespace_get, parse_namespace_get_tail, parse_namespace_path, parse_namespace_set,
 };
 mod shell_sugar;
 mod watch_parse;
@@ -22,7 +22,6 @@ use watch_parse::{
 
 #[cfg(feature = "media")]
 use crate::HardwareAccel;
-use crate::S2Error;
 use crate::codec::{DecodedQuery, S2OutputFormat, codec_err_to_s2, s2_codec};
 #[cfg(feature = "media")]
 use crate::pipeline::{
@@ -33,6 +32,7 @@ use crate::watch::{
     ConsoleWatchTarget, DisplayWatchTarget, NamespaceWatchTarget, SpectrumWatchTarget, WatchSpec,
     default_console_watch_interval, default_watch_interval, serde_domain,
 };
+use crate::{ActionMode, ActionStep, S2Error};
 use linqr::entity::{ColType, ColumnDef, Schema};
 use linqr_wire::WireQuery;
 use s2_spec::{
@@ -130,10 +130,21 @@ pub enum S2Command {
         args: Vec<String>,
         dry_run: bool,
     },
-    NamespaceRun {
-        path: NamespacePath,
-        args: Vec<String>,
-        dry_run: bool,
+    ActionInvoke {
+        subject: NamespacePath,
+        mode: ActionMode,
+        steps: Vec<ActionStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_format: Option<S2OutputFormat>,
+    },
+    SelectAction {
+        #[serde(with = "serde_domain")]
+        source: ResourcePath,
+        wire_query: WireQuery,
+        mode: ActionMode,
+        steps: Vec<ActionStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_format: Option<S2OutputFormat>,
     },
     Watch(WatchSpec),
     Query(DomainQuery),
@@ -239,6 +250,29 @@ pub fn parse_duration(raw: &str) -> Result<Duration, S2Error> {
 /// Shell-aware tokenizer supporting single quotes, double quotes, and unquoted grouping parens
 /// while preserving Windows backslashes in unquoted paths.
 pub fn tokenize_command_str(input: &str) -> Result<Vec<String>, S2Error> {
+    command_tokens(input, false)
+}
+fn quoted_operator(token: &str) -> bool {
+    token.starts_with('"')
+        && token.ends_with('"')
+        && token.len() > 1
+        && is_operator(&token[1..token.len() - 1])
+}
+fn is_operator(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "then" | "also" | "plan" | "do" | "and" | "or" | "as" | "watch" | "(" | ")"
+    )
+}
+pub(crate) fn command_tokens(input: &str, protect: bool) -> Result<Vec<String>, S2Error> {
+    let mut quoted = false;
+    let finish = |s: String, q: bool| {
+        if protect && q && is_operator(&s) {
+            format!("\"{s}\"")
+        } else {
+            s
+        }
+    };
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -267,17 +301,20 @@ pub fn tokenize_command_str(input: &str) -> Result<Vec<String>, S2Error> {
             None => match c {
                 '\'' | '"' => {
                     quote = Some(c);
+                    quoted = true;
                     in_token = true;
                 }
                 c if c.is_whitespace() => {
                     if in_token {
-                        tokens.push(std::mem::take(&mut current));
+                        tokens.push(finish(std::mem::take(&mut current), quoted));
+                        quoted = false;
                         in_token = false;
                     }
                 }
                 '(' | ')' => {
                     if in_token {
-                        tokens.push(std::mem::take(&mut current));
+                        tokens.push(finish(std::mem::take(&mut current), quoted));
+                        quoted = false;
                         in_token = false;
                     }
                     tokens.push(c.to_string());
@@ -297,15 +334,38 @@ pub fn tokenize_command_str(input: &str) -> Result<Vec<String>, S2Error> {
         });
     }
     if in_token {
-        tokens.push(current);
+        tokens.push(finish(current, quoted));
     }
     Ok(tokens)
 }
 
 /// Parses a full S² command string into a typed [`S2Command`].
 pub fn parse_command_str(input: &str) -> Result<S2Command, S2Error> {
-    let tokens = tokenize_command_str(input)?;
+    let tokens = command_tokens(input, true)?;
     parse_tokens(&tokens)
+}
+
+fn reject_query_flags(tokens: &[String]) -> Result<(), S2Error> {
+    for token in tokens {
+        let option = token.split('=').next().unwrap_or_default();
+        let Some(name) = option.strip_prefix("--") else {
+            continue;
+        };
+        let canonical = match name.to_ascii_lowercase().as_str() {
+            "as" | "mime" => "as <format> for output or mime=<type> for clipboard content",
+            "changes-only" | "changes_only" => "changes_only",
+            "no-initial" | "no_initial" => "no_initial",
+            "details" | "every" | "interval" | "within" | "timeout" | "for" | "format"
+            | "width" | "mode" | "compression" | "bins" | "channels" | "layout" | "gain" | "hw"
+            | "bitrate" | "audio" | "video" | "loop" => name,
+            _ => continue,
+        };
+        return Err(S2Error::Parse {
+            message: format!("Retired query flag {option}"),
+            hint: format!("Use {canonical} instead of {option}."),
+        });
+    }
+    Ok(())
 }
 
 /// Parses a domain-relative Shell-Native LINQ query string (e.g. from Web `?q=...`).
@@ -313,7 +373,9 @@ pub fn parse_domain_query_str(
     domain: ResourcePath,
     query_str: &str,
 ) -> Result<DomainQuery, S2Error> {
-    parse_domain_query(domain, &tokenize_command_str(query_str)?)
+    let tokens = tokenize_command_str(query_str)?;
+    reject_query_flags(&tokens)?;
+    parse_domain_query(domain, &tokens)
 }
 
 /// Parses CLI/Web argument tokens into a typed [`S2Command`].
@@ -328,6 +390,7 @@ pub fn parse_tokens(tokens: &[String]) -> Result<S2Command, S2Error> {
         return Ok(ask_cmd);
     }
 
+    reject_query_flags(tokens)?;
     if has_top_level_keyword(tokens, "then") {
         let raw_clauses = split_top_level(tokens, "then")?;
         let mut clauses = Vec::with_capacity(raw_clauses.len());
@@ -383,6 +446,15 @@ fn split_top_level<'a>(tokens: &'a [String], kw: &str) -> Result<Vec<&'a [String
                 return Err(S2Error::Parse {
                     message: format!("empty clause before `{kw}`"),
                     hint: format!("Provide a command on both sides of `{kw}`."),
+                });
+            }
+            if parts.len() + 1 >= crate::admission::MAX_CLAUSES {
+                return Err(S2Error::Parse {
+                    message: format!(
+                        "A batch can have at most {} clauses",
+                        crate::admission::MAX_CLAUSES
+                    ),
+                    hint: "Submit smaller batches.".into(),
                 });
             }
             parts.push(&tokens[start..idx]);
@@ -456,7 +528,7 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         if target_host.is_empty() {
             return Err(S2Error::Parse {
                 message: "`fleet/<target>` requires a peer host name or `all`".into(),
-                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all package.updates`, `s2 fleet/all run update.apply --dry-run`, or `s2 fleet/office-laptop get power`.".into(),
+                hint: "Try `s2 fleet/all doctor`, `s2 fleet/all package.updates`, `s2 fleet/all update plan install`, or `s2 fleet/office-laptop get power`.".into(),
             });
         }
         if tail.first().is_some_and(|t| {
@@ -475,7 +547,28 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
             } else {
                 tail
             };
-            parse_single_clause(inner)?;
+            if inner.first().is_some_and(|t| t.starts_with("fleet/")) {
+                return Err(S2Error::Parse {
+                    message: "Nested fleet scopes are unsupported".into(),
+                    hint: "Use a single fleet scope.".into(),
+                });
+            }
+            let member = parse_single_clause(inner)?;
+            if tail
+                .first()
+                .is_some_and(|w| matches!(w.as_str(), "global" | "scope=global"))
+                && matches!(
+                    member,
+                    S2Command::ActionInvoke { .. }
+                        | S2Command::SelectAction { .. }
+                        | S2Command::NamespaceSet { .. }
+                )
+            {
+                return Err(S2Error::Parse {
+                    message: "Global merges cannot feed actions".into(),
+                    hint: "Use per_host for a plan or operation.".into(),
+                });
+            }
             join_shell_tokens(tail)
         };
         return Ok(S2Command::FleetExec {
@@ -525,14 +618,21 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return describe_target(parse_namespace_path(&tail[0])?);
     }
 
+    actions::retired(slice)?;
     if head == "get" {
         return parse_namespace_get(tail);
     }
-    if head == "set" {
-        return parse_namespace_set(tail);
-    }
     if head == "run" {
-        return parse_namespace_run(tail);
+        return Err(S2Error::Parse {
+            message: "The run prefix has been retired".into(),
+            hint: "Use power do reboot to execute or power plan reboot to preview.".into(),
+        });
+    }
+    if head == "set" {
+        return parse_namespace_set(tail, false);
+    }
+    if head == "plan" && tail.first().is_some_and(|s| s.eq_ignore_ascii_case("set")) {
+        return parse_namespace_set(&tail[1..], true);
     }
     if head == "ask" {
         return Ok(S2Command::Ask(tail.join(" ").trim().to_owned()));
@@ -573,6 +673,9 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         return parse_watch_command(tail);
     }
 
+    if let Some(cmd) = actions::parse_action_pipeline(slice)? {
+        return Ok(cmd);
+    }
     let path = parse_namespace_path(&slice[0])?;
     if tail == ["describe"] {
         return describe_target(path);
@@ -746,6 +849,9 @@ fn join_shell_tokens(tokens: &[String]) -> String {
     tokens
         .iter()
         .map(|tok| {
+            if quoted_operator(tok) {
+                return tok.clone();
+            }
             if tok.contains(char::is_whitespace) || tok.contains(['"', '\'']) || tok.is_empty() {
                 let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
                 format!("\"{escaped}\"")
@@ -755,13 +861,6 @@ fn join_shell_tokens(tokens: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn is_dry_run_flag(tok: &str) -> bool {
-    matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "--dry-run" | "dry-run" | "dry_run" | "--plan" | "plan"
-    )
 }
 
 fn parse_domain_query(domain: ResourcePath, tokens: &[String]) -> Result<DomainQuery, S2Error> {

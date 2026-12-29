@@ -1,8 +1,16 @@
 use super::*;
 
+pub(crate) fn storage_totals_gb(volumes: &[StorageVolume]) -> (f64, f64) {
+    let gb = |mb: u64| (mb as f64 / 1024.0 * 10.0).round() / 10.0;
+    (
+        gb(volumes.iter().map(|s| s.total_mb).sum()),
+        gb(volumes.iter().map(|s| s.available_mb).sum()),
+    )
+}
+
 pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S2Error> {
     let bundle = collect_host_audit(adapter)?;
-    let processes = adapter.processes().unwrap_or_default();
+    let processes = adapter.processes()?;
     let HostAuditBundle {
         info,
         facts,
@@ -35,8 +43,7 @@ pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S
         .max_by_key(|g| g.vram_mb.unwrap_or(0))
         .map(|g| g.name.clone());
 
-    let storage_total_mb: u64 = storage.iter().map(|s| s.total_mb).sum();
-    let storage_avail_mb: u64 = storage.iter().map(|s| s.available_mb).sum();
+    let (storage_total_gb, storage_available_gb) = storage_totals_gb(&storage);
 
     let services_up = services
         .iter()
@@ -79,8 +86,8 @@ pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S
         vram_total_mb,
         vram_available_mb,
         storage_volumes: storage.len(),
-        storage_total_gb: ((storage_total_mb as f64) / 1024.0 * 10.0).round() / 10.0,
-        storage_available_gb: ((storage_avail_mb as f64) / 1024.0 * 10.0).round() / 10.0,
+        storage_total_gb,
+        storage_available_gb,
         services_up,
         services_total: services.len(),
         processes_total: processes.len(),
@@ -102,6 +109,10 @@ pub(super) fn infer_init_system(info: &AdapterInfo, os_family: &str) -> String {
         "openrc".to_owned()
     } else if info.capabilities.iter().any(|c| c == "runit") {
         "runit".to_owned()
+    } else if info.capabilities.iter().any(|c| c == "shepherd") {
+        "shepherd".to_owned()
+    } else if info.capabilities.iter().any(|c| c == "s6") {
+        "s6".to_owned()
     } else if info.capabilities.iter().any(|c| c == "rc_d") {
         "rc.d".to_owned()
     } else if os_family.eq_ignore_ascii_case("windows") {
@@ -142,8 +153,8 @@ fn find_applicable_setup_item_id(
 }
 
 /// Reconciles adapter [`NamespaceDescriptor`]s against active capability policy, caller trust ring,
-/// read-only clamp, read-only `setup --check` prerequisites (never auto-applying setup), and
-/// backend hardware/session cues so `describe`, `capabilities`, `setup --check`, and `MachineCard`
+/// read-only clamp, read-only `setup plan` prerequisites (never auto-applying setup), and
+/// backend hardware/session cues so `describe`, `capabilities`, `setup plan`, and `MachineCard`
 /// present one consistent truth.
 pub fn reconcile_namespace_descriptors(
     mut descriptors: Vec<NamespaceDescriptor>,
@@ -169,54 +180,49 @@ pub fn reconcile_namespace_descriptors(
             desc.availability.unavailable_reason = Some(format!("Requires the {feature} feature"));
         }
 
-        // 2. Backend hardware / session / implementation cues already present on the descriptor.
-        let backend_low = desc.backend.to_ascii_lowercase();
-        if backend_low.contains("unsupported") {
-            desc.availability.implemented = false;
-            if desc.availability.unavailable_reason.is_none() {
-                desc.availability.unavailable_reason = Some(format!(
-                    "capability `{}` is unsupported by backend `{}`",
-                    desc.namespace, desc.backend
-                ));
-            }
-        }
-        // A missing backend or login session says nothing about physical presence.
-        if ["none", "absent", "headless", "unavailable"]
-            .iter()
-            .any(|word| {
-                backend_low
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|part| part == *word)
-            })
-        {
-            desc.availability.session_available = Some(false);
-            if desc.availability.unavailable_reason.is_none() {
-                desc.availability.unavailable_reason = Some(format!(
-                    "interactive session is unavailable for `{}` (backend `{}`)",
-                    desc.namespace, desc.backend
-                ));
-            }
-        }
-
-        // 3. Policy evaluation for the descriptor's primary verb (Stream / Run / Read).
-        let primary_verb = if desc.kind == NamespaceKind::Stream {
+        // Derive support from declarations and explicit provider facts.
+        // Display names have no authority over hardware or session state.
+        let primary = if desc.kind == NamespaceKind::Stream {
             PolicyVerb::Stream
         } else if desc.access == NamespaceAccess::Exec {
             PolicyVerb::Run
         } else {
             PolicyVerb::Read
         };
+        let facts = &mut desc.availability;
+        let declared = s2_spec::Catalog::lookup(&desc.namespace)
+            .map(|n| n.verbs)
+            .unwrap_or(std::slice::from_ref(&primary));
+        facts.supported_verbs = declared
+            .iter()
+            .copied()
+            .filter(|verb| {
+                facts.implemented
+                    && match verb {
+                        PolicyVerb::Write => desc.access == NamespaceAccess::Rw,
+                        PolicyVerb::Run => desc.access == NamespaceAccess::Exec,
+                        PolicyVerb::Read | PolicyVerb::Stream => {
+                            desc.access != NamespaceAccess::Exec
+                        }
+                    }
+            })
+            .collect();
         let mut policy_denial_reason = None;
-        if let Err(denial) = policy.check(&desc.namespace, primary_verb, caller_ring, read_only) {
-            desc.availability.caller_permitted = false;
-            policy_denial_reason = Some(denial.message);
-        } else if desc.access == NamespaceAccess::Rw
-            && let Err(denial) =
-                policy.check(&desc.namespace, PolicyVerb::Read, caller_ring, read_only)
-        {
-            desc.availability.caller_permitted = false;
-            policy_denial_reason = Some(denial.message);
+        facts.permitted_verbs.clear();
+        for verb in &facts.supported_verbs {
+            match policy.check(&desc.namespace, *verb, caller_ring, read_only) {
+                Ok(())
+                    if facts.caller_permitted
+                        && facts.hardware_present != Some(false)
+                        && facts.session_available != Some(false) =>
+                {
+                    facts.permitted_verbs.push(*verb)
+                }
+                Err(denial) if *verb == primary => policy_denial_reason = Some(denial.message),
+                _ => {}
+            }
         }
+        facts.caller_permitted &= policy_denial_reason.is_none();
 
         // 4. Link applicable non-satisfied read-only setup item ID (never auto-applying setup).
         if desc.availability.setup_item_id.is_none() {
@@ -289,7 +295,7 @@ pub fn assemble_machine_card(
 }
 
 /// Assembles a compact, mDNS-TXT-compatible [`MachineCard`] reconciled against `policy` and
-/// read-only `setup --check` prerequisites so advertised `caps` never contradict `capabilities`.
+/// read-only `setup plan` prerequisites so advertised `caps` never contradict `capabilities`.
 pub fn assemble_machine_card_with_policy(
     adapter: &dyn SystemAdapter,
     mode: CardMode,
@@ -411,6 +417,7 @@ pub fn enrich_machine_card_with_koi(card: &mut MachineCard, koi: &KoiSpaceSummar
 /// Captures a point-in-time [`HostSnapshot`] for drift comparison via `s2 diff <path>`.
 pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot, S2Error> {
     let HostAuditBundle {
+        info,
         facts,
         memory,
         sockets,
@@ -418,21 +425,58 @@ pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot
         doctor,
         ..
     } = collect_host_audit(adapter)?;
-    let processes = adapter.processes().unwrap_or_default();
+    if !doctor.coverage.is_complete() {
+        return Err(S2Error::Adapter(format!(
+            "Cannot compare an incomplete host snapshot ({})",
+            doctor.coverage.state.as_str()
+        )));
+    }
+    let processes = adapter.processes()?;
 
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
 
-    let dram_used_mb = memory
-        .iter()
-        .find(|m| m.medium == MemoryMedium::dram)
-        .map_or(0, |m| m.used_mb);
-    let vram_used_mb: u64 = memory
-        .iter()
-        .filter(|m| m.medium == MemoryMedium::vram)
-        .map(|m| m.used_mb)
-        .sum();
+    let mut sources = doctor.coverage.sources;
+    sources.push(s2_spec::SourceObservation::available(
+        s2_spec::ResourcePath::PROCESS_INVENTORY.name(),
+        info.adapter_id,
+        processes.len(),
+        timestamp_ms,
+        None,
+    ));
+    let coverage = s2_spec::ObservationCoverage::from_sources(sources);
+    let mut memory_sources = BTreeMap::new();
+    let (mut dram_used_mb, mut vram_used_mb) = (0_u64, 0_u64);
+    for pool in &memory {
+        let used = match pool.medium {
+            MemoryMedium::dram => &mut dram_used_mb,
+            MemoryMedium::vram => &mut vram_used_mb,
+            _ => continue,
+        };
+        if !pool.available_measured
+            || pool.id.is_empty()
+            || pool.total_mb == 0
+            || memory_sources
+                .insert(
+                    pool.id.clone(),
+                    s2_spec::SnapshotMemorySource {
+                        medium: pool.medium,
+                        kind: pool.measurement_kind,
+                        source: pool.measurement_source.clone(),
+                        capacity_mb: pool.total_mb,
+                    },
+                )
+                .is_some()
+        {
+            return Err(S2Error::Adapter(
+                "A snapshot requires distinct, measured memory pools".into(),
+            ));
+        }
+        *used = used
+            .checked_add(pool.used_mb)
+            .ok_or_else(|| S2Error::Adapter("Snapshot memory total overflow".into()))?;
+    }
 
     let socket_set: BTreeSet<String> = sockets
         .iter()
@@ -445,6 +489,8 @@ pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot
         .collect();
     let sockets_list: Vec<String> = socket_set.into_iter().collect();
 
+    let service_count = services.len();
+    let process_count = processes.len();
     let services_map: BTreeMap<String, String> = services
         .into_iter()
         .map(|s| (s.id, format!("{:?}", s.status)))
@@ -453,6 +499,11 @@ pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot
     let process_names: BTreeMap<u64, String> =
         processes.into_iter().map(|p| (p.id, p.name)).collect();
 
+    if services_map.len() != service_count || process_names.len() != process_count {
+        return Err(S2Error::Adapter(
+            "Duplicate process or service identity in snapshot".into(),
+        ));
+    }
     let anomaly_set: BTreeSet<String> = doctor
         .findings
         .into_iter()
@@ -462,6 +513,8 @@ pub fn capture_host_snapshot(adapter: &dyn SystemAdapter) -> Result<HostSnapshot
 
     Ok(HostSnapshot {
         timestamp_ms,
+        coverage,
+        memory_sources,
         hostname: facts.hostname,
         dram_used_mb,
         vram_used_mb,

@@ -7,8 +7,6 @@ use crate::clipboard::{get_clipboard_namespace, run_clipboard_clear, set_clipboa
 use crate::clock::{get_clock_namespace, run_clock_sync, set_clock_namespace};
 use crate::console::query::get_console_namespace_from;
 use crate::display::get_virtual_display_namespace_from;
-use crate::hostname::{get_system_name, set_system_name};
-use crate::identity::InitSystem;
 use crate::probe::{CachedProbe, resolve_probe};
 use s2_engine::S2Error;
 use s2_spec::{NamespacePath, NamespaceReadReport, NamespaceReceipt};
@@ -18,15 +16,10 @@ use std::sync::Mutex;
 pub fn namespace_get(
     cache: &Mutex<Option<CachedProbe>>,
     tty_state: &Mutex<TtyAppearanceState>,
-    init: InitSystem,
     host: &str,
     path: &NamespacePath,
     mime_hint: Option<&str>,
 ) -> Result<NamespaceReadReport, S2Error> {
-    if path.canonical == "system.host.name" {
-        return Ok(get_system_name(init));
-    }
-
     let probe = resolve_probe(cache);
 
     // Keyed audio device items: `system.audio.inventory[.playback|.recording]/<id>[.<member>]`
@@ -88,17 +81,12 @@ pub fn namespace_get(
 pub fn namespace_set(
     cache: &Mutex<Option<CachedProbe>>,
     tty_state: &Mutex<TtyAppearanceState>,
-    init: InitSystem,
     host: &str,
     path: &NamespacePath,
     args: &[String],
     blob: Option<(&str, &[u8])>,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if path.canonical == "system.host.name" {
-        return set_system_name(init, host, args, dry_run);
-    }
-
     let probe = resolve_probe(cache);
 
     if let (Some(col), Some(item_key)) = (&path.collection, &path.item_key)

@@ -3,12 +3,84 @@ use crate::{ParamSpec, PolicyVerb, ValueType};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+pub const SELECTION_COMPLETENESS_LIMIT: usize = 4_096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CommitMode {
-    Immediate,
-    PreviewByDefaultApply,
+pub enum TargetCardinality {
+    Singleton,
+    KeyedItem,
+    Selection,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionRequirement {
+    FilterOptional,
+    FilterRequired,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStrategy {
+    Direct,
+    SingleTransaction,
+    PerItemSequential,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ActionBinding {
+    pub subject: &'static str,
+    pub verb: &'static str,
+    pub cardinality: TargetCardinality,
+    pub action: &'static str,
+    pub strategy: ExecutionStrategy,
+    pub selection: Option<SelectionRequirement>,
+    pub identity_columns: &'static [&'static str],
+}
+impl ActionBinding {
+    pub(crate) const fn direct(
+        subject: &'static str,
+        verb: &'static str,
+        action: &'static str,
+        cardinality: TargetCardinality,
+    ) -> Self {
+        Self {
+            subject,
+            verb,
+            cardinality,
+            action,
+            strategy: ExecutionStrategy::Direct,
+            selection: None,
+            identity_columns: &[],
+        }
+    }
+    pub(crate) const fn selection(
+        subject: &'static str,
+        verb: &'static str,
+        action: &'static str,
+        strategy: ExecutionStrategy,
+        filter: SelectionRequirement,
+        identity_columns: &'static [&'static str],
+    ) -> Self {
+        Self {
+            subject,
+            verb,
+            cardinality: TargetCardinality::Selection,
+            action,
+            strategy,
+            selection: Some(filter),
+            identity_columns,
+        }
+    }
+    pub fn target(&self, subject: &crate::NamespacePath) -> Result<crate::NamespacePath, String> {
+        if self.cardinality == TargetCardinality::KeyedItem {
+            let key = subject.item_key.as_ref().ok_or("Missing item key")?;
+            crate::NamespacePath::parse(&self.action.replace("/k.", &format!("[{key}].")))
+        } else {
+            crate::NamespacePath::parse(self.action)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElevationHint {
@@ -70,30 +142,21 @@ pub(crate) fn parameters(params: &[StaticParam]) -> Vec<ParamSpec> {
 pub struct Operation<N, P> {
     pub name: N,
     pub verb: PolicyVerb,
-    pub commit_mode: CommitMode,
     pub elevation: ElevationHint,
-    pub supports_restore: bool,
     pub params: P,
     pub summary: N,
 }
 pub type OperationSpec = Operation<&'static str, &'static [StaticParam]>;
 pub type OperationDescriptor = Operation<String, Vec<ParamSpec>>;
 impl OperationSpec {
-    pub const fn new(name: &'static str, verb: PolicyVerb, summary: &'static str) -> Self {
+    pub const fn on_path(name: &'static str, verb: PolicyVerb, summary: &'static str) -> Self {
         Self {
             name,
             verb,
             summary,
-            commit_mode: CommitMode::Immediate,
             elevation: ElevationHint::None,
-            supports_restore: false,
             params: &[],
         }
-    }
-    pub const fn preview(mut self, restore: bool) -> Self {
-        self.commit_mode = CommitMode::PreviewByDefaultApply;
-        self.supports_restore = restore;
-        self
     }
     pub const fn admin(mut self) -> Self {
         self.elevation = ElevationHint::MachineAdmin;
@@ -107,9 +170,7 @@ impl OperationSpec {
         Operation {
             name: self.name.into(),
             verb: self.verb,
-            commit_mode: self.commit_mode,
             elevation: self.elevation,
-            supports_restore: self.supports_restore,
             params: parameters(self.params),
             summary: self.summary.into(),
         }

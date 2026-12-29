@@ -495,6 +495,72 @@ struct Read<'a> {
     out: Option<S2OutputFormat>,
 }
 
+pub(crate) fn validate_resource(
+    path: &NamespacePath,
+    action: PolicyVerb,
+    args: &[String],
+    _dry: bool,
+) -> Result<&'static ResourceNode, S2Error> {
+    if &provider(&path.canonical)? != path {
+        return Err(err(path, "Invalid resource selector"));
+    }
+    let node = Catalog::resolve(path).ok_or_else(|| err(path, "Unknown resource"))?;
+    match action {
+        PolicyVerb::Read if matches!(node.shape, Shape::Action | Shape::Stream) => {
+            return Err(err(
+                path,
+                "Use plan or do for an action, or watch for a stream",
+            ));
+        }
+        PolicyVerb::Run if node.shape != Shape::Action => {
+            return Err(err(path, "Expected an action"));
+        }
+        PolicyVerb::Write if node.shape != Shape::Control => {
+            return Err(err(path, "Property is not writable"));
+        }
+        PolicyVerb::Run if node.params.is_empty() && node.ops.is_empty() && !args.is_empty() => {
+            return Err(err(path, "This action takes no arguments"));
+        }
+        _ => {}
+    }
+    if matches!(action, PolicyVerb::Write | PolicyVerb::Run) {
+        crate::linq_parser::actions::retired(args)?;
+    }
+    Ok(node)
+}
+
+/// Bind the domain parameters that are independent of any live observation.
+pub(crate) fn validate_intent(
+    path: &NamespacePath,
+    action: PolicyVerb,
+    args: &[String],
+    dry: bool,
+) -> Result<&'static ResourceNode, S2Error> {
+    let node = validate_resource(path, action, args, dry)?;
+    match Catalog::owner(node).name {
+        "host" if node.path == "system.host.name" => {
+            crate::intent::HostName::parse(args).map(|_| ())
+        }
+        "desktop"
+            if node.path.starts_with("system.audio.")
+                && (node.path.ends_with(".volume") || node.path.ends_with(".muted")) =>
+        {
+            let [raw] = args else {
+                return Err(err(path, "Expected one audio value"));
+            };
+            if node.path.ends_with(".volume") {
+                crate::intent::volume(node.path, raw).map(|_| ())
+            } else {
+                crate::intent::mute(node.path, raw, false).map(|_| ())
+            }
+        }
+        "packages" => packages::validate_intent(path, args),
+        "power" => power::validate_intent(path, args, dry),
+        _ => Ok(()),
+    }?;
+    Ok(node)
+}
+
 impl S2Engine {
     pub fn execute(&self, request: ResourceRequest<'_>) -> Result<S2Response, S2Error> {
         use ResourceRequest::*;
@@ -518,24 +584,12 @@ impl S2Engine {
             ),
             Watch(_) => return self.prepare_watch(request),
         };
-        // Reject forged selector metadata from a deserialized command.
-        if &provider(&path.canonical)? != path {
-            return Err(err(path, "Invalid resource selector"));
-        }
-        let node = Catalog::resolve(path).ok_or_else(|| err(path, "Unknown resource"))?;
-        if let Write { args, dry, .. } | Run { args, dry, .. } = &request {
-            let action = if matches!(&request, Write { .. }) {
-                PolicyVerb::Write
-            } else {
-                PolicyVerb::Run
-            };
-            if node.requires_apply(action, args) && *dry == args.iter().any(|a| a == "--apply") {
-                return Err(err(
-                    path,
-                    "Preview and explicit --apply must agree with the requested operation",
-                ));
-            }
-        }
+        let node = match &request {
+            Read { .. } => validate_resource(path, PolicyVerb::Read, &[], false)?,
+            Write { args, dry, .. } => validate_intent(path, PolicyVerb::Write, args, *dry)?,
+            Run { args, dry, .. } => validate_intent(path, PolicyVerb::Run, args, *dry)?,
+            Watch(_) => unreachable!(),
+        };
         if matches!(verb, PolicyVerb::Write | PolicyVerb::Run) && self.caller_ring == TrustRing::Lan
         {
             return Err(err(path, "Unverified callers cannot mutate resources"));
@@ -556,9 +610,6 @@ impl S2Engine {
                 capture,
                 out,
             } => {
-                if matches!(node.shape, Shape::Action | Shape::Stream) {
-                    return Err(err(path, "Requires run or watch"));
-                }
                 let read = self.dispatch_read(self::Read {
                     path,
                     node,
@@ -585,34 +636,25 @@ impl S2Engine {
                 blob,
                 dry,
             } => match (Catalog::owner(node).name, node.shape) {
-                ("power", Shape::Control)
-                    if node.path == "system.power.policy" && blob.is_none() =>
-                {
-                    self.set_power_policy(path, args, dry)
+                ("host", Shape::Control) if node.path == "system.host.name" && blob.is_none() => {
+                    self.adapter
+                        .rename_host(&crate::intent::HostName::parse(args)?, dry)
+                        .map(S2Response::NamespaceReceipt)
                 }
-                ("host", Shape::Control) => self
-                    .adapter
-                    .namespace_set(path, args, blob, dry)
-                    .map(S2Response::NamespaceReceipt),
                 ("desktop", Shape::Control) => self.write_control(path, args, blob, dry),
                 _ => Err(err(path, "Property is not writable")),
             },
-            Run { path, args, dry } => {
-                if node.shape != Shape::Action {
-                    return Err(err(path, "Expected an action"));
-                }
-                match Catalog::owner(node).name {
-                    "runtime" => self.run_runtime(path, args, dry),
-                    "power" => self.run_power(path, args, dry),
-                    "packages" => self.run_packages(path, args, dry),
-                    "desktop" => self
-                        .adapter
-                        .namespace_run(path, args, dry)
-                        .map(S2Response::NamespaceReceipt)
-                        .map_err(|e| self.enrich_capability_unavailable(e)),
-                    _ => Err(err(path, "No action registered")),
-                }
-            }
+            Run { path, args, dry } => match Catalog::owner(node).name {
+                "runtime" => self.run_runtime(path, args, dry),
+                "power" => self.run_power(path, args, dry),
+                "packages" => self.run_packages(path, args, dry),
+                "desktop" => self
+                    .adapter
+                    .namespace_run(path, args, dry)
+                    .map(S2Response::NamespaceReceipt)
+                    .map_err(|e| self.enrich_capability_unavailable(e)),
+                _ => Err(err(path, "No action registered")),
+            },
             Watch(_) => unreachable!(),
         }
     }
@@ -620,9 +662,8 @@ impl S2Engine {
         let ResourceRequest::Watch(spec) = request else {
             unreachable!()
         };
-        crate::mcp::check_command_policy(
+        S2Command::Watch(*spec.clone()).plan()?.authorize(
             self,
-            &S2Command::Watch(*spec.clone()),
             self.caller_ring,
             self.caller_read_only,
         )?;
@@ -940,17 +981,17 @@ mod tests {
             }) => entries,
             r => panic!("unexpected {r:?}"),
         };
-        let battery = detailed("battery.present --details");
+        let battery = detailed("battery.present details");
         assert_eq!(battery["value"], false);
         assert_eq!(battery["evidence"]["basis"], "absent");
         assert!(battery["evidence"]["observed_at_ms"].as_u64().unwrap() > 0);
-        let root = detailed("battery --details");
+        let root = detailed("battery details");
         assert_eq!(root["present"], false);
-        let inactive = detailed("playback.active --details");
+        let inactive = detailed("playback.active details");
         assert!(inactive["value"].is_null());
         assert_eq!(inactive["evidence"]["confidence"], "unknown");
         let S2Response::QueryResult { rows, .. } =
-            e.execute_str("capability.inventory --details").unwrap()
+            e.execute_str("capability.inventory details").unwrap()
         else {
             panic!()
         };
@@ -994,9 +1035,9 @@ mod tests {
         );
         assert_ne!(mic["basis"], "connected");
         for (cmd, basis) in [
-            ("thermal.readings --details", "empty_inventory"),
-            ("gpu.acceleration --details", "unavailable"),
-            ("condition.inventory --details", "derived"),
+            ("thermal.readings details", "empty_inventory"),
+            ("gpu.acceleration details", "unavailable"),
+            ("condition.inventory details", "derived"),
         ] {
             let S2Response::QueryResult {
                 evidence: Some(meta),
@@ -1012,7 +1053,7 @@ mod tests {
     #[test]
     fn gap_projection_is_selectable_without_changing_observations() {
         let e = engine();
-        let S2Response::QueryResult{rows,..}=e.execute_str("capability.inventory where has_gap=true select namespace,gap,explanation,remediation --details").unwrap() else {panic!()};
+        let S2Response::QueryResult{rows,..}=e.execute_str("capability.inventory where has_gap=true select namespace,gap,explanation,remediation details").unwrap() else {panic!()};
         assert!(
             rows.iter()
                 .all(|r| r["gap"].is_string() && r["explanation"].is_string())
@@ -1023,7 +1064,7 @@ mod tests {
         let S2Response::QueryResult {
             evidence: Some(meta),
             ..
-        } = e.execute_str("gpu.acceleration --details").unwrap()
+        } = e.execute_str("gpu.acceleration details").unwrap()
         else {
             panic!()
         };
@@ -1064,11 +1105,7 @@ mod tests {
             if n.path == "system.power.policy" {
                 // This adapter has no OS policy backend. It must never inspect
                 // or change the machine that happens to run the test suite.
-                for cmd in [
-                    n.path,
-                    "set power.policy awake",
-                    "set power.policy restore --apply",
-                ] {
+                for cmd in [n.path, "power.policy plan awake", "power.policy do restore"] {
                     assert!(matches!(e.execute_str(cmd),
                         Err(S2Error::CapabilityUnavailable { namespace, .. }) if namespace == n.path));
                 }
@@ -1101,8 +1138,8 @@ mod tests {
             "session.inventory",
             "package.manager.inventory",
             "power.wake_on_lan.inventory",
-            "set playback.default speakers-realtek --dry-run",
-            "set recording/usb-mic-shure.muted true --dry-run",
+            "plan set playback.default speakers-realtek",
+            "plan set recording/usb-mic-shure.muted true",
         ] {
             e.execute_str(cmd)
                 .unwrap_or_else(|err| panic!("{cmd}: {err:?}"));
@@ -1112,7 +1149,7 @@ mod tests {
             "watch playback.samples as wav",
             "recording/speakers-realtek.volume",
             "playback/usb-mic-shure",
-            "set recording.default speakers-realtek --dry-run",
+            "plan set recording.default speakers-realtek",
             "battery/absent.charge",
             "battery.inventory/absent",
             "playback.inventory/speakers-realtek",
@@ -1210,10 +1247,7 @@ mod tests {
     #[test]
     fn normalized_structured_reads() {
         let e = engine();
-        assert!(
-            e.execute_str("run service/EventLog.restart --dry-run")
-                .is_ok()
-        );
+        assert!(e.execute_str("service/EventLog plan restart").is_ok());
         let read = |name, key, ring| {
             e.execute_resource_query(name, WireQuery::default(), key, false, ring, true)
         };

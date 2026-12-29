@@ -32,7 +32,7 @@ pub fn get_virtual_display_namespace_from(
             .reason
             .clone()
             .unwrap_or_else(|| {
-                "No headless virtual display runtime installed; inspect `s2 setup --check` (`media-virtual-display`).".to_owned()
+                "No headless virtual display runtime installed; inspect `s2 setup plan` (`media-virtual-display`).".to_owned()
             })
     };
 

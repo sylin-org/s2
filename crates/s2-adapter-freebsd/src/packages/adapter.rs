@@ -58,6 +58,10 @@ impl PackagesAdapter for FreeBsdAdapter {
         packages::list_installed_packages()
     }
 
+    fn selected_update_inventory(&self) -> Result<Vec<PackageRecord>, S2Error> {
+        Err(s2_engine::adapter::unsupported_updates("pkg"))
+    }
+
     fn namespace_package_updates(&self) -> Result<Vec<PackageRecord>, S2Error> {
         packages::list_package_updates()
     }

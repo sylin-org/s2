@@ -28,6 +28,16 @@ pub struct SubCollectionDescriptor {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerbDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardinality: Option<crate::catalog::TargetCardinality>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::catalog::SelectionRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_permitted: Option<bool>,
     pub verb: String,
     pub supports_dry_run: bool,
     pub convergence_watch: String,
@@ -169,11 +179,7 @@ pub fn describe_overview(adapter: &AdapterInfo) -> SubstrateOverview {
 }
 
 fn example(intent: &str, command: &str) -> ExampleDescriptor {
-    let web = if command.ends_with("--dry-run") {
-        format!("POST /api/v1/s2 {}", serde_json::json!({"c": command}))
-    } else {
-        format!("GET /api/v1/s2?c={}", command.replace(' ', "%20"))
-    };
+    let web = format!("GET /api/v1/s2?c={}", command.replace(' ', "%20"));
     ExampleDescriptor {
         intent: intent.into(),
         cli: format!("s2 {command}"),
@@ -207,6 +213,34 @@ fn base_schema(schema: &Schema) -> Value {
         "required":properties.keys().collect::<Vec<_>>(), "properties":properties})
 }
 
+pub fn declared_actions(subject: &str, keyed: bool) -> Vec<VerbDescriptor> {
+    use crate::catalog::TargetCardinality;
+    Catalog::bindings()
+        .filter(|b| {
+            b.subject == subject && (b.cardinality == TargetCardinality::KeyedItem) == keyed
+        })
+        .map(|b| {
+            let action = Catalog::lookup(b.action).expect("checked catalog binding");
+            VerbDescriptor {
+                verb: b.verb.into(),
+                action: Some(b.action.into()),
+                cardinality: Some(b.cardinality),
+                selection: b.selection,
+                provider_supported: None,
+                caller_permitted: None,
+                supports_dry_run: true,
+                convergence_watch: if b.cardinality == TargetCardinality::Selection
+                    && Catalog::lookup(subject).is_some_and(|n| n.watch.is_some())
+                {
+                    format!("watch {subject}")
+                } else {
+                    String::new()
+                },
+                description: action.summary.into(),
+            }
+        })
+        .collect()
+}
 pub fn describe_domain(resource: ResourcePath, adapter: &AdapterInfo) -> DomainDescriptor {
     let n = resource.node();
     let path = n.path;
@@ -256,33 +290,7 @@ pub fn describe_domain(resource: ResourcePath, adapter: &AdapterInfo) -> DomainD
             .map(|s| build_fields(s, n.field_info))
             .unwrap_or_default(),
         sub_collections,
-        verbs: if let Some(root) = path.strip_suffix(".inventory") {
-            Catalog::nodes()
-                .filter(|child| child.shape == Shape::Action)
-                .filter_map(|child| {
-                    let name = child.path.strip_prefix(root)?.strip_prefix("/k.")?;
-                    Some(VerbDescriptor {
-                        verb: name.into(),
-                        supports_dry_run: true,
-                        convergence_watch: format!("watch {path}"),
-                        description: child.summary.into(),
-                    })
-                })
-                .collect()
-        } else {
-            n.verbs
-                .iter()
-                .map(|v| VerbDescriptor {
-                    verb: v.as_str().into(),
-                    supports_dry_run: matches!(
-                        v,
-                        crate::PolicyVerb::Run | crate::PolicyVerb::Write
-                    ),
-                    convergence_watch: String::new(),
-                    description: n.summary.into(),
-                })
-                .collect()
-        },
+        verbs: declared_actions(path, false),
         examples: vec![example(n.summary, &format!("describe {path}"))],
         json_schema: schema
             .map(base_schema)

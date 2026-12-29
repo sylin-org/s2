@@ -13,6 +13,7 @@ use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[],
     name: "meta",
     nodes: &[
         node("system.capability", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<crate::context::meta::InventorySummary>()), "Catalog revision and coverage for this caller.").key("namespace"),
@@ -109,7 +110,7 @@ fn namespace_capability_row_field(name: &str) -> (bool, &'static str) {
         ),
         "setup_item_id" => (
             true,
-            "Optional linked `s2 setup --check` item ID that can satisfy missing prerequisites (never auto-applied)",
+            "Optional linked `s2 setup plan` item ID that can satisfy missing prerequisites (never auto-applied)",
         ),
         "unavailable_reason" => (true, "Concise reason when `status != available`"),
         "value_type" => (false, "Human-readable value or parameter type signature"),

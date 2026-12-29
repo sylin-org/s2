@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use s2_engine::{ActiveTapSummary, CodecDescriptor, HotCodecStats};
+use s2_engine::{ActiveTapSummary, CodecDescriptor, HotCodecStats, S2Error};
 use s2_spec::{
     CapabilityPolicy, NamespacePath, NamespaceRule, PolicyDenial, PolicyPosture, PolicyVerb,
     ResourcePath, TrustRing,
@@ -141,7 +141,9 @@ pub(crate) async fn koi_handler(
 #[derive(Debug, Serialize)]
 struct PolicyResponse {
     policy: CapabilityPolicy,
+    effective_ceilings: BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>,
     read_only_clamp: bool,
+    runtime_only: bool,
     locked: bool,
     effective_read_only: bool,
     caller_ring: &'static str,
@@ -151,26 +153,44 @@ struct PolicyResponse {
     warning: Option<String>,
 }
 
+// Project static catalog names only. Never probe host capabilities for policy display.
+fn policy_ceilings(
+    policy: &CapabilityPolicy,
+    clamp: bool,
+) -> BTreeMap<&'static str, BTreeMap<&'static str, &'static str>> {
+    use PolicyVerb::{Read, Run, Stream, Write};
+    s2_spec::Catalog::nodes()
+        .map(|node| {
+            let limits = [Read, Write, Run, Stream]
+                .into_iter()
+                .map(|verb| {
+                    (
+                        verb.as_str(),
+                        policy.effective_ceiling(node.path, verb, clamp).as_str(),
+                    )
+                })
+                .collect();
+            (node.path, limits)
+        })
+        .collect()
+}
+
+fn runtime_only() -> bool {
+    cfg!(test) || std::env::var_os("S2_NO_PERSIST_POLICY").is_some()
+}
+
 fn policy_path_string() -> Option<String> {
-    if cfg!(test) {
+    if runtime_only() {
         return None;
     }
     CapabilityPolicy::default_policy_path().map(|p| p.to_string_lossy().into_owned())
 }
 
-fn persist_policy_best_effort(policy: &CapabilityPolicy) -> Option<String> {
-    #[cfg(test)]
-    {
-        let _ = policy;
-        None
+fn persist_policy(policy: &CapabilityPolicy) -> Result<(), String> {
+    if runtime_only() {
+        return Ok(());
     }
-    #[cfg(not(test))]
-    {
-        if std::env::var_os("S2_NO_PERSIST_POLICY").is_some() {
-            return None;
-        }
-        policy.save_default().err()
-    }
+    policy.save_default()
 }
 
 fn apply_policy_verb_field(
@@ -223,8 +243,10 @@ pub(crate) async fn policy_get_handler(
     let caller_ring =
         resolve_caller_ring_and_validate(&state.engine, connect_info, &headers, false).await?;
     let locked = state.is_locked();
+    let policy = state.engine.policy();
     Ok(Json(PolicyResponse {
-        policy: state.engine.policy(),
+        effective_ceilings: policy_ceilings(&policy, state.opts.read_only),
+        policy,
         read_only_clamp: state.opts.read_only,
         locked,
         effective_read_only: state.opts.read_only || locked,
@@ -232,7 +254,8 @@ pub(crate) async fn policy_get_handler(
         policy_path: (caller_ring == TrustRing::Local)
             .then(policy_path_string)
             .flatten(),
-        warning: None,
+        runtime_only: runtime_only(),
+        warning: runtime_only().then(|| "Policy edits last only for this server process.".into()),
     }))
 }
 
@@ -273,6 +296,7 @@ pub(crate) async fn policy_put_handler(
         ));
     };
 
+    let revision = state.engine.policy_revision();
     let mut next = state.engine.policy();
     let mut touched = false;
     let mut policy_changed = false;
@@ -394,25 +418,29 @@ pub(crate) async fn policy_put_handler(
         ));
     }
 
+    if policy_changed {
+        let engine = state.engine.clone();
+        let replacement = next.clone();
+        tokio::task::spawn_blocking(move || {
+            engine.commit_policy(Some(&revision), replacement, persist_policy)
+        })
+        .await
+        .map_err(|e| ApiError::from_s2(S2Error::Adapter(e.to_string())))?
+        .map_err(|e| ApiError::from_s2(S2Error::Adapter(e)))?;
+    }
     if let Some(want_locked) = want_locked_opt {
         state.locked.store(want_locked, Ordering::Release);
     }
-
-    let warning = if policy_changed {
-        state.engine.set_policy(next.clone());
-        persist_policy_best_effort(&next)
-    } else {
-        None
-    };
-
     let locked = state.is_locked();
     Ok(Json(PolicyResponse {
+        effective_ceilings: policy_ceilings(&next, state.opts.read_only),
         policy: next,
         read_only_clamp: state.opts.read_only,
         locked,
         effective_read_only: state.opts.read_only || locked,
         caller_ring: caller_ring.as_str(),
         policy_path: policy_path_string(),
-        warning,
+        runtime_only: runtime_only(),
+        warning: runtime_only().then(|| "Policy edits last only for this server process.".into()),
     }))
 }

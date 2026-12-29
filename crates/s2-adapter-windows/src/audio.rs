@@ -36,54 +36,11 @@ use wave::*;
 
 pub const AUDIO_BACKEND: &str = "windows/wasapi";
 
-/// Parses a scalar volume token (`0.0..=1.0`) or percentage (`0%..=100%`) into `0.0..=1.0`.
-pub(crate) fn parse_volume_level(ns: &str, raw: &str) -> Result<f64, S2Error> {
-    let trimmed = raw.trim();
-    let val = if let Some(pct_str) = trimmed.strip_suffix('%') {
-        let pct: f64 = pct_str.trim().parse().map_err(|_| S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid percentage `{raw}` for `{ns}`"),
-            hint: "Expected a float in `0.0..=1.0` (e.g. `0.5`) or percentage (`50%`).".into(),
-        })?;
-        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-            return Err(S2Error::Query {
-                domain: ns.to_owned(),
-                message: format!("percentage `{raw}` out of range for `{ns}`"),
-                hint: "Expected a percentage between `0%` and `100%`.".into(),
-            });
-        }
-        pct / 100.0
-    } else {
-        let f: f64 = trimmed.parse().map_err(|_| S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid float `{raw}` for `{ns}`"),
-            hint: "Expected a float in `0.0..=1.0` (e.g. `0.5`) or percentage (`50%`).".into(),
-        })?;
-        if !f.is_finite() || !(0.0..=1.0).contains(&f) {
-            return Err(S2Error::Query {
-                domain: ns.to_owned(),
-                message: format!("value `{raw}` out of range for `{ns}`"),
-                hint: "Expected a float in `0.0..=1.0` (e.g. `0.0`, `0.5`, `1.0`) or `0%..=100%`."
-                    .into(),
-            });
-        }
-        f
-    };
-    Ok((val * 1000.0).round() / 1000.0)
-}
+pub(crate) use s2_engine::intent::mute as parse_mute_token;
 
-/// Parses a mute boolean token (`true|false|on|off|1|0|yes|no|toggle`).
-pub(crate) fn parse_mute_token(ns: &str, raw: &str, current: bool) -> Result<bool, S2Error> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        "toggle" => Ok(!current),
-        _ => Err(S2Error::Query {
-            domain: ns.to_owned(),
-            message: format!("invalid mute value `{raw}` for `{ns}`"),
-            hint: "Expected `true`, `false`, `on`, `off`, or `toggle`.".into(),
-        }),
-    }
+// Quantize only at the native boundary.
+pub(crate) fn parse_volume_level(ns: &str, raw: &str) -> Result<f64, S2Error> {
+    Ok((s2_engine::intent::volume(ns, raw)? * 1000.0).round() / 1000.0)
 }
 
 /// Converts an OS audio device friendly name into a clean, deterministic, shell-safe ASCII slug.
@@ -735,7 +692,7 @@ pub fn set_default_muted(args: &[String], dry_run: bool) -> Result<NamespaceRece
     // SAFETY: `ep_vol` is valid under active COM.
     let prev = unsafe { ep_vol.GetMute() }
         .map(|b| b.as_bool())
-        .unwrap_or(false);
+        .map_err(|e| S2Error::Adapter(format!("Cannot read current mute state ({e})")))?;
     let target = parse_mute_token("system.audio.playback.muted", raw_val, prev)?;
 
     if !dry_run {

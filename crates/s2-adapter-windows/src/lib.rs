@@ -52,8 +52,6 @@ mod memory;
 #[cfg(windows)]
 mod meta;
 #[cfg(windows)]
-mod metrics;
-#[cfg(windows)]
 mod packages;
 #[cfg(windows)]
 mod power;
@@ -94,13 +92,13 @@ use s2_engine::{
     PackagesAdapter, PowerAdapter, RuntimeAdapter, S2Error, StorageAdapter,
 };
 use s2_spec::{
-    AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, MutationReceipt, ProcessRecord,
-    ServiceDependency, ServiceRecord, ServiceVerb, SocketBinding, StorageVolume,
+    AdapterInfo, DeviceExport, DeviceRecord, MemoryPool, ProcessRecord, ServiceDependency,
+    ServiceRecord, SocketBinding, StorageVolume,
 };
 #[cfg(windows)]
 use s2_spec::{
     AudioDirection, DisplayCaptureOptions, NamespaceReceipt, PackageManagerInfo, PackageRecord,
-    SessionOverview, SetupReport, SystemUpdateStatus, UpdateScope,
+    ServiceVerb, SessionOverview, SetupReport, SystemUpdateStatus, UpdateScope,
 };
 #[cfg(windows)]
 use std::sync::Arc;
@@ -146,6 +144,17 @@ impl WindowsAdapter {
 
 #[cfg(windows)]
 impl HostAdapter for WindowsAdapter {
+    fn host_name(&self) -> Result<s2_spec::NamespaceReadReport, S2Error> {
+        Ok(system_name::get_system_name_report())
+    }
+    fn rename_host(
+        &self,
+        name: &s2_engine::intent::HostName,
+        dry: bool,
+    ) -> Result<s2_spec::NamespaceReceipt, S2Error> {
+        system_name::set_system_name(name, dry)
+    }
+
     fn info(&self) -> AdapterInfo {
         identity::adapter_info()
     }

@@ -27,7 +27,7 @@ pub(super) fn declaration(
             "provider",
             d.availability.unavailable_reason.as_deref().unwrap_or("The active adapter has no provider for this resource. Physical hardware may still exist."),
             if d.availability.setup_item_id.as_deref() == Some("media.ffmpeg") {
-                "Preview s2 setup media --enable media-codecs and check the required input."
+                "Preview s2 setup media plan media-codecs and check the required input."
             } else { "Review s2 capabilities on the target for supported alternatives." },
         )
     } else if d.availability.session_available == Some(false) {
@@ -52,7 +52,7 @@ pub(super) fn declaration(
         gap(
             "setup",
             format!("The host reports an unmet setup prerequisite ({id})."),
-            "Review the matching item in s2 setup --check before deciding whether to configure it.",
+            "Review the matching item in s2 setup plan before deciding whether to configure it.",
         )
     } else {
         None

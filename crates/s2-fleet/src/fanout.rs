@@ -1,7 +1,7 @@
+use crate::http_client::RequestTimeouts;
 use crate::relay::TransportSlot;
 use crate::{
-    DEFAULT_MDNS_TIMEOUT_MS, KoiBridge, PeerSignals, VerifiedHttpsTransport, http_client,
-    is_mutating_remote_cmd, member,
+    DEFAULT_MDNS_TIMEOUT_MS, KoiBridge, PeerSignals, VerifiedHttpsTransport, http_client, member,
 };
 use s2_engine::{FleetProvider, S2Error, S2Response};
 use s2_spec::{CardTrust, FleetFailureKind, KoiSpaceSummary, MachineCard, ResourceWireQuery};
@@ -19,8 +19,9 @@ pub struct MdnsFleetProvider {
     static_peers: Vec<String>,
     pub(crate) koi: KoiBridge,
     pub(crate) transport: TransportSlot,
-    pub(crate) exec_connect_timeout: Duration,
-    pub(crate) exec_read_timeout: Duration,
+    ordinary: RequestTimeouts,
+    pub(crate) member_reads: RequestTimeouts,
+    security_preview_timeout: Duration,
 }
 
 impl fmt::Debug for MdnsFleetProvider {
@@ -75,15 +76,29 @@ impl MdnsFleetProvider {
             static_peers,
             koi,
             transport,
-            exec_connect_timeout: REMOTE_EXEC_CONNECT_TIMEOUT,
-            exec_read_timeout: REMOTE_EXEC_READ_TIMEOUT,
+            ordinary: RequestTimeouts {
+                connect_timeout: REMOTE_EXEC_CONNECT_TIMEOUT,
+                read_timeout: REMOTE_EXEC_READ_TIMEOUT,
+            },
+            // A verified read includes Koi setup and may wait on a native
+            // inventory scan on a busy peer. Never retry a transmitted call.
+            member_reads: RequestTimeouts {
+                connect_timeout: Duration::from_secs(8),
+                read_timeout: Duration::from_secs(20),
+            },
+            // The APT and WUA selectors allow 45 seconds. Leave room for framing.
+            security_preview_timeout: Duration::from_secs(50),
         }
     }
 
     /// Overrides the remote execution connect and read timeouts used by `remote_exec` and `remote_wire_query`.
     pub fn with_exec_timeouts(mut self, connect_timeout: Duration, read_timeout: Duration) -> Self {
-        self.exec_connect_timeout = connect_timeout;
-        self.exec_read_timeout = read_timeout;
+        self.ordinary = RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        };
+        self.member_reads = self.ordinary;
+        self.security_preview_timeout = read_timeout;
         self
     }
 
@@ -124,30 +139,6 @@ impl MdnsFleetProvider {
 #[derive(Serialize)]
 pub(crate) struct ExecRequest<'a> {
     pub(crate) cmd: &'a str,
-}
-
-fn bounded_map<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    use std::sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    };
-    let next = AtomicUsize::new(0);
-    let results: Vec<_> = items.iter().map(|_| OnceLock::new()).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..items.len().min(s2_spec::DEFAULT_FLEET_MAX_CONCURRENCY) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else { break };
-                    results[i].get_or_init(|| f(item));
-                }
-            });
-        }
-    });
-    results
-        .into_iter()
-        .map(|r| r.into_inner().expect("completed card job"))
-        .collect()
 }
 
 /// Only an authenticated member result can supersede an ambient alias.
@@ -244,32 +235,37 @@ impl FleetProvider for MdnsFleetProvider {
                         && !cards.contains_key(*key)
                 })
                 .collect();
-            let responses = bounded_map(&missing, |(key, url)| {
-                let response = member::post(
-                    &self.koi,
-                    url,
-                    br#"{"cmd":"card"}"#,
-                    self.exec_connect_timeout,
-                    self.exec_read_timeout,
-                )?;
-                if let S2Response::Card(mut card) = response
-                    && !card.id.is_empty()
-                {
-                    card.trust = CardTrust::Verified;
-                    // The pinned KOI/2 handshake identifies the member even if
-                    // its OS hostname differs from the roster name.
-                    card.id = (*key).clone();
-                    card.https_url = (*url).clone();
-                    Ok(card)
-                } else {
-                    Err((
-                        FleetFailureKind::InvalidResponse,
-                        "Koi member card identity mismatch".to_owned(),
-                    ))
-                }
-            });
+            let responses = s2_engine::schedule::indexed_map(
+                missing.clone(),
+                s2_spec::DEFAULT_FLEET_MAX_CONCURRENCY,
+                || false,
+                |(key, url)| {
+                    let response = member::post(
+                        &self.koi,
+                        url,
+                        br#"{"cmd":"card"}"#,
+                        self.member_reads.connect_timeout,
+                        self.member_reads.read_timeout,
+                    )?;
+                    if let S2Response::Card(mut card) = response
+                        && !card.id.is_empty()
+                    {
+                        card.trust = CardTrust::Verified;
+                        // The pinned KOI/2 handshake identifies the member even if
+                        // its OS hostname differs from the roster name.
+                        card.id = (*key).clone();
+                        card.https_url = (*url).clone();
+                        Ok(card)
+                    } else {
+                        Err((
+                            FleetFailureKind::InvalidResponse,
+                            "Koi member card identity mismatch".to_owned(),
+                        ))
+                    }
+                },
+            );
             for ((name, _), result) in missing.into_iter().zip(responses) {
-                match result {
+                match result.unwrap_or_else(|e| Err((FleetFailureKind::TransportError, e.into()))) {
                     Ok(card) => {
                         cards.insert(name.clone(), card);
                     }
@@ -286,22 +282,26 @@ impl FleetProvider for MdnsFleetProvider {
     }
 
     fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
-        let mutating = is_mutating_remote_cmd(cmd);
+        let request = crate::trust::classify(cmd);
 
         // Rule 1: Live remote mutations ALWAYS require verified Koi HTTPS identity + route.
-        if mutating {
+        if request.mutating {
             if peer.trust != CardTrust::Verified {
                 return Err(S2Error::Adapter(format!(
                     "refusing remote mutation on `{}`: requires verified Koi HTTPS identity and route (no downgrade to ambient HTTP)",
                     peer.id
                 )));
             }
-            return self.exec_verified(peer, cmd, true);
+            return self.exec_verified(peer, cmd, true, self.ordinary);
         }
 
         // Rule 2: Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
         if peer.trust == CardTrust::Verified {
-            return self.exec_verified(peer, cmd, false);
+            let mut limits = self.member_reads;
+            if request.security_preview {
+                limits.read_timeout = self.security_preview_timeout;
+            }
+            return self.exec_verified(peer, cmd, false, limits);
         }
 
         // Rule 3: Ambient/standalone read-only telemetry executes over ambient HTTP cleanly without Koi.
@@ -326,14 +326,15 @@ impl FleetProvider for MdnsFleetProvider {
             )));
         }
 
-        http_client::http_post_json(
+        http_client::http_post_json_classified(
             host,
             port,
             "/api/v1/s2",
             &ExecRequest { cmd },
-            self.exec_connect_timeout,
-            self.exec_read_timeout,
+            self.ordinary.connect_timeout,
+            self.ordinary.read_timeout,
         )
+        .map_err(|(kind, message)| S2Error::Peer { kind, message })
     }
 
     fn supports_wire_query(&self) -> bool {
@@ -380,8 +381,8 @@ impl FleetProvider for MdnsFleetProvider {
             port,
             "/api/v1/s2",
             req,
-            self.exec_connect_timeout,
-            self.exec_read_timeout,
+            self.ordinary.connect_timeout,
+            self.ordinary.read_timeout,
         )
     }
 

@@ -258,13 +258,13 @@ impl S2Engine {
         dry: bool,
     ) -> Result<S2Response, S2Error> {
         if !args.is_empty() {
-            return Err(err(path, "Service actions accept only --dry-run"));
+            return Err(err(path, "Service actions take no arguments"));
         }
 
         let id = path.item_key.as_deref().ok_or_else(|| missing(path))?;
         let verb = s2_spec::ServiceVerb::parse(path.member.as_deref().unwrap_or_default())
             .ok_or_else(|| err(path, "Unknown action"))?;
-        let mut receipt = self.adapter.service_verb(id, verb, dry)?;
+        let mut receipt = crate::adapter::invoke_service(self.adapter.as_ref(), id, verb, dry)?;
         self.enrich_receipt_horizontal_routes(id, &mut receipt);
         Ok(S2Response::Mutation(receipt))
     }

@@ -273,6 +273,7 @@ pub fn read_power_status(scheduler: &PowerActionScheduler) -> PowerStatus {
         supports_suspend,
         wol_nics,
         pending_action,
+        last_dispatch: scheduler.last_dispatch(),
     }
 }
 
@@ -326,7 +327,7 @@ pub fn execute_power_action(
                         "native_action": native_action,
                     })),
                     message: format!(
-                        "Dry-run plan: would schedule FreeBSD {label} in {delay_secs}s via `{native_action}` (requires elevation; cancelable via `s2 run power.cancel`)."
+                        "Dry-run plan: would schedule FreeBSD {label} in {delay_secs}s via `{native_action}` (requires elevation; cancelable via `s2 power do cancel`)."
                     ),
                     native_action: Some(native_action.to_owned()),
                     inspect_cmd: Some("s2 get power".into()),
@@ -385,89 +386,13 @@ pub fn execute_power_action(
                 inspect_cmd: Some("s2 get power".into()),
             })
         }
-        "cancel" => {
-            let native_action = "cancel scheduled S² power action".to_owned();
-            if dry_run {
-                let pending = scheduler.pending();
-                let message = match &pending {
-                    Some(p) => format!(
-                        "Dry-run plan: would cancel pending `{}` power action (`{}`).",
-                        p.action, p.native_action
-                    ),
-                    None => "Dry-run plan: no pending power action is currently scheduled.".into(),
-                };
-                return Ok(NamespaceReceipt {
-                    namespace: "system.power.cancel".into(),
-                    verb: "run".into(),
-                    dry_run: true,
-                    outcome: "planned_dry_run".into(),
-                    backend: POWER_BACKEND.into(),
-                    elevation_required: true,
-                    elapsed_ms: 0,
-                    previous: pending.as_ref().and_then(|p| serde_json::to_value(p).ok()),
-                    current: Some(json!(null)),
-                    message,
-                    native_action: Some(native_action),
-                    inspect_cmd: Some("s2 get power".into()),
-                });
-            }
-
-            if !elevated {
-                return Ok(NamespaceReceipt {
-                    namespace: "system.power.cancel".into(),
-                    verb: "run".into(),
-                    dry_run: false,
-                    outcome: "elevation_required".into(),
-                    backend: POWER_BACKEND.into(),
-                    elevation_required: true,
-                    elapsed_ms: 0,
-                    previous: scheduler
-                        .pending()
-                        .as_ref()
-                        .and_then(|p| serde_json::to_value(p).ok()),
-                    current: None,
-                    message:
-                        "Elevation required: run as root or via sudo/doas to cancel a scheduled power action."
-                            .into(),
-                    native_action: Some(native_action),
-                    inspect_cmd: Some("s2 get power".into()),
-                });
-            }
-
-            match scheduler.cancel() {
-                Some(prev) => Ok(NamespaceReceipt {
-                    namespace: "system.power.cancel".into(),
-                    verb: "run".into(),
-                    dry_run: false,
-                    outcome: "applied".into(),
-                    backend: POWER_BACKEND.into(),
-                    elevation_required: true,
-                    elapsed_ms: 0,
-                    previous: serde_json::to_value(&prev).ok(),
-                    current: Some(json!(null)),
-                    message: format!(
-                        "Cancelled pending `{}` power action (`{}`).",
-                        prev.action, prev.native_action
-                    ),
-                    native_action: Some(native_action),
-                    inspect_cmd: Some("s2 get power".into()),
-                }),
-                None => Ok(NamespaceReceipt {
-                    namespace: "system.power.cancel".into(),
-                    verb: "run".into(),
-                    dry_run: false,
-                    outcome: "no_op".into(),
-                    backend: POWER_BACKEND.into(),
-                    elevation_required: true,
-                    elapsed_ms: 0,
-                    previous: None,
-                    current: Some(json!(null)),
-                    message: "No pending power action is currently scheduled.".into(),
-                    native_action: Some(native_action),
-                    inspect_cmd: Some("s2 get power".into()),
-                }),
-            }
-        }
+        "cancel" => scheduler.cancel_request(POWER_BACKEND, elevated, dry_run, None),
+        "cancel_os" => Err(S2Error::CapabilityUnavailable {
+            namespace: "system.power.cancel".into(),
+            host: "freebsd".into(),
+            reason: "FreeBSD supports only local timer cancellation".into(),
+            siblings: vec!["system.power".into()],
+        }),
         other => Err(S2Error::CapabilityUnavailable {
             namespace: format!("system.power.{other}"),
             host: "freebsd".into(),

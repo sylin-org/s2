@@ -2,10 +2,7 @@ use crate::*;
 
 impl MetaAdapter for FreeBsdAdapter {
     fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
-        let facts = self.host_facts()?;
-        let mem = self.memory_pools()?;
-        let stor = self.storage_volumes().unwrap_or_default();
-        Ok(metrics::build_metrics(&facts, &mem, &stor))
+        s2_engine::adapter::standard_metrics(self)
     }
 
     fn namespace_capabilities(&self) -> Vec<NamespaceDescriptor> {
@@ -28,6 +25,7 @@ impl MetaAdapter for FreeBsdAdapter {
             packages::PACKAGES_BACKEND,
             true,
             true,
+            None,
         ));
         caps.extend(update_namespace_descriptors(packages::UPDATE_BACKEND, true));
         caps

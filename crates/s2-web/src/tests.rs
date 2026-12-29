@@ -650,15 +650,33 @@ async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     assert_eq!(watch_res.status, 400);
     let watch_v: Value = serde_json::from_str(&watch_res.body).unwrap();
     assert_eq!(watch_v["kind"], "watch_required");
-    assert!(
-        watch_v["watch_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("/api/v1/s2?c=watch%20system.service.inventory")
+    assert_eq!(
+        watch_v["watch_url"],
+        s2_get_url("watch system.service.inventory take 2 within 3s")
     );
 
+    for payload in [
+        json!({"cmd":"snapshot never-save-on-preview.json","dry_run":true}),
+        json!({"cmd":"power.policy do awake --apply","dry_run":true}),
+        json!({"cmd":"update plan install scope=security scope=all"}),
+        json!({"cmd":"help then watch service.inventory take 1"}),
+        json!({"cmd":"watch service.inventory take 1","format":"json"}),
+    ] {
+        let response = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &[("Content-Type", "application/json")],
+            Some(&payload.to_string()),
+        )
+        .await;
+        assert_eq!(response.status, 400, "{payload}: {}", response.body);
+        let error: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(error["watch_url"].is_null(), "{error}");
+    }
+
     // 4. Dry-run service mutation (including blast radius) & `also` concurrent batch via POST /api/v1/s2
-    let dry_body = json!({"cmd": "run service/RpcSs.stop --dry-run"}).to_string();
+    let dry_body = json!({"cmd": "service/RpcSs plan stop"}).to_string();
     let dry_res = http_request(
         srv.addr,
         "POST",
@@ -887,11 +905,11 @@ async fn package_suggestions_are_readable_and_plannable_while_locked() {
     assert_eq!(get.status, 200, "{}", get.body);
     let rows: Value = serde_json::from_str(&get.body).unwrap();
     assert_eq!(rows["rows"][0]["id"], "preview-jpeg");
-    let cmd = "run package.suggestion.install preview-jpeg";
+    let cmd = "package.suggestion do install preview-jpeg";
     let plan = http_request(
         srv.addr,
         "GET",
-        "/api/v1/s2?c=run%20package.suggestion.install%20preview-jpeg%20--dry-run",
+        "/api/v1/s2?c=package.suggestion%20plan%20install%20preview-jpeg",
         &[],
         None,
     )
@@ -936,7 +954,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(manifest["mode"], "ro");
 
     // Non-dry-run service mutation -> 403 Forbidden
-    let mut_body = json!({"cmd": "run service/Spooler.restart"}).to_string();
+    let mut_body = json!({"cmd": "service/Spooler do restart"}).to_string();
     let mut_res = http_request(
         srv.addr,
         "POST",
@@ -950,11 +968,11 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(mut_v["kind"], "read_only");
     assert_eq!(
         mut_v["error"],
-        "mutations are disabled in read-only telemetry mode (use --dry-run to plan)"
+        "mutations are disabled in read-only telemetry mode (use plan to preview)"
     );
 
     // Batched mutation -> 403 Forbidden
-    let batch_body = json!({"cmd": "card then run service/Spooler.restart"}).to_string();
+    let batch_body = json!({"cmd": "card then service/Spooler do restart"}).to_string();
     let batch_res = http_request(
         srv.addr,
         "POST",
@@ -968,7 +986,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(batch_v["kind"], "read_only");
 
     // Fleet mutation -> 403 Forbidden
-    let lan_mut_body = json!({"cmd": "fleet/test-01 run service/Spooler.restart"}).to_string();
+    let lan_mut_body = json!({"cmd": "fleet/test-01 service/Spooler do restart"}).to_string();
     let lan_mut_res = http_request(
         srv.addr,
         "POST",
@@ -982,7 +1000,7 @@ async fn read_only_mode_blocks_mutations_but_allows_dry_run_and_telemetry() {
     assert_eq!(lan_mut_v["kind"], "read_only");
 
     // Dry-run mutation plan -> 200 OK
-    let dry_body = json!({"cmd": "run service/Spooler.restart --dry-run"}).to_string();
+    let dry_body = json!({"cmd": "service/Spooler plan restart"}).to_string();
     let dry_res = http_request(
         srv.addr,
         "POST",
@@ -1290,7 +1308,7 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
         "method": "tools/call",
         "params": {
             "name": "s2_exec",
-            "arguments": { "cmd": "run service/Spooler.restart" }
+            "arguments": { "cmd": "service/Spooler do restart" }
         }
     })
     .to_string();
@@ -1300,18 +1318,18 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
     assert_eq!(mut_v["result"]["isError"], true);
     let mut_msg = mut_v["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        mut_msg.contains("--dry-run"),
-        "expected --dry-run guidance in read-only MCP error, got: {mut_msg}"
+        mut_msg.contains("plan"),
+        "expected plan guidance in read-only MCP error, got: {mut_msg}"
     );
 
-    // 8. tools/call s2_exec permits --dry-run mutation in --read-only mode
+    // 8. tools/call s2_exec permits plan mutation in --read-only mode
     let dry_req = json!({
         "jsonrpc": "2.0",
         "id": 6,
         "method": "tools/call",
         "params": {
             "name": "s2_exec",
-            "arguments": { "cmd": "run service/Spooler.restart --dry-run" }
+            "arguments": { "cmd": "service/Spooler plan restart" }
         }
     })
     .to_string();
@@ -1323,6 +1341,21 @@ async fn streamable_http_mcp_handles_handshake_tools_and_read_only_enforcement()
         serde_json::from_str(dry_v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(dry_payload["kind"], "mutation");
     assert_eq!(dry_payload["dry_run"], true);
+
+    for (cmd, rejected) in [
+        (
+            "session plan lock then watch service.inventory take 1",
+            true,
+        ),
+        ("session plan lock then get cpu", false),
+    ] {
+        let req = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{
+            "name":"s2_exec","arguments":{"cmd":cmd}
+        }});
+        let resp = post_mcp(srv.addr, &req.to_string()).await;
+        let body: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(body["result"]["isError"], rejected, "{body}");
+    }
 }
 
 #[tokio::test]
@@ -1467,7 +1500,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     assert_eq!(clip_json_v["namespace"], "system.clipboard.content");
     assert_eq!(clip_json_v["value"]["type"], "blob");
 
-    // 5. POST /api/v1/s2 set clipboard.content --dry-run succeeds in --read-only mode
+    // 5. POST /api/v1/s2 set clipboard.content plan succeeds in --read-only mode
     let set_dry = http_request(
         srv_ro.addr,
         "POST",
@@ -1511,13 +1544,13 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
     assert_eq!(put_vol_v["outcome"], "applied");
     assert_eq!(put_vol_v["current"], 0.42);
 
-    // 6. POST /api/v1/s2 run clock.sync with dry_run: true returns planned_dry_run receipt
+    // 6. POST /api/v1/s2 clock do sync with dry_run: true returns planned_dry_run receipt
     let sync_dry = http_request(
         srv_ro.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run clock.sync ntp.service.org","dry_run":true}"#),
+        Some(r#"{"cmd":"clock do sync ntp.service.org","dry_run":true}"#),
     )
     .await;
     assert_eq!(sync_dry.status, 200, "body: {}", sync_dry.body);
@@ -1534,7 +1567,7 @@ async fn capabilities_and_namespace_rest_api_work_with_mime_and_read_only() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run clock.sync ntp.service.org"}"#),
+        Some(r#"{"cmd":"clock do sync ntp.service.org"}"#),
     )
     .await;
     assert_eq!(sync_live_ro.status, 403);
@@ -1718,6 +1751,10 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     assert_eq!(pol_res.status, 200);
     let pol_v: Value = serde_json::from_str(&pol_res.body).unwrap();
     assert_eq!(pol_v["policy"]["posture"], "trusted_mesh");
+    assert_eq!(pol_v["effective_ceilings"]["system.audio"]["read"], "local");
+    assert_eq!(pol_v["runtime_only"], true);
+    assert!(pol_v.get("policy_path").is_none());
+    assert!(pol_v["warning"].is_string());
     assert_eq!(pol_v["read_only_clamp"], false);
     assert_eq!(pol_v["caller_ring"], "local");
     assert_eq!(
@@ -1967,6 +2004,10 @@ async fn policy_api_and_trust_ring_enforcement_work() {
     let ro_pol_v: Value = serde_json::from_str(&ro_put_pol.body).unwrap();
     assert_eq!(ro_pol_v["policy"]["posture"], "open_lan_read");
     assert_eq!(ro_pol_v["read_only_clamp"], true);
+    assert_eq!(
+        ro_pol_v["effective_ceilings"]["system.power.reboot"]["run"],
+        "off"
+    );
 
     let ro_write_clamped = http_request(
         srv_ro.addr,
@@ -3688,18 +3729,6 @@ async fn degraded_observation_coverage_propagates_across_http_and_mcp() {
         fn processes(&self) -> Result<Vec<s2_spec::ProcessRecord>, S2Error> {
             Ok(Vec::new())
         }
-
-        fn service_verb(
-            &self,
-            id: &str,
-            _: s2_spec::ServiceVerb,
-            _: bool,
-        ) -> Result<s2_spec::MutationReceipt, S2Error> {
-            Err(S2Error::NotFound {
-                domain: "system.service.inventory".into(),
-                id: id.into(),
-            })
-        }
     }
 
     impl NetworkAdapter for DegradedServicesAdapter {
@@ -3788,7 +3817,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run service/Spooler.stop"}"#),
+        Some(r#"{"cmd":"service/Spooler do stop"}"#),
     )
     .await;
     assert_eq!(live_stop.status, 403, "body: {}", live_stop.body);
@@ -3800,7 +3829,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run service/Spooler.stop --dry-run"}"#),
+        Some(r#"{"cmd":"service/Spooler plan stop"}"#),
     )
     .await;
     assert_eq!(dry_stop.status, 200, "body: {}", dry_stop.body);
@@ -3811,7 +3840,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"fleet/peer-a run service/Spooler.stop"}"#),
+        Some(r#"{"cmd":"fleet/peer-a service/Spooler do stop"}"#),
     )
     .await;
     assert_eq!(lan_proxy.status, 403, "body: {}", lan_proxy.body);
@@ -3832,7 +3861,7 @@ async fn remote_mutations_require_verified_identity_and_explicit_authorization()
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run service/Spooler.stop"}"#),
+        Some(r#"{"cmd":"service/Spooler do stop"}"#),
     )
     .await;
     assert_eq!(still_blocked.status, 403, "body: {}", still_blocked.body);
@@ -5003,10 +5032,14 @@ fn web_ui_console_renderer_presets_and_zero_innerhtml_invariants() {
     assert!(!INDEX_HTML.contains("unpkg.com"));
     assert!(!INDEX_HTML.contains("jsdelivr.net"));
 
-    // 2. HTML presets, watch option, and 6-channel Live aggregate label
-    assert!(INDEX_HTML.contains("data-cmd=\"console.screen\""));
-    assert!(INDEX_HTML.contains("data-cmd=\"console.inventory\""));
-    assert!(INDEX_HTML.contains("<option value=\"console.screen\">console</option>"));
+    // 2. Kernel consoles belong in the host-aware Cards and Live panels.
+    assert!(!INDEX_HTML.contains("data-cmd=\"console."));
+    assert!(!INDEX_HTML.contains("<option value=\"console.screen\""));
+    assert!(APP_JS.contains("noKernelConsole(host)"));
+    assert!(INDEX_HTML.contains("data-cmd=\"power.policy plan awake\""));
+    assert!(INDEX_HTML.contains("data-cmd=\"updates plan install\""));
+    assert!(INDEX_HTML.contains("data-cmd=\"suggestions where installable=true plan install\""));
+    assert!(INDEX_HTML.contains("data-cmd=\"package plan refresh and upgrade\""));
     assert!(INDEX_HTML.contains("0 / 6 active"));
 
     // 3. CSS terminal, toolbar, statusbar, cursor, and 16-color VGA ANSI classes
@@ -5075,7 +5108,7 @@ async fn runtime_safety_lock_toggles_localhost_only_and_never_overrides_forced_r
     assert_eq!(manifest["effective_read_only"], true);
 
     // Live mutation blocked with 403 kind="locked"
-    let stop_body = json!({"cmd": "run service/Spooler.stop"}).to_string();
+    let stop_body = json!({"cmd": "service/Spooler do stop"}).to_string();
     let locked_mut = http_request(
         srv.addr,
         "POST",
@@ -5088,8 +5121,8 @@ async fn runtime_safety_lock_toggles_localhost_only_and_never_overrides_forced_r
     let locked_v: Value = serde_json::from_str(&locked_mut.body).unwrap();
     assert_eq!(locked_v["kind"], "locked");
 
-    // --dry-run preview remains permitted while locked
-    let dry_body = json!({"cmd": "run service/Spooler.stop --dry-run"}).to_string();
+    // plan preview remains permitted while locked
+    let dry_body = json!({"cmd": "service/Spooler plan stop"}).to_string();
     let dry_res = http_request(
         srv.addr,
         "POST",
@@ -5245,13 +5278,13 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
     assert!(sub_v["value"]["entries"]["pid"].as_u64().unwrap_or(0) > 0);
     assert!(sub_v["value"]["entries"]["version"].is_string());
 
-    // 2. POST /api/v1/s2 run system.power.reboot: dry_run works while locked
+    // 2. POST /api/v1/s2 system.power do reboot: dry_run works while locked
     let dry_reboot = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run system.power.reboot","dry_run":true}"#),
+        Some(r#"{"cmd":"system.power do reboot","dry_run":true}"#),
     )
     .await;
     assert_eq!(dry_reboot.status, 200, "body: {}", dry_reboot.body);
@@ -5267,7 +5300,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"system.power do reboot"}"#),
     )
     .await;
     assert_eq!(locked_reboot.status, 403, "body: {}", locked_reboot.body);
@@ -5290,7 +5323,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"system.power do reboot"}"#),
     )
     .await;
     assert_eq!(live_reboot.status, 200, "body: {}", live_reboot.body);
@@ -5315,7 +5348,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run system.power.reboot","dry_run":true}"#),
+        Some(r#"{"cmd":"system.power do reboot","dry_run":true}"#),
     )
     .await;
     assert_eq!(ro_dry.status, 200, "body: {}", ro_dry.body);
@@ -5325,7 +5358,7 @@ async fn operator_lifecycle_namespaces_and_power_reboot_safety_gates() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"system.power do reboot"}"#),
     )
     .await;
     assert_eq!(ro_live.status, 403, "body: {}", ro_live.body);
@@ -5358,7 +5391,7 @@ impl s2_engine::FleetProvider for MockWolAndMeshFleetProvider {
                 json!([
                     {
                         "interface": "enp3s0",
-                        "mac": "11:22:33:44:55:66",
+                        "mac": "12:22:33:44:55:66",
                         "ipv4_broadcast": "10.42.0.255",
                         "wol_capable": true,
                         "wol_enabled": true
@@ -5395,7 +5428,8 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
     assert!(engine.wol_cache().list().is_empty());
     engine
         .wol_cache()
-        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap());
+        .record_host_nics("node-zero", None, &engine.adapter().wol_nics().unwrap())
+        .unwrap();
     let srv = spawn_server(
         engine,
         ServeOptions {
@@ -5425,13 +5459,13 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
         "expected node-zero seeded in wol_cache: {entries:?}"
     );
 
-    // 2. POST /api/v1/s2 run power.wake node-zero --dry-run works even while locked
+    // 2. POST /api/v1/s2 power plan wake node-zero works even while locked
     let dry_wake = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run power.wake node-zero","dry_run":true}"#),
+        Some(r#"{"cmd":"power do wake node-zero","dry_run":true}"#),
     )
     .await;
     assert_eq!(dry_wake.status, 200, "body: {}", dry_wake.body);
@@ -5448,7 +5482,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run power.wake node-zero","dry_run":false}"#),
+        Some(r#"{"cmd":"power do wake node-zero","dry_run":false}"#),
     )
     .await;
     assert_eq!(locked_wake.status, 403, "body: {}", locked_wake.body);
@@ -5464,7 +5498,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
             ("Content-Type", "application/json"),
             ("X-Forwarded-For", "192.168.1.250"),
         ],
-        Some(r#"{"cmd":"run power.wake node-zero"}"#),
+        Some(r#"{"cmd":"power do wake node-zero"}"#),
     )
     .await;
     assert_eq!(lan_wake.status, 403, "body: {}", lan_wake.body);
@@ -5496,7 +5530,7 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
     assert!(
         after_entries
             .iter()
-            .any(|e| e["hostname"] == "peer-wol" && e["mac"] == "11:22:33:44:55:66"),
+            .any(|e| e["hostname"] == "peer-wol" && e["mac"] == "12:22:33:44:55:66"),
         "expected peer-wol learned from fleet exec: {after_entries:?}"
     );
 
@@ -5505,12 +5539,12 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
         "POST",
         "/api/v1/s2",
         &[("Content-Type", "application/json")],
-        Some(r#"{"cmd":"run power.wake peer-wol","dry_run":true}"#),
+        Some(r#"{"cmd":"power do wake peer-wol","dry_run":true}"#),
     )
     .await;
     assert_eq!(peer_dry_wake.status, 200, "body: {}", peer_dry_wake.body);
     let peer_wake_v: Value = serde_json::from_str(&peer_dry_wake.body).unwrap();
-    assert_eq!(peer_wake_v["current"]["mac"], "11:22:33:44:55:66");
+    assert_eq!(peer_wake_v["current"]["mac"], "12:22:33:44:55:66");
 
     // 6. Opportunistic learning also works via GET /api/v1/s2?c=fleet/peer-wol%20get%20power
     let get_peer_power = http_request(
@@ -5561,7 +5595,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &mesh_headers,
-        Some(r#"{"cmd":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"system.power do reboot"}"#),
     )
     .await;
     assert_eq!(denied_before.status, 403, "body: {}", denied_before.body);
@@ -5604,7 +5638,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &mesh_headers,
-        Some(r#"{"cmd":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"system.power do reboot"}"#),
     )
     .await;
     assert_eq!(mesh_reboot.status, 200, "body: {}", mesh_reboot.body);
@@ -5633,7 +5667,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run system.power.reboot"}"#),
+        Some(r#"{"cmd":"system.power do reboot"}"#),
     )
     .await;
     assert_eq!(lan_reboot.status, 403, "body: {}", lan_reboot.body);
@@ -5646,7 +5680,7 @@ async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run power.wake node-zero"}"#),
+        Some(r#"{"cmd":"power do wake node-zero"}"#),
     )
     .await;
     assert_eq!(lan_wake.status, 403, "body: {}", lan_wake.body);
@@ -5727,11 +5761,11 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     assert_eq!(upd_v["kind"], "namespace_read");
     assert_eq!(upd_v["node_kind"], "subtree");
 
-    // 5. GET /api/v1/s2?c=run%20update.apply%20--dry-run -> 200 planned_dry_run
+    // 5. GET /api/v1/s2?c=update%20plan%20install -> 200 planned_dry_run
     let dry_upd = http_request(
         srv.addr,
         "GET",
-        "/api/v1/s2?c=run%20update.apply%20--dry-run",
+        "/api/v1/s2?c=update%20plan%20install",
         &[],
         None,
     )
@@ -5739,15 +5773,26 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     assert_eq!(dry_upd.status, 200, "body: {}", dry_upd.body);
     let dry_upd_v: Value = serde_json::from_str(&dry_upd.body).unwrap();
     assert_eq!(dry_upd_v["kind"], "namespace_receipt");
-    assert_eq!(dry_upd_v["namespace"], "system.update.apply");
+    assert_eq!(dry_upd_v["namespace"], "system.update.install");
     assert_eq!(dry_upd_v["dry_run"], true);
     assert_eq!(dry_upd_v["outcome"], "planned_dry_run");
+
+    for (mode, status) in [("plan", 200), ("do", 405)] {
+        let cmd = format!("service.inventory where id=Spooler {mode} restart");
+        let reply = http_request(srv.addr, "GET", &s2_get_url(&cmd), &[], None).await;
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if status == 200 {
+            let receipt: Value = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(receipt["kind"], "selection_action_receipt");
+            assert_eq!(receipt["disposition"], "preview");
+        }
+    }
 
     // 6. Strict CSRF safety: live mutations rejected on GET with 405 Method Not Allowed
     let live_reboot = http_request(
         srv.addr,
         "GET",
-        "/api/v1/s2?c=run%20power.reboot",
+        "/api/v1/s2?c=power%20do%20reboot",
         &[],
         None,
     )
@@ -5766,7 +5811,7 @@ async fn unified_v1_s2_get_reads_streams_and_blocks_csrf_mutations() {
     let fleet_live_mut = http_request(
         srv.addr,
         "GET",
-        "/api/v1/s2?c=fleet/all%20run%20power.reboot",
+        "/api/v1/s2?c=fleet/all%20power%20do%20reboot",
         &[],
         None,
     )
@@ -5910,13 +5955,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         ("X-Forwarded-For", "192.168.1.250"),
     ];
 
-    // 1. Live `run update.apply scope=software` is blocked with 403 `locked` while locked
+    // 1. Live `update do install scope=software` is blocked with 403 `locked` while locked
     let locked_run = http_request(
         srv.addr,
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"cmd":"run update.apply scope=software"}"#),
+        Some(r#"{"cmd":"update do install scope=software"}"#),
     )
     .await;
     assert_eq!(locked_run.status, 403, "body: {}", locked_run.body);
@@ -5929,13 +5974,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"cmd":"run update.apply scope=software","dry_run":true}"#),
+        Some(r#"{"cmd":"update do install scope=software","dry_run":true}"#),
     )
     .await;
     assert_eq!(dry_field.status, 200, "body: {}", dry_field.body);
     let dry_v: Value = serde_json::from_str(&dry_field.body).unwrap();
     assert_eq!(dry_v["kind"], "namespace_receipt");
-    assert_eq!(dry_v["namespace"], "system.update.apply");
+    assert_eq!(dry_v["namespace"], "system.update.install");
     assert_eq!(dry_v["dry_run"], true);
     assert_eq!(dry_v["outcome"], "planned_dry_run");
 
@@ -5945,7 +5990,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"cmd":"fleet/all run update.apply --dry-run"}"#),
+        Some(r#"{"cmd":"fleet/all update plan install"}"#),
     )
     .await;
     assert_eq!(fleet_dry.status, 200, "body: {}", fleet_dry.body);
@@ -5973,7 +6018,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run update.apply scope=software"}"#),
+        Some(r#"{"cmd":"update do install scope=software"}"#),
     )
     .await;
     assert_eq!(lan_before.status, 403, "body: {}", lan_before.body);
@@ -5981,7 +6026,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
     assert_eq!(lan_before_v["kind"], "policy_denied");
     assert_eq!(lan_before_v["caller_ring"], "lan");
 
-    // 6. Unlock locally via PUT /api/v1/policy -> localhost live `run update.apply scope=software` succeeds
+    // 6. Unlock locally via PUT /api/v1/policy -> localhost live `update do install scope=software` succeeds
     let unlock = http_request(
         srv.addr,
         "PUT",
@@ -5997,13 +6042,13 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &json_ct,
-        Some(r#"{"cmd":"run update.apply scope=software"}"#),
+        Some(r#"{"cmd":"update do install scope=software"}"#),
     )
     .await;
     assert_eq!(live_run.status, 200, "body: {}", live_run.body);
     let live_v: Value = serde_json::from_str(&live_run.body).unwrap();
     assert_eq!(live_v["kind"], "namespace_receipt");
-    assert_eq!(live_v["namespace"], "system.update.apply");
+    assert_eq!(live_v["namespace"], "system.update.install");
     assert_eq!(live_v["dry_run"], false);
 
     // 7. Unverified LAN caller is STILL blocked 403 `policy_denied` even when unlocked
@@ -6012,7 +6057,7 @@ async fn unified_v1_s2_post_executes_packages_updates_and_enforces_lock_and_poli
         "POST",
         "/api/v1/s2",
         &lan_headers,
-        Some(r#"{"cmd":"run update.apply scope=software"}"#),
+        Some(r#"{"cmd":"update do install scope=software"}"#),
     )
     .await;
     assert_eq!(lan_after.status, 403, "body: {}", lan_after.body);

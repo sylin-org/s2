@@ -367,7 +367,7 @@ fn build_service_control_item(
     elev: FreeBsdElevation,
     elev_tool: &str,
 ) -> SetupCheckItem {
-    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 network.socket.inventory` with real root PIDs via `sockstat`, and `--dry-run` plans) works unprivileged.";
+    let impact_without = "All read-only inspection (`s2 this`, `s2 doctor`, `s2 network.socket.inventory` with real root PIDs via `sockstat`, and action previews with `plan`) works unprivileged.";
     let unlocks = "Live `rc.d` mutations (`service <name> start|stop|restart` and `sysrc <name>_enable=YES|NO`).";
 
     if probe.caller_elevated {
@@ -403,7 +403,7 @@ fn build_service_control_item(
                 probe.caller,
                 elev.display_hint()
             ),
-            native_commands: vec![elev.wrap("s2 run service[<name>].restart --dry-run")],
+            native_commands: vec![elev.wrap("s2 service[<name>] plan restart")],
             config_snippet: None,
             auto_applicable: false,
         }

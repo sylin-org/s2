@@ -1,4 +1,4 @@
-use super::{WindowsAdapter, events, metrics};
+use super::{WindowsAdapter, events};
 use crate::appearance::APPEARANCE_BACKEND;
 use crate::audio::AUDIO_BACKEND;
 use crate::clipboard::CLIPBOARD_BACKEND;
@@ -51,6 +51,7 @@ pub(crate) fn capabilities() -> Vec<NamespaceDescriptor> {
         crate::packages::PACKAGES_BACKEND,
         has_winget,
         has_winget,
+        Some("windows/wua"),
     ));
     caps.extend(s2_spec::update_namespace_descriptors(
         crate::packages::UPDATE_BACKEND,
@@ -62,7 +63,7 @@ pub(crate) fn capabilities() -> Vec<NamespaceDescriptor> {
 
 impl MetaAdapter for WindowsAdapter {
     fn metrics(&self) -> Result<Vec<MetricSample>, S2Error> {
-        metrics::collect_metrics(&self.cpu_sampler)
+        s2_engine::adapter::standard_metrics(self)
     }
 
     fn subscribe_system_events(&self) -> Option<broadcast::Receiver<SystemEventRecord>> {

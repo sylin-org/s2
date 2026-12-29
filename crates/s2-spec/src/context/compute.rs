@@ -9,6 +9,7 @@ use crate::catalog::*;
 
 #[rustfmt::skip]
 pub const MODULE: ContextModule = ContextModule {
+    bindings: &[],
     name: "compute",
     nodes: &[
         node("system.compute.cpu", Shape::Root, &[Read], "object", Access::Shared, Some(crate::catalog::bind::<Cpu>()), "Brand, physical cores, logical CPUs and measured utilization."),

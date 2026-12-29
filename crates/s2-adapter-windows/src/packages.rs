@@ -1,26 +1,41 @@
 //! Native Windows Slice 2 software package inventory & whole-machine update orchestration:
 //! - `system.package.manager.inventory` (`windows-registry` + `winget` when present)
 //! - `system.package.inventory` (fast Win32 Uninstall Registry enumeration across HKLM x64, WOW6432Node x86, and HKCU)
-//! - `system.package.updates` (bounded read-only `winget upgrade` table parsing)
-//! - `system.package.{refresh,upgrade,install,remove}` (`winget` actions with strict package validation & `--dry-run`)
-//! - `system.update` / `system.update.check` / `system.update.apply` (Windows Update Registry policy/history + USO + `winget` async `UpdateJobManager`)
+//! - `system.package.updates` (cached WUA identities and bounded WinGet table parsing)
+//! - `system.package.{refresh,upgrade,install,remove}` (`winget` actions with strict package validation and previews)
+//! - `system.update` / `system.update.check` / `system.update.install` (Windows Update Registry policy/history + USO + `winget` async `UpdateJobManager`)
 //!
 //! All `unsafe` Win32 Registry FFI calls are strictly isolated inside private `mod ffi`;
 //! everything outside `mod ffi` is 100% safe Rust with zero new third-party dependencies.
 
 mod adapter;
 
+fn pinned<T: serde::de::DeserializeOwned>(request: serde_json::Value) -> Result<T, S2Error> {
+    let mut command = Command::new(WUA_SHELL);
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("packages/wua_selected.ps1"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+    s2_engine::adapter::update_probe(command, ffi::pipe, request)
+}
+
 use crate::win32_util::{read_reg_string, read_reg_u32};
-use s2_engine::{PowerActionScheduler, S2Error, UpdateJobHandle, UpdateJobManager};
+use s2_engine::{
+    PowerActionScheduler, S2Error, UpdateJobHandle, UpdateJobManager, UpdatePlan, UpdateProof,
+    UpdateStep,
+};
 use s2_spec::{
     NamespaceReceipt, PackageManagerInfo, PackageParadigm, PackageRecord, SystemUpdateStatus,
     UpdateScope, validate_package_name,
 };
 use std::collections::HashSet;
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -241,7 +256,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Parses `winget upgrade --accept-source-agreements --disable-interactivity` table output
+/// Parses `winget upgrade --disable-interactivity` table output
 /// into structured [`PackageRecord`] entries with `update_available: true`.
 ///
 /// Handles carriage-return progress spinners, UTF-8 BOM, truncated `Ã¢â‚¬Â¦` display names,
@@ -528,7 +543,7 @@ pub(crate) fn build_package_action_plan(
         "install" => {
             let raw_name = args.first().ok_or_else(|| S2Error::Parse {
                 message: "missing package name/id for `system.package.install`".into(),
-                hint: "Example: `s2 run package.install Microsoft.PowerToys --dry-run`".into(),
+                hint: "Example: `s2 package plan install Microsoft.PowerToys`".into(),
             })?;
             let pkg = validate_package_name(raw_name).map_err(|msg| S2Error::Query {
                 domain: "system.package.install".into(),
@@ -564,7 +579,7 @@ pub(crate) fn build_package_action_plan(
         "remove" => {
             let raw_name = args.first().ok_or_else(|| S2Error::Parse {
                 message: "missing package name/id for `system.package.remove`".into(),
-                hint: "Example: `s2 run package.remove Microsoft.PowerToys --dry-run`".into(),
+                hint: "Example: `s2 package plan remove Microsoft.PowerToys`".into(),
             })?;
             let pkg = validate_package_name(raw_name).map_err(|msg| S2Error::Query {
                 domain: "system.package.remove".into(),
@@ -629,20 +644,99 @@ pub(crate) fn dry_run_package_receipt(plan: &PackageActionPlan) -> NamespaceRece
     }
 }
 
-/// Builds the native command summary for `system.update.apply`.
-pub(crate) fn build_update_run_native_action(scope: UpdateScope, has_winget: bool) -> String {
-    let mut parts = vec![
-        format!("{USO_CLIENT_EXE} StartInteractiveScan"),
-        format!("{USO_CLIENT_EXE} StartDownload"),
-        format!("{USO_CLIENT_EXE} StartInstall"),
-    ];
-    if has_winget && matches!(scope, UpdateScope::All | UpdateScope::Software) {
-        parts.push(
-            "winget upgrade --all --silent --accept-package-agreements --accept-source-agreements"
-                .into(),
-        );
+const WUA_SHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+fn security_updates(apply: bool) -> Result<usize, String> {
+    let script = format!(
+        "$apply = ${}\n{}",
+        apply,
+        include_str!("packages/security.ps1")
+    );
+    let out = run_bounded_output(
+        Path::new(WUA_SHELL),
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        Duration::from_secs(if apply { 3600 } else { 45 }),
+    )
+    .ok_or("Could not launch Windows Update Agent")?;
+    if !out.success || out.timed_out {
+        return Err("Windows Update Agent security operation failed or timed out".into());
     }
-    parts.join(" && ")
+    out.stdout
+        .trim()
+        .parse()
+        .map_err(|_| "Missing Windows Update Agent result".into())
+}
+
+enum WindowsUpdate {
+    Security,
+    Uso(&'static str, Duration),
+    Winget(PathBuf),
+}
+
+const WINGET_UPDATE_ARGS: &[&str] = &[
+    "upgrade",
+    "--all",
+    "--silent",
+    "--accept-package-agreements",
+    "--accept-source-agreements",
+];
+fn windows_plan(
+    scope: UpdateScope,
+    uso: bool,
+    winget: Option<PathBuf>,
+    auto_reboot: bool,
+) -> Result<UpdatePlan<WindowsUpdate>, S2Error> {
+    let mut steps = Vec::new();
+    if scope == UpdateScope::Security {
+        steps.push(UpdateStep {
+            track: "windows_update",
+            display: "Windows Update Agent: only visible, uninstalled software classified Security Updates".into(),
+            command: WindowsUpdate::Security,
+            proof: UpdateProof::Completed,
+        });
+    }
+    if scope == UpdateScope::All && uso {
+        for (arg, timeout) in [
+            ("StartInteractiveScan", USO_SCAN_TIMEOUT),
+            ("StartDownload", USO_INSTALL_TIMEOUT),
+            ("StartInstall", USO_INSTALL_TIMEOUT),
+        ] {
+            steps.push(UpdateStep {
+                track: "windows_update",
+                display: format!("{USO_CLIENT_EXE} {arg}"),
+                command: WindowsUpdate::Uso(arg, timeout),
+                proof: UpdateProof::Dispatched,
+            });
+        }
+    }
+    if (scope == UpdateScope::Software || (scope == UpdateScope::All && uso))
+        && let Some(path) = winget
+    {
+        steps.push(UpdateStep {
+            track: "winget",
+            display: format!("winget {}", WINGET_UPDATE_ARGS.join(" ")),
+            command: WindowsUpdate::Winget(path),
+            proof: UpdateProof::Completed,
+        });
+    }
+    if steps.is_empty() {
+        return Err(S2Error::CapabilityUnavailable {
+            namespace: "system.update.install".into(),
+            host: "windows".into(),
+            reason: format!(
+                "Cannot apply exactly scope={}. Software requires winget. All requires UsoClient.",
+                scope.as_str()
+            ),
+            siblings: vec!["system.update.check".into()],
+        });
+    }
+    Ok(UpdatePlan {
+        scope,
+        steps,
+        backend: UPDATE_BACKEND.into(),
+        elevation_required: true,
+        reboot: auto_reboot.then(|| format!("{SHUTDOWN_EXE} /r /t 5 /d p:0:0")),
+    })
 }
 
 // ============================================================================
@@ -826,11 +920,7 @@ pub fn list_package_updates() -> Result<Vec<PackageRecord>, S2Error> {
     })?;
     let output = run_bounded_output(
         &winget,
-        &[
-            "upgrade",
-            "--accept-source-agreements",
-            "--disable-interactivity",
-        ],
+        &["upgrade", "--disable-interactivity"],
         WINGET_UPDATES_TIMEOUT,
     );
     let res = output.ok_or_else(|| S2Error::Adapter("Cannot start winget upgrade.".into()))?;
@@ -1041,8 +1131,8 @@ pub fn read_system_update_status(
         };
         if job.finished_at_ms.is_none() {
             (job.state.clone(), merged_last_run, "running".into())
-        } else if job.state == "failed" {
-            ("failed".into(), merged_last_run, "failed".into())
+        } else if let Some(failure) = job.failure_outcome() {
+            (failure.into(), merged_last_run, failure.into())
         } else if reboot_required {
             ("reboot_required".into(), merged_last_run, "ok".into())
         } else if pending_software_count.is_some_and(|count| count > 0) {
@@ -1211,265 +1301,122 @@ pub fn execute_system_update_run(
     auto_reboot: bool,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    let t0 = Instant::now();
-    let winget_exe = find_winget_exe();
-    let has_winget = winget_exe.is_some();
-    let run_winget = has_winget && matches!(scope, UpdateScope::All | UpdateScope::Software);
-    let native_action = build_update_run_native_action(scope, has_winget);
-
-    if dry_run {
-        let reboot_note = if auto_reboot {
-            "will reboot automatically if required"
+    let mut plan = windows_plan(
+        scope,
+        Path::new(USO_CLIENT_EXE).is_file(),
+        if scope == UpdateScope::Security {
+            None
         } else {
-            "will not auto-reboot (sets reboot_required if needed)"
-        };
-        return Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: true,
-            outcome: "planned_dry_run".into(),
-            backend: UPDATE_BACKEND.into(),
-            elevation_required: true,
-            elapsed_ms: 0,
-            previous: job_mgr.snapshot().map(|j| serde_json::json!(j)),
-            current: Some(serde_json::json!({
-                "scope": scope.as_str(),
-                "auto_reboot": auto_reboot,
-                "windows_update": true,
-                "winget": run_winget,
-            })),
-            message: format!(
-                "Dry-run plan: would start async whole-machine Windows update job (scope={}, {reboot_note}) via `{native_action}` (requires Administrator elevation).",
-                scope.as_str()
-            ),
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 get update".into()),
-        });
+            find_winget_exe()
+        },
+        auto_reboot,
+    )?;
+    if scope == UpdateScope::Security {
+        if !Path::new(WUA_SHELL).is_file() {
+            return Err(S2Error::CapabilityUnavailable {
+                namespace: "system.update.install".into(),
+                host: "windows".into(),
+                reason: "Windows PowerShell is required for the WUA security selector".into(),
+                siblings: vec!["system.update.check".into()],
+            });
+        }
+        if dry_run {
+            let count = security_updates(false).map_err(S2Error::Adapter)?;
+            plan.steps[0].display.push_str(&format!(
+                " ({count} cached candidates, online search at execution)"
+            ));
+        }
+    }
+    if dry_run {
+        return Ok(plan.preview(job_mgr));
     }
 
     if !elevated {
         return Err(S2Error::Adapter(
-            "elevation required: Windows whole-machine update (`system.update.apply`) requires an Administrator token; re-run from an elevated terminal or service".into(),
+            "elevation required: Windows whole-machine update (`system.update.install`) requires an Administrator token; re-run from an elevated terminal or service".into(),
         ));
     }
 
-    let initial_phase = format!(
-        "Starting Windows Update orchestration (scope={})",
-        scope.as_str()
-    );
-    let start_result = job_mgr.start_job(scope, initial_phase, move |handle| {
-        run_windows_update_worker(handle, scope, auto_reboot, winget_exe);
-    });
-
-    match start_result {
-        Ok(snap) => Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: false,
-            outcome: if snap.error.is_some() {
-                "failed"
-            } else if snap.finished_at_ms.is_some() {
-                "applied"
+    Ok(plan.run(
+        job_mgr,
+        run_windows_step,
+        || crate::power::read_power_status(&PowerActionScheduler::new()).reboot_required,
+        || {
+            if run_bounded_output(
+                Path::new(SHUTDOWN_EXE),
+                &["/r", "/t", "5", "/d", "p:0:0"],
+                Duration::from_secs(5),
+            )
+            .is_some_and(|out| out.success && !out.timed_out)
+            {
+                Ok(())
             } else {
-                "started"
+                Err("shutdown failed".into())
             }
-            .into(),
-            backend: UPDATE_BACKEND.into(),
-            elevation_required: true,
-            elapsed_ms: elapsed_ms(t0),
-            previous: None,
-            current: Some(serde_json::json!(snap)),
-            message: if let Some(error) = &snap.error {
-                format!("Update {} failed. {error}", snap.job_id)
-            } else if snap.finished_at_ms.is_some() {
-                snap.phase.clone()
-            } else {
-                format!(
-                    "Started update {}. Follow it on this service with watch update.",
-                    snap.job_id
-                )
-            },
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 get update".into()),
-        }),
-        Err(active) => Ok(NamespaceReceipt {
-            namespace: "system.update.apply".into(),
-            verb: "run".into(),
-            dry_run: false,
-            outcome: "already_running".into(),
-            backend: UPDATE_BACKEND.into(),
-            elevation_required: true,
-            elapsed_ms: elapsed_ms(t0),
-            previous: Some(serde_json::json!(active)),
-            current: Some(serde_json::json!(active)),
-            message: format!(
-                "Update job `{}` is already running ({}); monitor progress via `s2 watch update`.",
-                active.job_id, active.phase
-            ),
-            native_action: Some(native_action),
-            inspect_cmd: Some("s2 get update".into()),
-        }),
+        },
+    ))
+}
+
+fn verify_uso_dispatch(arg: &str, result: Option<BoundedOutput>) -> Result<(), String> {
+    match result {
+        None => Err(format!("Could not invoke UsoClient {arg}")),
+        Some(out) if out.timed_out => Err(format!("UsoClient {arg} timed out")),
+        Some(out) if !out.success => Err(format!(
+            "UsoClient {arg} failed with exit code {:?}",
+            out.exit_code
+        )),
+        Some(_) => Ok(()),
     }
 }
 
-fn run_windows_update_worker(
-    handle: UpdateJobHandle,
-    scope: UpdateScope,
-    auto_reboot: bool,
-    winget_exe: Option<PathBuf>,
-) {
-    let uso_path = Path::new(USO_CLIENT_EXE);
-    let mut any_step_succeeded = false;
-    let mut errors: Vec<String> = Vec::new();
-
-    // 1. Windows Update via USO (covers OS, security patches, drivers, and firmware capsules).
-    if uso_path.exists() {
-        let uso_steps: [(&str, &str, &str, u8, Duration); 3] = [
-            (
-                "checking",
-                "Scanning for Windows Updates (UsoClient StartInteractiveScan)",
-                "StartInteractiveScan",
-                15,
-                USO_SCAN_TIMEOUT,
-            ),
-            (
-                "downloading",
-                "Downloading Windows Updates (UsoClient StartDownload)",
-                "StartDownload",
-                40,
-                USO_INSTALL_TIMEOUT,
-            ),
-            (
-                "applying",
-                "Installing Windows Updates (UsoClient StartInstall)",
-                "StartInstall",
-                65,
-                USO_INSTALL_TIMEOUT,
-            ),
-        ];
-
-        for (state, phase, arg, pct, timeout) in uso_steps {
-            handle.set_phase(state, phase, Some(pct));
-            handle.push_log(format!("Running {USO_CLIENT_EXE} {arg}"));
-            match run_bounded_output(uso_path, &[arg], timeout) {
-                Some(res) if !res.timed_out && res.success => {
-                    any_step_succeeded = true;
-                    handle.push_log(format!("UsoClient {arg} dispatched cleanly"));
-                }
-                Some(res) if res.timed_out => {
-                    handle.push_log(format!(
-                        "UsoClient {arg} timed out after {}s (continuing)",
-                        timeout.as_secs()
-                    ));
-                }
-                Some(res) => {
-                    let code = res.exit_code.unwrap_or(-1);
-                    handle.push_log(format!("UsoClient {arg} exited with code {code}"));
-                }
-                None => {
-                    errors.push(format!("failed to invoke {USO_CLIENT_EXE} {arg}"));
-                    handle.push_log(format!("Failed to invoke {USO_CLIENT_EXE} {arg}"));
-                }
-            }
+fn run_windows_step(step: WindowsUpdate, handle: &UpdateJobHandle) -> Result<(), String> {
+    match step {
+        WindowsUpdate::Security => {
+            let count = security_updates(true)?;
+            handle.push_log(format!("Windows Update Agent security selection: {count}"));
+            Ok(())
         }
-    } else {
-        handle.push_log(format!("{USO_CLIENT_EXE} not found on host"));
-    }
-
-    // 2. Winget software package upgrades when scope is `all` or `software`.
-    if matches!(scope, UpdateScope::All | UpdateScope::Software)
-        && let Some(ref winget) = winget_exe
-    {
-        handle.set_phase("applying", "Upgrading winget software packages", Some(80));
-        handle.push_log(
-            "Running winget upgrade --all --silent --accept-package-agreements --accept-source-agreements",
-        );
-        match run_bounded_output(
-            winget,
-            &[
-                "upgrade",
-                "--all",
-                "--silent",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-            ],
-            WINGET_MUTATION_TIMEOUT,
-        ) {
-            Some(res) if !res.timed_out => {
-                for line in last_non_empty_lines(&res.stdout, 10) {
-                    handle.push_log(line);
-                }
-                let code = res.exit_code.unwrap_or(-1);
-                if res.success
-                    || code == WINGET_EXIT_UPDATE_NOT_APPLICABLE
-                    || code == WINGET_EXIT_NO_APPLICATIONS_FOUND
-                {
-                    any_step_succeeded = true;
-                    CACHED_PENDING_WINGET_KNOWN.store(false, Ordering::Release);
-                    handle.push_log("winget upgrade completed");
-                } else {
-                    let msg = format!(
-                        "winget upgrade exited with code {code}: {}",
-                        summarize_command_output(&res.stdout, &res.stderr)
-                    );
-                    handle.push_log(&msg);
-                    errors.push(msg);
-                }
+        WindowsUpdate::Uso(arg, timeout) => verify_uso_dispatch(
+            arg,
+            run_bounded_output(Path::new(USO_CLIENT_EXE), &[arg], timeout),
+        ),
+        WindowsUpdate::Winget(path) => {
+            let out = run_bounded_output(&path, WINGET_UPDATE_ARGS, WINGET_MUTATION_TIMEOUT)
+                .ok_or("Could not launch winget")?;
+            if out.timed_out {
+                return Err("winget timed out".into());
             }
-            Some(_) => {
-                let msg = format!(
-                    "winget upgrade timed out after {}s",
-                    WINGET_MUTATION_TIMEOUT.as_secs()
-                );
-                handle.push_log(&msg);
-                errors.push(msg);
+            for line in last_non_empty_lines(&out.stdout, 10) {
+                handle.push_log(line);
             }
-            None => {
-                let msg = format!("failed to launch {}", winget.display());
-                handle.push_log(&msg);
-                errors.push(msg);
+            if out.success
+                || matches!(
+                    out.exit_code,
+                    Some(WINGET_EXIT_UPDATE_NOT_APPLICABLE | WINGET_EXIT_NO_APPLICATIONS_FOUND)
+                )
+            {
+                CACHED_PENDING_WINGET_KNOWN.store(false, Ordering::Release);
+                Ok(())
+            } else {
+                Err(format!(
+                    "exit {:?} ({})",
+                    out.exit_code,
+                    summarize_command_output(&out.stdout, &out.stderr)
+                ))
             }
         }
     }
-
-    if !any_step_succeeded && !errors.is_empty() {
-        handle.finish_err(errors.join("; "));
-        return;
-    }
-
-    let power = crate::power::read_power_status(&PowerActionScheduler::new());
-    let reboot_required = power.reboot_required;
-    if reboot_required && auto_reboot {
-        handle.push_log("Reboot required and reboot=if_needed set; scheduling reboot in 5s.");
-        if !run_bounded_output(
-            Path::new(SHUTDOWN_EXE),
-            &["/r", "/t", "5", "/d", "p:0:0"],
-            Duration::from_secs(5),
-        )
-        .is_some_and(|out| out.success && !out.timed_out)
-        {
-            handle.finish_err("Update completed but reboot request failed");
-            return;
-        }
-    }
-
-    let final_phase = if reboot_required {
-        "Updates applied; Windows reboot required to complete installation"
-    } else {
-        "Windows update orchestration completed"
-    };
-    handle.finish_ok(final_phase, reboot_required);
 }
 
 // ============================================================================
 // Safe Bounded Subprocess Helpers (`CREATE_NO_WINDOW`)
 // ============================================================================
 
-struct BoundedOutput {
-    success: bool,
-    exit_code: Option<i32>,
-    timed_out: bool,
-    stdout: String,
+pub(crate) struct BoundedOutput {
+    pub(crate) success: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: String,
     stderr: String,
 }
 
@@ -1492,63 +1439,35 @@ pub(crate) fn smart_json(
     serde_json::from_str(&out.stdout).ok()
 }
 
-fn run_bounded_output(program: &Path, args: &[&str], timeout: Duration) -> Option<BoundedOutput> {
+pub(crate) fn run_bounded_output(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<BoundedOutput> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let deadline = Instant::now() + timeout;
-    let (success, exit_code, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status.success(), status.code(), false),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break (false, None, true);
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break (false, None, false);
-            }
-        }
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    let limits = s2_engine::finite::Limits {
+        timeout,
+        stdout: 16 * 1024 * 1024,
+        stderr: 256 * 1024,
     };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-
-    Some(BoundedOutput {
-        success,
-        exit_code,
-        timed_out,
-        stdout,
-        stderr,
-    })
+    match s2_engine::finite::capture(cmd, limits, ffi::pipe, || false, |_, _| {}) {
+        Ok(out) => Some(BoundedOutput {
+            success: out.status.success(),
+            exit_code: out.status.code(),
+            timed_out: false,
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(BoundedOutput {
+            success: false,
+            exit_code: None,
+            timed_out: e.kind() == std::io::ErrorKind::TimedOut,
+            stdout: String::new(),
+            stderr: e.to_string(),
+        }),
+    }
 }
 
 fn last_non_empty_lines(text: &str, max_lines: usize) -> Vec<String> {
@@ -1597,6 +1516,48 @@ mod ffi {
         RegOpenKeyExW, RegQueryValueExW,
     };
     use windows::core::{PCWSTR, PWSTR};
+
+    /// The reader is created here and never cloned. Between peek and read
+    /// there is no competing consumer that could drain the available bytes.
+    pub(super) fn pipe() -> std::io::Result<(impl std::io::Read, std::process::Stdio)> {
+        struct Reader(std::io::PipeReader);
+        impl std::io::Read for Reader {
+            fn read(&mut self, dest: &mut [u8]) -> std::io::Result<usize> {
+                use std::os::windows::io::{AsHandle, AsRawHandle};
+                use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+                use windows::Win32::System::Pipes::PeekNamedPipe;
+                if dest.is_empty() {
+                    return Ok(0);
+                }
+                let handle = HANDLE(self.0.as_handle().as_raw_handle());
+                let mut available = 0u32;
+                // SAFETY: std::io::pipe supplies the readable anonymous pipe end.
+                // The exclusive borrow keeps its owned handle open through this
+                // synchronous PeekNamedPipe call. With null buffer and zero length
+                // Win32 permits null byte-count and message outputs. The only
+                // output is a unique, aligned, writable local DWORD, valid until
+                // return. The call retains no pointers and consumes no bytes.
+                // Use the returned count only on success.
+                let peek =
+                    unsafe { PeekNamedPipe(handle, None, 0, None, Some(&raw mut available), None) };
+                match peek {
+                    Err(e)
+                        if e.code() == windows::core::HRESULT::from_win32(ERROR_BROKEN_PIPE.0) =>
+                    {
+                        Ok(0)
+                    }
+                    Err(e) => Err(std::io::Error::other(e)),
+                    Ok(()) if available == 0 => Err(std::io::ErrorKind::WouldBlock.into()),
+                    Ok(()) => {
+                        let n = dest.len().min(available as usize);
+                        self.0.read(&mut dest[..n])
+                    }
+                }
+            }
+        }
+        let (r, w) = std::io::pipe()?;
+        Ok((Reader(r), w.into()))
+    }
 
     pub(super) fn enumerate_uninstall_hive(root: HKEY, subkey: &str) -> Vec<RawUninstallEntry> {
         let subkey_w = to_wide(subkey);
@@ -1773,6 +1734,97 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pipe_fixture() {
+        let Ok(mode) = std::env::var("S2_TEST_FINITE_MODE") else {
+            return;
+        };
+        use std::io::Write;
+        match mode.as_str() {
+            "flood" => {
+                assert!(std::env::args().any(|a| a == "--nocapture"));
+                std::io::stdout().write_all(&vec![b'x'; 131072]).unwrap();
+                std::io::stderr().write_all(&vec![b'y'; 131072]).unwrap();
+                std::process::exit(2);
+            }
+            "inherit" => {
+                // Simulate a grandchild retaining both writers beyond the budget.
+                let mut nested = fixture_child("hold").spawn().unwrap();
+                let _ = nested.try_wait();
+                std::process::exit(0);
+            }
+            "hold" => std::thread::sleep(Duration::from_secs(4)),
+            _ => panic!("unexpected test mode"),
+        }
+    }
+
+    fn fixture_child(mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "packages::tests::pipe_fixture", "--nocapture"])
+            .env("S2_TEST_FINITE_MODE", mode)
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+
+    #[test]
+    fn bounded_capture_drains_both_streams_and_keeps_the_deadline() {
+        use s2_engine::finite::{Limits, capture};
+        use std::io::ErrorKind;
+        let limits = Limits {
+            timeout: Duration::from_secs(10),
+            stdout: 262144,
+            stderr: 262144,
+        };
+        let out = capture(
+            fixture_child("flood"),
+            limits,
+            ffi::pipe,
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.len() >= 131072 && out.stderr.len() >= 131072);
+        let truncated = capture(
+            fixture_child("flood"),
+            Limits {
+                stdout: 64,
+                ..limits
+            },
+            ffi::pipe,
+            || false,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(truncated.kind(), ErrorKind::InvalidData);
+        let calls = std::cell::Cell::new(0);
+        let interrupted = capture(
+            fixture_child("hold"),
+            limits,
+            ffi::pipe,
+            || {
+                calls.set(calls.get() + 1);
+                calls.get() > 2
+            },
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(interrupted.kind(), ErrorKind::Interrupted);
+        let before = Instant::now();
+        let timeout = capture(
+            fixture_child("inherit"),
+            Limits {
+                timeout: Duration::from_secs(1),
+                ..limits
+            },
+            ffi::pipe,
+            || false,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(timeout.kind(), ErrorKind::TimedOut);
+        assert!(before.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn unit_parse_winget_upgrade_table_handles_spinners_truncation_and_footers() {
@@ -1948,6 +2000,24 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
     }
 
     #[test]
+    fn contract_uso_dispatch_requires_every_step() {
+        assert!(verify_uso_dispatch("StartInstall", None).is_err());
+        for (success, timed_out) in [(false, false), (true, true), (true, false)] {
+            let out = BoundedOutput {
+                success,
+                timed_out,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+            assert_eq!(
+                verify_uso_dispatch("StartInstall", Some(out)).is_ok(),
+                success && !timed_out
+            );
+        }
+    }
+
+    #[test]
     fn unit_update_check_and_run_dry_run_and_elevation_gate() {
         let job_mgr = UpdateJobManager::new();
 
@@ -1963,13 +2033,30 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
         assert!(run_plan.elevation_required);
         assert!(!job_mgr.is_running());
 
-        // Firmware scope omits winget from native_action plan.
-        let fw_action = build_update_run_native_action(UpdateScope::Firmware, true);
-        assert!(fw_action.contains("UsoClient.exe"));
-        assert!(!fw_action.contains("winget"));
+        assert!(windows_plan(UpdateScope::Firmware, true, Some("winget".into()), false).is_err());
+        let security =
+            windows_plan(UpdateScope::Security, true, Some("winget".into()), false).unwrap();
+        assert_eq!(security.steps.len(), 1);
+        assert!(matches!(security.steps[0].command, WindowsUpdate::Security));
+        assert!(!security.native_action().contains("UsoClient"));
+        assert!(!security.native_action().contains("winget"));
+        assert!(windows_plan(UpdateScope::Software, true, None, false).is_err());
+        assert!(windows_plan(UpdateScope::All, false, Some("winget".into()), false).is_err());
+        for winget in [None, Some(PathBuf::from("winget"))] {
+            let n = 3 + usize::from(winget.is_some());
+            let plan = windows_plan(UpdateScope::All, true, winget, true).unwrap();
+            assert_eq!(plan.steps.len(), n);
+            assert_eq!(
+                plan.preview(&job_mgr).current.unwrap()["auto_reboot"],
+                false
+            );
+        }
 
-        let sw_action = build_update_run_native_action(UpdateScope::Software, true);
+        let sw_action = windows_plan(UpdateScope::Software, true, Some("winget".into()), false)
+            .unwrap()
+            .native_action();
         assert!(sw_action.contains("winget upgrade --all"));
+        assert!(!sw_action.contains("UsoClient"));
 
         // Non-elevated live update.run must fail upfront without starting a job.
         let err = execute_system_update_run(false, &job_mgr, UpdateScope::All, false, false)
@@ -2028,7 +2115,7 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             "system.package.refresh",
             "system.update",
             "system.update.check",
-            "system.update.apply",
+            "system.update.install",
         ] {
             assert!(
                 caps.iter().any(|c| c.namespace == expected),
@@ -2063,11 +2150,17 @@ Pinned Tool            Vendor.PinnedTool     2.0.0     2.5.0      winget\r\n";
             engine.execute_str("get update").expect("get update"),
             s2_engine::S2Response::NamespaceRead(_)
         ));
-        assert!(matches!(
-            engine
-                .execute_str("run update.apply scope=software --dry-run")
-                .expect("dry-run update.apply"),
-            s2_engine::S2Response::NamespaceReceipt(r) if r.dry_run && r.outcome == "planned_dry_run"
-        ));
+        let preview = engine.execute_str("update plan install scope=software");
+        if find_winget_exe().is_some() {
+            assert!(
+                matches!(preview, Ok(s2_engine::S2Response::NamespaceReceipt(r))
+                if r.dry_run && r.outcome == "planned_dry_run")
+            );
+        } else {
+            assert!(matches!(
+                preview,
+                Err(S2Error::CapabilityUnavailable { .. })
+            ));
+        }
     }
 }

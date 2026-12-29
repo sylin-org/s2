@@ -15,8 +15,8 @@ Record the OS, architecture, init or service manager, compositor and privilege l
 ```sh
 s2
 s2 doctor
-s2 capability.inventory where has_gap=true --details
-s2 setup --check
+s2 capability.inventory where has_gap=true details
+s2 setup plan
 s2 cpu
 s2 gpu.inventory
 s2 memory.inventory

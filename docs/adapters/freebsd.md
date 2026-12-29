@@ -129,3 +129,32 @@ Machine services may have a minimal `PATH`. Provider discovery also checks `LOCA
 A signed-in desktop can have a viewable X screen while `xrandr --listmonitors` reports zero. In that session `s2 display.inventory` returns zero monitor rows. An unkeyed `s2 display.capture` or `s2 display.preview` reads the native X screen through FFmpeg when `xprop -root _NET_CURRENT_DESKTOP` confirms the desktop property. A request for a particular monitor still requires that active output. The caller must already have X access. Keep the machine service outside the desktop session.
 
 For recording, check `cat /dev/sndstat`, `mixer -a` and USB audio enumeration before changing drivers. An input-capable codec can expose only playback if no recording path is configured. Verify a real microphone is connected, check firmware microphone settings for an analog headset, and confirm that OSS lists a recording endpoint before requesting samples.
+
+### Verifying same-version backports
+
+Use `s2 update plan install scope=security --json` for a read-only review of local VuXML package findings. Inspect `current.evidence`. The raw counts are `affected_packages` and `raw_findings`. Each issue is either `verified_backport` or `outstanding` with a reason. A package with even one outstanding issue contributes to `outstanding_packages`. Counts include all issues. Check `findings_truncated` and `cves_incomplete` before treating the detail list as complete. The preview returns up to 128 issues and 64 CVEs per issue. Use `pkg audit --raw=json` for full native details.
+
+**Trust model.** Treat `/usr/local/etc/s2/security-backports.json` as an administrator's approval of a tested build. Generate it from independently reviewed local build outputs, never by copying the current host's hashes. Include every file required for each fix, including packaged bytecode. The manifest, payload files and parent directories must be root-owned, without symlinks or group or other write permission. The service needs only read access. Use a root-owned staging file in the same directory, verify its digest, then rename it into place. The next preview reads it afresh.
+
+The template below uses placeholders for the two lowercase, 64-character SHA-256 values.
+
+```json
+{
+  "schema": 1,
+  "packages": [{
+    "name": "example",
+    "version": "1.0_1",
+    "origin": "devel/example",
+    "built_by": "reviewed-build-1",
+    "base_sha256": "<original package digest>",
+    "cves": ["CVE-2025-1000"],
+    "files": [
+      { "path": "/usr/local/lib/example", "sha256": "<patched file digest>" }
+    ]
+  }]
+}
+```
+
+The [verifier](../../crates/s2-adapter-freebsd/src/packages/security/backports.rs) requires exact package name, version, origin, `built_by`, `base_sha256` and the ordered comma-separated `security_backports` annotation. It checks each path against the package's own file list before hashing with `/sbin/sha256`. This native validation happens before a row can be trusted. Generic query filters cannot establish package ownership or verify filesystem contents. The manifest accepts up to 64 KiB, 32 distinct packages, 64 unique CVEs per package and 128 distinct absolute files under `/usr/local/` in total. Each file is limited to 64 MiB. Native checks share the preview's 15-second budget.
+
+Missing or invalid proof leaves issues outstanding. A file mismatch invalidates that package's entire proof. A new or unidentified issue remains outstanding even when the package proof matches. An issue naming multiple CVEs needs coverage for all of them. Fixes to a proof require independent build and behavior checks. Remove obsolete entries after vendor upgrades. This check confirms the approved files at review time. It does not rerun behavioral tests, refresh VuXML or assess the base system.

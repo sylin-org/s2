@@ -15,14 +15,47 @@ impl RuntimeAdapter for LinuxAdapter {
         processes::read_processes()
     }
 
-    fn service_verb(
+    fn service_operation_with_impact(
         &self,
-        id: &str,
+        svc: &ServiceRecord,
         verb: ServiceVerb,
-        dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
+        impact: s2_spec::ServiceImpactPlan,
+    ) -> Result<s2_engine::adapter::ServiceOperation, S2Error> {
+        Ok(services::operation(self.init_system, svc, verb, impact))
+    }
+
+    fn service_operation(
+        &self,
+        svc: &ServiceRecord,
+        verb: ServiceVerb,
+    ) -> Result<s2_engine::adapter::ServiceOperation, S2Error> {
         let elevated = self.info().elevation.is_privileged();
-        services::execute_service_verb(self.init_system, id, verb, dry_run, elevated)
+        Ok(services::operation(
+            self.init_system,
+            svc,
+            verb,
+            services::compute_service_impact(self.init_system, &svc.id, verb, elevated),
+        ))
+    }
+    fn service_readback_matches(
+        &self,
+        before: &ServiceRecord,
+        after: &ServiceRecord,
+        verb: ServiceVerb,
+    ) -> bool {
+        if self.init_system == InitSystem::Shepherd {
+            services::shepherd::matches_readback(before, after, verb)
+        } else {
+            before.binary_path == after.binary_path
+        }
+    }
+
+    fn dispatch_service(
+        &self,
+        svc: &ServiceRecord,
+        verb: ServiceVerb,
+    ) -> s2_engine::adapter::ServiceDispatch {
+        services::dispatch(self.init_system, svc, verb)
     }
 
     fn session_overview(&self) -> Result<SessionOverview, S2Error> {
@@ -39,6 +72,6 @@ impl RuntimeAdapter for LinuxAdapter {
 
     fn substrate_restart(&self, dry_run: bool) -> Result<NamespaceReceipt, S2Error> {
         let elevated = self.info().elevation.is_privileged();
-        crate::substrate::execute_substrate_restart(self.init_system, elevated, dry_run)
+        crate::substrate::restart(self.init_system, elevated, dry_run, self.one_shot)
     }
 }

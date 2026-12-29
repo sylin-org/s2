@@ -27,10 +27,11 @@ impl S2Engine {
                 )
             }
             "system.storage" => {
-                let r = assemble_this_rollup(self.adapter.as_ref())?;
+                let volumes = self.adapter.storage_volumes()?;
+                let (total, available) = crate::adapter::storage_totals_gb(&volumes);
                 self.value(
                     path,
-                    json!({"volumes":r.storage_volumes,"total_gb":r.storage_total_gb,"available_gb":r.storage_available_gb}),
+                    json!({"volumes":volumes.len(),"total_gb":total,"available_gb":available}),
                 )
             }
             "system.storage.drive.health" => self.health_read(path, q, details),

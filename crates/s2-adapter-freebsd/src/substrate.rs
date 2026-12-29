@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 pub const SUBSTRATE_BACKEND: &str = "freebsd/rc.d";
 
 /// Path to the managed FreeBSD `rc.d` script for the S² daemon.
-pub const RC_D_S2_PATH: &str = "/usr/local/etc/rc.d/s2";
+use s2_engine::registration::{self as reg, RC_SYSTEM as RC_D_S2_PATH, Scope};
 
 /// Detects whether S² is supervised by FreeBSD `rc.d` (`/usr/local/etc/rc.d/s2`).
 pub fn detect_substrate_supervisor() -> (String, bool) {
@@ -19,7 +19,7 @@ pub fn detect_substrate_supervisor() -> (String, bool) {
 }
 
 fn detect_substrate_supervisor_at(rc_script: &Path) -> (String, bool) {
-    if rc_script.is_file() {
+    if Scope::active() == Some(Scope::Machine) && reg::managed(rc_script).unwrap_or(false) {
         ("rc.d (s2)".to_owned(), true)
     } else {
         ("foreground".to_owned(), false)
@@ -28,8 +28,11 @@ fn detect_substrate_supervisor_at(rc_script: &Path) -> (String, bool) {
 
 fn user_script() -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    let path = home.join(".local/etc/rc.d/s2");
-    (home.is_absolute() && path.is_file()).then_some(path)
+    let path = home.join(reg::RC_USER);
+    (Scope::active() == Some(Scope::User)
+        && home.is_absolute()
+        && reg::managed(&path).unwrap_or(false))
+    .then_some(path)
 }
 
 /// Plans (`dry_run = true`) or spawns a detached 500ms-delayed `service s2 restart`
@@ -38,7 +41,12 @@ pub fn execute_substrate_restart(
     elevated: bool,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
-    if !elevated && let Some(path) = user_script() {
+    if let Some(path) = user_script() {
+        if elevated {
+            return Err(S2Error::Adapter(
+                "Refusing to run a user script as root".into(),
+            ));
+        }
         let mut receipt = execute_substrate_restart_with_rc(true, true, true)?;
         receipt.elevation_required = false;
         receipt.native_action = Some(format!("{} restart", path.display()));
@@ -47,11 +55,11 @@ pub fn execute_substrate_restart(
         if !dry_run {
             restart(&path, false)?;
             receipt.dry_run = false;
-            receipt.outcome = "applied".into()
+            receipt.outcome = "scheduled".into()
         }
         return Ok(receipt);
     }
-    let rc_present = Path::new(RC_D_S2_PATH).is_file();
+    let rc_present = detect_substrate_supervisor_at(Path::new(RC_D_S2_PATH)).1;
     execute_substrate_restart_with_rc(rc_present, elevated, dry_run)
 }
 
@@ -108,7 +116,7 @@ pub fn execute_substrate_restart_with_rc(
         namespace: "system.substrate.restart".into(),
         verb: "run".into(),
         dry_run: false,
-        outcome: "applied".into(),
+        outcome: "scheduled".into(),
         backend: SUBSTRATE_BACKEND.into(),
         elevation_required: true,
         elapsed_ms: 0,

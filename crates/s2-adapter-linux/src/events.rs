@@ -198,7 +198,7 @@ impl LinuxEventHub {
 #[cfg(target_os = "linux")]
 fn listen(hub: Arc<LinuxEventHub>) {
     use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{SystemTime, UNIX_EPOCH};
     let mut delay = Duration::from_millis(250);
     let poll = Duration::from_millis(100);
@@ -216,10 +216,10 @@ fn listen(hub: Arc<LinuxEventHub>) {
             }
         }
         let started = Instant::now();
-        if let Some(path) = crate::sysfs::tool("pactl")
-            && let Ok(mut child) = Command::new(path)
+        let session = crate::audio::session::Session::current();
+        if let Ok(mut cmd) = session.command("pactl")
+            && let Ok(mut child) = cmd
                 .arg("subscribe")
-                .envs(crate::desktop::display_child_env())
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -239,6 +239,7 @@ fn listen(hub: Arc<LinuxEventHub>) {
             });
             while hub.tx.receiver_count() > 0
                 && !reader.is_finished()
+                && session.valid()
                 && matches!(child.try_wait(), Ok(None))
             {
                 std::thread::sleep(poll)

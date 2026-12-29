@@ -47,15 +47,6 @@ impl RuntimeAdapter for WindowsAdapter {
     fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error> {
         Err(S2Error::Adapter("WindowsAdapter requires Windows".into()))
     }
-
-    fn service_verb(
-        &self,
-        _id: &str,
-        _verb: ServiceVerb,
-        _dry_run: bool,
-    ) -> Result<MutationReceipt, S2Error> {
-        Err(S2Error::Adapter("WindowsAdapter requires Windows".into()))
-    }
 }
 
 impl NetworkAdapter for WindowsAdapter {

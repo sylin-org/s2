@@ -45,7 +45,7 @@ fn renders_all_cold_discovery_responses_without_ansi() {
         assert!(help.contains(&format!("s2 {command}")));
     }
     assert!(help.contains("--json"));
-    assert!(help.contains("run service[Spooler].restart"));
+    assert!(help.contains("service/Spooler plan restart"));
 
     let ov = render_response(&engine.execute_str("describe").unwrap());
     assert!(ov.contains("RESOURCE"));
@@ -130,7 +130,7 @@ fn renders_query_table_and_single_row_vertical_card() {
     // `details` includes all columns.
     let detailed = render_response(
         &engine
-            .execute_str("this system.service.inventory --details")
+            .execute_str("this system.service.inventory details")
             .unwrap(),
     );
     assert!(detailed.contains("binary_path"));
@@ -140,7 +140,7 @@ fn renders_query_table_and_single_row_vertical_card() {
     // Single-row point lookup renders as a vertical key-value card with every field untruncated.
     let one = render_response(
         &engine
-            .execute_str("service.inventory where id=Spooler --details")
+            .execute_str("service.inventory where id=Spooler details")
             .unwrap(),
     );
     assert!(one.contains("id                 : Spooler"));
@@ -157,7 +157,7 @@ fn renders_query_table_and_single_row_vertical_card() {
     // Single-row device point lookup shows full enriched hardware/driver metadata untruncated.
     let dev_one = render_response(
         &engine
-            .execute_str("device.inventory where id=gpu-0 --details")
+            .execute_str("device.inventory where id=gpu-0 details")
             .unwrap(),
     );
     assert!(dev_one.contains("link_detail        : PCIe Gen4 x16"));
@@ -189,22 +189,18 @@ fn renders_scalars_mutations_batches_and_json_errors() {
 
     let mut_text = render_response(
         &engine
-            .execute_str("this run service/Spooler.restart --dry-run")
+            .execute_str("this service/Spooler plan restart")
             .unwrap(),
     );
-    assert!(mut_text.contains("RECEIPT: service[Spooler] restart [DRY-RUN]"));
+    assert!(mut_text.contains("RECEIPT: service/Spooler restart [PLAN]"));
     assert!(mut_text.contains("planned_dry_run"));
     assert!(!mut_text.contains("blast_radius  :"));
     assert!(mut_text.contains("native_action : sc.exe stop Spooler && sc.exe start Spooler"));
     assert!(mut_text.contains("inspect       : sc.exe qc Spooler"));
 
     // Stopping RpcSs reports running dependent blast radius warning line.
-    let blast_text = render_response(
-        &engine
-            .execute_str("this run service/RpcSs.stop --dry-run")
-            .unwrap(),
-    );
-    assert!(blast_text.contains("RECEIPT: service[RpcSs] stop [DRY-RUN]"));
+    let blast_text = render_response(&engine.execute_str("this service/RpcSs plan stop").unwrap());
+    assert!(blast_text.contains("RECEIPT: service/RpcSs stop [PLAN]"));
     assert!(blast_text.contains("blast_radius  : 1 running dependent service [Dhcp]"));
 
     let batch_text = render_response(
@@ -486,6 +482,16 @@ fn renders_snapshot_diff_and_fleet_result() {
     use std::collections::BTreeMap;
 
     let snap = HostSnapshot {
+        coverage: s2_spec::ObservationCoverage::from_sources(vec![
+            s2_spec::SourceObservation::available(
+                "system.process.inventory",
+                "fixture",
+                2,
+                1000,
+                None,
+            ),
+        ]),
+        memory_sources: BTreeMap::new(),
         timestamp_ms: 1_700_000_000_000,
         hostname: "node-zero".into(),
         dram_used_mb: 12_288,
@@ -507,7 +513,7 @@ fn renders_snapshot_diff_and_fleet_result() {
     assert!(snap_text.contains("12288 MiB DRAM used | 4096 MiB VRAM used"));
     assert!(snap_text.contains("1 sockets | 2 services | 2 processes | 1 anomalies"));
 
-    let clean_diff = HostDiff::between(&snap, &snap);
+    let clean_diff = HostDiff::between(&snap, &snap).unwrap();
     let clean_text = render_response(&S2Response::Diff(clean_diff));
     assert!(clean_text.contains("HOST DIFF: node-zero [CLEAN]"));
     assert!(clean_text.contains("DRAM 0 MiB | VRAM 0 MiB"));
@@ -743,7 +749,7 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
         "devices (single)",
         &render_response(
             &engine
-                .execute_str("device.inventory where id=gpu-0 --details")
+                .execute_str("device.inventory where id=gpu-0 details")
                 .unwrap(),
         ),
         "next: s2 describe system.device.inventory  |  s2 watch system.device.inventory  |  s2 doctor",
@@ -782,6 +788,16 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
 
     // 8. snapshot (with and without saved_to)
     let snap = HostSnapshot {
+        coverage: s2_spec::ObservationCoverage::from_sources(vec![
+            s2_spec::SourceObservation::available(
+                "system.process.inventory",
+                "fixture",
+                2,
+                1000,
+                None,
+            ),
+        ]),
+        memory_sources: BTreeMap::new(),
         timestamp_ms: 1_700_000_000_000,
         hostname: "node-zero".into(),
         dram_used_mb: 12_288,
@@ -809,7 +825,7 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     );
 
     // 9. diff (clean and drifted)
-    let clean_diff = HostDiff::between(&snap, &snap);
+    let clean_diff = HostDiff::between(&snap, &snap).unwrap();
     assert_footer(
         "diff (clean)",
         &render_response(&S2Response::Diff(clean_diff)),
@@ -843,13 +859,13 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     // 10. mutation (dry_run true and false)
     let dry_mut = render_response(
         &engine
-            .execute_str("this run service/Spooler.restart --dry-run")
+            .execute_str("this service/Spooler plan restart")
             .unwrap(),
     );
     assert_footer(
         "mutation (dry_run)",
         &dry_mut,
-        "next: drop --dry-run to apply  |  s2 watch service[Spooler]",
+        "next: s2 service/Spooler do restart  |  s2 watch service/Spooler",
     );
     let live_receipt = MutationReceipt {
         domain: "system.service.inventory".into(),
@@ -875,7 +891,7 @@ fn renders_uniform_next_affordance_across_all_primary_renderers() {
     assert_footer(
         "mutation (live)",
         &render_response(&S2Response::Mutation(live_receipt)),
-        "next: s2 service[Spooler]  |  s2 watch service[Spooler]  |  s2 doctor",
+        "next: s2 service/Spooler  |  s2 watch service/Spooler  |  s2 doctor",
     );
 }
 
@@ -919,19 +935,19 @@ fn renders_namespace_blobs_subtrees_receipts_descriptors_and_unavailable_errors(
         Some("next: s2 describe system.audio  |  s2 capability.inventory")
     );
 
-    // 4. Namespace receipt (`s2 set audio.playback.volume 0.5 --dry-run`)
+    // 4. Namespace receipt (`s2 plan set audio.playback.volume 0.5`)
     let receipt = render_response(
         &engine
-            .execute_str("set audio.playback.volume 0.5 --dry-run")
+            .execute_str("plan set audio.playback.volume 0.5")
             .unwrap(),
     );
-    assert!(receipt.contains("RECEIPT: system.audio.playback.volume set [DRY-RUN]"));
+    assert!(receipt.contains("RECEIPT: system.audio.playback.volume set [PLAN]"));
     assert!(receipt.contains("planned_dry_run"));
     assert!(!receipt.contains('\x1b'));
     assert_eq!(
         receipt.lines().last(),
         Some(
-            "next: drop --dry-run to apply  |  s2 get system.audio.playback.volume  |  s2 describe system.audio.playback.volume"
+            "next: use do for actions or set for assignments  |  s2 get system.audio.playback.volume  |  s2 describe system.audio.playback.volume"
         )
     );
 

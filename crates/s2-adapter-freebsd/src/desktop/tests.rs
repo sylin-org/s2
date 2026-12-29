@@ -144,21 +144,14 @@ fn system_name_capability_dry_run_planning_and_validation() {
     );
     assert!(planned.message.contains("mDNS"));
 
-    // 3. Dry-run through `namespace_set` (zero subprocesses, both canonical and `hostname` moniker)
-    let cache = Mutex::new(Some(CachedProbe {
-        probe: FreeBsdNamespaceProbe::headless_no_audio(),
-        pinned: true,
-        captured_at: Instant::now(),
-    }));
-    let tty = Mutex::new(TtyAppearanceState::default());
     for raw_path in ["system.host.name", "hostname"] {
-        let path = NamespacePath::parse(raw_path).unwrap();
-        let rec = namespace_set(
-            &cache,
-            &tty,
+        assert_eq!(
+            NamespacePath::parse(raw_path).unwrap().canonical,
+            "system.host.name"
+        );
+        let rec = crate::hostname::set_system_name(
             "bsd-node-01",
-            &path,
-            &["bsd-edge-09".into()],
+            &s2_engine::intent::HostName::parse(&["bsd-edge-09".into()]).unwrap(),
             true,
         )
         .expect("dry-run set");
@@ -169,21 +162,10 @@ fn system_name_capability_dry_run_planning_and_validation() {
         );
     }
 
-    // 4. RFC-1123 validation rejects invalid hostnames & multi-arg inputs
-    let path = NamespacePath::parse("system.host.name").unwrap();
     for bad in ["bad;rm -rf /", "-bad", "bad-", "a.b", ""] {
-        let err = namespace_set(&cache, &tty, "bsd-node-01", &path, &[bad.into()], true)
-            .expect_err(&format!("expected `{bad}` to be rejected"));
-        assert!(matches!(err, S2Error::Query { .. }));
+        assert!(s2_engine::intent::HostName::parse(&[bad.into()]).is_err());
     }
-    let multi_err = namespace_set(
-        &cache,
-        &tty,
-        "bsd-node-01",
-        &path,
-        &["bsd".into(), "node".into()],
-        true,
-    )
-    .expect_err("multiple args must fail");
+    let multi_err = s2_engine::intent::HostName::parse(&["bsd".into(), "node".into()])
+        .expect_err("multiple args must fail");
     assert!(matches!(multi_err, S2Error::Query { .. }));
 }

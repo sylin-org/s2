@@ -37,6 +37,7 @@ pub fn resource_descriptor(path: &str, backend: &str) -> NamespaceDescriptor {
         names.first().map(String::as_str).unwrap_or(n.path)
     );
     NamespaceDescriptor {
+        actions: Vec::new(),
         namespace: n.path.into(),
         monikers: names.join(","),
         kind,

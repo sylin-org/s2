@@ -1,19 +1,25 @@
+pub(crate) mod shepherd;
+
 use crate::identity::InitSystem;
 use crate::processes::parse_proc_pid_status;
 use crate::sockets::read_sockets;
-use s2_engine::S2Error;
-use s2_spec::{
-    DependencyRelation, ExposureScope, MutationReceipt, RawServiceAtom, ReceiptOutcome,
-    ServiceDependency, ServiceExposure, ServiceImpactPlan, ServiceKind, ServiceRecord,
-    ServiceRecoveryAction, ServiceStartMode, ServiceStatus, ServiceVerb, SocketState,
-    plan_service_impact,
+use s2_engine::{
+    S2Error,
+    adapter::{
+        ServiceDispatch, ServiceFailure, ServiceObservation, ServiceOperation, ServiceStartupProof,
+    },
 };
+use s2_spec::{
+    DependencyRelation, ExposureScope, RawServiceAtom, ServiceDependency, ServiceExposure,
+    ServiceImpactPlan, ServiceKind, ServiceRecord, ServiceRecoveryAction, ServiceStartMode,
+    ServiceStatus, ServiceVerb, SocketState, plan_service_impact,
+};
+#[cfg(test)]
+use s2_spec::{MutationReceipt, ReceiptOutcome};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::thread;
-use std::time::{Duration, Instant};
 
 // ============================================================================
 // SYSTEMD PURE PARSERS
@@ -1215,6 +1221,7 @@ pub fn native_service_commands(
             let inspect = format!("sv status {id}");
             (action, inspect, "linux/runit")
         }
+        InitSystem::Shepherd => shepherd::plan(id, verb),
         InitSystem::S6 | InitSystem::Unknown => (
             format!("service {id} {}", verb.as_str()),
             format!("service {id} status"),
@@ -1223,62 +1230,39 @@ pub fn native_service_commands(
     }
 }
 
-/// Constructs a transactional `--dry-run` `MutationReceipt` plan for `systemd`, `OpenRC`, or `runit`.
-pub fn build_service_verb_plan(
+pub(crate) fn operation(
+    init: InitSystem,
+    svc: &ServiceRecord,
+    verb: ServiceVerb,
+    impact: ServiceImpactPlan,
+) -> ServiceOperation {
+    let (native_action, inspect_native, backend) = native_service_commands(init, &svc.id, verb);
+    ServiceOperation {
+        backend: backend.into(),
+        native_action,
+        inspect_native,
+        impact,
+        supported: match init {
+            InitSystem::Unknown | InitSystem::S6 => false,
+            InitSystem::Shepherd => shepherd::supported(svc, verb),
+            _ => true,
+        },
+        startup_proof: if init == InitSystem::Shepherd {
+            ServiceStartupProof::Enabled
+        } else {
+            ServiceStartupProof::Autostart
+        },
+    }
+}
+
+#[cfg(test)]
+fn build_service_verb_plan(
     init: InitSystem,
     svc: &ServiceRecord,
     verb: ServiceVerb,
     impact: ServiceImpactPlan,
 ) -> MutationReceipt {
-    let expected = verb.expected_post_state_label().to_owned();
-    let pre_status = match verb {
-        ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", svc.start_mode),
-        ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-            format!("{:?}", svc.status)
-        }
-    };
-    let (native_action, inspect_native, backend) = native_service_commands(init, &svc.id, verb);
-    let blast_radius: Vec<String> = impact.primary_confirmed().to_vec();
-    let blast_radius_count = blast_radius.len();
-    let impact_suffix = impact
-        .summary_clause()
-        .map(|clause| format!("; {clause}"))
-        .unwrap_or_default();
-
-    let outcome = if matches!(init, InitSystem::Unknown | InitSystem::S6) {
-        ReceiptOutcome::unsupported_backend
-    } else {
-        ReceiptOutcome::planned_dry_run
-    };
-
-    MutationReceipt {
-        domain: "services".to_owned(),
-        entity_id: svc.id.clone(),
-        verb: verb.as_str().to_owned(),
-        dry_run: true,
-        outcome,
-        converged: false,
-        backend: backend.to_owned(),
-        elevation_required: svc.elevation_required,
-        pre_status: pre_status.clone(),
-        post_status: pre_status,
-        expected_status: expected,
-        elapsed_ms: 0,
-        blast_radius_count,
-        blast_radius,
-        impact: Some(impact),
-        horizontal_routes: Vec::new(),
-        message: format!(
-            "Dry-run plan: would execute `{native_action}` ({}){impact_suffix}",
-            if svc.elevation_required {
-                "requires root/sudo elevation"
-            } else {
-                "authorized under current UID"
-            }
-        ),
-        native_action,
-        inspect_native,
-    }
+    operation(init, svc, verb, impact).preview(svc, verb)
 }
 
 // ============================================================================
@@ -1603,6 +1587,7 @@ pub fn read_services(
             let (svcs, _) = query_runit_services_and_deps(point_key, caller_elevated)?;
             Ok(svcs)
         }
+        InitSystem::Shepherd => shepherd::query(point_key, caller_elevated).map(|(rows, _)| rows),
         InitSystem::S6 | InitSystem::Unknown => Err(S2Error::CapabilityUnavailable {
             namespace: "system.service.inventory".into(),
             host: "linux".into(),
@@ -1629,6 +1614,9 @@ pub fn read_service_dependencies(
             let (_, deps) = query_runit_services_and_deps(None, caller_elevated)?;
             deps.map_err(S2Error::Adapter)
         }
+        InitSystem::Shepherd => shepherd::query(None, caller_elevated)?
+            .1
+            .map_err(S2Error::Adapter),
         InitSystem::S6 | InitSystem::Unknown => Err(S2Error::CapabilityUnavailable {
             namespace: "system.service.inventory".into(),
             host: "linux".into(),
@@ -1638,7 +1626,7 @@ pub fn read_service_dependencies(
     }
 }
 
-fn compute_service_impact(
+pub(crate) fn compute_service_impact(
     init: InitSystem,
     target_id: &str,
     verb: ServiceVerb,
@@ -1655,6 +1643,7 @@ fn compute_service_impact(
         InitSystem::Systemd => query_systemd_services_and_deps(None, caller_elevated),
         InitSystem::OpenRc => query_openrc_services_and_deps(None, caller_elevated),
         InitSystem::Runit => query_runit_services_and_deps(None, caller_elevated),
+        InitSystem::Shepherd => shepherd::query(None, caller_elevated),
         InitSystem::S6 | InitSystem::Unknown => {
             return ServiceImpactPlan::unavailable(
                 target_id,
@@ -1675,51 +1664,13 @@ fn compute_service_impact(
     }
 }
 
-fn status_matches_verb(svc: &ServiceRecord, verb: ServiceVerb) -> bool {
-    match verb {
-        ServiceVerb::start => svc.status == ServiceStatus::up,
-        ServiceVerb::stop => svc.status == ServiceStatus::down,
-        ServiceVerb::restart => svc.status == ServiceStatus::up,
-        ServiceVerb::enable => svc.autostart,
-        ServiceVerb::disable => svc.start_mode == ServiceStartMode::disabled || !svc.autostart,
-    }
-}
-
-/// Plans (`dry_run = true`) or executes a lifecycle verb against `systemd`, `OpenRC`, or `runit`.
-pub fn execute_service_verb(
+pub(crate) fn dispatch(
     init: InitSystem,
-    id: &str,
+    svc: &ServiceRecord,
     verb: ServiceVerb,
-    dry_run: bool,
-    caller_elevated: bool,
-) -> Result<MutationReceipt, S2Error> {
-    let normalized_id = strip_service_suffix(id);
-    let svcs = read_services(init, Some(&normalized_id), caller_elevated)?;
-    let Some(svc) = svcs.first() else {
-        return Err(S2Error::NotFound {
-            domain: "services".to_owned(),
-            id: id.to_owned(),
-        });
-    };
-
-    let impact = compute_service_impact(init, &svc.id, verb, caller_elevated);
-    execute_service_verb_with(
-        init,
-        svc,
-        verb,
-        dry_run,
-        impact,
-        run_native_linux_service_cmd,
-        |svc_id| read_services(init, Some(svc_id), caller_elevated),
-    )
-}
-
-fn run_native_linux_service_cmd(
-    init: InitSystem,
-    svc_id: &str,
-    verb: ServiceVerb,
-) -> std::io::Result<std::process::Output> {
-    match init {
+) -> ServiceDispatch {
+    let svc_id = &svc.id;
+    let output = match init {
         InitSystem::Systemd => Command::new("systemctl")
             .args([verb.as_str(), &ensure_service_suffix(svc_id)])
             .output(),
@@ -1751,142 +1702,20 @@ fn run_native_linux_service_cmd(
                 .args(["-f", &format!("/var/service/{svc_id}")])
                 .output(),
         },
-        InitSystem::S6 | InitSystem::Unknown => unreachable!(),
-    }
-}
-
-fn execute_service_verb_with<FRun, FRead>(
-    init: InitSystem,
-    svc: &ServiceRecord,
-    verb: ServiceVerb,
-    dry_run: bool,
-    impact: ServiceImpactPlan,
-    mut run_cmd: FRun,
-    mut read_after: FRead,
-) -> Result<MutationReceipt, S2Error>
-where
-    FRun: FnMut(InitSystem, &str, ServiceVerb) -> std::io::Result<std::process::Output>,
-    FRead: FnMut(&str) -> Result<Vec<ServiceRecord>, S2Error>,
-{
-    let plan = build_service_verb_plan(init, svc, verb, impact);
-    if dry_run || matches!(init, InitSystem::Unknown | InitSystem::S6) {
-        return Ok(plan);
-    }
-
-    // Check idempotent already-satisfied conditions (excluding restart which always cycles).
-    if verb != ServiceVerb::restart && status_matches_verb(svc, verb) {
-        return Ok(MutationReceipt {
-            dry_run: false,
-            outcome: ReceiptOutcome::already_satisfied,
-            converged: true,
-            message: format!(
-                "Service `{}` is already in desired state `{}`",
-                svc.id, plan.expected_status
-            ),
-            ..plan
-        });
-    }
-
-    if svc.elevation_required {
-        return Ok(MutationReceipt {
-            dry_run: false,
-            outcome: ReceiptOutcome::elevation_required,
-            converged: false,
-            message: format!(
-                "Elevation required: run as root or via sudo to execute `{}`",
-                plan.native_action
-            ),
-            ..plan
-        });
-    }
-
-    let started = Instant::now();
-    let cmd_result = run_cmd(init, &svc.id, verb);
-
-    let output = match cmd_result {
-        Ok(o) => o,
-        Err(e) => {
-            return Ok(MutationReceipt {
-                dry_run: false,
-                outcome: ReceiptOutcome::failed,
-                converged: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                message: format!("Failed to spawn `{}`: {e}", plan.native_action),
-                ..plan
-            });
+        InitSystem::Shepherd => return shepherd::dispatch(svc, verb),
+        InitSystem::S6 | InitSystem::Unknown => {
+            return Err(ServiceFailure::Dispatch("unsupported init".into()));
         }
-    };
-
+    }
+    .map_err(|e| ServiceFailure::Dispatch(e.to_string()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Ok(MutationReceipt {
-            dry_run: false,
-            outcome: ReceiptOutcome::failed,
-            converged: false,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            message: format!(
-                "`{}` exited with {:?}: {}",
-                plan.native_action,
-                output.status.code(),
-                stderr
-            ),
-            ..plan
-        });
+        return Err(ServiceFailure::Dispatch(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-
-    // Poll briefly up to 3s for post-condition convergence.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut post_status = plan.post_status.clone();
-    let mut converged = false;
-
-    loop {
-        if let Ok(after_list) = read_after(&svc.id)
-            && let Some(after) = after_list.first()
-        {
-            post_status = match verb {
-                ServiceVerb::enable | ServiceVerb::disable => format!("{:?}", after.start_mode),
-                ServiceVerb::start | ServiceVerb::stop | ServiceVerb::restart => {
-                    format!("{:?}", after.status)
-                }
-            };
-            if status_matches_verb(after, verb) {
-                converged = true;
-                break;
-            }
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let outcome = if converged {
-        ReceiptOutcome::converged
-    } else {
-        ReceiptOutcome::timeout_unconverged
-    };
-    let message = if converged {
-        format!(
-            "Converged `{}` to `{}` via `{}` in {} ms",
-            svc.id, post_status, plan.native_action, elapsed_ms
-        )
-    } else {
-        format!(
-            "Command `{}` succeeded but `{}` did not reach `{}` within timeout (observed `{}`)",
-            plan.native_action, svc.id, plan.expected_status, post_status
-        )
-    };
-
-    Ok(MutationReceipt {
-        dry_run: false,
-        outcome,
-        converged,
-        post_status,
-        elapsed_ms,
-        message,
-        ..plan
-    })
+    Ok(ServiceObservation::Poll)
 }
 
 #[cfg(test)]
@@ -2563,7 +2392,6 @@ warning: /var/service/unreadable: unable to open supervise/ok: access denied
     fn systemd_requires_bindsto_partof_confirmed_vs_wants_potential_cycles_inactive_and_unavailable()
      {
         use s2_spec::CoverageState;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Graph:
         //   db (running, enabled) <- Requires: api (running, enabled)
@@ -2739,25 +2567,6 @@ Requires=cyc-a.service
             CoverageState::Unavailable
         );
         assert!(unavail_receipt.message.contains("impact unknown"));
-
-        // 4. Dry-run executes ZERO mutations!
-        let calls = AtomicUsize::new(0);
-        let dry_receipt = execute_service_verb_with(
-            InitSystem::Systemd,
-            db,
-            ServiceVerb::stop,
-            true,
-            plan_service_impact("db", ServiceVerb::stop, &records, Ok(&deps)),
-            |_init, _id, _verb| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                panic!("dry-run must never execute a native mutation command");
-            },
-            |_id| panic!("dry-run must never poll post-mutation status"),
-        )
-        .expect("dry-run receipt");
-        assert!(dry_receipt.dry_run);
-        assert_eq!(dry_receipt.outcome, ReceiptOutcome::planned_dry_run);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

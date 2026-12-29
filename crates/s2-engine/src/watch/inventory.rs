@@ -711,6 +711,7 @@ async fn sample<T: Queryable + Clone + PartialEq + Send + Sync + 'static>(
 ) -> Result<(), S2Error> {
     let read = Arc::new(read);
     let mut view = KeyedView::new(MAX_WATCH_ROWS);
+    let identity = SnapshotIdentity::new(0, 0);
     loop {
         let source = read.clone();
         let rows = tokio::task::spawn_blocking(move || source())
@@ -718,7 +719,7 @@ async fn sample<T: Queryable + Clone + PartialEq + Send + Sync + 'static>(
             .map_err(|e| S2Error::Adapter(e.to_string()))??;
         let pairs = rows.iter().map(|r| (key(r), r.clone())).collect::<Vec<_>>();
         let change = view
-            .refresh(CompleteSnapshot::new(pairs))
+            .refresh(identity.assert_complete(pairs, None))
             .map_err(|e| query_error(T::NAME, e))?;
         {
             let Some(group) = weak.upgrade() else {
@@ -847,6 +848,7 @@ type Episodes = SustainedTracker<String, u64>;
 
 fn sustained_tick(
     tracker: &mut Episodes,
+    identity: &SnapshotIdentity,
     view: &mut KeyedView<String, Value>,
     at: Timestamp,
     rows: Rows,
@@ -856,7 +858,7 @@ fn sustained_tick(
         .map(|(key, _)| (key.clone(), Value::Null))
         .collect();
     let change = view
-        .refresh(CompleteSnapshot::new(keys))
+        .refresh(identity.assert_complete(keys, None))
         .map_err(|e| query_error("metrics", e))?;
     let error = |e| query_error("metrics", e);
     // Release departed keys before admitting replacements at capacity.
@@ -881,6 +883,7 @@ fn sustained_tick(
 }
 
 struct Inventory {
+    identity: SnapshotIdentity,
     sustained: Option<Episodes>,
     origin: tokio::time::Instant,
     read: ReadSnapshot,
@@ -911,6 +914,7 @@ pub(crate) fn inventory_stream(
         .as_ref()
         .map_or_else(|| spec.domain.name().to_owned(), |n| n.canonical.clone());
     let adapter = engine.adapter().clone();
+    let identity = SnapshotIdentity::new(0, 0);
     let read = match prepare_inventory(engine, &spec, ring, read_only) {
         Ok(Prepared::Private(r)) => r,
         Ok(Prepared::Shared(stream)) => return stream,
@@ -926,6 +930,7 @@ pub(crate) fn inventory_stream(
         _ => None,
     };
     let state = Inventory {
+        identity,
         sustained,
         origin: tokio::time::Instant::now(),
         read,
@@ -978,7 +983,7 @@ pub(crate) fn inventory_stream(
                     .map_err(|e| S2Error::Adapter(e.to_string()))??;
                 if let Some(tracker) = &mut st.sustained {
                     let now = Timestamp::from_micros(st.origin.elapsed().as_micros() as i64);
-                    for pair in sustained_tick(tracker, &mut st.view, now, rows)? {
+                    for pair in sustained_tick(tracker, &st.identity, &mut st.view, now, rows)? {
                         st.pending.push_back(event(
                             &domain,
                             now_epoch_ms(),
@@ -990,7 +995,7 @@ pub(crate) fn inventory_stream(
                 }
                 let Some(change) = st
                     .view
-                    .refresh(CompleteSnapshot::new(rows))
+                    .refresh(st.identity.assert_complete(rows, None))
                     .map_err(|e| query_error(&domain, e))?
                 else {
                     continue;

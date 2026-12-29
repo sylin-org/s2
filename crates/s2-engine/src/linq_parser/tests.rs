@@ -115,7 +115,6 @@ fn retired_names_are_only_hints() {
         "thermals",
         "conditions",
         "packages",
-        "updates",
         "lan",
         "volume",
         "ps",
@@ -171,7 +170,6 @@ fn retired_names_are_only_hints() {
         "screens",
         "sessions",
         "event",
-        "suggestions",
         "audio.volume",
         "audio.spectrum",
         "display.monitors",
@@ -218,7 +216,7 @@ fn canonical_paths_monikers_and_bound_selectors() {
         "battery/pack-0.charge",
         "condition[thermal.pressure].severity",
         "metric[cpu.total]",
-        "run service/nginx.restart --dry-run",
+        "service/nginx plan restart",
     ] {
         parse_command_str(target).unwrap();
     }
@@ -231,5 +229,181 @@ fn canonical_paths_monikers_and_bound_selectors() {
         "fleet/all ps",
     ] {
         assert!(parse_command_str(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn action_zones_separate_operands_predicates_steps_and_sinks() {
+    for operand in ["do", "plan", "\"do\"", "'plan'"] {
+        let read = format!("service.inventory where id eq {operand}");
+        assert!(
+            matches!(parse_command_str(&read), Ok(S2Command::Query(_))),
+            "{read}"
+        );
+        let pipeline = format!("{read} or id eq other and id ne third do stop and start as json");
+        let S2Command::SelectAction {
+            mode: ActionMode::Do,
+            wire_query,
+            steps,
+            output_format: Some(_),
+            ..
+        } = parse_command_str(&pipeline).unwrap()
+        else {
+            panic!("{pipeline}")
+        };
+        assert!(wire_query.filter.is_some());
+        assert_eq!(
+            steps.iter().map(|s| s.verb.as_str()).collect::<Vec<_>>(),
+            ["stop", "start"]
+        );
+    }
+    for predicate in [
+        "id ieq plan",
+        "id ilike do",
+        "id eq eq",
+        "id contains plan",
+        "(id eq do or id eq plan)",
+    ] {
+        let text = format!("service.inventory where {predicate} do restart");
+        assert!(
+            matches!(parse_command_str(&text), Ok(S2Command::SelectAction { .. })),
+            "{text}"
+        );
+    }
+    for literal in ["and", "then", "also", "as", "plan", "do"] {
+        let text = format!("package plan install \"{literal}\" and refresh");
+        let S2Command::ActionInvoke { steps, .. } = parse_command_str(&text).unwrap() else {
+            panic!()
+        };
+        assert_eq!(steps[0].args, [literal]);
+        assert_eq!(steps.len(), 2);
+    }
+    let dotted = parse_command_str("service[nginx.service] do restart").unwrap();
+    assert!(dotted.plan().unwrap().mutates());
+    let err = parse_command_str("service/nginx.service do restart").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Keys containing dots require brackets: service[nginx.service] do restart"),
+        "{err}"
+    );
+}
+
+#[test]
+fn malformed_action_clauses_never_downgrade_to_reads() {
+    for text in [
+        "run service/nginx.restart",
+        "power do reboot --dry-run",
+        "power.policy do awake --apply",
+    ] {
+        assert!(
+            matches!(parse_command_str(text),Err(S2Error::Parse{hint,..}) if hint.contains("plan") && hint.contains("do")),
+            "{text}"
+        );
+    }
+    for text in [
+        "service/nginx do",
+        "service/nginx do stop and",
+        "service/nginx do and stop",
+        "service/nginx do stop and and start",
+        "service/nginx do stop and bogus",
+        "package plan refresh as json and upgrade",
+        "package do refresh and do upgrade",
+        "service.inventory do restart",
+        "suggestions plan install",
+        "service.inventory where id eq nginx do restart as mp4",
+        "updates do install and install",
+        "fleet/all global package do refresh",
+        "fleet/all scope=global updates plan install",
+        "fleet/all global service.inventory where id=nginx do restart",
+        "watch service.inventory do restart",
+        "service.inventory watch do restart",
+    ] {
+        assert!(parse_command_str(text).is_err(), "{text}");
+    }
+    for clause in [
+        "select id",
+        "orderby id",
+        "take 1",
+        "skip 1",
+        "distinct",
+        "groupby id",
+        "aggregate count",
+        "having id",
+        "watch",
+    ] {
+        let text = format!("service.inventory where id=nginx {clause} do restart");
+        assert!(parse_command_str(&text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn constructed_actions_cannot_bypass_binding_or_filter_requirements() {
+    let mut cmd = parse_command_str("service.inventory where id=nginx do restart").unwrap();
+    if let S2Command::SelectAction { wire_query, .. } = &mut cmd {
+        wire_query.filter = None;
+    }
+    assert!(cmd.plan().is_err());
+    let mut cmd = parse_command_str("service/nginx do restart").unwrap();
+    if let S2Command::ActionInvoke { steps, .. } = &mut cmd {
+        steps[0].action_path = NamespacePath::parse("system.service/other.restart").unwrap();
+    }
+    assert!(cmd.plan().is_err());
+}
+
+#[cfg(feature = "fleet")]
+#[test]
+fn fleet_preview_preserves_subject_predicates_and_quoted_arguments() {
+    for text in [
+        "service.inventory where id eq do do restart",
+        "package do install 'and' and refresh",
+        "set hostname lab-node",
+    ] {
+        let mut cmd = parse_command_str(&format!("fleet/all per_host {text}")).unwrap();
+        assert!(cmd.plan().unwrap().mutates());
+        cmd.preview().unwrap();
+        assert!(!cmd.plan().unwrap().mutates());
+        let mut expected = parse_command_str(text).unwrap();
+        expected.preview().unwrap();
+        let S2Command::FleetExec { inner_cmd, .. } = cmd else {
+            panic!()
+        };
+        assert_eq!(
+            parse_command_str(crate::parse_fleet_scope_prefix(&inner_cmd).1).unwrap(),
+            expected
+        );
+    }
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn media_pass_and_is_read_only() {
+    let text = "watch display.capture + playback.samples duck by recording.active=true floor -12db and gate by session.locked=false as mp4";
+    let cmd = parse_command_str(text).unwrap();
+    let plan = cmd.plan().unwrap();
+    assert!(plan.streams() && !plan.mutates());
+    assert!(parse_command_str(&text.replace("and gate", "do gate")).is_err());
+}
+
+#[test]
+fn query_format_and_clipboard_options_are_shell_native() {
+    for text in [
+        "get clipboard.content mime=image/png",
+        "get clipboard.content image/png",
+        "service.inventory as json",
+        "watch events format=ndjson",
+    ] {
+        parse_command_str(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+    for (prefix, flag) in [
+        ("watch events", "as=ndjson"),
+        ("service.inventory", "as json"),
+        ("describe service", "as proto"),
+        ("get clipboard.content", "mime=image/png"),
+        ("get clipboard.content", "mime image/png"),
+    ] {
+        let text = format!("{prefix} --{flag}");
+        assert!(
+            matches!(parse_command_str(&text),Err(S2Error::Parse { hint,.. }) if hint.contains("as <format>") && hint.contains("mime=<type>"))
+        );
     }
 }

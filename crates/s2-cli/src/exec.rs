@@ -80,160 +80,103 @@ fn path_to_file_uri(raw: &str) -> String {
     }
 }
 
-fn parse_clipboard_set_tokens(tokens: &[String]) -> Option<(NamespacePath, Vec<String>, bool)> {
-    let mut slice = tokens;
-    if let Some(first) = slice.first()
-        && first.eq_ignore_ascii_case("this")
-    {
-        slice = &slice[1..];
+const CLIPBOARD_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn read_clipboard(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Clipboard input exceeds {limit} bytes"),
+        ));
     }
-    if slice.len() < 2 || !slice[0].eq_ignore_ascii_case("set") {
-        return None;
-    }
-    if slice
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case("then") || t.eq_ignore_ascii_case("also"))
-    {
-        return None;
-    }
-    let path = NamespacePath::parse(&slice[1]).ok()?;
-    if path.canonical != "system.clipboard.content" {
-        return None;
-    }
-    let mut dry_run = false;
-    let mut args = Vec::new();
-    for tok in &slice[2..] {
-        if tok.eq_ignore_ascii_case("--dry-run") || tok.eq_ignore_ascii_case("--dryrun") {
-            dry_run = true;
-        } else {
-            args.push(tok.clone());
-        }
-    }
-    Some((path, args, dry_run))
+    Ok(bytes)
 }
 
-fn read_input_bytes(source: &str) -> io::Result<Vec<u8>> {
-    if source == "-" {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf)?;
-        Ok(buf)
-    } else {
-        std::fs::read(source)
-    }
-}
-
-/// Attempts smart MIME-agnostic blob input handling for `set system.clipboard`.
-///
-/// Returns `Some(Ok(resp))` or `Some(Err((msg, hint)))` when intercepted, or `None` to fall back
-/// to normal `engine.execute_tokens(tokens)`.
-fn try_execute_clipboard_set(
+fn clipboard_input(
     engine: &S2Engine,
-    tokens: &[String],
-    opts: &CliOptions,
-) -> Option<Result<S2Response, (String, Option<String>)>> {
-    let (path, args, dry_run) = parse_clipboard_set_tokens(tokens)?;
-
-    // Case 1: `--in <path>` or `args[0] == "-"` (stdin).
-    if let Some(ref in_path) = opts.in_path {
-        let bytes = match read_input_bytes(in_path) {
-            Ok(b) => b,
-            Err(err) => {
-                return Some(Err((
-                    format!("failed to read input `{in_path}`: {err}"),
-                    Some(
-                        "Verify the file exists and is readable, or pass `--in -` for stdin."
-                            .into(),
-                    ),
-                )));
-            }
+    command: &S2Command,
+    input: Option<&str>,
+) -> Result<Option<S2Response>, s2_engine::S2Error> {
+    use s2_engine::S2Error;
+    let invalid = || S2Error::Parse {
+        message: "Expected one clipboard source and at most one MIME type".into(),
+        hint: "Use set clipboard.content --in FILE or set clipboard.content - image/png.".into(),
+    };
+    let S2Command::NamespaceSet {
+        path,
+        args,
+        dry_run,
+    } = command
+    else {
+        return if input.is_some() {
+            Err(invalid())
+        } else {
+            Ok(None)
         };
-        let mime = args
-            .first()
-            .filter(|a| looks_like_mime(a))
-            .cloned()
-            .unwrap_or_else(|| infer_mime_from_path(in_path).to_owned());
-        return Some(
-            engine
-                .execute_namespace_set_blob(&path, &[], &mime, &bytes, dry_run)
-                .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
-        );
-    }
-
-    if args.first().map(String::as_str) == Some("-") {
-        let bytes = match read_input_bytes("-") {
-            Ok(b) => b,
-            Err(err) => {
-                return Some(Err((
-                    format!("failed to read stdin: {err}"),
-                    Some("Pipe input via stdin, e.g. `cat img.png | s2 set clipboard.content - image/png`.".into()),
-                )));
-            }
+    };
+    if path.canonical != "system.clipboard.content" {
+        return if input.is_some() {
+            Err(invalid())
+        } else {
+            Ok(None)
         };
-        let mime = args
-            .get(1)
-            .filter(|a| looks_like_mime(a))
-            .cloned()
-            .unwrap_or_else(|| "application/octet-stream".to_owned());
-        return Some(
-            engine
-                .execute_namespace_set_blob(&path, &[], &mime, &bytes, dry_run)
-                .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
-        );
     }
-
-    // Case 2: No `--in`, and args is `[file_or_text]` or `[file_or_text, explicit_mime]`.
-    if args.len() == 1 || args.len() == 2 {
-        let first = &args[0];
-        let explicit_mime = args.get(1).map(String::as_str);
-
-        if explicit_mime.is_some_and(|m| m.eq_ignore_ascii_case("text/plain")) {
-            return None;
+    let (source, mime, explicit) = if let Some(source) = input {
+        let mime = match args.as_slice() {
+            [marker] if marker == "-" => None,
+            [mime, marker] if marker == "-" && looks_like_mime(mime) => Some(mime.as_str()),
+            _ => return Err(invalid()),
+        };
+        (source, mime, true)
+    } else {
+        let Some(first) = args.first() else {
+            return Err(invalid());
+        };
+        if first == "-" && (args.len() > 2 || args.get(1).is_some_and(|m| !looks_like_mime(m))) {
+            return Err(invalid());
         }
-
-        if explicit_mime.is_some_and(|m| m.eq_ignore_ascii_case("text/uri-list")) {
-            let uri = path_to_file_uri(first);
-            return Some(
-                engine
-                    .execute_namespace_set_blob(
-                        &path,
-                        &[],
-                        "text/uri-list",
-                        uri.as_bytes(),
-                        dry_run,
-                    )
-                    .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
-            );
+        if args.len() > 2 || args.get(1).is_some_and(|m| !looks_like_mime(m)) {
+            return Ok(None);
         }
-
-        let is_file = Path::new(first).is_file();
-        let should_read_file = is_file
-            && match explicit_mime {
-                None => is_auto_blob_file_extension(first),
-                Some(_) => true,
-            };
-
-        if should_read_file {
-            let bytes = match std::fs::read(first) {
-                Ok(b) => b,
-                Err(err) => {
-                    return Some(Err((
-                        format!("failed to read file `{first}`: {err}"),
-                        Some("Verify the file exists and is readable.".into()),
-                    )));
-                }
-            };
-            let mime = explicit_mime
-                .map(str::to_owned)
-                .unwrap_or_else(|| infer_mime_from_path(first).to_owned());
-            return Some(
-                engine
-                    .execute_namespace_set_blob(&path, &[], &mime, &bytes, dry_run)
-                    .map_err(|e| (render::render_error(&e, opts.json, opts.compact), None)),
-            );
-        }
+        (
+            first.as_str(),
+            args.get(1).map(String::as_str),
+            first == "-",
+        )
+    };
+    if !explicit
+        && (mime.is_some_and(|m| m.eq_ignore_ascii_case("text/plain"))
+            || mime.is_none() && !is_auto_blob_file_extension(source))
+    {
+        return Ok(None);
     }
-
-    None
+    engine.authorize_local_input(command, source != "-")?;
+    if !explicit && mime.is_some_and(|m| m.eq_ignore_ascii_case("text/uri-list")) {
+        return engine
+            .execute_namespace_set_blob(
+                path,
+                &[],
+                "text/uri-list",
+                path_to_file_uri(source).as_bytes(),
+                *dry_run,
+            )
+            .map(Some);
+    }
+    if !explicit && !Path::new(source).is_file() {
+        return Ok(None);
+    }
+    let bytes = if source == "-" {
+        read_clipboard(io::stdin().lock(), CLIPBOARD_LIMIT)
+    } else {
+        std::fs::File::open(source).and_then(|file| read_clipboard(file, CLIPBOARD_LIMIT))
+    }
+    .map_err(|err| S2Error::Adapter(format!("failed to read input: {err}")))?;
+    let mime = mime.unwrap_or_else(|| infer_mime_from_path(source));
+    engine
+        .execute_namespace_set_blob(path, &[], mime, &bytes, *dry_run)
+        .map(Some)
 }
 
 fn try_parse_describe_proto(tokens: &[String]) -> Option<String> {
@@ -251,18 +194,13 @@ fn try_parse_describe_proto(tokens: &[String]) -> Option<String> {
 
     let target = &slice[1];
     let raw_fmt: &str = if slice.len() == 4
-        && (slice[2].eq_ignore_ascii_case("as")
-            || slice[2].eq_ignore_ascii_case("--as")
-            || slice[2].eq_ignore_ascii_case("format"))
+        && (slice[2].eq_ignore_ascii_case("as") || slice[2].eq_ignore_ascii_case("format"))
     {
         &slice[3]
     } else if slice.len() == 3 {
         let tok = slice[2].as_str();
         let (prefix, val) = tok.split_once('=')?;
-        if prefix.eq_ignore_ascii_case("as")
-            || prefix.eq_ignore_ascii_case("--as")
-            || prefix.eq_ignore_ascii_case("format")
-        {
+        if prefix.eq_ignore_ascii_case("as") || prefix.eq_ignore_ascii_case("format") {
             val
         } else {
             return None;
@@ -320,24 +258,6 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
     stderr: &mut E,
     stdout_is_tty: bool,
 ) -> ExitCode {
-    if let Some(intercepted) = try_execute_clipboard_set(engine.as_ref(), tokens, &opts) {
-        return match intercepted {
-            Ok(resp) => {
-                emit_response(engine, resp, None, &opts, stdout, stderr, stdout_is_tty).await
-            }
-            Err((msg, Some(hint))) => {
-                let formatted =
-                    render::render_cli_error(&msg, Some(&hint), opts.json, opts.compact);
-                let _ = writeln!(stderr, "{formatted}");
-                ExitCode::FAILURE
-            }
-            Err((already_rendered, None)) => {
-                let _ = writeln!(stderr, "{already_rendered}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
     if let Some(entity) = try_parse_describe_proto(tokens) {
         return emit_proto_schema(engine.as_ref(), &entity, &opts, stdout, stderr);
     }
@@ -350,6 +270,15 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
             .await;
     }
 
+    // The deferred source occupies the value slot in the ordinary set grammar.
+    let mut with_input;
+    let tokens = if opts.in_path.is_some() {
+        with_input = tokens.to_vec();
+        with_input.push("-".to_owned());
+        with_input.as_slice()
+    } else {
+        tokens
+    };
     let parsed = match parse_tokens(tokens) {
         Ok(cmd) => cmd,
         Err(err) => {
@@ -359,7 +288,20 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
         }
     };
 
+    match clipboard_input(engine, &parsed, opts.in_path.as_deref()) {
+        Ok(Some(resp)) => {
+            return emit_response(engine, resp, None, &opts, stdout, stderr, stdout_is_tty).await;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let formatted = render::render_error(&err, opts.json, opts.compact);
+            let _ = writeln!(stderr, "{formatted}");
+            return ExitCode::FAILURE;
+        }
+    }
     let requested_format = match &parsed {
+        S2Command::ActionInvoke { output_format, .. }
+        | S2Command::SelectAction { output_format, .. } => *output_format,
         S2Command::Query(dq) => {
             if dq.output_format == Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) {
                 return emit_proto_schema(engine.as_ref(), dq.domain.name(), &opts, stdout, stderr);
@@ -813,5 +755,37 @@ pub(super) async fn emit_response<W: Write, E: Write>(
                 ExitCode::SUCCESS
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn clipboard_reads_at_most_one_byte_beyond_the_limit() {
+        let mut reader = io::Cursor::new(b"abcde");
+        assert_eq!(read_clipboard(&mut reader, 5).unwrap(), b"abcde");
+        reader.set_position(0);
+        assert!(read_clipboard(&mut reader, 3).is_err());
+        assert_eq!(reader.position(), 4);
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert_eq!(
+            read_clipboard(Broken, 5).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn denied_clipboard_source_is_never_opened() {
+        let engine = S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter))
+            .for_caller(s2_spec::TrustRing::Local, true);
+        let cmd = s2_engine::parse_command_str("set clipboard.content -").unwrap();
+        let error = clipboard_input(&engine, &cmd, Some("missing-input.jpg")).unwrap_err();
+        assert!(!error.to_string().contains("failed to read input"));
     }
 }

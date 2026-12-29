@@ -6,13 +6,13 @@
   "use strict";
 
   const SEED_PROMPT =
-    "Use S2 via s2_discover (help/describe/ask) then s2_exec (this, card, doctor, peer.inventory, or Shell-Native LINQ); use --dry-run before mutations.";
+    "Use S2 via s2_discover (help/describe/ask) then s2_exec (this, card, doctor, peer.inventory, or Shell-Native LINQ); preview actions with plan before using do.";
 
   const VIEWS = ["cards", "live", "workbench", "connect", "ask", "settings", "about"];
 
   const SUBLENSES = [
     { id: "overview", label: "Overview" },
-    { id: "capabilities", label: "Capabilities", domain: "capability.inventory where has_gap=true select namespace,gap,explanation,remediation --details" },
+    { id: "capabilities", label: "Capabilities", domain: "capability.inventory where has_gap=true select namespace,gap,explanation,remediation details" },
     { id: "operations", label: "Operations", domain: "power" },
     { id: "packages", label: "Packages", domain: "package.inventory" },
     { id: "controls", label: "Controls", domain: "capability.inventory" },
@@ -706,7 +706,7 @@
         message: "Add your user to the `tty` group (or inspect privileges with s2 setup) to read Linux virtual consoles (/dev/vcsa + /dev/vcsu).",
         detail: msg || hint,
         commands: [
-          "s2 setup --check --category privileges",
+          "s2 setup privileges plan",
           "sudo usermod -aG tty $USER"
         ]
       };
@@ -1368,7 +1368,15 @@
     if (results[0].status === "fulfilled") state.manifest = results[0].value;
     if (results[1].status === "fulfilled") state.overview = results[1].value;
     if (results[2].status === "fulfilled") state.thisRollup = results[2].value;
-    if (results[3].status === "fulfilled") state.thisCard = results[3].value;
+    if (results[3].status === "fulfilled") {
+      state.thisCard = results[3].value;
+      // WinGet cannot pin dependency closure. Scope the preview explicitly to Windows Update.
+      const chip = document.querySelector("#wb-presets [data-windows-cmd]");
+      if (chip && state.thisCard?.os === "windows") {
+        chip.dataset.cmd = chip.dataset.windowsCmd;
+        chip.textContent = "Preview Windows Update (WUA)";
+      }
+    }
     if (results[4].status === "fulfilled") state.thisDoctor = results[4].value;
 
     if (results[5].status === "fulfilled" && Array.isArray(results[5].value?.rows)) {
@@ -1617,11 +1625,11 @@
         }));
 
         if (domain === "system.service.inventory" && row.id) {
-          const dryCmd = prefixCmd(targetPrefix, `run service[${row.id}].stop --dry-run`);
+          const dryCmd = prefixCmd(targetPrefix, `${quoteShellArg(instancePath("service", row.id))} plan stop`);
           acts.appendChild(el("button", {
             class: "ghost-button sm",
             type: "button",
-            text: "Dry-run stop (blast radius)",
+            text: "Preview stop (blast radius)",
             on: { click: () => openWorkbenchAndRun(dryCmd) }
           }));
         }
@@ -1973,6 +1981,9 @@
     }
     const resource = SUBLENSES.find((item) => item.id === lens)?.domain;
     if (!resource) return;
+    const cache = machineKey === "this" ? state.thisLenses : getPeerEntry(machineKey.slice(5)).lenses;
+    if (cache.get(lens)?.loading) return;
+    cache.set(lens, { loading: true });
     if (machineKey === "this") {
       try {
         const resp = await s2Get(resource);
@@ -2009,24 +2020,22 @@
     state.activeSublens = "diff";
     renderCardsPane();
     try {
-      let resp;
-      if (machineKey === "this") {
-        resp = await s2Post(action);
-        if (action === "snapshot") state.thisSnapshot = resp;
-        else state.thisDiff = resp;
+      // File-backed diff requires a CLI path. Keep both dashboard snapshots in memory.
+      const peer = machineKey === "this" ? null : getPeerEntry(machineKey.slice(5));
+      const baseline = peer ? peer.snapshot : state.thisSnapshot;
+      const capture = action === "snapshot" || !baseline;
+      const response = await s2ExecForMachine(machineKey, "snapshot");
+      if (!response?.snapshot) throw new Error("Snapshot unavailable");
+      if (peer) {
+        if (capture) peer.snapshot = response;
+        peer.diff = capture ? null : response;
       } else {
-        const peerId = machineKey.slice(5);
-        const entry = getPeerEntry(peerId);
-        const raw = await s2Post(`fleet/${peerId} ${action}`);
-        resp = raw?.kind === "fleet_result" && Array.isArray(raw.results)
-          ? raw.results[0]?.response || raw
-          : raw;
-        if (action === "snapshot") entry.snapshot = resp;
-        else entry.diff = resp;
+        if (capture) state.thisSnapshot = response;
+        state.thisDiff = capture ? null : response;
       }
-      showToast(action === "snapshot" ? "Baseline snapshot captured" : "Drift diff evaluated");
+      showToast(capture ? "Baseline captured. Choose Diff to compare a fresh snapshot." : "Fresh snapshot captured");
     } catch (e) {
-      showToast(e?.error || `Failed to run ${action}`, true);
+      showToast(e?.error || e?.message || `Action failed: ${action}`, true);
     }
     renderCardsPane();
   }
@@ -2156,7 +2165,7 @@
     return wrap;
   }
 
-  function renderSnapshotNode(resp) {
+  function renderSnapshotNode(resp, label = "Baseline") {
     if (!resp || !resp.snapshot) return null;
     const s = resp.snapshot;
     const svcCount = s.services ? Object.keys(s.services).length : 0;
@@ -2169,7 +2178,7 @@
       el("div", { class: "machine-hero-top" },
         el("div", { class: "machine-title-block" },
           el("div", { class: "machine-host" },
-            el("h3", { text: `Baseline snapshot: ${s.hostname || "this"}` }),
+            el("h3", { text: `${label} snapshot: ${s.hostname || "this"}` }),
             el("span", { class: "badge ok", text: resp.saved_to ? `saved: ${resp.saved_to}` : "ephemeral" })
           ),
           el("div", { class: "machine-meta", text: ts })
@@ -2320,7 +2329,7 @@
     const previewBtn = el("button", {
       class: "ghost-button sm",
       type: "button",
-      text: "Preview (--dry-run)"
+      text: "Preview"
     });
     const applyBtn = el("button", {
       class: "primary-button sm",
@@ -2328,7 +2337,7 @@
       text: "Apply rename",
       disabled: readOnly,
       title: readOnly
-        ? "Daemon is in read-only mode (preview --dry-run is still available)"
+        ? "Daemon is in read-only mode (preview is still available)"
         : "Apply hostname change via set system.host.name"
     });
     const cancelBtn = el("button", {
@@ -2354,13 +2363,13 @@
         let receipt = null;
         if (isThis) {
           const cmd = dryRun
-            ? `set system.host.name ${nextName} --dry-run`
+            ? `plan set system.host.name ${nextName}`
             : `set system.host.name ${nextName}`;
           const resp = dryRun ? await s2Get(cmd) : await s2Post(cmd);
           receipt = resp?.kind === "namespace_receipt" ? resp : resp;
         } else {
           const cmd = dryRun
-            ? `fleet/${peerId} set system.host.name ${nextName} --dry-run`
+            ? `fleet/${peerId} plan set system.host.name ${nextName}`
             : `fleet/${peerId} set system.host.name ${nextName}`;
           const resp = dryRun ? await s2Get(cmd) : await s2Post(cmd);
           if (resp?.kind === "fleet_result") {
@@ -2374,12 +2383,12 @@
             receipt = resp;
           }
         }
-        const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
+        const outcome = requireReceipt(receipt, dryRun);
         const msg = receipt?.message || `${hostname} → ${nextName}`;
         const nativeAction = receipt?.native_action || "";
         setStatus(
           dryRun ? "plan" : "ok",
-          dryRun ? `Dry-run plan (${outcome})` : `Rename result (${outcome})`,
+          dryRun ? `Preview (${outcome})` : `Rename result (${outcome})`,
           msg,
           nativeAction
         );
@@ -2427,7 +2436,7 @@
     if (readOnly) {
       drawer.appendChild(el("div", {
         class: "host-rename-note",
-        text: "Host is serving in read-only mode — Preview (--dry-run) works safely; live Apply requires read-write mode."
+        text: "Host is serving in read-only mode — Preview works safely; live Apply requires read-write mode."
       }));
     }
     drawer.appendChild(statusBox);
@@ -2779,7 +2788,7 @@
           click: () => {
             const cmd = state.activeSublens === "overview"
               ? (isThis ? "card" : `fleet/${peerId} this`)
-              : prefixCmd(targetPrefix, activeLensDef?.domain || state.activeSublens);
+              : prefixCmd(targetPrefix, activeLensDef?.domain || "snapshot");
             openWorkbenchAndRun(cmd);
           }
         }
@@ -2809,21 +2818,30 @@
       if (!snap && !diff) {
         lensBody.appendChild(el("p", {
           class: "muted-note",
-          text: "Capture a Snapshot baseline or run Diff to compare services, sockets, processes, and anomalies."
+          text: "Capture a Snapshot baseline or use Diff to compare services, sockets, processes, and anomalies."
         }));
       } else {
-        if (diff) lensBody.appendChild(renderDiffNode(diff));
         if (snap) lensBody.appendChild(renderSnapshotNode(snap));
+        if (diff) {
+          lensBody.appendChild(renderSnapshotNode(diff, "Current"));
+          for (const key of ["coverage", "services", "sockets", "process_names", "anomaly_keys"]) {
+            const before = JSON.stringify(snap.snapshot[key], null, 2);
+            const after = JSON.stringify(diff.snapshot[key], null, 2);
+            lensBody.appendChild(el("details", null,
+              el("summary", { text: key + (before === after ? " · identical" : " · differs") }),
+              el("pre", { class: "json-pre", text: "Baseline\n" + before + "\nCurrent\n" + after })));
+          }
+        }
       }
     } else {
       const cache = isThis ? state.thisLenses : peerEntry.lenses;
       const cached = cache.get(state.activeSublens);
-      if (!cached) {
+      if (!cached || cached.loading) {
         lensBody.appendChild(el("p", {
           class: "muted-note",
           text: `Querying ${prefixCmd(targetPrefix, state.activeSublens)}…`
         }));
-        loadSublensData(state.selectedMachine, state.activeSublens);
+        if (!cached) loadSublensData(state.selectedMachine, state.activeSublens);
       } else if (cached.error) {
         lensBody.appendChild(el("div", { class: "error-strip", text: cached.error }));
       } else if (Array.isArray(cached.data?.rows)) {
@@ -2844,8 +2862,8 @@
 
   // Capability evidence belongs to one target and caller. No background polling.
   const assessments = new Map();
-  const capQuery = "capability.inventory select namespace,status,basis,confidence,evidence_source,observed_at_ms,last_known,last_known_source,has_gap,gap,explanation,remediation,suggestion_ids --details";
-  const fleetGapQuery = "fleet/all capability.inventory where has_gap=true select namespace,gap --details";
+  const capQuery = "capability.inventory select namespace,status,basis,confidence,evidence_source,observed_at_ms,last_known,last_known_source,has_gap,gap,explanation,remediation,suggestion_ids details";
+  const fleetGapQuery = "fleet/all capability.inventory where has_gap=true select namespace,gap details";
   function gapGroup(row) {
     if (!row.has_gap) return "other";
     if (row.gap === "policy") return "policy";
@@ -3062,7 +3080,7 @@
       const requests=[["Drive health","storage.drive.health"],["Graphics acceleration","gpu.acceleration"]];
       s.probes=await Promise.all(requests.map(async ([label,cmd])=>{
         try {
-          const response=await s2ExecForMachine(key,cmd+" select state --details",{timeoutMs:30000});
+          const response=await s2ExecForMachine(key,cmd+" select state details",{timeoutMs:30000});
           const evidence=response?.evidence;
           return {label,text:evidence?.gap?.explanation || gapLabel(evidence?.basis),next:evidence?.gap?.remediation};
         }catch(err){return {label,text:formatOpsError(err).message};}
@@ -3494,6 +3512,7 @@
 
   async function loadCardsConsoleData(machineKey, force = false) {
     if (machineKey === "this") {
+      if (noKernelConsole(state.thisCard)) return;
       const cs = cardsConsoleState;
       if (!cs.vtsLoaded || force) {
         cs.vtsLoading = true;
@@ -3550,7 +3569,15 @@
     selectEl.value = currentVtId || "";
   }
 
+  function noKernelConsole(card) {
+    return ["windows", "freebsd"].includes(String(card?.os || "").toLowerCase());
+  }
+
   function renderConsoleSublens(container, machineKey, peerCard, targetPrefix) {
+    if (machineKey === "this" && noKernelConsole(state.thisCard)) {
+      container.appendChild(el("p", { class: "muted-note", text: "Kernel virtual consoles require a Linux host." }));
+      return;
+    }
     const isThis = machineKey === "this";
     const shell = el("div", { class: "console-shell" });
 
@@ -3773,12 +3800,24 @@
 
   const OPS_DELAY_OPTIONS = ["2s", "15s", "60s", "5m"];
 
+  function actionCommand(namespace, preview) {
+    const path = namespace.replace(/^system\./, "");
+    const split = path.lastIndexOf(".");
+    if (split < 1) throw new Error("Missing action subject");
+    return `${path.slice(0, split)} ${preview ? "plan" : "do"} ${path.slice(split + 1)}`;
+  }
+
+  function commandPair(liveCmd) {
+    return el("div", { class: "action-commands" },
+      el("code", { class: "ops-confirm-cmd", text: "Preview  " + liveCmd.replace(" do ", " plan ") }),
+      el("code", { class: "ops-confirm-cmd", text: "Live  " + liveCmd }));
+  }
+
   const OPS_ACTIONS = [
     {
       id: "reboot",
       label: "Restart (Reboot)",
       confirmLabel: "Confirm Restart",
-      cmdBase: "power.reboot",
       ns: "system.power.reboot",
       supportsDelay: true,
       danger: true,
@@ -3788,7 +3827,6 @@
       id: "shutdown",
       label: "Shutdown",
       confirmLabel: "Confirm Shutdown",
-      cmdBase: "power.shutdown",
       ns: "system.power.shutdown",
       supportsDelay: true,
       danger: true,
@@ -3798,7 +3836,6 @@
       id: "suspend",
       label: "Suspend",
       confirmLabel: "Confirm Suspend",
-      cmdBase: "power.suspend",
       ns: "system.power.suspend",
       supportsDelay: false,
       danger: false,
@@ -3809,7 +3846,6 @@
       id: "cancel",
       label: "Cancel Pending",
       confirmLabel: "Confirm Cancel Pending",
-      cmdBase: "power.cancel",
       ns: "system.power.cancel",
       supportsDelay: false,
       danger: false,
@@ -3819,7 +3855,6 @@
       id: "lock",
       label: "Lock Session",
       confirmLabel: "Confirm Lock Session",
-      cmdBase: "session.lock",
       ns: "system.session.lock",
       supportsDelay: false,
       danger: false,
@@ -3830,7 +3865,6 @@
       id: "substrate_restart",
       label: "Restart Substrate",
       confirmLabel: "Confirm Restart Substrate",
-      cmdBase: "substrate.restart",
       ns: "system.substrate.restart",
       supportsDelay: false,
       danger: false,
@@ -3891,6 +3925,27 @@
 
   function s2Get(cmd, opts = {}) {
     return apiJson(`/api/v1/s2?c=${encodeURIComponent(cmd)}`, opts);
+  }
+
+  // This selects the transport only. The engine independently admits every request.
+  function commandMethod(command) {
+    const words = stripS2Prefix(command).replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "literal");
+    return /(?:^|\s)do\s+\S|(?:^|\s(?:then|also)\s+)(?:(?:this|(?:fleet|lan)\/\S+)\s+)?(?:set|snapshot)\s+(?!then\b|also\b)\S/i.test(words.trim())
+      ? "POST" : "GET";
+  }
+
+  function submitCommand(command) {
+    if (typeof command === "string") {
+      const cmd = stripS2Prefix(command);
+      return commandMethod(cmd) === "POST" ? s2Post(cmd) : s2Get(cmd, { timeoutMs: 60000 });
+    }
+    if (typeof command?.cmd === "string" && Object.keys(command).length === 1) {
+      return submitCommand(command.cmd);
+    }
+    // Structured wire queries require a JSON body.
+    return apiJson("/api/v1/s2", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command)
+    });
   }
 
   function s2Post(cmd, opts = {}) {
@@ -4163,9 +4218,10 @@
 
   async function loadOperationsData(machineKey, force = false) {
     const slot = getOperationsSlot(machineKey);
-    if (slot.loading) return;
+    if (slot.loading || slot.policyBusy) return;
     if (slot.loaded && !force) return;
 
+    slot.policyPreview = null;
     slot.loading = true;
     slot.error = null;
     if (state.selectedMachine === machineKey && state.activeSublens === "operations") {
@@ -4179,6 +4235,7 @@
           s2Get("get system.session"),
           s2Get("get system.substrate"),
           s2Get("get power.wake_on_lan.cache"),
+          s2Get("get power.policy"),
           s2ExecForMachine("this", "get update", { method: "GET", timeoutMs: 25000 })
         ]);
       }
@@ -4192,12 +4249,15 @@
         execRemote("get session"),
         execRemote("get substrate"),
         s2Get("get power.wake_on_lan.cache"),
+        execRemote("get power.policy"),
         s2ExecForMachine(machineKey, "get update", { method: "GET", timeoutMs: 25000 })
       ]);
     };
 
     try {
-      const [powerRes, sessionRes, substrateRes, wolRes, updateRes] = await fetchLocalOrRemote();
+      const [powerRes, sessionRes, substrateRes, wolRes, policyRes, updateRes] = await fetchLocalOrRemote();
+      slot.policy = policyRes.status === "fulfilled" ? extractNamespaceEntries(policyRes.value) : null;
+      slot.policyError = policyRes.status === "rejected" ? formatOpsError(policyRes.reason).message : null;
 
       if (powerRes.status === "fulfilled") {
         slot.power = extractNamespaceEntries(powerRes.value);
@@ -4260,7 +4320,7 @@
     const slot = getOperationsSlot(machineKey);
     if (slot.updateBusy) return;
     slot.updateBusy = true;
-    const innerCmd = "run update.check";
+    const innerCmd = "update do check";
     slot.updateReceipt = {
       tone: "muted",
       title: "Checking for software & firmware updates…",
@@ -4274,18 +4334,18 @@
     }
     try {
       const receipt = await s2ExecForMachine(machineKey, innerCmd, { method: "POST", timeoutMs: 45000 });
-      const outcome = receipt?.outcome || "applied";
-      const message = receipt?.message || "Update check completed";
+      const { outcome, accepted } = receiptDisposition(receipt, false);
+      const message = receipt?.message || outcome;
       const nativeAction = receipt?.native_action || "";
       slot.updateReceipt = {
-        tone: "ok",
-        title: "Update check completed",
+        tone: accepted ? "ok" : "error",
+        title: `Update check ${outcome}`,
         outcome,
         message,
         nativeAction,
         hint: ""
       };
-      showToast(`Check updates: ${outcome}`);
+      showToast(`Check updates: ${outcome}`, !accepted);
       await refreshUpdateStatusOnly(machineKey);
     } catch (err) {
       const parsed = formatOpsError(err);
@@ -4311,7 +4371,7 @@
     const slot = getOperationsSlot(machineKey);
     if (slot.updateBusy) return;
     slot.updateBusy = true;
-    const innerCmd = `run update.apply scope=${scope} reboot=${reboot}${dryRun ? " --dry-run" : ""}`;
+    const innerCmd = `update ${dryRun ? "plan" : "do"} install scope=${scope} reboot=${reboot}`;
     slot.updateReceipt = {
       tone: "muted",
       title: dryRun ? "Planning system update…" : "Starting system update…",
@@ -4328,19 +4388,20 @@
         method: dryRun ? "GET" : "POST",
         timeoutMs: 45000
       });
-      const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
-      const message = receipt?.message || (dryRun ? "System update dry-run planned" : "System update started");
+      const { outcome, accepted } = receiptDisposition(receipt, dryRun);
+      const message = receipt?.message || outcome;
       const nativeAction = receipt?.native_action || "";
       slot.updateReceipt = {
-        tone: dryRun ? "plan" : "ok",
-        title: dryRun ? `Dry-run plan — System Update (${scope})` : `System Update started (${scope})`,
+        tone: accepted ? (dryRun ? "plan" : "ok") : "error",
+        title: `System update (${scope}) ${outcome}`,
         outcome,
         message,
         nativeAction,
         hint: ""
       };
       if (!dryRun) {
-        showToast(`System update (${scope}): ${outcome}`);
+        showToast(`System update (${scope}): ${outcome}`, !accepted);
+        if (!accepted) return;
         setTimeout(() => {
           refreshUpdateStatusOnly(machineKey);
         }, 350);
@@ -4388,7 +4449,7 @@
           class: "ghost-button sm",
           type: "button",
           disabled: slot.updateBusy || hostReadOnly,
-          title: hostReadOnly ? hostReadOnlyReason : `Run update check on ${hostname}`,
+          title: hostReadOnly ? hostReadOnlyReason : `Check for updates on ${hostname}`,
           text: slot.updateBusy ? "Working…" : "Check Updates",
           on: { click: () => executeUpdateCheck(machineKey) }
         }),
@@ -4396,7 +4457,7 @@
           class: `primary-button sm${runBtnActive ? " active" : ""}`,
           type: "button",
           "aria-expanded": String(runBtnActive),
-          text: "Run System Update",
+          text: "Install System Updates",
           on: {
             click: () => {
               slot.updateDrawerOpen = !slot.updateDrawerOpen;
@@ -4434,7 +4495,7 @@
         }),
         el("span", {
           class: updateOutcomeBadgeClass(lastOutcome),
-          title: update.last_run_at_ms ? `Last run ${formatEpochMsRelative(update.last_run_at_ms)}` : "",
+          title: update.last_run_at_ms ? `Last check ${formatEpochMsRelative(update.last_run_at_ms)}` : "",
           text: `Last: ${lastOutcome}`
         }),
         update.last_run_at_ms
@@ -4545,26 +4606,26 @@
       }
     }
 
-    // Safe 2-step Inline Confirm Drawer for Run System Update
+    // Safe 2-step Inline Confirm Drawer for Install System Updates
     if (slot.updateDrawerOpen) {
-      const previewCmd = `run update.apply scope=${slot.updateScope} reboot=${slot.updateReboot}`;
+      const liveCmd = `update do install scope=${slot.updateScope} reboot=${slot.updateReboot}`;
       const runUnsupported = update?.supports_run === false;
       const startDisabled = slot.updateBusy || hostReadOnly || runUnsupported;
       const startTitle = hostReadOnly
         ? hostReadOnlyReason
         : runUnsupported
           ? "This host reports supports_run=false (declarative or unmanaged update pipeline)."
-          : `Execute ${previewCmd} on ${hostname}`;
+          : `Execute ${liveCmd} on ${hostname}`;
 
       const drawer = el("div", { class: "ops-confirm-drawer" },
         el("div", { class: "ops-confirm-head" },
           el("div", { class: "ops-confirm-title-wrap" },
-            el("strong", { class: "ops-confirm-title", text: `Run System Update — ${hostname}` }),
-            el("code", { class: "ops-confirm-cmd", text: previewCmd })
+            el("strong", { class: "ops-confirm-title", text: `Install System Updates — ${hostname}` }),
+            commandPair(liveCmd)
           ),
           el("span", {
             class: "ops-confirm-desc",
-            text: "Preview (--dry-run) shows the exact native command without modifying the host."
+            text: "Preview shows the exact native command without modifying the host."
           })
         ),
         el("div", { class: "ops-delay-row" },
@@ -4614,7 +4675,7 @@
             class: "ghost-button sm",
             type: "button",
             disabled: slot.updateBusy,
-            text: "Preview (--dry-run)",
+            text: "Preview",
             on: {
               click: () => executeSystemUpdateRun(machineKey, {
                 scope: slot.updateScope,
@@ -4653,7 +4714,7 @@
         hostReadOnly
           ? el("div", { class: "ops-confirm-ro-note", text: hostReadOnlyReason })
           : runUnsupported
-            ? el("div", { class: "ops-confirm-ro-note", text: "Live update execution is disabled on this host (supports_run=false). Preview (--dry-run) remains available." })
+            ? el("div", { class: "ops-confirm-ro-note", text: "Live update execution is disabled on this host (supports_run=false). Preview remains available." })
             : null
       );
 
@@ -4681,7 +4742,7 @@
     const isThis = machineKey === "this";
     const peerId = isThis ? null : machineKey.slice(5);
     const delayPart = actionDef.supportsDelay && delay ? ` delay=${delay}` : "";
-    const cmd = `run ${actionDef.cmdBase}${delayPart}${dryRun ? " --dry-run" : ""}`;
+    const cmd = actionCommand(actionDef.ns, dryRun) + delayPart;
 
     slot.lastReceipt = {
       tone: "muted",
@@ -4700,12 +4761,12 @@
       const raw = dryRun ? await s2Get(fullCmd) : await s2Post(fullCmd);
       const receipt = isThis ? raw : unwrapOpsFleetResponse(raw, peerId);
 
-      const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
-      const message = receipt?.message || `${actionDef.label} completed`;
+      const outcome = requireReceipt(receipt, dryRun);
+      const message = receipt?.message || outcome;
       const nativeAction = receipt?.native_action || "";
       slot.lastReceipt = {
         tone: dryRun ? "plan" : "ok",
-        title: dryRun ? `Dry-run plan — ${actionDef.label}` : `${actionDef.label} accepted`,
+        title: dryRun ? `Preview — ${actionDef.label}` : `${actionDef.label} accepted`,
         outcome,
         message,
         nativeAction,
@@ -4741,9 +4802,9 @@
     try {
       const safeTarget = quoteShellArg(targetHost);
       const resp = dryRun
-        ? await s2Get(`run power.wake ${safeTarget} --dry-run`)
-        : await s2Post(`run power.wake ${safeTarget}`);
-      const outcome = resp?.outcome || (dryRun ? "planned_dry_run" : "applied");
+        ? await s2Get(`power plan wake ${safeTarget}`)
+        : await s2Post(`power do wake ${safeTarget}`);
+      const outcome = requireReceipt(resp, dryRun);
       const message = resp?.message || (dryRun
         ? `Would send Wake-on-LAN magic packet to ${targetHost}`
         : `Sent Wake-on-LAN magic packet to ${targetHost}`);
@@ -4753,7 +4814,7 @@
       }
       return {
         tone: dryRun ? "plan" : "ok",
-        title: dryRun ? `Dry-run plan — Wake ${targetHost}` : `Wake packet sent — ${targetHost}`,
+        title: dryRun ? `Preview — Wake ${targetHost}` : `Wake packet sent — ${targetHost}`,
         outcome,
         message,
         nativeAction,
@@ -4774,18 +4835,69 @@
     }
   }
 
+  function confirmedPolicyPreview(receipt, op) {
+    return receipt?.namespace === "system.power.policy." + op && receiptDisposition(receipt, true).accepted
+      && receipt.current?.operation === op && receipt.current.blockers?.length === 0
+      && receipt.current.changes?.length > 0;
+  }
+
+  async function applyPowerPolicy(key, slot, op, preview) {
+    if (slot.loading || slot.policyBusy || (!preview && (state.readOnly || slot.policyPreview !== op))) return;
+    slot.policyBusy = true;
+    slot.policyPreview = slot.policyReceipt = slot.policyActionError = null;
+    renderCardsPane();
+    try {
+      const cmd = actionCommand("system.power.policy." + op, preview);
+      const receipt = await s2ExecForMachine(key, cmd, { method: preview ? "GET" : "POST", timeoutMs: 30000 });
+      slot.policyReceipt = receipt;
+      if (preview && confirmedPolicyPreview(receipt, op)) slot.policyPreview = op;
+    } catch (err) {
+      slot.policyActionError = formatOpsError(err).message;
+    } finally {
+      slot.policyBusy = false;
+      if (!preview) await loadOperationsData(key, true);
+      if (key === state.selectedMachine && state.activeSublens === "operations") renderCardsPane();
+    }
+  }
+
+  function buildPolicyCard(key, slot, readOnly, reason) {
+    const policy = slot.policy;
+    const panel = el("section", { class: "ops-section policy-panel" }, el("h3", { text: "Power policy" }));
+    if (policy) {
+      panel.appendChild(el("details", null,
+        el("summary", { text: `${policy.provider} · ${policy.checkpoint ? "Restore checkpoint available" : "No restore checkpoint"}` }),
+        Object.entries(policy.settings || {}).map(([name, value]) => el("code", { text: `${name} = ${value}` }))));
+      for (const op of ["awake", "restore"]) {
+        const busy = slot.policyBusy || slot.loading;
+        const ready = slot.policyPreview === op;
+        panel.appendChild(el("div", { class: "ops-confirm-actions" },
+          el("button", { class: "ghost-button sm", type: "button", "data-preview-policy": op, text: "Preview " + op,
+            disabled: busy, title: "power.policy plan " + op, on: { click: () => applyPowerPolicy(key, slot, op, true) } }),
+          el("button", { class: "primary-button sm", type: "button", text: "Apply " + op,
+            title: readOnly ? reason : ready ? "power.policy do " + op : "Preview unblocked changes first",
+            disabled: busy || readOnly || !ready, on: { click: () => applyPowerPolicy(key, slot, op, false) } })));
+      }
+    }
+    const report = slot.policyReceipt?.current || policy;
+    for (const c of report?.changes || []) panel.appendChild(el("code", { text: `${c.setting}: ${c.from} → ${c.to}` }));
+    for (const text of report?.warnings || []) panel.appendChild(el("p", { class: "muted-note", text }));
+    for (const text of [...(report?.blockers || []), slot.policyError, slot.policyActionError]) {
+      if (text) panel.appendChild(el("p", { class: "error-strip", text }));
+    }
+    if (slot.policyReceipt) panel.appendChild(renderNamespaceReceiptNode(slot.policyReceipt));
+    return panel;
+  }
+
   function renderOperationsSublens(container, machineKey, peerCard, rollup, _targetPrefix) {
     const isThis = machineKey === "this";
     const peerId = isThis ? null : machineKey.slice(5);
     const hostname = peerCard?.id || rollup?.hostname || peerId || "this";
-    const hostReadOnly = isThis
-      ? Boolean(state.readOnly)
-      : String(peerCard?.mode || "").toLowerCase() === "ro";
-    const hostReadOnlyReason = isThis
+    const hostReadOnly = state.readOnly || (!isThis && String(peerCard?.mode || "").toLowerCase() === "ro");
+    const hostReadOnlyReason = isThis || state.readOnly
       ? (state.readOnlyClamp
-          ? "Daemon was started with --read-only — live execution is disabled (Preview --dry-run remains available)."
-          : "Safety lock is engaged — unlock from localhost to execute live operations (Preview --dry-run remains available).")
-      : "Remote peer is serving in read-only mode — Preview (--dry-run) works safely; live execution requires read-write mode.";
+          ? "Daemon was started with --read-only — live execution is disabled (Preview remains available)."
+          : "Safety lock is engaged — unlock from localhost to execute live operations (Preview remains available).")
+      : "Remote peer is serving in read-only mode — Preview works safely; live execution requires read-write mode.";
 
     const slot = getOperationsSlot(machineKey);
     if (!slot.loaded && !slot.loading) {
@@ -4995,6 +5107,7 @@
     wrap.appendChild(grid);
 
     // ---- System Updates & Firmware Card ----
+    wrap.appendChild(buildPolicyCard(machineKey, slot, hostReadOnly, hostReadOnlyReason));
     wrap.appendChild(buildSystemUpdateCard(machineKey, hostname, slot, hostReadOnly, hostReadOnlyReason));
 
     // ---- Admin Actions Grid + 2-step Inline Confirmation Drawer ----
@@ -5004,7 +5117,7 @@
       el("span", {
         class: "ops-section-note",
         text: hostReadOnly
-          ? "Read-only / locked: Preview (--dry-run) enabled; live confirm disabled."
+          ? "Read-only / locked: Preview enabled; live confirm disabled."
           : "All actions require 2-step confirmation below."
       })
     ));
@@ -5034,11 +5147,11 @@
     const activeDef = visibleActions.find((a) => a.id === slot.activeAction) || null;
     if (activeDef) {
       const drawer = el("div", { class: `ops-confirm-drawer${activeDef.danger ? " is-danger" : ""}` });
-      const previewCmd = `run ${activeDef.cmdBase}${activeDef.supportsDelay ? ` delay=${slot.delay}` : ""}`;
+      const liveCmd = `${actionCommand(activeDef.ns, false)}${activeDef.supportsDelay ? ` delay=${slot.delay}` : ""}`;
       drawer.appendChild(el("div", { class: "ops-confirm-head" },
         el("div", { class: "ops-confirm-title-wrap" },
           el("strong", { class: "ops-confirm-title", text: `${activeDef.label} — ${hostname}` }),
-          el("code", { class: "ops-confirm-cmd", text: previewCmd })
+          commandPair(liveCmd)
         ),
         el("span", { class: "ops-confirm-desc", text: activeDef.desc })
       ));
@@ -5073,7 +5186,7 @@
           class: "ghost-button sm",
           type: "button",
           disabled: slot.busy,
-          text: "Preview (--dry-run)",
+          text: "Preview",
           on: {
             click: () => executeOperationsAction(machineKey, activeDef, { dryRun: true, delay: slot.delay })
           }
@@ -5082,7 +5195,7 @@
           class: activeDef.danger ? "danger-button sm" : "primary-button sm",
           type: "button",
           disabled: slot.busy || hostReadOnly,
-          title: hostReadOnly ? hostReadOnlyReason : `Execute ${previewCmd} on ${hostname}`,
+          title: hostReadOnly ? hostReadOnlyReason : `Execute ${liveCmd} on ${hostname}`,
           text: activeDef.confirmLabel || `Confirm ${activeDef.label}`,
           on: {
             click: () => executeOperationsAction(machineKey, activeDef, { dryRun: false, delay: slot.delay })
@@ -5138,7 +5251,7 @@
           class: "ghost-button sm",
           type: "button",
           disabled: slot.wolBusy,
-          text: "Preview (--dry-run)",
+          text: "Preview",
           on: {
             click: async () => {
               slot.wolBusy = true;
@@ -5154,7 +5267,7 @@
           type: "button",
           disabled: slot.wolBusy || localReadOnly,
           title: localReadOnly
-            ? "Local daemon is in read-only/locked mode — Preview (--dry-run) works safely"
+            ? "Local daemon is in read-only/locked mode — Preview works safely"
             : `Send 102-byte UDP Wake-on-LAN magic packet for ${hostname}`,
           text: slot.wolBusy ? "Sending…" : "Send Wake Packet (WoL)",
           on: {
@@ -5283,6 +5396,7 @@
     if (slot.loaded && !force) return;
 
     slot.selectedIds.clear();
+    slot.updatePreview = null;
     slot.previewedIds = null;
     slot.loading = true;
     slot.error = null;
@@ -5294,7 +5408,7 @@
       const [mgrRes, pkgRes, updRes, suggested] = await Promise.allSettled([
         s2ExecForMachine(machineKey, "package.manager.inventory", { method: "GET", timeoutMs: 25000 }),
         s2ExecForMachine(machineKey, "package.inventory", { method: "GET", timeoutMs: 30000 }),
-        s2ExecForMachine(machineKey, "package.updates", { method: "GET", timeoutMs: 30000 }),
+        s2ExecForMachine(machineKey, "package.updates details", { timeoutMs: 60000 }),
         s2ExecForMachine(machineKey, "package.suggestion.inventory", { timeoutMs: 15000 })
       ]);
 
@@ -5345,6 +5459,7 @@
     const slot = getPackagesSlot(machineKey);
     if (slot.busy) return;
     slot.busy = true;
+    slot.updatePreview = slot.packageEvidence = null;
     const installing = action === "suggestions.install";
     const ids = [...slot.selectedIds].sort().join(" ");
     if (installing && (!ids || slot.loading || (!dryRun && slot.previewedIds !== ids))) {
@@ -5353,7 +5468,7 @@
     }
     slot.previewedIds = null;
     const label = installing ? "Install selected packages" : action === "refresh" ? "Refresh Index" : "Upgrade Packages";
-    const innerCmd = `run package.${installing ? "suggestion.install" : action}${installing ? " " + ids : ""}${dryRun ? " --dry-run" : ""}`;
+    const innerCmd = `${actionCommand(installing ? "package.suggestion.install" : `package.${action}`, dryRun)}${installing ? " " + [...slot.selectedIds].sort().map(quoteShellArg).join(" ") : ""}`;
     slot.receipt = {
       tone: "muted",
       title: dryRun ? `Planning ${label}…` : `Running ${label}…`,
@@ -5375,19 +5490,20 @@
         if (receipt?.namespace !== "system.package.suggestion.install" || receipt.dry_run !== dryRun) {
           throw new Error("No matching package receipt. Refresh before trying again.");
         }
-        if (dryRun && receipt.outcome === "planned_dry_run" &&
+        slot.packageEvidence = receipt;
+        if (dryRun && receiptDisposition(receipt, true).accepted && receipt.outcome === "planned_dry_run" &&
             Array.isArray(receipt.current?.suggestion_ids) &&
             [...receipt.current.suggestion_ids].sort().join(" ") === ids) {
           slot.previewedIds = ids;
         }
-        if (!dryRun) slot.selectedIds.clear();
       }
-      const outcome = receipt?.outcome || (dryRun ? "planned_dry_run" : "applied");
-      const message = receipt?.message || `${label} completed`;
+      const outcome = requireReceipt(receipt, dryRun);
+      if (installing && !dryRun) slot.selectedIds.clear();
+      const message = receipt?.message || outcome;
       const nativeAction = receipt?.native_action || "";
       slot.receipt = {
         tone: dryRun ? "plan" : "ok",
-        title: dryRun ? `Dry-run plan — ${label}` : `${label} completed`,
+        title: dryRun ? `Preview — ${label}` : `${label} ${outcome}`,
         outcome,
         message,
         nativeAction,
@@ -5457,7 +5573,7 @@
           "aria-label": `Select ${s.name}`, on: { change: ev => {
             if (ev.target.checked) slot.selectedIds.add(s.id);
             else slot.selectedIds.delete(s.id);
-            slot.receipt = null;
+            slot.packageEvidence = slot.receipt = null;
             slot.previewedIds = null;
             renderCardsPane();
           } } }),
@@ -5471,6 +5587,63 @@
     if (!matches.length) host.appendChild(el("p", { class: "muted-note", text: "No suggestions match this filter." }));
     if (count) host.appendChild(el("p", { class: "muted-note",
       text: "Selected packages · " + slot.suggestions.filter(s => slot.selectedIds.has(s.id)).map(s => s.name).join(", ") }));
+  }
+
+  function pinnedSelector(row) {
+    if (!["apt", "wua"].includes(row.manager) || !row.update_available || row.version === row.available_version) return null;
+    // WUA UpdateIDs have no architecture dimension. APT must supply one.
+    const fields = ["manager", "name", "origin", "version", "available_version"];
+    if (row.manager === "apt" || row.arch) fields.push("arch");
+    if (!fields.every(k => typeof row[k] === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:+\x7e-]*$/.test(row[k]))) return null;
+    return "updates where " + fields.map(k => k + "=" + JSON.stringify(row[k])).join(" and ");
+  }
+
+  function matchesUpdatePreview(r, row) {
+    const tx = r?.transaction_receipt;
+    const plan = tx?.current;
+    const t = plan?.targets?.[0];
+    return r?.action === "system.package.updates.install" && r.matched_count === 1 &&
+      r.disposition === "preview" && r.mode === "plan" && r.items?.length === 1 && r.items[0].outcome === "preview" &&
+      !r.failed_count && !r.unattempted_count && tx?.namespace === r.action && tx.dry_run === true && tx.outcome === "planned_dry_run" &&
+      plan?.blocked?.length === 0 && plan.targets?.length === 1 && plan.proof?.length === 1 && !!plan.proof[0] &&
+      ["manager", "name", "arch", "origin"].every(k => t[k] === row[k]) &&
+      t.installed_version === row.version && t.candidate_version === row.available_version;
+  }
+
+  async function installCandidate(key, slot, row, preview) {
+    const selector = pinnedSelector(row);
+    if (!selector || slot.busy || slot.loading || (!preview && (state.readOnly || slot.updatePreview !== selector))) return;
+    slot.updatePreview = slot.previewedIds = slot.packageEvidence = slot.receipt = null;
+    slot.busy = true;
+    renderCardsPane();
+    try {
+      const cmd = selector + (preview ? " plan install" : " do install");
+      const r = await s2ExecForMachine(key, cmd, { method: preview ? "GET" : "POST", timeoutMs: 310000 });
+      if (r?.kind !== "selection_action_receipt") throw new Error("Missing selection receipt");
+      slot.packageEvidence = r;
+      if (preview && matchesUpdatePreview(r, row)) slot.updatePreview = selector;
+    } catch (err) {
+      const error = formatOpsError(err);
+      slot.receipt = { tone: "error", title: "Candidate install unavailable", message: error.message, hint: error.hint };
+    } finally {
+      slot.busy = false;
+      if (!preview) await loadPackagesData(key, true);
+      if (state.selectedMachine === key && state.activeSublens === "packages") renderCardsPane();
+    }
+  }
+
+  function candidateControls(key, slot, row, readOnly, reason) {
+    const selector = pinnedSelector(row);
+    if (!selector) return el("td", { class: "muted-note", text: ["apt", "wua"].includes(row.manager)
+      ? "Incomplete candidate identity" : "unsupported_backend · Exact versions and dependencies cannot be proven." });
+    const busy = slot.busy || slot.loading;
+    const ready = slot.updatePreview === selector;
+    return el("td", null, el("div", { class: "ops-confirm-actions" },
+      el("button", { class: "ghost-button sm", type: "button", text: "Preview", disabled: busy,
+        title: selector + " plan install", on: { click: () => installCandidate(key, slot, row, true) } }),
+      el("button", { class: "primary-button sm", type: "button", text: "Install", disabled: readOnly || busy || !ready,
+        title: readOnly ? reason : ready ? selector + " do install" : "Preview this exact version first",
+        on: { click: () => installCandidate(key, slot, row, false) } })));
   }
 
   function renderPackagesTableInto(hostNode, slot, machineKey, readOnly, reason) {
@@ -5538,7 +5711,8 @@
           el("th", { text: "Available" }),
           el("th", { text: "Manager" }),
           el("th", { text: "Origin" }),
-          el("th", { text: "Summary" })
+          el("th", { text: "Summary" }),
+          slot.tab === "updates" ? el("th", { text: "Pinned install" }) : null
         )
       ),
       el("tbody", null,
@@ -5560,7 +5734,8 @@
               pkg.manager ? el("span", { class: "ops-track-pill", text: pkg.manager }) : el("span", { text: "—" })
             ),
             el("td", { class: "pkg-origin-cell", text: pkg.origin || "—" }),
-            el("td", { class: "pkg-summary-cell", text: pkg.summary || "—", title: pkg.summary || "" })
+            el("td", { class: "pkg-summary-cell", text: pkg.summary || "—", title: pkg.summary || "" }),
+            slot.tab === "updates" ? candidateControls(machineKey, slot, pkg, readOnly, reason) : null
           );
         })
       )
@@ -5578,14 +5753,12 @@
     const isThis = machineKey === "this";
     const peerId = isThis ? null : machineKey.slice(5);
     const hostname = peerCard?.id || rollup?.hostname || peerId || "this";
-    const hostReadOnly = isThis
-      ? Boolean(state.readOnly)
-      : String(peerCard?.mode || "").toLowerCase() === "ro";
-    const hostReadOnlyReason = isThis
+    const hostReadOnly = state.readOnly || (!isThis && String(peerCard?.mode || "").toLowerCase() === "ro");
+    const hostReadOnlyReason = isThis || state.readOnly
       ? (state.readOnlyClamp
-          ? "Daemon was started with --read-only — live package mutations are disabled (Preview --dry-run remains available)."
-          : "Safety lock is engaged — unlock from localhost to refresh or upgrade packages (Preview --dry-run remains available).")
-      : "Remote peer is serving in read-only mode — Preview (--dry-run) works safely; live upgrades require read-write mode.";
+          ? "Daemon was started with --read-only — live package mutations are disabled (Preview remains available)."
+          : "Safety lock is engaged — unlock from localhost to refresh or upgrade packages (Preview remains available).")
+      : "Remote peer is serving in read-only mode — Preview works safely; live upgrades require read-write mode.";
 
     const slot = getPackagesSlot(machineKey);
     if (!slot.loaded && !slot.loading) {
@@ -5717,7 +5890,7 @@
           text: slot.loading ? "Refreshing…" : "Refresh",
           on: { click: () => loadPackagesData(machineKey, true) }
         }),
-        slot.tab !== "suggested" ? el("button", {
+        slot.tab === "all" ? el("button", {
           class: `primary-button sm${slot.upgradeDrawerOpen ? " active" : ""}`,
           type: "button",
           "aria-expanded": String(slot.upgradeDrawerOpen),
@@ -5734,17 +5907,17 @@
     wrap.appendChild(toolbar);
 
     // ---- Upgrade Inline Action Drawer ----
-    if (slot.upgradeDrawerOpen) {
+    if (slot.tab === "all" && slot.upgradeDrawerOpen) {
       const declarativeReason = "All detected package managers are declarative (e.g. NixOS). Imperative package upgrades are honestly disabled — update your declarative configuration and rebuild the host.";
       const drawer = el("div", { class: "ops-confirm-drawer" },
         el("div", { class: "ops-confirm-head" },
           el("div", { class: "ops-confirm-title-wrap" },
             el("strong", { class: "ops-confirm-title", text: `Package Maintenance — ${hostname}` }),
-            el("code", { class: "ops-confirm-cmd", text: "run package.upgrade" })
+            commandPair("package do upgrade")
           ),
           el("span", {
             class: "ops-confirm-desc",
-            text: "Preview (--dry-run) inspects the upgrade plan safely before applying package changes."
+            text: "Preview inspects the upgrade plan safely before applying package changes."
           })
         ),
         allDeclarative
@@ -5756,7 +5929,7 @@
             type: "button",
             disabled: slot.busy || allDeclarative,
             title: allDeclarative ? declarativeReason : `Preview package.upgrade on ${hostname}`,
-            text: "Preview (--dry-run)",
+            text: "Preview",
             on: { click: () => executePackageAction(machineKey, "upgrade", { dryRun: true }) }
           }),
           el("button", {
@@ -5817,6 +5990,13 @@
       }));
     }
 
+    if (slot.packageEvidence) {
+      const r = slot.packageEvidence;
+      if (slot.tab === "updates" && r.kind === "selection_action_receipt") wrap.appendChild(renderSelectionReceipt(r));
+      if (slot.tab === "suggested" && r.namespace === "system.package.suggestion.install") {
+        wrap.appendChild(renderNamespaceReceiptNode(r));
+      }
+    }
     // ---- Packages Table ----
     renderPackagesTableInto(tableHost, slot, machineKey, hostReadOnly || state.readOnly, hostReadOnlyReason);
     wrap.appendChild(tableHost);
@@ -5840,7 +6020,7 @@
 
   function quoteShellArg(raw) {
     const s = String(raw ?? "");
-    if (!s || /[\s"'\\]/.test(s)) {
+    if (!s || /^(?:and|or|then|also|as|plan|do|watch)$/i.test(s) || /[\s"'()\\]/.test(s)) {
       return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
     }
     return s;
@@ -6007,17 +6187,21 @@
       if (machineKey !== "this") {
         parts.push(`fleet/${machineKey.slice(5)}`);
       }
-      parts.push(verb, nsPath);
+      if (verb === "set") {
+        if (dryRun) parts.push("plan");
+        parts.push("set", nsPath);
+      } else {
+        parts.push(actionCommand(nsPath, dryRun));
+      }
       if (value !== undefined) parts.push(quoteShellArg(value));
       if (fit !== undefined && fit !== "") parts.push(quoteShellArg(fit));
       for (const a of args) parts.push(quoteShellArg(a));
-      if (dryRun) parts.push("--dry-run");
       const cmd = parts.join(" ");
       const raw = dryRun ? await s2Get(cmd) : await s2Post(cmd);
       const resp = machineKey === "this" ? raw : unwrapFleetResponse(raw);
 
       slot.lastReceipt = resp;
-      showToast(resp?.message || (dryRun ? `Dry-run planned for ${nsPath}` : `Updated ${nsPath}`));
+      showToast(resp?.message || (dryRun ? `Preview for ${nsPath}` : `Updated ${nsPath}`));
       if (state.selectedMachine === machineKey && state.activeSublens === "controls") {
         renderCardsPane();
       }
@@ -6030,7 +6214,7 @@
   }
 
   function instancePath(resource, id) {
-    return resource + "[" + id + "]";
+    return String(id).includes(".") ? resource + "[" + id + "]" : resource + "/" + id;
   }
 
   function renderAudioDeviceRows(title, dirNamespace, devices, machineKey, isReadOnly) {
@@ -6831,8 +7015,8 @@
 
     if (isReadOnly) {
       const roBannerText = (isThis && state.locked && !state.readOnlyClamp)
-        ? "Safety lock engaged — controls preview --dry-run plans"
-        : "Read-only mode — controls preview --dry-run plans";
+        ? "Safety lock engaged — controls preview plans"
+        : "Read-only mode — controls preview plans";
       stack.appendChild(el("div", { class: "controls-ro-banner", role: "status" },
         buildMetaIcon("info", { compact: true, title: "Read-only mode" }),
         el("span", { text: roBannerText })
@@ -7192,7 +7376,7 @@
             click: () => {
               const server = ntpInput.value.trim();
               executeControlMutation(machineKey, {
-                verb: "run",
+                verb: "action",
                 nsPath: "system.clock.sync",
                 args: server ? [server] : [],
                 isReadOnly
@@ -7257,7 +7441,7 @@
           text: isReadOnly ? "Preview clear" : "Clear",
           on: {
             click: () => executeControlMutation(machineKey, {
-              verb: "run",
+              verb: "action",
               nsPath: "system.clipboard.clear",
               args: [],
               isReadOnly
@@ -7409,7 +7593,7 @@
               class: "ghost-button sm",
               type: "button",
               disabled: wolState.busy,
-              text: "Preview (--dry-run)",
+              text: "Preview",
               on: { click: () => runOfflineWake(true) }
             }),
             el("button", {
@@ -7417,7 +7601,7 @@
               type: "button",
               disabled: wolState.busy || localReadOnly,
               title: localReadOnly
-                ? "Local daemon is in read-only/locked mode — Preview (--dry-run) works safely"
+                ? "Local daemon is in read-only/locked mode — Preview works safely"
                 : `Send Wake-on-LAN magic packet to ${stub.name} (${wolEntry.mac})`,
               text: wolState.busy ? "Sending…" : "Send Wake Packet",
               on: { click: () => runOfflineWake(false) }
@@ -7479,7 +7663,7 @@
     fu.busy = true;
     fu.error = null;
     fu.lastDryRun = Boolean(dryRun);
-    const cmd = `fleet/all run update.apply scope=${scope}${dryRun ? " --dry-run" : ""}`;
+    const cmd = `fleet/all update ${dryRun ? "plan" : "do"} install scope=${scope}`;
     fu.lastCmd = cmd;
     if (state.selectedMachine === "all") renderCardsPane();
 
@@ -7489,14 +7673,10 @@
         : await s2Post(cmd, { timeoutMs: 60000 });
       fu.result = resp;
       fu.error = null;
-      const okCount = Array.isArray(resp?.results) ? resp.results.length : 0;
-      const failCount = Array.isArray(resp?.failures) ? resp.failures.length : 0;
       if (!dryRun) {
-        if (failCount > 0) {
-          showToast(`Fleet update (${scope}): ${okCount} accepted, ${failCount} failed`, true);
-        } else {
-          showToast(`Fleet update (${scope}) dispatched to ${okCount || 1} host${okCount === 1 ? "" : "s"}`);
-        }
+        const counts = updateCounts(resp, false);
+        showToast(`Fleet update (${scope}): ${counts.ok} accepted, ${counts.failed} failed, ${counts.skipped} skipped`,
+          counts.failed > 0 || counts.ok === 0);
       }
     } catch (err) {
       const parsed = formatOpsError(err);
@@ -7507,6 +7687,33 @@
       fu.busy = false;
       if (state.selectedMachine === "all") renderCardsPane();
     }
+  }
+
+  function receiptDisposition(receipt, preview) {
+    const outcome = receipt?.outcome || "unknown";
+    const status = receipt?.disposition;
+    const accepted = receipt?.dry_run === preview && (preview
+      ? status === "preview"
+      : ["accepted", "complete", "pending_reboot"].includes(status));
+    return { outcome, accepted };
+  }
+
+  function requireReceipt(receipt, preview) {
+    const { outcome, accepted } = receiptDisposition(receipt, preview);
+    if (!accepted) {
+      throw { kind: outcome, message: receipt?.message || "Unconfirmed action result", receipt };
+    }
+    return outcome;
+  }
+
+  function updateCounts(response, preview) {
+    const results = response?.results ?? [];
+    const ok = results.filter(item => receiptDisposition(item?.response, preview).accepted).length;
+    return {
+      ok,
+      failed: (response?.failures?.length ?? 0) + results.length - ok,
+      skipped: response?.skipped_hosts?.length ?? 0
+    };
   }
 
   function buildFleetUpdateResultsNode(fu) {
@@ -7522,23 +7729,25 @@
 
     // Fallback when a single non-fleet receipt comes back
     if (resp.kind !== "fleet_result" && !results.length && !failures.length) {
+      const { outcome, accepted } = receiptDisposition(resp, fu.lastDryRun);
       return buildOpsReceiptBox({
-        tone: fu.lastDryRun ? "plan" : "ok",
-        title: fu.lastDryRun ? "Fleet dry-run plan" : "Fleet update receipt",
-        outcome: resp.outcome || (fu.lastDryRun ? "planned_dry_run" : "applied"),
-        message: resp.message || "Completed",
+        tone: accepted ? (fu.lastDryRun ? "plan" : "ok") : "error",
+        title: fu.lastDryRun ? "Fleet update preview" : "Fleet update receipt",
+        outcome,
+        message: resp.message || outcome,
         nativeAction: resp.native_action || "",
         hint: ""
       });
     }
 
+    const counts = updateCounts(resp, fu.lastDryRun);
     const box = el("div", { class: "fleet-update-results" });
     box.appendChild(el("div", { class: "fleet-update-summary" },
       el("strong", {
-        text: fu.lastDryRun ? "Dry-run preview across fleet" : "Fleet update dispatch"
+        text: fu.lastDryRun ? "Preview across fleet" : "Fleet update dispatch"
       }),
-      el("span", { class: "ops-badge-ok", text: `${results.length} ok` }),
-      failures.length > 0 ? el("span", { class: "badge crit", text: `${failures.length} failed` }) : null,
+      el("span", { class: counts.ok ? "ops-badge-ok" : "badge", text: `${counts.ok} ok` }),
+      counts.failed > 0 ? el("span", { class: "badge crit", text: `${counts.failed} failed` }) : null,
       skipped.length > 0 ? el("span", { class: "badge", text: `${skipped.length} skipped` }) : null,
       el("button", {
         class: "ghost-button sm ops-receipt-close",
@@ -7559,14 +7768,12 @@
       for (const item of results) {
         const host = item?.host || "host";
         const r = item?.response || {};
-        const outcome = r.outcome || (fu.lastDryRun ? "planned_dry_run" : "applied");
-        const isWarn = String(outcome).toLowerCase().includes("unsupported")
-          || String(outcome).toLowerCase().includes("skip");
+        const { outcome, accepted } = receiptDisposition(r, fu.lastDryRun);
         list.appendChild(el("div", { class: "fleet-update-host-row" },
           el("div", { class: "fleet-update-host-head" },
             el("strong", { class: "ops-mono", text: host }),
             el("span", {
-              class: fu.lastDryRun || isWarn ? "ops-badge-warn" : "ops-badge-ok",
+              class: !accepted ? "badge crit" : fu.lastDryRun ? "ops-badge-warn" : "ops-badge-ok",
               text: outcome
             })
           ),
@@ -7613,9 +7820,9 @@
     const fu = state.fleetUpdate;
     const localReadOnly = Boolean(state.readOnly);
     const localReadOnlyReason = state.readOnlyClamp
-      ? "Local daemon was started with --read-only — live fleet updates are disabled (Preview --dry-run remains available)."
-      : "Local safety lock is engaged — unlock from localhost to dispatch live fleet updates (Preview --dry-run remains available).";
-    const previewCmd = `fleet/all run update.apply scope=${fu.scope}`;
+      ? "Local daemon was started with --read-only — live fleet updates are disabled (Preview remains available)."
+      : "Local safety lock is engaged — unlock from localhost to dispatch live fleet updates (Preview remains available).";
+    const liveCmd = `fleet/all update do install scope=${fu.scope}`;
 
     const drawer = el("section", {
       class: "ops-confirm-drawer fleet-update-drawer",
@@ -7624,11 +7831,11 @@
       el("div", { class: "ops-confirm-head" },
         el("div", { class: "ops-confirm-title-wrap" },
           el("strong", { class: "ops-confirm-title", text: "Fleet Update — All LAN Hosts" }),
-          el("code", { class: "ops-confirm-cmd", text: previewCmd })
+          commandPair(liveCmd)
         ),
         el("span", {
           class: "ops-confirm-desc",
-          text: "Fans out system.update.apply across this machine and every reachable LAN peer. Preview (--dry-run) shows each host's exact native plan first."
+          text: "Fans out system.update.install across this machine and every reachable LAN peer. Preview shows each host's exact native plan first."
         })
       ),
       el("div", { class: "ops-delay-row" },
@@ -7657,14 +7864,14 @@
           class: "ghost-button sm",
           type: "button",
           disabled: fu.busy,
-          text: fu.busy && fu.lastDryRun ? "Previewing…" : "Preview (--dry-run)",
+          text: fu.busy && fu.lastDryRun ? "Previewing…" : "Preview",
           on: { click: () => executeFleetUpdate({ scope: fu.scope, dryRun: true }) }
         }),
         el("button", {
           class: "primary-button sm",
           type: "button",
           disabled: fu.busy || localReadOnly,
-          title: localReadOnly ? localReadOnlyReason : `Dispatch ${previewCmd} to all hosts`,
+          title: localReadOnly ? localReadOnlyReason : `Dispatch ${liveCmd} to all hosts`,
           text: fu.busy && !fu.lastDryRun ? "Dispatching…" : "Start Fleet Update",
           on: { click: () => executeFleetUpdate({ scope: fu.scope, dryRun: false }) }
         }),
@@ -7725,7 +7932,7 @@
           }
         },
           input,
-          el("button", { class: "primary-button", type: "submit", text: "Run fleet query" })
+          el("button", { class: "primary-button", type: "submit", text: "Submit fleet query" })
         );
         return form;
       })(),
@@ -8117,7 +8324,7 @@
     state.fleetQueryError = null;
     const t0 = performance.now();
     try {
-      const data = await s2Post(cleaned);
+      const data = await submitCommand(cleaned);
       state.fleetQueryOutput = data;
       state.fleetQueryMeta = `${cleaned} · ${(performance.now() - t0).toFixed(1)} ms`;
     } catch (e) {
@@ -8605,13 +8812,7 @@
 
     const t0 = performance.now();
     try {
-      const data = text.startsWith("{")
-        ? await apiJson("/api/v1/s2", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(JSON.parse(text))
-          })
-        : await s2Post(stripS2Prefix(text));
+      const data = await submitCommand(text.startsWith("{") ? JSON.parse(text) : text);
 
       const ms = (performance.now() - t0).toFixed(1);
       state.wbLastData = data;
@@ -8641,6 +8842,14 @@
       }
       clearNode($("wb-output"));
     }
+  }
+
+  function receiptCommand(receipt) {
+    if (receipt.verb === "set" || !receipt.verb) {
+      return [receipt.dry_run ? "plan set" : "set", receipt.namespace].join(" ");
+    }
+    if (!receipt.namespace?.includes(".")) return receipt.namespace || receipt.verb;
+    return actionCommand(receipt.namespace, receipt.dry_run);
   }
 
   function isNamespaceReceiptResponse(data) {
@@ -8823,21 +9032,15 @@
   }
 
   function renderNamespaceReceiptNode(receipt, targetPrefix = "", opts = {}) {
-    const outcome = String(receipt.outcome || "planned");
-    const outcomeLow = outcome.toLowerCase();
-    const cardTone = outcomeLow === "applied"
-      ? "applied"
-      : (outcomeLow === "failed" || outcomeLow === "elevation_required" ? "failed" : "");
-    const signalTone = outcomeLow === "applied"
-      ? "ok"
-      : (outcomeLow === "failed" ? "crit" : "warn");
-    const signalIcon = outcomeLow === "applied"
-      ? "ok"
-      : (outcomeLow === "failed" ? "crit" : "info");
+    const { outcome, accepted } = receiptDisposition(receipt, !!receipt.dry_run);
+    const complete = receipt.disposition === "complete" && accepted;
+    const cardTone = complete ? "applied" : (accepted ? "" : "failed");
+    const signalTone = complete ? "ok" : (accepted ? "warn" : "crit");
+    const signalIcon = complete ? "ok" : (accepted ? "info" : "crit");
 
     const headRight = el("div", { class: "ctrl-head-acts" },
       buildCellSignal(
-        `${outcome}${receipt.dry_run ? " · dry-run" : ""}`,
+        `${outcome}${receipt.dry_run ? " · preview" : ""}`,
         signalTone,
         signalIcon
       ),
@@ -8854,7 +9057,7 @@
     const card = el("article", { class: `ns-receipt-card${cardTone ? ` ${cardTone}` : ""}` },
       el("div", { class: "ns-receipt-head" },
         el("div", { class: "ns-receipt-title" },
-          el("span", { text: `${receipt.verb || "set"} ${receipt.namespace || ""}`.trim() }),
+          el("span", { text: `${receiptCommand(receipt)}`.trim() }),
           receipt.backend
             ? el("span", { class: "ctrl-backend", text: `${receipt.backend} · ${receipt.elapsed_ms ?? 0}ms` })
             : null
@@ -8864,7 +9067,28 @@
       receipt.message ? el("div", { class: "ns-receipt-msg" }, formatInlineCode(receipt.message)) : null
     );
 
-    if (receipt.previous !== undefined || receipt.current !== undefined) {
+    const current = receipt.current;
+    if (Array.isArray(current?.suggestion_ids)) {
+      card.appendChild(el("div", { class: "transaction-detail" },
+        el("span", { text: "Selected: " + current.suggestion_ids.join(", ") }),
+        el("span", { text: "Packages: " + (current.packages || []).join(", ") }),
+        !receipt.dry_run ? el("span", { text: "Still suggested: " +
+          (Array.isArray(current.remaining_ids) ? current.remaining_ids.join(", ") || "none" : "unknown") }) : null));
+    } else if (Array.isArray(current?.targets)) {
+      const reboot = current.readback ? current.readback.reboot_required : current.reboot_required;
+      card.appendChild(el("div", { class: "transaction-detail" },
+        el("strong", { text: "Pinned versions" }),
+        current.targets.map((t, i) => el("code", {
+          text: `${t.name} (${t.manager}, ${t.arch}) ${t.installed_version} → ${t.candidate_version}`
+            + (current.readback ? " · observed " + (current.readback.versions?.[i] ?? "unknown") : "")
+        })),
+        el("span", { text: "Dependencies: " + (current.dependencies?.join(", ") || "none") }),
+        el("span", { text: "Reboot required: " + (reboot == null ? "unknown" : reboot ? "yes" : "no") }),
+        (current.blocked || []).map(text => el("p", { class: "error-strip", text }))));
+    } else if (current && typeof current === "object") {
+      card.appendChild(el("details", null, el("summary", { text: "Evidence and changes" }),
+        el("pre", { class: "json-pre", text: JSON.stringify({ previous: receipt.previous, current }, null, 2) })));
+    } else if (receipt.previous !== undefined || receipt.current !== undefined) {
       card.appendChild(el("div", { class: "ns-diff-strip" },
         el("span", { class: "ns-diff-prev", text: formatDiffValue(receipt.previous) }),
         el("span", { class: "ns-diff-arrow", "aria-hidden": "true", text: "→" }),
@@ -8913,6 +9137,9 @@
       ))
     ));
 
+    if (desc.actions?.length) {
+      body.appendChild(renderExpandableTable(desc.actions, { caption: "Actions (plan / do)" }));
+    }
     if (Array.isArray(desc.params) && desc.params.length > 0) {
       body.appendChild(el("div", { class: "ctrl-subhead", text: "Parameters" }));
       const paramRows = desc.params.map((p) => ({
@@ -8947,7 +9174,7 @@
         el("button", {
           class: "ghost-button sm",
           type: "button",
-          text: "Run example",
+          text: "Try example",
           on: {
             click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, stripS2Prefix(desc.example)))
           }
@@ -8968,8 +9195,11 @@
 
   function summarizeExecResponse(data, ms) {
     if (!data || typeof data !== "object") return `${ms} ms`;
+    if (data.kind === "selection_action_receipt") {
+      return `${data.source} ${data.mode} ${data.verb} | ${data.disposition} | ${data.summary} | ${ms} ms`;
+    }
     if (isNamespaceReceiptResponse(data)) {
-      return `${data.verb || "set"} ${data.namespace} · ${data.outcome || "ok"} (${data.dry_run ? "dry-run" : "live"}) · ${ms} ms`;
+      return `${receiptCommand(data)} · ${data.outcome || "unknown"} (${data.dry_run ? "preview" : "live"}) · ${ms} ms`;
     }
     if (isNamespaceReadResponse(data)) {
       return `${data.namespace} · ${data.value?.type || data.kind || "read"}${data.backend ? ` (${data.backend})` : ""} · ${ms} ms`;
@@ -8995,7 +9225,7 @@
       case "explain":
         return `explain · ${data.target || "target"} (${(data.steps || []).length} steps) · ${ms} ms`;
       case "mutation":
-        return `mutation · ${data.outcome || "planned"} (${data.dry_run ? "dry-run" : "live"}) · ${ms} ms`;
+        return `mutation · ${data.outcome || "unknown"} (${data.dry_run ? "preview" : "live"}) · ${ms} ms`;
       case "scalar_count":
         return `${data.domain} · count = ${data.count} · ${ms} ms`;
       case "scalar_exists":
@@ -9005,9 +9235,55 @@
     }
   }
 
+  function selectionStatus(r) {
+    const items = r.items || [];
+    if (!items.length && r.matched_count === 0 && r.outcome === "no_change") return ["No matches", "warn"];
+    if (items.some(i => i.outcome === "drift_detected")) return ["Selection drift", "crit"];
+    if (r.transaction_receipt?.current?.blocked?.length) return ["Blocked", "crit"];
+    if (r.disposition === "partial") return ["Partial", "warn"];
+    if (items.length && items.length === r.matched_count && !r.failed_count && !r.unattempted_count) {
+      if (r.mode === "plan" && r.disposition === "preview" && items.every(i => i.outcome === "preview")) {
+        return ["Preview", "warn"];
+      }
+      if (r.mode === "do" && r.succeeded_count === items.length && items.every(i => i.outcome === "succeeded")) {
+        if (r.disposition === "pending_reboot") return ["Pending reboot", "warn"];
+        if (r.disposition === "accepted") return ["Accepted", "warn"];
+        if (r.disposition === "complete") return [r.transaction_receipt?.outcome === "verified" ? "Verified" : "Complete", "ok"];
+      }
+    }
+    return ["Failed or unconfirmed", "crit"];
+  }
+
+  function renderSelectionReceipt(r, targetPrefix = "") {
+    const [label, tone] = selectionStatus(r);
+    const card = el("section", { class: "ops-section selection-receipt" },
+      el("div", { class: "ops-confirm-actions" },
+        el("strong", { text: `${r.source} ${r.mode} ${r.verb}` }),
+        buildCellSignal(label, tone, tone === "ok" ? "ok" : tone === "crit" ? "crit" : "info")),
+      el("div", { class: "ops-confirm-actions", "aria-label": r.summary },
+        ["matched", "attempted", "succeeded", "failed", "skipped", "unattempted"].map(key =>
+          el("span", { class: "ops-track-pill", text: `${r[key + "_count"] ?? "?"} ${key}` }))));
+    if (r.items?.length) {
+      card.appendChild(el("div", { class: "table-wrap" }, el("table", { class: "pkg-table" },
+        el("thead", null, el("tr", null, ["Target", "Outcome", "Details"].map(text => el("th", { text })))),
+        el("tbody", null, r.items.map(i => el("tr", null,
+          el("td", { text: i.key }), el("td", { text: i.outcome.replaceAll("_", " ") }),
+          el("td", { text: [i.message, ...(i.steps || []).map(s => s.message || s.outcome)].filter(Boolean).join(" / ") || (i.attempted ? "Attempted" : "No execution") })))))));
+    } else {
+      card.appendChild(el("p", { text: "No matching items. No changes made." }));
+    }
+    const tx = r.transaction_receipt;
+    // Only top-level response envelopes carry a derived disposition.
+    if (tx) card.appendChild(renderNamespaceReceiptNode({ ...tx, disposition: r.disposition }, targetPrefix));
+    return card;
+  }
+
   function renderVisualExecResponse(data, targetPrefix = "") {
     if (!data || typeof data !== "object") {
       return el("pre", { class: "json-pre", text: JSON.stringify(data, null, 2) });
+    }
+    if (data.kind === "selection_action_receipt") {
+      return renderSelectionReceipt(data, targetPrefix);
     }
     if (isNamespaceReceiptResponse(data)) {
       return renderNamespaceReceiptNode(data, targetPrefix);
@@ -9081,8 +9357,8 @@
             el("div", { class: "machine-title-block" },
               el("div", { class: "machine-host" },
                 el("h3", { text: `${data.target || data.domain || "service"} ${data.verb || ""}`.trim() }),
-                el("span", { class: `badge ${data.dry_run ? "action" : "warn"}`, text: data.dry_run ? "dry-run" : "live" }),
-                el("span", { class: "badge", text: data.outcome || "planned" })
+                el("span", { class: `badge ${data.dry_run ? "action" : "warn"}`, text: data.dry_run ? "preview" : "live" }),
+                el("span", { class: "badge", text: data.outcome || "unknown" })
               ),
               el("div", { class: "machine-meta", text: data.message || "" })
             )
@@ -9236,11 +9512,12 @@
     ));
     container.appendChild(el("p", { class: "connect-desc", style: { marginBottom: "12px" }, text: desc.summary || "" }));
 
-    if (desc.verbs?.length) {
+    const actions = desc.actions || desc.verbs || [];
+    if (actions.length) {
       container.appendChild(el("div", { class: "cap-row", style: { marginBottom: "12px" } },
-        desc.verbs.map((v) => el("span", {
+        actions.map((v) => el("span", {
           class: "badge warn",
-          text: `${v.verb}${v.supports_dry_run ? " (--dry-run)" : ""}`
+          text: `${v.verb}${v.provider_supported === false ? " (unsupported)" : v.caller_permitted === false ? " (restricted)" : " (plan / do)"}`
         }))
       ));
     }
@@ -9288,7 +9565,7 @@
       return;
     }
     if (!state.wbLastData) {
-      out.appendChild(el("p", { class: "muted-note", text: "Run a query or select a preset above to inspect results." }));
+      out.appendChild(el("p", { class: "muted-note", text: "Enter a query or select a preset above to inspect results." }));
       return;
     }
     if (state.wbMode === "json") {
@@ -9594,11 +9871,11 @@
         id: "claude-code",
         name: "Claude Code",
         transport: "MCP stdio",
-        summary: "Register S² once via the Claude Code CLI so every session gets zero-quote system introspection and dry-run service planning.",
+        summary: "Register S² once via the Claude Code CLI so every session gets zero-quote system introspection and preview service planning.",
         facts: [
           ["Transport", "Local stdio MCP (`s2 mcp`)"],
           ["Context cost", "<250 tokens total schema"],
-          ["Safety", "Dry-run blast radius receipts before mutations"]
+          ["Safety", "Preview blast radius receipts before mutations"]
         ],
         snippetLabel: "Shell command",
         snippet: "claude mcp add s2 -- s2 mcp"
@@ -9646,7 +9923,7 @@
         id: "cli",
         name: "CLI / Shell",
         transport: "Direct binary",
-        summary: "Run zero-quote Shell-Native LINQ identically across bash, zsh, fish, pwsh 7, Windows PowerShell, and cmd.exe.",
+        summary: "Use zero-quote Shell-Native LINQ identically across bash, zsh, fish, pwsh 7, Windows PowerShell, and cmd.exe.",
         facts: [
           ["Binary", "s2 (single static binary, zero daemon)"],
           ["Machine output", "--json or --compact (1-line NDJSON for watch)"],
@@ -9658,7 +9935,7 @@
           "s2 doctor",
           "s2 peer.inventory where dram_mb lt 8192",
           "s2 device.inventory where bus.bottlenecked",
-          "s2 run service[RpcSs].stop --dry-run",
+          "s2 service/RpcSs plan stop",
           "s2 watch service.inventory where status=up --compact"
         ].join("\n")
       },
@@ -9824,9 +10101,9 @@
       ? "Read-only (forced)"
       : (state.locked ? "Locked" : "Live (rw)");
     const modeDetail = state.readOnlyClamp
-      ? "Started with --read-only clamp; mutations cannot be enabled at runtime (--dry-run plans remain available)."
+      ? "Started with --read-only clamp; mutations cannot be enabled at runtime (previews remain available)."
       : (state.locked
-        ? "Runtime safety lock is engaged; live mutations return 403 locked until unlocked from localhost (--dry-run plans remain available)."
+        ? "Runtime safety lock is engaged; live mutations return 403 locked until unlocked from localhost (previews remain available)."
         : "Live mutations permitted when authorized by 4-ring policy and caller elevation.");
     if (railState) {
       const summary = `${modeShort} · ${m.adapter || "adapter"}`;
@@ -10239,11 +10516,13 @@
         : (readOnlyClamp || locked);
       state.policyState = {
         policy: data.policy,
+        effective_ceilings: data.effective_ceilings,
         read_only_clamp: readOnlyClamp,
         locked,
         effective_read_only: effectiveReadOnly,
         caller_ring: String(data.caller_ring || "local"),
-        policy_path: String(data.policy_path || "~/.s2/policy.json")
+        runtime_only: Boolean(data.runtime_only),
+        policy_path: String(data.policy_path || "")
       };
     } else if (data.posture) {
       state.policyState = {
@@ -10254,6 +10533,7 @@
           caller_ring: "local",
           policy_path: "~/.s2/policy.json"
         }),
+        effective_ceilings: null,
         policy: data
       };
     }
@@ -10283,7 +10563,7 @@
       state.policyError = null;
       showToast(
         state.locked
-          ? "Safety lock engaged — live mutations paused (--dry-run still allowed)"
+          ? "Safety lock engaged — live mutations paused (previews still allowed)"
           : "Safety lock released — live read-write mode active"
       );
       updateLampAndRibbon();
@@ -10300,43 +10580,8 @@
     }
   }
 
-  function matchesPolicyPrefix(target, prefix) {
-    if (target === prefix) return true;
-    if (target.startsWith(prefix)) {
-      const ch = target[prefix.length];
-      return ch === "." || ch === "/";
-    }
-    return false;
-  }
-
-  function computeEffectiveCeiling(policy, namespace, verb, readOnlyClamp) {
-    if (readOnlyClamp && (verb === "write" || verb === "run")) {
-      return "off";
-    }
-    const rawLower = String(namespace || "").trim().toLowerCase();
-    // Resource keys select instances. The enclosing capability owns the ceiling.
-    const base = rawLower.replace(/\[[^\]]+\]|\/[^.]+/, "");
-    const overrides = policy?.overrides || {};
-
-    let bestLen = -1;
-    let bestRing = null;
-
-    for (const [rawPrefix, rule] of Object.entries(overrides)) {
-      const ring = rule?.[verb];
-      if (!ring) continue;
-      const prefix = String(rawPrefix).trim().toLowerCase();
-      if (!prefix) continue;
-      const matched = prefix.includes("/")
-        ? matchesPolicyPrefix(rawLower, prefix)
-        : matchesPolicyPrefix(base, prefix);
-      if (matched && prefix.length > bestLen) {
-        bestLen = prefix.length;
-        bestRing = String(ring).toLowerCase();
-      }
-    }
-
-    if (bestRing) return bestRing;
-    return String(policy?.defaults?.[verb] || "local").toLowerCase();
+  function displayedCeiling(response, namespace, verb) {
+    return response?.effective_ceilings?.[namespace]?.[verb] ?? "off";
   }
 
   function hasExplicitOverride(policy, namespace, verb) {
@@ -10456,8 +10701,8 @@
           " ceilings are clamped to ",
           el("code", { class: "inline-code", text: "off" }),
           " while ",
-          el("code", { class: "inline-code", text: "--dry-run" }),
-          " plans remain available."
+          el("code", { class: "inline-code", text: "plan" }),
+          " previews remain available."
         )
       ));
     } else if (runtimeLocked) {
@@ -10471,8 +10716,8 @@
           " mutations return ",
           el("code", { class: "inline-code", text: "403 locked" }),
           " while ",
-          el("code", { class: "inline-code", text: "--dry-run" }),
-          " plans remain available. Click the top-bar ",
+          el("code", { class: "inline-code", text: "plan" }),
+          " previews remain available. Click the top-bar ",
           el("code", { class: "inline-code", text: "Locked (ro)" }),
           " chip from localhost to unlock."
         )
@@ -10536,7 +10781,7 @@
           continue;
         }
 
-        const effective = computeEffectiveCeiling(policy, item.ns, verb.id, readOnlyClamp);
+        const effective = displayedCeiling(ps, item.ns, verb.id);
         const clamped = readOnlyClamp && (verb.id === "write" || verb.id === "run");
         const overridden = hasExplicitOverride(policy, item.ns, verb.id);
 
@@ -10591,7 +10836,9 @@
 
     // 5. Footer with policy file path & caller ring
     stack.appendChild(el("div", { class: "policy-foot" },
-      el("span", null, "Policy file: ", el("code", { text: ps.policy_path || "~/.s2/policy.json" })),
+      ps.runtime_only
+        ? el("span", { text: "Policy edits last only for this server process." })
+        : el("span", null, "Policy file: ", el("code", { text: ps.policy_path || "Private" })),
       el("span", null, "Caller ring: ", el("code", { text: ps.caller_ring || "local" }))
     ));
 
@@ -10701,7 +10948,7 @@
         acts.push(el("button", {
           class: idx === 0 ? "primary-button sm" : "ghost-button sm",
           type: "button",
-          text: "Run in Workbench",
+          text: "Open in Workbench",
           on: { click: () => openWorkbenchAndRun(cleanCmd) }
         }));
 
@@ -13201,12 +13448,7 @@
   function getDisplayStreamPolicyRing() {
     const ps = liveMember === null ? state.policyState : livePeerPolicy;
     if (!ps?.policy) return "local";
-    return computeEffectiveCeiling(
-      ps.policy,
-      "system.display.capture",
-      "stream",
-      Boolean(ps.read_only_clamp)
-    );
+    return displayedCeiling(ps, "system.display.capture", "stream");
   }
 
   function displayPolicyMessage() {
@@ -15370,6 +15612,8 @@
     if (liveState.consoleVtsLoaded && !force) return;
     liveState.consoleVtsLoading = true;
     try {
+      const host = liveMember === null && state.thisCard ? state.thisCard : await liveGet("card");
+      if (noKernelConsole(host)) throw new Error("Kernel virtual consoles are unsupported on this host.");
       const resp = await liveGet("console.inventory");
       liveState.consoleVts = Array.isArray(resp?.rows) ? resp.rows : [];
       liveState.consoleVtsError = null;
@@ -15412,16 +15656,18 @@
     if (c.toggleBtn) {
       c.toggleBtn.className = active ? "ghost-button sm" : "primary-button sm";
       c.toggleBtn.textContent = active ? "Stop" : "Start";
+      c.toggleBtn.disabled = !active && !isLiveConsoleAvailable();
       c.toggleBtn.setAttribute("aria-pressed", String(active));
     }
     if (c.snapshotBtn) {
-      c.snapshotBtn.disabled = c.loadingSnapshot;
+      c.snapshotBtn.disabled = c.loadingSnapshot || !isLiveConsoleAvailable();
       c.snapshotBtn.textContent = c.loadingSnapshot ? "Reading…" : "Snapshot";
     }
     if (c.copyBtn) {
       c.copyBtn.disabled = !c.buffer;
     }
     if (c.pngLink) {
+      c.pngLink.hidden = !isLiveConsoleAvailable();
       c.pngLink.href = livePath(buildConsolePngUrl(c.vtId));
       c.pngLink.download = `${c.vtId || "console"}.png`;
     }
@@ -15645,7 +15891,8 @@
         change: (ev) => {
           c.vtId = ev.target.value;
           if (c.pngLink) {
-            c.pngLink.href = livePath(buildConsolePngUrl(c.vtId));
+            c.pngLink.hidden = !isLiveConsoleAvailable();
+      c.pngLink.href = livePath(buildConsolePngUrl(c.vtId));
             c.pngLink.download = `${c.vtId || "console"}.png`;
           }
           if (c.active) {

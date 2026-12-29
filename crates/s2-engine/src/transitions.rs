@@ -5,7 +5,7 @@ use crate::{S2Engine, S2Error, WatchSpec, watch::Selection};
 use futures_core::Stream;
 use futures_util::stream;
 use linqr::ir::Delta;
-use linqr_stream::{CompleteSnapshot, KeyedChange, KeyedView};
+use linqr_stream::{KeyedChange, KeyedView, SnapshotIdentity};
 use s2_spec::{
     CapabilityTransition, NamespaceCapabilityRow, PolicyVerb, PowerTelemetry, S2StreamEvent,
     StreamEventKind, TrustRing,
@@ -347,6 +347,7 @@ struct Subscription {
     ring: TrustRing,
     read_only: bool,
     generation: u64,
+    identity: SnapshotIdentity,
     view: KeyedView<String, Signal>,
     selection: Selection<CapabilityTransition>,
     pending: VecDeque<S2StreamEvent>,
@@ -404,12 +405,13 @@ impl Subscription {
             let sample = self.sample().await?;
             self.authorize()?;
             let initial = !self.view.has_baseline();
-            let snapshot = CompleteSnapshot::new(
+            let snapshot = self.identity.assert_complete(
                 sample
                     .signals
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
+                None,
             );
             let Some(change) = self
                 .view
@@ -506,6 +508,7 @@ pub(super) fn subscribe(
         ring,
         read_only,
         generation,
+        identity: SnapshotIdentity::new(0, generation),
         view: KeyedView::new(5000),
         selection,
         pending: VecDeque::new(),
@@ -535,7 +538,7 @@ mod tests {
         S2Command, StorageAdapter, parse_command_str,
     };
     use futures_util::StreamExt;
-    use s2_spec::{MutationReceipt, NamespaceDescriptor, NamespaceRule};
+    use s2_spec::{NamespaceDescriptor, NamespaceRule};
 
     struct SwitchingPower(AtomicU64);
     impl HostAdapter for SwitchingPower {
@@ -580,13 +583,12 @@ mod tests {
             FixtureAdapter.processes()
         }
 
-        fn service_verb(
+        fn service_operation(
             &self,
-            id: &str,
+            svc: &s2_spec::ServiceRecord,
             verb: s2_spec::ServiceVerb,
-            dry_run: bool,
-        ) -> Result<MutationReceipt, S2Error> {
-            FixtureAdapter.service_verb(id, verb, dry_run)
+        ) -> Result<crate::adapter::ServiceOperation, S2Error> {
+            FixtureAdapter.service_operation(svc, verb)
         }
     }
 
@@ -670,7 +672,7 @@ mod tests {
         let adapter = Arc::new(SwitchingPower(AtomicU64::new(0)));
         let engine = Arc::new(S2Engine::isolated(adapter.clone()));
         let mut a = engine.watch(watch("watch capability.transitions take 1 within 5s"));
-        let mut b=engine.watch(watch("watch system.capability.transitions where namespace=system.power.battery.present select event,previous,current every 2s take 1 within 8s --changes-only"));
+        let mut b=engine.watch(watch("watch system.capability.transitions where namespace=system.power.battery.present select event,previous,current every 2s take 1 within 8s changes_only"));
         assert_eq!(adapter.0.load(Ordering::Relaxed), 0);
         let ready = a.next().await.unwrap().unwrap();
         assert_eq!(ready.row["event"], "ready");
@@ -750,7 +752,7 @@ mod tests {
     async fn quiet_stream_expires_without_synthetic_changes() {
         let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
         let mut feed = engine.watch(watch(
-            "watch capability.transitions within 150ms --changes-only",
+            "watch capability.transitions within 150ms changes_only",
         ));
         assert!(feed.next().await.is_none());
     }

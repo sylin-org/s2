@@ -539,7 +539,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert!(err.is_empty());
     assert_eq!(out, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
 
-    // 4. `s2 set clipboard.content <temp_jpg> --dry-run` infers image/jpeg and returns planned_dry_run
+    // 4. `s2 plan set clipboard.content <temp_jpg>` infers image/jpeg and returns planned_dry_run
     let temp_jpg = tmp_dir.join("sample.jpg");
     std::fs::write(&temp_jpg, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
     let temp_jpg_str = temp_jpg.to_string_lossy().into_owned();
@@ -547,7 +547,7 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["set", "clipboard.content", &temp_jpg_str, "--dry-run"]),
+        &args(&["plan", "set", "clipboard.content", &temp_jpg_str]),
         CliOptions {
             json: true,
             compact: true,
@@ -566,17 +566,17 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
     assert_eq!(set_json["current"]["mime"], "image/jpeg");
     assert_eq!(set_json["current"]["bytes"], 6);
 
-    // 5. `s2 set clipboard.content <temp_jpg> text/uri-list --dry-run` canonicalizes into file:/// URI
+    // 5. `s2 plan set clipboard.content <temp_jpg> text/uri-list` canonicalizes into file:/// URI
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
         &args(&[
+            "plan",
             "set",
             "clipboard.content",
             &temp_jpg_str,
             "text/uri-list",
-            "--dry-run",
         ]),
         CliOptions {
             json: true,
@@ -598,12 +598,12 @@ async fn execute_and_emit_handles_clipboard_out_raw_and_smart_set_blob() {
             .starts_with("file:///")
     );
 
-    // 6. `s2 set clipboard.content --in <temp_jpg> --dry-run` reads bytes & infers image/jpeg
+    // 6. `s2 plan set clipboard.content --in <temp_jpg>` reads bytes & infers image/jpeg
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["set", "clipboard.content", "--dry-run"]),
+        &args(&["plan", "set", "clipboard.content"]),
         CliOptions {
             json: true,
             compact: true,
@@ -1480,58 +1480,34 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
         "expected non-empty `s2 peer.inventory` output"
     );
 
-    // 2. `s2 fleet/all package.updates` -> executes across fleet peers and formats cleanly
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = execute_and_emit(
-        &engine,
-        &args(&["fleet/all", "package.updates"]),
-        CliOptions::default(),
-        &mut out,
-        &mut err,
-    )
-    .await;
-    assert_eq!(
-        code,
-        ExitCode::SUCCESS,
-        "stderr: {}",
-        String::from_utf8_lossy(&err)
-    );
-    let fleet_pkgs = String::from_utf8(out).unwrap();
-    assert!(
-        fleet_pkgs.contains("FLEET RESULT:"),
-        "expected FLEET RESULT header, got:\n{fleet_pkgs}"
-    );
+    // The peer fixture supplies neither package inventories nor update workers.
+    // Keep the detailed report even when every destination fails.
+    for command in [
+        args(&["fleet/all", "package.updates"]),
+        args(&["fleet/all", "update", "plan", "install"]),
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code =
+            execute_and_emit(&engine, &command, CliOptions::default(), &mut out, &mut err).await;
+        let report = String::from_utf8(out).unwrap();
+        assert_eq!(code, ExitCode::FAILURE, "{report}");
+        assert!(report.contains("FLEET RESULT:"), "{report}");
+        assert!(
+            report.contains(&format!(
+                "FAILURES ({}):",
+                FixtureFleetProvider::sample_cards().len()
+            )),
+            "{report}"
+        );
+    }
 
-    // 3. `s2 fleet/all run update.apply --dry-run` -> executes fleet fan-out & formats cleanly
+    // 3b. Local `s2 update plan install` -> formats [PLAN] receipt cleanly
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = execute_and_emit(
         &engine,
-        &args(&["fleet/all", "run", "update.apply", "--dry-run"]),
-        CliOptions::default(),
-        &mut out,
-        &mut err,
-    )
-    .await;
-    assert_eq!(
-        code,
-        ExitCode::SUCCESS,
-        "stderr: {}",
-        String::from_utf8_lossy(&err)
-    );
-    let fleet_upd = String::from_utf8(out).unwrap();
-    assert!(
-        fleet_upd.contains("FLEET RESULT:"),
-        "expected FLEET RESULT header, got:\n{fleet_upd}"
-    );
-
-    // 3b. Local `s2 run update.apply --dry-run` -> formats DRY-RUN receipt cleanly
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = execute_and_emit(
-        &engine,
-        &args(&["run", "update.apply", "--dry-run"]),
+        &args(&["update", "plan", "install"]),
         CliOptions::default(),
         &mut out,
         &mut err,
@@ -1545,8 +1521,8 @@ async fn cli_slice2_fleet_packages_and_update_commands_format_cleanly() {
     );
     let local_upd = String::from_utf8(out).unwrap();
     assert!(
-        local_upd.contains("system.update.apply") && local_upd.contains("DRY-RUN"),
-        "expected system.update.apply DRY-RUN receipt, got:\n{local_upd}"
+        local_upd.contains("system.update.install") && local_upd.contains("[PLAN]"),
+        "expected system.update.install [PLAN] receipt, got:\n{local_upd}"
     );
 
     // 4. `s2 package.inventory` -> lists packages cleanly
@@ -1853,36 +1829,127 @@ fn public_guide_commands_parse_including_media_recipes() {
                 fenced = !fenced;
                 continue;
             }
-            if !fenced {
-                continue;
-            }
             let context = || format!("{file}:{} {line}", i + 1);
-            if let Some(command) = line
-                .strip_prefix("s2 ")
-                .or_else(|| (line == "s2").then_some(""))
-            {
-                let argv = s2_engine::tokenize_command_str(command).unwrap();
-                // History subcommands have a feature-specific dispatcher. Validate
-                // the resource expression in both configurations, without a DB.
+            let mut commands = Vec::new();
+            if fenced {
+                if let Some(command) = line
+                    .strip_prefix("s2 ")
+                    .or_else(|| (line == "s2").then_some(""))
+                {
+                    commands.push(command);
+                } else if let Some((_, tail)) = line.split_once("--data-urlencode \"c=") {
+                    commands.push(tail.split_once('"').unwrap().0);
+                }
+            } else {
+                for code in line.split('`').skip(1).step_by(2) {
+                    if let Some(cmd) = code.strip_prefix("s2 ") {
+                        // Supply a real target for the two generic discovery examples.
+                        commands.push(match cmd {
+                            "describe <path>" => "describe service",
+                            "explain <target>" => "explain service",
+                            other => other,
+                        });
+                    } else if let Some(cmd) = code.strip_prefix("GET /api/v1/s2?c=") {
+                        if cmd != "..." {
+                            commands.push(cmd);
+                        }
+                    } else if code.starts_with("get ")
+                        || code.starts_with("watch ")
+                        || code.starts_with("plan set ")
+                        || [" plan ", " do ", " where "]
+                            .iter()
+                            .any(|op| code.contains(op))
+                    {
+                        commands.push(code);
+                    }
+                }
+            }
+            if let Some((_, tail)) = line.split_once("\"cmd\":\"") {
+                commands.push(tail.split_once('"').unwrap().0);
+            }
+            for command in commands {
+                let argv = s2_engine::tokenize_command_str(&command.replace("%20", " ")).unwrap();
+                if is_version_request(&argv) {
+                    checked += 1;
+                    continue;
+                }
+                // History has its own dispatcher. Parse its subject without opening a database.
                 let argv = match argv.as_slice() {
                     [head, record, rest @ ..] if head == "history" && record == "record" => rest,
                     [head, rest @ ..] if head == "history" => rest,
                     other => other,
                 };
-                let (_, action) =
+                let (opts, action) =
                     parse_cli_args(argv).unwrap_or_else(|e| panic!("{} {e:?}", context()));
-                if let CliAction::Execute { tokens } = action {
+                if let CliAction::Execute { mut tokens } = action {
+                    if opts.in_path.is_some() {
+                        tokens.push("-".into());
+                    }
                     parse_tokens(&tokens).unwrap_or_else(|e| panic!("{} {e}", context()));
                 }
-                checked += 1;
-            } else if let Some((_, tail)) = line.split_once("--data-urlencode \"c=") {
-                let (command, _) = tail.split_once('"').unwrap();
-                s2_engine::parse_command_str(command)
-                    .unwrap_or_else(|e| panic!("{} {e}", context()));
                 checked += 1;
             }
         }
     }
     assert!(checked > 0);
     println!("Parsed {checked} guide commands");
+}
+
+#[tokio::test]
+async fn selection_exit_codes_follow_the_fixed_receipt() {
+    let engine = fixture_engine();
+    // An empty live selection is successful. A live installation on the
+    // immutable fixture leaves a suggestion behind and must fail.
+    for (subject, filter, mode, verb, disposition, expected) in [
+        (
+            "service.inventory",
+            "id=Spooler",
+            "plan",
+            "restart",
+            "preview",
+            ExitCode::SUCCESS,
+        ),
+        (
+            "service.inventory",
+            "id=absent",
+            "do",
+            "restart",
+            "complete",
+            ExitCode::SUCCESS,
+        ),
+        (
+            "suggestions",
+            "installable=true",
+            "plan",
+            "install",
+            "preview",
+            ExitCode::SUCCESS,
+        ),
+        (
+            "suggestions",
+            "installable=true",
+            "do",
+            "install",
+            "failed",
+            ExitCode::FAILURE,
+        ),
+    ] {
+        let mut out = vec![];
+        let mut err = vec![];
+        let code = execute_and_emit(
+            &engine,
+            &args(&[subject, "where", filter, mode, verb]),
+            CliOptions {
+                json: true,
+                ..CliOptions::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, expected, "{}", String::from_utf8_lossy(&err));
+        let json: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["kind"], "selection_action_receipt");
+        assert_eq!(json["disposition"], disposition);
+    }
 }

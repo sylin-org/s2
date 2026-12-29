@@ -4,55 +4,10 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, header};
 use axum::response::IntoResponse;
-use s2_engine::{S2Command, S2Engine, S2Error, S2OutputFormat, S2Response};
+use s2_engine::{S2Command, S2Error, S2OutputFormat, S2Response};
 use s2_spec::{DisplayCaptureOptions, NamespacePath, NamespaceValue, PolicyVerb, TrustRing};
 use serde::Serialize;
 use std::sync::Arc;
-
-fn extract_wol_nics_from_namespace_read(
-    report: &s2_spec::NamespaceReadReport,
-) -> Option<Vec<s2_spec::WolNicInfo>> {
-    let ns = report.namespace.as_str();
-    if ns != "system.power" && ns != "system.power.wake_on_lan.inventory" {
-        return None;
-    }
-    let NamespaceValue::Subtree { entries } = &report.value else {
-        return None;
-    };
-    let raw = entries.get("wol_nics").or_else(|| entries.get("nics"))?;
-    let nics: Vec<s2_spec::WolNicInfo> = serde_json::from_value(raw.clone()).ok()?;
-    if nics.is_empty() { None } else { Some(nics) }
-}
-
-pub(super) fn harvest_wol_nics_from_response(
-    engine: &S2Engine,
-    host_hint: &str,
-    resp: &S2Response,
-) {
-    match resp {
-        S2Response::FleetResult { results, .. } => {
-            for item in results {
-                harvest_wol_nics_from_response(engine, &item.host, &item.response);
-            }
-        }
-        S2Response::NamespaceRead(report) => {
-            let host = host_hint.trim();
-            if !host.is_empty()
-                && !host.eq_ignore_ascii_case("all")
-                && !host.eq_ignore_ascii_case("this")
-                && let Some(nics) = extract_wol_nics_from_namespace_read(report)
-            {
-                engine.wol_cache().record_host_nics(host, None, &nics);
-            }
-        }
-        S2Response::Batch { results, .. } => {
-            for inner in results {
-                harvest_wol_nics_from_response(engine, host_hint, inner);
-            }
-        }
-        _ => {}
-    }
-}
 
 #[derive(Debug, Serialize)]
 struct FleetWallTile {
@@ -77,30 +32,6 @@ struct FleetWallTile {
     console: Option<s2_spec::ConsoleScreen>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fallback_reason: Option<String>,
-}
-
-fn encode_base64_std(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 fn base_tile_from_card(card: &s2_spec::MachineCard) -> FleetWallTile {
@@ -157,34 +88,10 @@ fn concise_tile_error(err: &S2Error) -> String {
                 truncate_tile_reason(reason, 96)
             }
         }
-        S2Error::Adapter(msg) => {
-            let low = msg.to_ascii_lowercase();
-            if low.contains("policy_denied")
-                || low.contains("403")
-                || low.contains("local-only")
-                || low.contains("not permitted")
-            {
-                "policy_denied (local-only)".to_owned()
-            } else if low.contains("permission") || low.contains("tty") || low.contains("vcs") {
-                "permission_denied (tty group needed)".to_owned()
-            } else if low.contains("headless")
-                || low.contains("no display")
-                || low.contains("no monitor")
-            {
-                "headless".to_owned()
-            } else if low.contains("timeout")
-                || low.contains("timed out")
-                || low.contains("unreachable")
-                || low.contains("connect")
-                || low.contains("tls")
-                || low.contains("certificate")
-                || low.contains("transport")
-            {
-                format!("transport_error ({})", truncate_tile_reason(msg, 72))
-            } else {
-                truncate_tile_reason(msg, 96)
-            }
+        S2Error::Peer { kind, message } => {
+            format!("{} ({})", kind.as_str(), truncate_tile_reason(message, 72))
         }
+        S2Error::Adapter(msg) => truncate_tile_reason(msg, 96),
         S2Error::NotFound { domain, id } => format!("not_found ({domain}/{id})"),
         other => truncate_tile_reason(&other.to_string(), 96),
     }
@@ -251,7 +158,7 @@ pub(crate) async fn lan_tile_handler(
                                 } = report.value
                                     && !raw_bytes.is_empty()
                                 {
-                                    let b64 = encode_base64_std(&raw_bytes);
+                                    let b64 = s2_engine::encode_base64(&raw_bytes);
                                     tile.kind = "pixel";
                                     tile.image_data_url = Some(format!("data:{mime};base64,{b64}"));
                                     tile.image_mime = Some(mime);
