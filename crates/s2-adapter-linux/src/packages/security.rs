@@ -12,7 +12,7 @@ pub(super) fn review(
 ) -> Option<Result<super::NamespaceReceipt, super::S2Error>> {
     use super::{Duration, InitSystem, Instant, Path, S2Error, run_pkg_cmd};
     let manager = match managers.first().map(|p| p.name.as_str()) {
-        Some(m @ ("apk" | "pacman" | "xbps" | "rpm-ostree" | "nix")) => m,
+        Some(m @ ("apk" | "pacman" | "xbps" | "rpm-ostree" | "nix" | "guix")) => m,
         None | Some("flatpak")
             if init == InitSystem::Shepherd
                 && Path::new("/run/current-system/profile/bin/guix").is_file() =>

@@ -196,3 +196,11 @@ Koi 2.3.1 was promoted through [PR 58](https://github.com/sylin-org/koi/pull/58)
 The nine S² workspace crates now share version 0.6.0. Updating the published `koi-wire` dependency to 2.3.1 removed the remaining 0.3.1 entries for `linqr`, `linqr-wire` and `linqr-macros`. The locked inverse tree (`cargo tree --locked -i linqr`) has a single root, `linqr v0.4.0`. All ten LinqR packages resolve to 0.4.0. The no-default-features engine graph excludes SQLite, native TLS, media and `linqr-fs`.
 
 After the version change both workspace runs passed 829 tests with one ignored. The Windows Koi pipe check passed separately. The minimal engine passed 195 tests, the history-enabled engine 241, the history-enabled CLI 67 and the architecture suite 17. All 11 Web Console tests, four npm launcher tests and 11 Python packaging tests passed. The staged publication manifests resolved all nine crate names at 0.6.0, including `sylin-s2`. Formatting, JavaScript syntax and strict workspace and cross-target Clippy passed. The local release check built all four targets and verified every SHA-256 digest. No deployment was performed.
+
+### Fleet corrections in S² 0.6.1
+
+Selected service actions bind the verb through the catalog once and keep each native identifier intact for dispatch and per-item authorization. Tests cover SCM names with spaces, Shepherd mount paths, policy denial and control characters. The CLI selector grammar and protected service checks remain in force.
+
+Guix now exposes its system package profile and gives declarative guidance for package previews. Guix and NixOS media setup plans describe the required configuration change. Previewing these operations does not edit a system declaration or enable an imperative installer.
+
+The Windows workspace run passed 833 tests with one live pipe test ignored by default. Formatting, strict workspace Clippy, cross-target Clippy and the four release builds passed. Deployment uses the separately published artifacts.

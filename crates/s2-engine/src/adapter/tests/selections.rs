@@ -196,6 +196,58 @@ fn services(
 }
 
 #[test]
+fn native_service_keys_are_data_and_keep_individual_policy_checks() {
+    for id in [
+        "AMD Crash Defender Service",
+        "file-system-/boot/efi",
+        "name.with.dots",
+        "literal[1]",
+    ] {
+        let (engine, spy) = services(&[id], None);
+        let preview = engine
+            .execute_str("service.inventory where status=down plan start")
+            .unwrap();
+        let S2Response::SelectionActionReceipt(receipt) = preview else {
+            panic!()
+        };
+        assert_eq!(receipt.items[0].key, id);
+        assert_eq!(receipt.items[0].steps[0].entity_id, id);
+        assert_eq!(receipt.attempted_count, 0);
+        let mut p = engine.policy();
+        let key = if id.contains('.') {
+            format!("system.service[{id}].start")
+        } else {
+            format!("system.service/{id}.start")
+        };
+        p.overrides
+            .entry(key)
+            .or_default()
+            .set_verb(PolicyVerb::Run, Some(TrustRing::Off));
+        engine.set_policy(p);
+        assert!(matches!(
+            engine.execute_str(START),
+            Err(S2Error::PolicyDenied(_))
+        ));
+        assert!(spy.dispatches.lock().unwrap().is_empty());
+        let (engine, spy) = services(&[id], None);
+        assert!(!engine.execute_str(START).unwrap().action_failed());
+        assert_eq!(*spy.dispatches.lock().unwrap(), [format!("{id} start")]);
+    }
+    let (engine, spy) = services(&["a", "bad\nname"], None);
+    assert!(engine.execute_str(START).is_err());
+    assert!(spy.dispatches.lock().unwrap().is_empty());
+    let (engine, spy) = services(
+        &["file-system-/boot/efi", "AMD Crash Defender Service", "koi"],
+        None,
+    );
+    let err = engine
+        .execute_str("service.inventory where status=down plan restart")
+        .unwrap_err();
+    assert!(err.to_string().contains("protected service koi"), "{err}");
+    assert!(spy.dispatches.lock().unwrap().is_empty());
+}
+
+#[test]
 fn service_preflight_prevents_all_effects() {
     for (id, verb) in [
         ("s2", "stop"),

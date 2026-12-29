@@ -25,16 +25,24 @@ impl Selection<'_> {
             .collection
             .as_deref()
             .ok_or_else(|| error("missing service collection"))?;
-        let subject = NamespacePath::parse(&format!("{collection}[{id}]")).map_err(error)?;
         let binding = Catalog::binding(collection, TargetCardinality::KeyedItem, &step.verb)
             .ok_or_else(|| error("missing keyed service action"))?;
-        let path = binding.target(&subject).map_err(error)?;
-        if binding.action != step.action_path.canonical || path.item_key.as_deref() != Some(id) {
+        // The parser already validated the catalog action. A selected native
+        // identity is data (including SCM spaces and Shepherd mount paths),
+        // never command text. Check both the catalog and per-item ceilings.
+        if binding.action != step.action_path.canonical
+            || step.action_path.item_key.as_deref() != Some("k")
+            || step.action_path.member.as_deref() != Some(step.verb.as_str())
+        {
             return Err(error("ambiguous service binding"));
         }
-        self.check(&path.canonical, self.effect())?;
+        if id.chars().any(char::is_control) {
+            return Err(error("invalid service identity"));
+        }
+        let path = NamespacePath::item_policy_key(collection, id, Some(&step.verb));
+        self.check(&path, self.effect())?;
         let verb = ServiceVerb::parse(&step.verb).ok_or_else(|| error("invalid service verb"))?;
-        Ok((path.canonical, verb))
+        Ok((path, verb))
     }
 
     pub(super) fn services(&self, query: &WireQuery) -> Result<Receipt, S2Error> {

@@ -767,8 +767,13 @@ fn build_ffmpeg_item(probe: &LinuxSetupProbe, elev: &str) -> SetupCheckItem {
         };
     }
 
-    let (requires_elevation, native_commands, config_snippet) =
-        distro_package_install(probe, elev, "ffmpeg", "pkgs.ffmpeg");
+    let (requires_elevation, native_commands, config_snippet) = if probe.init_system == "shepherd"
+        && (probe.os_release_id == "guix" || probe.distro.to_ascii_lowercase().contains("guix"))
+    {
+        (true, Vec::new(), Some("On Guix System, add ffmpeg to the packages field of operating-system and review guix system reconfigure for your system definition.".into()))
+    } else {
+        distro_package_install(probe, elev, "ffmpeg", "pkgs.ffmpeg")
+    };
 
     SetupCheckItem {
         id: "media.ffmpeg".to_owned(),
@@ -1667,6 +1672,24 @@ mod tests {
         assert_eq!(
             ffmpeg.native_commands,
             vec!["sudo rpm-ostree install ffmpeg"]
+        );
+    }
+
+    #[test]
+    fn guix_media_guidance_never_offers_an_imperative_install() {
+        let probe = LinuxSetupProbe {
+            os_release_id: "guix".into(),
+            init_system: "shepherd".into(),
+            has_ffmpeg: false,
+            ..base_probe()
+        };
+        let item = build_ffmpeg_item(&probe, "sudo");
+        assert_eq!(item.status, SetupItemStatus::optional);
+        assert!(!item.auto_applicable && item.native_commands.is_empty());
+        assert!(
+            item.config_snippet
+                .unwrap()
+                .contains("guix system reconfigure")
         );
     }
 

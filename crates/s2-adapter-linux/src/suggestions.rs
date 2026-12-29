@@ -21,7 +21,7 @@ fn recommend(manager: &PackageManagerInfo, p: &Signals) -> Vec<PackageSuggestion
     let backend = manager.name.as_str();
     if !matches!(
         backend,
-        "apt" | "pacman" | "apk" | "xbps" | "rpm-ostree" | "nix"
+        "apt" | "pacman" | "apk" | "xbps" | "rpm-ostree" | "nix" | "guix"
     ) {
         return Vec::new();
     }
@@ -156,6 +156,18 @@ fn media(manager: &PackageManagerInfo) -> Vec<PackageSuggestion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guix_media_suggestions_are_advisory_only() {
+        let managers =
+            packages::detect_package_managers_from_signals(&packages::PackageProbeSignals {
+                is_guix_system: true,
+                ..Default::default()
+            });
+        let rows = recommend(&managers[0], &Signals::default());
+        assert_eq!(rows[0].id, "media-codecs");
+        assert!(!rows[0].installable);
+    }
 
     #[test]
     fn optional_helpers_follow_session_device_and_manager_evidence() {

@@ -42,6 +42,18 @@ fn resolve_head(head: &str) -> Result<String, String> {
         .ok_or_else(|| format!("unknown resource '{head}'"))
 }
 impl NamespacePath {
+    /// Per-item policy address for an already bound collection and member.
+    /// An inventory key may contain native characters outside the CLI grammar.
+    /// Use the original key for dispatch, never parse this address as a command.
+    pub fn item_policy_key(collection: &str, key: &str, member: Option<&str>) -> String {
+        match member {
+            Some(m) if key.contains('.') => format!("{collection}[{key}].{m}"),
+            None if key.contains('.') => format!("{collection}[{key}]"),
+            Some(m) => format!("{collection}/{key}.{m}"),
+            None => format!("{collection}/{key}"),
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         let path = Self::parse_selector(raw)?;
         Catalog::resolve(&path).ok_or_else(|| format!("unknown resource '{raw}'"))?;
@@ -101,12 +113,7 @@ impl NamespacePath {
                 ));
             };
 
-            let canonical = match &member {
-                Some(m) if item_key.contains('.') => format!("{collection}[{item_key}].{m}"),
-                None if item_key.contains('.') => format!("{collection}[{item_key}]"),
-                Some(m) => format!("{collection}/{item_key}.{m}"),
-                None => format!("{collection}/{item_key}"),
-            };
+            let canonical = Self::item_policy_key(&collection, &item_key, member.as_deref());
             return Ok(Self {
                 canonical,
                 collection: Some(collection),
@@ -141,12 +148,7 @@ impl NamespacePath {
             }
 
             let item_key = raw_key.to_owned();
-            let canonical = match &member {
-                Some(m) if item_key.contains('.') => format!("{collection}[{item_key}].{m}"),
-                None if item_key.contains('.') => format!("{collection}[{item_key}]"),
-                Some(m) => format!("{collection}/{item_key}.{m}"),
-                None => format!("{collection}/{item_key}"),
-            };
+            let canonical = Self::item_policy_key(&collection, &item_key, member.as_deref());
             return Ok(Self {
                 canonical,
                 collection: Some(collection),

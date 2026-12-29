@@ -76,6 +76,7 @@ const C_LOCALE_ENV: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANG", "C")];
 pub struct PackageProbeSignals {
     pub has_rpm_ostree: bool,
     pub is_nixos: bool,
+    pub is_guix_system: bool,
     pub has_apt: bool,
     pub has_pacman: bool,
     pub has_apk: bool,
@@ -88,7 +89,7 @@ pub struct PackageProbeSignals {
 
 /// Pure deterministic mapping from [`PackageProbeSignals`] to detected [`PackageManagerInfo`]s.
 ///
-/// Primary managers are ordered with atomic/declarative ecosystems first (`rpm-ostree`, `nix`),
+/// Primary managers are ordered with atomic/declarative ecosystems first (`rpm-ostree`, `guix`, `nix`),
 /// followed by imperative ecosystems (`apt`, `pacman`, `apk`, `xbps`), and secondary `flatpak`
 /// appended whenever present alongside the host OS manager.
 pub fn detect_package_managers_from_signals(sig: &PackageProbeSignals) -> Vec<PackageManagerInfo> {
@@ -109,6 +110,17 @@ pub fn detect_package_managers_from_signals(sig: &PackageProbeSignals) -> Vec<Pa
         });
     }
 
+    if sig.is_guix_system {
+        out.push(PackageManagerInfo {
+            name: "guix".into(),
+            paradigm: PackageParadigm::Declarative,
+            supports_query: true,
+            supports_updates_check: false,
+            supports_upgrade: false,
+            supports_install_remove: false,
+            detail: Some("Guix System uses a declarative system profile. Review the operating-system definition and channels before guix system reconfigure.".into()),
+        });
+    }
     if sig.is_nixos {
         out.push(PackageManagerInfo {
             name: "nix".into(),
@@ -216,6 +228,8 @@ pub fn probe_package_signals() -> PackageProbeSignals {
         PackageProbeSignals {
             has_rpm_ostree,
             is_nixos,
+            is_guix_system: Path::new("/run/current-system/profile/bin/guix").is_file()
+                && InitSystem::detect() == InitSystem::Shepherd,
             has_apt,
             has_pacman,
             has_apk,
@@ -1159,6 +1173,43 @@ pub fn probe_firmware_updates() -> Vec<FirmwareUpdateItem> {
 // LIVE PACKAGE INVENTORY & READ-ONLY UPDATE QUERIES
 // ============================================================================
 
+/// Guix pads four tab-separated fields. A package may have multiple outputs.
+#[cfg(any(unix, test))]
+fn parse_guix_profile(text: &str, arch: &str) -> Result<Vec<PackageRecord>, S2Error> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = line.split('\t').map(str::trim);
+            let (name, version, output, store) = (
+                fields.next().unwrap_or_default(),
+                fields.next().unwrap_or_default(),
+                fields.next().unwrap_or_default(),
+                fields.next().unwrap_or_default(),
+            );
+            if [name, version, output].contains(&"")
+                || !store.starts_with("/gnu/store/")
+                || fields.next().is_some()
+            {
+                return Err(S2Error::Adapter(
+                    "Invalid Guix system profile record".into(),
+                ));
+            }
+            Ok(PackageRecord {
+                id: format!("guix:{name}:{output}:{version}"),
+                name: name.into(),
+                version: version.into(),
+                manager: "guix".into(),
+                arch: arch.into(),
+                available_version: None,
+                security: false,
+                update_available: false,
+                summary: String::new(),
+                origin: "declarative".into(),
+            })
+        })
+        .collect()
+}
+
 /// Lists installed software packages across detected host package managers (`system.package.inventory`).
 pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
     let sig = probe_package_signals();
@@ -1167,7 +1218,7 @@ pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
         return Err(S2Error::CapabilityUnavailable {
             namespace: "system.package.inventory".into(),
             host: "linux".into(),
-            reason: "no supported Linux package manager (`apt`, `pacman`, `apk`, `xbps`, `rpm-ostree`, `nix`, `flatpak`) found on PATH".into(),
+            reason: "no supported Linux package manager (`apt`, `pacman`, `apk`, `xbps`, `rpm-ostree`, `guix`, `nix`, `flatpak`) found".into(),
             siblings: vec!["system.package.manager.inventory".into()],
         });
     }
@@ -1368,6 +1419,25 @@ pub fn list_installed_packages() -> Result<Vec<PackageRecord>, S2Error> {
                             }
                         }
                     }
+                }
+                "guix" => {
+                    let result = run_pkg_cmd(
+                        "/run/current-system/profile/bin/guix",
+                        &["package", "-p", "/run/current-system/profile", "-I"],
+                        C_LOCALE_ENV,
+                        PKG_QUERY_TIMEOUT,
+                        MAX_PKG_OUTPUT_BYTES,
+                    )
+                    .map_err(S2Error::Adapter)?;
+                    if !result.success {
+                        return Err(S2Error::Adapter(
+                            "Cannot read the Guix system profile".into(),
+                        ));
+                    }
+                    all.extend(parse_guix_profile(
+                        &String::from_utf8_lossy(&result.stdout),
+                        arch,
+                    )?);
                 }
                 "nix" => {
                     if command_in_path("nix-store") {
@@ -1618,9 +1688,15 @@ pub fn plan_package_action(
         } else {
             format!(" (requested: {})", validated_pkgs.join(", "))
         };
-        let reason = format!(
-            "NixOS manages packages declaratively and refuses imperative `system.package.{norm}`{pkg_hint}; edit `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch`"
-        );
+        let reason = if primary.name == "guix" {
+            format!(
+                "Guix System refuses imperative `system.package.{norm}`{pkg_hint}. Review the configured channels and operating-system packages before guix system reconfigure."
+            )
+        } else {
+            format!(
+                "NixOS manages packages declaratively and refuses imperative `system.package.{norm}`{pkg_hint}; edit `/etc/nixos/configuration.nix` (or flake) and run `sudo nixos-rebuild switch`"
+            )
+        };
         return Ok(PackageActionPlan {
             action: norm,
             manager: primary.name.clone(),
@@ -1973,10 +2049,10 @@ pub fn execute_package_action_with_managers(
                     "packages": plan.packages,
                 })),
                 message: format!("[dry-run] {reason}"),
-                native_action: Some(
-                    "Edit /etc/nixos/configuration.nix && sudo nixos-rebuild switch".into(),
-                ),
-                inspect_cmd: Some("s2 get packages.managers".into()),
+                native_action: (plan.manager == "nix").then(|| {
+                    "Edit /etc/nixos/configuration.nix && sudo nixos-rebuild switch".into()
+                }),
+                inspect_cmd: Some("s2 package.manager.inventory".into()),
             });
         }
         return Err(S2Error::CapabilityUnavailable {
@@ -2199,6 +2275,7 @@ pub fn build_update_tracks(managers: &[PackageManagerInfo], has_fwupd: bool) -> 
         Some("nix") => {
             tracks.push("declarative-nixos".into());
         }
+        Some("guix") => tracks.push("declarative-guix".into()),
         Some("flatpak") => {
             tracks.push("flatpak".into());
         }
@@ -2278,10 +2355,7 @@ pub fn assemble_system_update_status(
         .first()
         .is_some_and(|m| m.paradigm == PackageParadigm::Declarative)
     {
-        Some(
-            "Declarative NixOS host; manage system updates via `/etc/nixos/configuration.nix` (or flake) and `sudo nixos-rebuild switch`."
-                .into(),
-        )
+        managers.first().and_then(|m| m.detail.clone())
     } else if let Some(first_reason) = reboot_reasons.first() {
         Some(first_reason.clone())
     } else {
@@ -2557,8 +2631,11 @@ pub fn plan_system_update_steps(
     let primary = managers.first();
     if primary.is_some_and(|m| m.paradigm == PackageParadigm::Declarative) {
         return Err(S2Error::CapabilityUnavailable {
-            namespace: "system.update.install".into(), host: host.to_owned(),
-            reason: "NixOS requires declarative updates via nixos-rebuild. No imperative update is planned.".into(),
+            namespace: "system.update.install".into(),
+            host: host.to_owned(),
+            reason: primary
+                .and_then(|m| m.detail.clone())
+                .unwrap_or_else(|| "Declarative host. No imperative update is planned.".into()),
             siblings: vec!["system.update.check".into()],
         });
     }
@@ -3014,6 +3091,35 @@ fn run_pkg_cmd_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guix_profile_and_plans_stay_declarative() {
+        let guix = detect_package_managers_from_signals(&PackageProbeSignals {
+            is_guix_system: true,
+            has_flatpak: true,
+            ..Default::default()
+        });
+        assert_eq!(guix[0].name, "guix");
+        let rows = parse_guix_profile(
+            "tool  \t1.0 \tout\t/gnu/store/test\ntool\t1.0\tdoc\t/gnu/store/docs",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(rows[0].name, "tool");
+        assert_ne!(rows[0].id, rows[1].id);
+        assert!(parse_guix_profile("truncated", "x86_64").is_err());
+        for verb in ["refresh", "upgrade"] {
+            let call = |dry| {
+                execute_package_action_with_managers(&guix, false, "host", true, verb, &[], dry)
+            };
+            let plan = call(true).unwrap();
+            assert!(plan.message.contains("Guix System") && plan.native_action.is_none());
+            assert!(matches!(
+                call(false),
+                Err(S2Error::CapabilityUnavailable { .. })
+            ));
+        }
+    }
 
     #[test]
     fn detect_package_managers_covers_all_six_ecosystems_plus_flatpak() {

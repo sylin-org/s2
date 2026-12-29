@@ -230,6 +230,22 @@ where
     }
 
     if setup_opts.media_codecs {
+        // Declarative profiles expose a manual configuration preview. A live
+        // request still has to pass the suggestion installer eligibility gate.
+        if !live
+            && report
+                .items
+                .iter()
+                .any(|i| i.id == "media.ffmpeg" && i.config_snippet.is_some() && !i.auto_applicable)
+        {
+            let line = if as_json {
+                render::render_json(&S2Response::Setup(report), compact)
+            } else {
+                render::render_setup(&report)
+            };
+            let _ = writeln!(stdout, "{line}");
+            return ExitCode::SUCCESS;
+        }
         if report
             .items
             .iter()
