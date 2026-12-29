@@ -751,8 +751,10 @@ async fn contract_display_terminal_error_retires_sender_before_late_join() {
     }
     for mut sub in held {
         assert!(matches!(
-            sub.rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Closed)
+            tokio::time::timeout(Duration::from_secs(2), sub.rx.recv())
+                .await
+                .unwrap(),
+            Err(broadcast::error::RecvError::Closed)
         ));
     }
 }
