@@ -5559,6 +5559,54 @@ async fn lan_wol_cache_wake_endpoint_and_opportunistic_learning() {
 }
 
 #[tokio::test]
+async fn hostname_preview_explains_mesh_denial_and_rechecks_a_narrow_grant() {
+    let engine = Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)));
+    let member =
+        spawn_router(build_router(engine.clone()).layer(axum::Extension(Ingress(TrustRing::Mesh))))
+            .await;
+    let headers = [("Content-Type", "application/json")];
+    let preview = r#"{"cmd":"plan set hostname new-node"}"#;
+    let apply = r#"{"cmd":"set hostname new-node"}"#;
+    let post = |cmd| http_request(member.addr, "POST", "/api/v1/s2", &headers, Some(cmd));
+
+    let plan = post(preview).await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let body: Value = serde_json::from_str(&plan.body).unwrap();
+    assert_eq!(body["outcome"], "planned_dry_run");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum allowed ring: `local`")
+    );
+    let denied = post(apply).await;
+    assert_eq!(denied.status, 403);
+    let body: Value = serde_json::from_str(&denied.body).unwrap();
+    assert_eq!(body["caller_ring"], "mesh");
+    assert_eq!(body["required_ring"], "local");
+    assert_eq!(body["verb"], "write");
+
+    let default_policy = engine.policy();
+    let mut policy = default_policy.clone();
+    policy
+        .overrides
+        .entry("system.host.name".into())
+        .or_default()
+        .write = Some(TrustRing::Mesh);
+    engine.set_policy(policy);
+    let plan = post(preview).await;
+    assert_eq!(plan.status, 200);
+    assert!(!plan.body.contains("blocked"));
+    let applied = post(apply).await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    let body: Value = serde_json::from_str(&applied.body).unwrap();
+    assert_eq!(body["outcome"], "applied");
+    assert!(!body["message"].as_str().unwrap().contains("restart"));
+    engine.set_policy(default_policy);
+    assert_eq!(post(apply).await.status, 403);
+}
+
+#[tokio::test]
 async fn trusted_mesh_ops_posture_allows_mesh_reboot_and_rejects_lan() {
     let koi = KoiSpaceSummary {
         connected: true,

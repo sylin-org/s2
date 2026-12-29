@@ -39,12 +39,10 @@ fn read_freebsd_hostname() -> Result<String, S2Error> {
 pub fn plan_freebsd_set_hostname(current: &str, target: &str) -> NamespaceReceipt {
     let native_action = format!("hostname {target} && sysrc hostname=\"{target}\"");
     let message = if current == target {
-        format!(
-            "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
-        )
+        format!("Host is already named `{target}`. No change required.")
     } else {
         format!(
-            "Dry-run plan: would rename FreeBSD host `{current}` -> `{target}` via `{native_action}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            "Would rename FreeBSD host `{current}` -> `{target}` via `{native_action}`. Requires elevation. Discovery may take time to reflect the new name."
         )
     };
     NamespaceReceipt {
@@ -99,7 +97,7 @@ pub(crate) fn set_system_name(
             elapsed_ms: 0,
             previous: Some(json!(current)),
             current: Some(json!(target)),
-            message: format!("Host is already named `{target}`; no change required."),
+            message: format!("Host is already named `{target}`. No change required."),
             native_action: Some(native_action),
             inspect_cmd: Some("s2 get system.host.name".into()),
         });
@@ -137,7 +135,7 @@ pub(crate) fn set_system_name(
         previous: Some(json!(current)),
         current: Some(json!(target)),
         message: format!(
-            "Renamed FreeBSD host `{current}` -> `{target}` via `{native_action}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            "Renamed FreeBSD host `{current}` -> `{target}` via `{native_action}`. Discovery may take time to reflect the new name."
         ),
         native_action: Some(native_action),
         inspect_cmd: Some("s2 get system.host.name".into()),

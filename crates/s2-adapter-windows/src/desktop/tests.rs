@@ -480,6 +480,7 @@ fn system_name_get_dry_run_set_and_rfc1123_validation() {
         "expected reboot notice in message: {}",
         receipt.message
     );
+    assert!(!receipt.message.contains("Koi"));
     // Hostname MUST remain unchanged after dry-run
     assert_eq!(crate::host::read_hostname(), before);
 

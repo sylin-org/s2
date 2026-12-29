@@ -38,19 +38,15 @@ impl HostAdapter for FixtureAdapter {
         } else {
             "applied"
         };
-        let message = if dry_run && is_noop {
-            format!(
-                "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
-            )
+        let message = if is_noop {
+            format!("Host is already named `{target}`. No change required.")
         } else if dry_run {
             format!(
-                "Dry-run plan: would rename host `{current_name}` -> `{target}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+                "Would rename host `{current_name}` -> `{target}`. Requires elevation. Discovery may take time to reflect the new name."
             )
-        } else if is_noop {
-            format!("Host is already named `{target}`; no change required.")
         } else {
             format!(
-                "Renamed host `{current_name}` -> `{target}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+                "Renamed host `{current_name}` -> `{target}`. Discovery may take time to reflect the new name."
             )
         };
         Ok(NamespaceReceipt {

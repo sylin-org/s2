@@ -637,9 +637,7 @@ impl S2Engine {
                 dry,
             } => match (Catalog::owner(node).name, node.shape) {
                 ("host", Shape::Control) if node.path == "system.host.name" && blob.is_none() => {
-                    self.adapter
-                        .rename_host(&crate::intent::HostName::parse(args)?, dry)
-                        .map(S2Response::NamespaceReceipt)
+                    self.rename_host(node.path, args, dry)
                 }
                 ("desktop", Shape::Control) => self.write_control(path, args, blob, dry),
                 _ => Err(err(path, "Property is not writable")),

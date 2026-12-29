@@ -5603,6 +5603,69 @@ async fn console_reads_vts_formats_reconciliation_and_watch_stream() {
 }
 
 #[test]
+fn hostname_preview_obeys_read_policy_and_reports_live_blockers() {
+    use s2_spec::{NamespaceRule, PolicyPosture};
+
+    let engine = fixture_engine();
+    let mesh = engine.for_caller(TrustRing::Mesh, false);
+    let preview = |caller: &S2Engine| {
+        let S2Response::NamespaceReceipt(r) =
+            caller.execute_str("plan set hostname new-node").unwrap()
+        else {
+            panic!("expected hostname preview")
+        };
+        assert!(r.dry_run);
+        assert_eq!(r.outcome, "planned_dry_run");
+        r.message
+    };
+    let apply = "set hostname new-node";
+    assert!(preview(&mesh).contains("maximum allowed ring: `local`"));
+    assert!(matches!(
+        mesh.execute_str(apply),
+        Err(S2Error::PolicyDenied(_))
+    ));
+
+    let mut policy = CapabilityPolicy::for_posture(PolicyPosture::TrustedMeshOps);
+    engine.set_policy(policy.clone());
+    assert!(!preview(&mesh).contains("blocked"));
+    let locked = engine.for_caller(TrustRing::Mesh, true);
+    assert!(preview(&locked).contains("read-only"));
+    assert!(locked.execute_str(apply).is_err());
+
+    policy.overrides.insert(
+        "system.host.name".into(),
+        NamespaceRule {
+            read: Some(TrustRing::Lan),
+            write: Some(TrustRing::Lan),
+            ..Default::default()
+        },
+    );
+    engine.set_policy(policy.clone());
+    let lan = engine.for_caller(TrustRing::Lan, false);
+    assert!(preview(&lan).contains("unverified"));
+    assert!(matches!(
+        lan.execute_str(apply),
+        Err(S2Error::PolicyDenied(_))
+    ));
+
+    let rule = policy.overrides.get_mut("system.host.name").unwrap();
+    rule.write = Some(TrustRing::Off);
+    engine.set_policy(policy.clone());
+    assert!(preview(&mesh).contains("disabled"));
+    assert!(matches!(
+        mesh.execute_str(apply),
+        Err(S2Error::PolicyDenied(_))
+    ));
+
+    policy.overrides.get_mut("system.host.name").unwrap().read = Some(TrustRing::Local);
+    engine.set_policy(policy);
+    assert!(matches!(
+        mesh.execute_str("plan set hostname new-node"),
+        Err(S2Error::PolicyDenied(_))
+    ));
+}
+
+#[test]
 fn system_name_get_set_moniker_noop_validation_and_ask() {
     let engine = S2Engine::isolated(Arc::new(FixtureAdapter));
 
@@ -5660,7 +5723,9 @@ fn system_name_get_set_moniker_noop_validation_and_ask() {
                 assert_eq!(rec.current, Some(serde_json::json!("new-node")));
                 assert_eq!(rec.inspect_cmd, Some(format!("s2 get {}", rec.namespace)));
                 assert!(rec.native_action.is_some());
-                assert!(rec.message.contains("mDNS"));
+                assert!(rec.message.contains("Discovery"));
+                assert!(!rec.message.contains("restart"));
+                assert!(!rec.message.contains("blocked"));
             }
             other => panic!("expected NamespaceReceipt for `{cmd}`, got {other:?}"),
         }

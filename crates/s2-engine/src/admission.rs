@@ -369,7 +369,7 @@ pub fn check_pipeline_policy(
     Ok(())
 }
 
-fn check_mutation_policy(
+pub(crate) fn check_mutation_policy(
     engine: &S2Engine,
     namespace: &str,
     verb: PolicyVerb,

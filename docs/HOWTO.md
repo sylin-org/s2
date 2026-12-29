@@ -253,6 +253,29 @@ s2 update plan install scope=software
 s2 update plan install scope=security
 ```
 
+### Previewing a hostname change
+
+```sh
+s2 fleet/node-a plan set hostname node-b
+```
+
+The destination checks read access for the preview. A successful plan can still
+say **Live rename blocked**. The default `trusted_mesh` posture allows verified
+members to preview the hostname change and reserves the write for local callers.
+The target checks authorization again when it receives the live command.
+
+To keep the policy unchanged, run `s2 set hostname node-b` in an elevated shell
+on the target. For delegated administration, a local operator can set just the
+`system.host.name` write ceiling to `mesh` in [policy settings](../SECURITY.md).
+That grants the write to **all verified mesh callers**. OS permissions, the
+daemon's safety lock and platform restrictions still apply.
+
+Check the active name locally with `s2 get hostname`. On Windows, reboot to
+activate a pending rename. On NixOS, apply the declarative change shown by the
+plan. Allow time for discovery to refresh, then try `s2 fleet/node-b hostname`
+from a peer. See the [hostname review](findings/hostname-mutation-review.md)
+for the policy and discovery checks.
+
 ### Interpreting update results
 
 Preview the scope on the target host. On Windows, `software` requires winget and excludes Windows Update. The `all` scope dispatches Windows Update requests. Dispatch alone leaves the job `incomplete` and suppresses automatic restart. Verify installation in Windows Update. On FreeBSD, `software` runs pkg and `all` also requires a successful freebsd-update track. FreeBSD supports security review with a dry run. Neither platform supports firmware-only requests. On NixOS use the declarative workflow. Executable plans use the same ordered tracks for preview and execution. A failed step stops the job and prevents an automatic reboot. Job history lasts only for the lifetime of the running instance.

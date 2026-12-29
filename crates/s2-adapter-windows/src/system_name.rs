@@ -63,12 +63,10 @@ pub(super) fn set_system_name(
             .filter(|s| !s.is_empty());
         let prev_display = prev.as_deref().unwrap_or("localhost");
         let message = if prev.as_deref() == Some(target.as_str()) {
-            format!(
-                "Dry-run plan: host is already named `{target}`; no change required (reboot required for full Windows DNS hostname convergence when renaming)"
-            )
+            format!("Host is already named `{target}`. No change required.")
         } else {
             format!(
-                "Dry-run plan: would rename Windows host `{prev_display}` -> `{target}` via `{native_action}` (requires Administrator elevation; reboot required for full Windows DNS hostname convergence and mDNS/Koi re-registration)"
+                "Would rename Windows host `{prev_display}` -> `{target}` via `{native_action}`. Requires Administrator elevation. Windows needs a reboot to activate the new name."
             )
         };
         return Ok(NamespaceReceipt {
@@ -99,7 +97,7 @@ pub(super) fn set_system_name(
             elapsed_ms: 0,
             previous: Some(serde_json::json!(current)),
             current: Some(serde_json::json!(target)),
-            message: format!("Host is already named `{target}`; no change required."),
+            message: format!("Host is already named `{target}`. No change required."),
             native_action: Some(native_action),
             inspect_cmd: Some("s2 get system.host.name".into()),
         });
@@ -119,7 +117,7 @@ pub(super) fn set_system_name(
         previous: Some(serde_json::json!(current)),
         current: Some(serde_json::json!(target)),
         message: format!(
-            "Updated Windows physical DNS hostname `{current}` -> `{target}`; reboot required for full Windows DNS hostname convergence and mDNS/Koi re-registration"
+            "Windows accepted the rename from `{current}` to `{target}`. A reboot is required to activate the new name."
         ),
         native_action: Some(native_action),
         inspect_cmd: Some("s2 get system.host.name".into()),

@@ -142,7 +142,8 @@ fn system_name_capability_dry_run_planning_and_validation() {
         planned.inspect_cmd.as_deref(),
         Some("s2 get system.host.name")
     );
-    assert!(planned.message.contains("mDNS"));
+    assert!(planned.message.contains("Discovery"));
+    assert!(!planned.message.contains("restart"));
 
     for raw_path in ["system.host.name", "hostname"] {
         assert_eq!(

@@ -93,15 +93,13 @@ pub(crate) fn set_system_name_with_context(
     if dry_run {
         let message = if is_declarative {
             format!(
-                "Dry-run plan (NixOS declarative): set `networking.hostName = \"{target}\";` in /etc/nixos/configuration.nix and run `sudo nixos-rebuild switch` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+                "NixOS manages hostnames declaratively. Set `networking.hostName = \"{target}\";` in /etc/nixos/configuration.nix and run `sudo nixos-rebuild switch`. Discovery may take time to reflect the new name."
             )
         } else if current == target {
-            format!(
-                "Dry-run plan: host is already named `{target}`; no change required (mDNS/Koi identity unchanged)"
-            )
+            format!("Host is already named `{target}`. No change required.")
         } else {
             format!(
-                "Dry-run plan: would rename host `{current}` -> `{target}` via `{native_action}` (requires elevation; restart S² daemon / Koi to re-register mDNS & mesh identity)"
+                "Would rename host `{current}` -> `{target}` via `{native_action}`. Requires elevation. Discovery may take time to reflect the new name."
             )
         };
         return Ok(NamespaceReceipt {
@@ -142,7 +140,7 @@ pub(crate) fn set_system_name_with_context(
             elapsed_ms: 0,
             previous: Some(json!(current)),
             current: Some(json!(target)),
-            message: format!("Host is already named `{target}`; no change required."),
+            message: format!("Host is already named `{target}`. No change required."),
             native_action: Some(native_action),
             inspect_cmd: Some("s2 get system.host.name".into()),
         });
@@ -231,7 +229,7 @@ pub(crate) fn set_system_name_with_context(
         previous: Some(json!(current)),
         current: Some(json!(target)),
         message: format!(
-            "Renamed host `{current}` -> `{target}` (restart S² daemon / Koi to re-register mDNS & mesh identity)"
+            "Renamed host `{current}` -> `{target}`. Discovery may take time to reflect the new name."
         ),
         native_action: Some(native_action),
         inspect_cmd: Some("s2 get system.host.name".into()),

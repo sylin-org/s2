@@ -77,7 +77,20 @@ fn plan_linux_set_hostname_covers_systemd_openrc_runit_nixos_and_validation() {
         Some("hostnamectl set-hostname new-box")
     );
     assert_eq!(dry.inspect_cmd.as_deref(), Some("s2 get system.host.name"));
-    assert!(dry.message.contains("mDNS"));
+    assert!(dry.message.contains("Discovery"));
+    assert!(!dry.message.contains("restart"));
+
+    let nix_plan = set_system_name_with_context(
+        InitSystem::Systemd,
+        true,
+        "old-box",
+        "old-box",
+        &s2_engine::intent::HostName::parse(&["new-box".into()]).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(nix_plan.message.contains("networking.hostName"));
+    assert!(!nix_plan.message.contains("restart"));
 
     // 7. NixOS live mutation refuses honestly with declarative instructions
     let nix_err = set_system_name_with_context(

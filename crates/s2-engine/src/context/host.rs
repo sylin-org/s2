@@ -1,6 +1,41 @@
 use super::*;
 
 impl S2Engine {
+    pub(super) fn rename_host(
+        &self,
+        namespace: &str,
+        args: &[String],
+        dry: bool,
+    ) -> Result<S2Response, S2Error> {
+        let name = crate::intent::HostName::parse(args)?;
+        let mut receipt = self.adapter.rename_host(&name, dry)?;
+        if dry {
+            // Preview is a read. Explain live admission without granting or caching it.
+            // Match HTTP/MCP precedence: caller policy first, then the safety lock.
+            match crate::admission::check_mutation_policy(
+                self,
+                namespace,
+                PolicyVerb::Write,
+                self.caller_ring,
+                false,
+            ) {
+                Err(S2Error::PolicyDenied(denial)) => {
+                    receipt
+                        .message
+                        .push_str(&format!(" Live rename blocked because {}.", denial.message));
+                }
+                Err(other) => return Err(other),
+                Ok(()) if self.caller_read_only => {
+                    receipt
+                        .message
+                        .push_str(" Live rename blocked. This request is read-only.");
+                }
+                Ok(()) => {}
+            }
+        }
+        Ok(S2Response::NamespaceReceipt(receipt))
+    }
+
     pub(super) fn read_host(&self, read: Read<'_>) -> Result<S2Response, S2Error> {
         let Read {
             path,
