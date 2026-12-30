@@ -30,7 +30,7 @@ done
 if [ -z "${BINARY_PATH}" ]; then
   if [ "${SKIP_BUILD}" -eq 0 ]; then
     echo "Building S² release binary..."
-    (cd "${REPO_ROOT}" && cargo build --release -p s2-cli)
+    (cd "${REPO_ROOT}" && cargo build --release -p s2-node)
   fi
   BINARY_PATH="${REPO_ROOT}/target/release/s2"
 fi

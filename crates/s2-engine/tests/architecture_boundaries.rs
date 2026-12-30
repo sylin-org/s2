@@ -366,8 +366,8 @@ fn no_retired_sources_or_unrestricted_row_grants() {
         "s2-spec/src/namespace.rs",
         "s2-spec/src/manifest.rs",
         "s2-spec/src/schema.rs",
-        "s2-cli/src/render/domains.rs",
-        "s2-cli/src/render/namespaces.rs",
+        "s2-node/src/render/domains.rs",
+        "s2-node/src/render/namespaces.rs",
     ] {
         assert!(!crates.join(path).exists(), "{path}");
     }
@@ -419,11 +419,11 @@ fn safe_crates_forbid_unsafe_at_the_root() {
         "media",
         "web",
         "fleet",
-        "cli",
+        "node",
         "adapter-linux",
         "adapter-freebsd",
     ] {
-        let root = if name == "cli" { "main" } else { "lib" };
+        let root = if name == "node" { "main" } else { "lib" };
         let path = workspace().join(format!("crates/s2-{name}/src/{root}.rs"));
         let source = fs::read_to_string(&path).unwrap();
         assert!(
@@ -442,7 +442,11 @@ fn release_dependency_boundaries() {
         "x86_64-unknown-linux-musl",
         "x86_64-unknown-freebsd",
     ] {
-        for (package, minimal) in [("s2-engine", false), ("s2-cli", false), ("s2-engine", true)] {
+        for (package, minimal) in [
+            ("s2-engine", false),
+            ("s2-node", false),
+            ("s2-engine", true),
+        ] {
             let mut cargo = Command::new(env!("CARGO"));
             cargo.current_dir(workspace()).args([
                 "tree",
@@ -599,7 +603,7 @@ fn generic_consumers_do_not_dispatch_lists_of_resource_literals() {
     let mut files = vec![
         root.join("s2-engine/src/context/meta.rs"),
         root.join("s2-engine/src/adapter/inventory.rs"),
-        root.join("s2-cli/src/render/tables.rs"),
+        root.join("s2-node/src/render/tables.rs"),
     ];
     for file in fs::read_dir(root.join("s2-engine/src/linq_parser")).unwrap() {
         let file = file.unwrap().path();
@@ -777,7 +781,7 @@ fn semantic_routers_and_discovery_use_the_catalog_and_broker_requires_read_effec
         "s2-engine/src/admission.rs",
         "s2-spec/src/discovery.rs",
         "s2-engine/src/mcp.rs",
-        "s2-cli/src/main.rs",
+        "s2-node/src/main.rs",
         "s2-web/src/lib.rs",
     ] {
         let source = fs::read_to_string(crates.join(file)).unwrap();

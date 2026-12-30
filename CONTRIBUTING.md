@@ -9,7 +9,7 @@ Use Rust 1.92 or newer, Edition 2024, Cargo and Clippy. Windows uses MSVC. Linux
 ```sh
 git clone https://github.com/sylin-org/s2.git
 cd s2
-cargo build --locked -p s2-cli
+cargo build --locked -p s2-node
 ```
 
 ### Local LinqR development
@@ -32,14 +32,14 @@ Run the following from the repository root. Use the default parallel test runner
 Remove-Item Env:RUST_TEST_THREADS -ErrorAction SilentlyContinue
 cargo test -p s2-engine --test architecture_boundaries --locked
 cargo test --workspace --locked
-cargo test -p s2-cli --features history --locked
+cargo test -p s2-node --features history --locked
 cargo test -p s2-engine --no-default-features --locked
 cargo test -p s2-engine --features history --locked history
 cargo test -p s2-engine --test verify_rules --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p s2-engine --no-default-features --all-targets --locked -- -D warnings
-cargo clippy -p s2-cli --target x86_64-unknown-linux-musl --locked -- -D warnings
-cargo clippy -p s2-cli --target x86_64-unknown-freebsd --locked -- -D warnings
+cargo clippy -p s2-node --target x86_64-unknown-linux-musl --locked -- -D warnings
+cargo clippy -p s2-node --target x86_64-unknown-freebsd --locked -- -D warnings
 .\scripts\build-release.ps1 -Check
 ```
 

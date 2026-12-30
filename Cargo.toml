@@ -9,7 +9,7 @@ members = [
     "crates/s2-engine",
     "crates/s2-fleet",
     "crates/s2-web",
-    "crates/s2-cli",
+    "crates/s2-node",
 ]
 
 [workspace.package]

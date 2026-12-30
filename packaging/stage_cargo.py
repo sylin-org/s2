@@ -1,5 +1,4 @@
 """Prepare only tracked release sources for crates.io in a fresh directory."""
-import re
 import subprocess
 import sys
 import tarfile
@@ -33,10 +32,7 @@ def stage(revision, destination):
         package = path.read_text(encoding="utf8")
         parsed = tomllib.loads(package)["package"]
         name = parsed["name"]
-        if name == "s2-cli":
-            # The local package name is already owned by another project on crates.io.
-            package = package.replace('name = "s2-cli"', 'name = "sylin-s2"', 1)
-        else:
+        if name in workspace["dependencies"]:
             dep = workspace["dependencies"][name]
             if dep != {"path": member}:
                 raise ValueError(f"Unexpected local dependency {name}: {dep}")
@@ -50,9 +46,6 @@ def stage(revision, destination):
             )
         path.write_text(package, encoding="utf8")
     root.write_text(manifest, encoding="utf8")
-    lock = destination / "Cargo.lock"
-    lock.write_text(re.sub(r'^name = "s2-cli"$', 'name = "sylin-s2"',
-                           lock.read_text(encoding="utf8"), count=1, flags=re.M), encoding="utf8")
 
 
 if __name__ == "__main__":

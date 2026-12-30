@@ -596,7 +596,7 @@ The [engine](../crates/s2-engine/Cargo.toml) enables `media` and `fleet` by defa
 SQLite is opt-in. Build the feature, start a recorder, then read its journal from another terminal.
 
 ```sh
-cargo build --locked -p s2-cli --features history
+cargo build --locked -p s2-node --features history
 ./target/debug/s2 serve --read-only --history ./observations.db
 ./target/debug/s2 history --db ./observations.db --since 24h --json
 ./target/debug/s2 history --db ./observations.db --domain service.inventory

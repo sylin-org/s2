@@ -8,12 +8,13 @@ S² is a single executable for inspecting and operating Windows, Linux and FreeB
 
 Download a [native release](https://github.com/sylin-org/s2/releases) or use the
 [registry installation instructions](packaging/README.md#first-publication-and-installation)
-for `@sylin-org/s2` on npm and `sylin-s2` on crates.io. Both install the `s2` command.
+for `@sylin-org/s2` on npm and `s2-node` on crates.io. Both install the `s2` command.
+For Cargo releases through 0.6.3, use the original package name `sylin-s2`.
 
 Build from the repository root. Cargo fetches LinqR 0.4.0 and koi-wire 2.3.1 from crates.io. The [locked dependencies](Cargo.lock) are sufficient for a standalone checkout.
 
 ```sh
-cargo build --release --locked -p s2-cli
+cargo build --release --locked -p s2-node
 ```
 
 Run `target/release/s2` (`target\release\s2.exe` on Windows). The examples assume that executable is on your PATH.
@@ -102,7 +103,7 @@ Check the per-host outcomes before treating a fleet total as complete. See [flee
 | [s2-media](crates/s2-media/src/) | Optional capture, FFT, audio, image encoding and fMP4 pipelines |
 | [s2-fleet](crates/s2-fleet/src/) | Discovery, trust, fan-out, relay and Koi member calls |
 | [s2-web](crates/s2-web/src/) | HTTP, streaming and embedded console |
-| [s2-cli](crates/s2-cli/src/) | Executable, stdio transport, rendering and unattended operation |
+| [s2-node](crates/s2-node/src/) | Executable, stdio transport, rendering and unattended operation |
 | [Windows](crates/s2-adapter-windows/src/) | SCM, SetupAPI, DXGI, WASAPI and other Win32 providers |
 | [Linux](crates/s2-adapter-linux/src/) | Kernel filesystems, init systems and desktop providers |
 | [FreeBSD](crates/s2-adapter-freebsd/src/) | sysctl, ZFS, rc.d, sockstat and OSS |

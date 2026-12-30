@@ -13,8 +13,8 @@ Start with [the resource standard](docs/namespaces/STANDARD.md) and [the manifes
 | Doctor or explain | [Audit](crates/s2-engine/src/adapter/audit.rs) | [Correlation](crates/s2-engine/src/doctor_exec.rs) and [formal proofs](crates/s2-engine/tests/verify_rules.rs) |
 | Watch or capture | [Watch coordinator](crates/s2-engine/src/watch/) | [Media adapters](crates/s2-media/src/adapter.rs) and [pipelines](crates/s2-media/src/pipeline/) |
 | Peer call | [Fleet execution](crates/s2-engine/src/fleet_exec.rs) | [Trust](crates/s2-fleet/src/trust.rs), [Koi](crates/s2-fleet/src/koi/) and [member transport](crates/s2-fleet/src/member.rs) |
-| Interface | [CLI renderer](crates/s2-cli/src/render/), [HTTP](crates/s2-web/src/routes/) or [console](crates/s2-web/ui/) | [Shared MCP dispatcher](crates/s2-engine/src/mcp.rs) and [caller classification](crates/s2-web/src/auth.rs) |
-| Recorded observations | [History](crates/s2-engine/src/history.rs) | [CLI journal](crates/s2-cli/src/journal.rs), retention and live permit parity |
+| Interface | [CLI renderer](crates/s2-node/src/render/), [HTTP](crates/s2-web/src/routes/) or [console](crates/s2-web/ui/) | [Shared MCP dispatcher](crates/s2-engine/src/mcp.rs) and [caller classification](crates/s2-web/src/auth.rs) |
+| Recorded observations | [History](crates/s2-engine/src/history.rs) | [CLI journal](crates/s2-node/src/journal.rs), retention and live permit parity |
 
 ## Invariants to carry through a change
 

@@ -1,5 +1,5 @@
 [package]
-name = "s2-cli"
+name = "s2-node"
 description = "Single-binary Semantic Substrate CLI, Web Console, and MCP server for inspecting and operating Windows, Linux, and FreeBSD hosts."
 version.workspace = true
 edition.workspace = true

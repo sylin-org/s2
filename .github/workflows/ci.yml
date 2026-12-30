@@ -48,8 +48,8 @@ jobs:
       - name: Workspace Clippy
         run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
       - name: Linux musl Clippy
-        run: cargo clippy --locked --target x86_64-unknown-linux-musl -p s2-cli -p s2-adapter-linux --no-deps -- -D warnings
+        run: cargo clippy --locked --target x86_64-unknown-linux-musl -p s2-node -p s2-adapter-linux --no-deps -- -D warnings
       - name: Linux i686 musl Clippy
-        run: cargo clippy --locked --target i686-unknown-linux-musl -p s2-cli -p s2-adapter-linux --no-deps -- -D warnings
+        run: cargo clippy --locked --target i686-unknown-linux-musl -p s2-node -p s2-adapter-linux --no-deps -- -D warnings
       - name: FreeBSD Clippy
-        run: cargo clippy --locked --target x86_64-unknown-freebsd -p s2-cli -p s2-adapter-freebsd --no-deps -- -D warnings
+        run: cargo clippy --locked --target x86_64-unknown-freebsd -p s2-node -p s2-adapter-freebsd --no-deps -- -D warnings

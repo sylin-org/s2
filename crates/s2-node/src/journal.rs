@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 pub const USAGE: &str = "s2 history [--since 24h] [--domain RESOURCE] [--db PATH] [--json]";
 #[cfg(not(feature = "history"))]
-const ENABLE: &str = "History requires a build with --features history. Run cargo build --release -p s2-cli --features history.";
+const ENABLE: &str = "History requires a build with --features history. Run cargo build --release -p s2-node --features history.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {

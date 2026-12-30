@@ -725,27 +725,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "s2-cli"
-version = "0.6.3"
-dependencies = [
- "futures-util",
- "koi-wire",
- "libc",
- "linqr-fs",
- "linqr-wire",
- "s2-adapter-freebsd",
- "s2-adapter-linux",
- "s2-adapter-windows",
- "s2-engine",
- "s2-fleet",
- "s2-spec",
- "s2-web",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "s2-engine"
 version = "0.6.3"
 dependencies = [
@@ -795,6 +774,27 @@ dependencies = [
  "linqr-stream",
  "linqr-wire",
  "s2-spec",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "s2-node"
+version = "0.6.3"
+dependencies = [
+ "futures-util",
+ "koi-wire",
+ "libc",
+ "linqr-fs",
+ "linqr-wire",
+ "s2-adapter-freebsd",
+ "s2-adapter-linux",
+ "s2-adapter-windows",
+ "s2-engine",
+ "s2-fleet",
+ "s2-spec",
+ "s2-web",
  "serde",
  "serde_json",
  "tokio",

@@ -60,13 +60,18 @@ class PublicationTests(unittest.TestCase):
                 self.assertTrue(pkg["categories"])
                 readme_path = (crate_dir / pkg["readme"]).resolve()
                 self.assertTrue(readme_path.is_file(), f"Missing readme for {name}: {readme_path}")
-                if name == "sylin-s2":
-                    self.assertEqual(crate["bin"][0]["name"], "s2")
+                self.assertEqual(name, Path(member).name)
+                if name == "s2-node":
+                    self.assertEqual([target["name"] for target in crate["bin"]], ["s2"])
                 else:
                     dep = workspace["dependencies"][name]
                     self.assertEqual(dep["version"], "=" + ws_pkg["version"])
             self.assertEqual(names, set(p.CRATES))
-            lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf8"))
+            # git archive can apply the checkout's native line endings on Windows.
+            lock_text = (root / "Cargo.lock").read_text(encoding="utf8")
+            self.assertEqual(lock_text, subprocess.check_output(
+                ["git", "show", "HEAD:Cargo.lock"], encoding="utf8"))
+            lock = tomllib.loads(lock_text)
             locked = {pkg["name"] for pkg in lock["package"] if "source" not in pkg}
             self.assertEqual(locked, names)
 
@@ -168,8 +173,8 @@ class PublicationTests(unittest.TestCase):
             "https://index.crates.io/s2/-s/s2-spec",
         )
         self.assertEqual(
-            p.sparse_index_url("sylin-s2"),
-            "https://index.crates.io/sy/li/sylin-s2",
+            p.sparse_index_url("s2-node"),
+            "https://index.crates.io/s2/-n/s2-node",
         )
         with (patch.object(p, "VERSION", "0.4.1"), patch.object(p.time, "sleep"),
               patch.object(p, "fetch_text", side_effect=[

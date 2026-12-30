@@ -82,7 +82,7 @@ details including the verb, caller ring and required ring.
 | [Windows](../../crates/s2-adapter-windows/src/system_name.rs) | An accepted change retains `applied_pending_reboot`. A pending name is distinct from the active name. A no-op carries no new reboot recommendation. |
 
 An adapter receipt describes native command results. Inspect the active name
-with `s2 get hostname`. When enabled, the [S² mDNS publisher](../../crates/s2-cli/src/serve_cli.rs)
+with `s2 get hostname`. When enabled, the [S² mDNS publisher](../../crates/s2-node/src/serve_cli.rs)
 periodically rebuilds its card and can use the local membership ID. The
 [verified member path](../../crates/s2-fleet/src/member.rs) authenticates the
 destination separately. A successful peer lookup cannot prove that another

@@ -11,7 +11,7 @@ Canonical resource catalog, ten vertical bounded contexts, LinqR authorization p
 
 ## Usage
 
-`s2-spec` is a runtime-free schema and policy crate (no Tokio, HTTP, or OS adapters). Most users install the `s2` CLI via [`sylin-s2`](https://crates.io/crates/sylin-s2) or `@sylin-org/s2`; embed `s2-spec` directly when authoring custom S² adapters or typed `linqr-wire` clients.
+`s2-spec` is a runtime-free schema and policy crate (no Tokio, HTTP, or OS adapters). Install the `s2` CLI via [`s2-node`](https://crates.io/crates/s2-node) or `@sylin-org/s2`. Embed `s2-spec` directly when authoring custom S² adapters or typed `linqr-wire` clients.
 
 ## Links
 

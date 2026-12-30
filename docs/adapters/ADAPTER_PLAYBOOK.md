@@ -84,7 +84,7 @@ Keep native media sessions behind [MediaAdapter](../../crates/s2-media/src/adapt
 
 ### Add an OS adapter
 
-Start from the [workspace](../../Cargo.toml). Implement the focused traits, add a target-gated [CLI dependency](../../crates/s2-cli/Cargo.toml), wire native selection and add portable fixtures. Keep unavailable operations explicit. Check the OS release target before promising support.
+Start from the [workspace](../../Cargo.toml). Implement the focused traits, add a target-gated [CLI dependency](../../crates/s2-node/Cargo.toml), wire native selection and add portable fixtures. Keep unavailable operations explicit. Check the OS release target before promising support.
 
 ## Phase 4 · Regression tests and privacy
 

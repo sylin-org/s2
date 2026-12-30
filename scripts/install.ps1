@@ -3,7 +3,7 @@
 .SYNOPSIS
     Installs the S² (`s2.exe`) binary into `$HOME\.s2\bin` and adds it to the persistent User PATH.
 .DESCRIPTION
-    Builds `s2-cli` in release mode (unless `-SkipBuild` or `-BinaryPath` is provided),
+    Builds `s2-node` in release mode (unless `-SkipBuild` or `-BinaryPath` is provided),
     copies `s2.exe` into `$HOME\.s2\bin\s2.exe` (following the Sylin local-bin convention),
     and idempotently adds that directory to the current user's persistent PATH so `s2` and
     `s2 launch` work from any terminal or Run dialog.
@@ -29,9 +29,9 @@ if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
         Write-Host "Building S² release binary..." -ForegroundColor Cyan
         Push-Location $RepoRoot
         try {
-            & cargo build --release -p s2-cli
+            & cargo build --release -p s2-node
             if ($LASTEXITCODE -ne 0) {
-                throw "cargo build --release -p s2-cli failed with exit code $LASTEXITCODE"
+                throw "cargo build --release -p s2-node failed with exit code $LASTEXITCODE"
             }
         } finally {
             Pop-Location

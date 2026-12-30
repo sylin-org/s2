@@ -59,9 +59,10 @@ binaries, publishes the GitHub Release (`S²:Prelude v0.x.y` for `0.*` releases)
 and publishes both `@sylin-org/s2` on npm and all nine crates on crates.io. The
 [Cargo staging script](stage_cargo.py) exports only tracked source, READMEs, and
 license files from the release commit into a fresh directory. It adds exact
-sibling dependency requirements and the public Cargo name `sylin-s2`. The local
-package stays `s2-cli`, a name owned by another project on crates.io. Both
-produce the `s2` executable. Initial creation of nine crates includes four
+sibling dependency requirements and preserves package names and the lockfile.
+The workspace and registry both use `s2-node` for the package providing the
+`s2` executable. Its first publication needs permission to create a crate.
+Initial creation of nine crates includes four
 610-second waits for the [registry rate limit](https://crates.io/docs/rate-limits)
 and sparse-index confirmation between chained sibling crates. Allow at least an
 hour of token lifetime after the dry run.
@@ -71,17 +72,21 @@ After publication choose one installation method.
 ```sh
 npm install -g @sylin-org/s2
 # or
-cargo install --locked sylin-s2
+cargo install --locked s2-node
 s2 help
 ```
 
+Cargo releases through 0.6.3 used `sylin-s2`. For a checkout, run
+`cargo install --locked --path crates/s2-node`. The executable, CLI syntax
+and service names stay the same.
+
 ### Local verification without publishing
 
-Use a fresh destination outside the checkout with Python 3.12+ and stable Cargo.
+Use a fresh directory under `.build/` with Python 3.12+ and stable Cargo.
 
 ```sh
 python -B packaging/test_publish.py
 node --test packaging/npm/test/launcher.test.js
-python -B packaging/stage_cargo.py HEAD ../s2-package-check
-cargo publish --manifest-path ../s2-package-check/Cargo.toml --workspace --locked --dry-run
+python -B packaging/stage_cargo.py HEAD .build/s2-package-check
+cargo publish --manifest-path .build/s2-package-check/Cargo.toml --workspace --locked --dry-run
 ```

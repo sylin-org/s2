@@ -38,7 +38,7 @@ On Koi 2.1, [check the member route](../HOWTO.md#check-a-member-route) with `GET
 
 ## Automatic offer recovery
 
-The [ordinary server worker](../../crates/s2-cli/src/koi_lifecycle.rs) keeps a separate LAN-classified loopback listener for the lifetime of `s2 serve`. It can start before Koi. It listens to the local Operator's `GET /v1/lifecycle` SSE stream, pauses on stopping or loss of the connection, and retries with a delay that doubles from one second to a maximum of 30 seconds. A successful registration resets the delay. `--no-koi` or `KOI_DISABLED=1` skips the worker.
+The [ordinary server worker](../../crates/s2-node/src/koi_lifecycle.rs) keeps a separate LAN-classified loopback listener for the lifetime of `s2 serve`. It can start before Koi. It listens to the local Operator's `GET /v1/lifecycle` SSE stream, pauses on stopping or loss of the connection, and retries with a delay that doubles from one second to a maximum of 30 seconds. A successful registration resets the delay. `--no-koi` or `KOI_DISABLED=1` skips the worker.
 
 The [registrar](../../crates/s2-fleet/src/koi/registration.rs) checks the daemon instance on every ready event and replaces the `s2` owner's two leased offers in one `PUT /v1/offers`. Koi projects HTTPS routes from those offers. Both use the same isolated listener. The registrar confirms the instance before reporting HTTP readiness for each endpoint and separate host health for `s2.doctor`. Failed submissions retry. S² never writes or deletes an operator mapping.
 

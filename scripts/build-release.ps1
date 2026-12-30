@@ -3,7 +3,7 @@
     Builds release binaries for Windows, Linux (static musl), and FreeBSD locally on Windows.
 
 .DESCRIPTION
-    Single reproducible local build pipeline for S² (`s2-cli`). Never compiles on
+    Single reproducible local build pipeline for S² (`s2-node`). Never compiles on
     remote `test-*` or `stone-*` fleet hosts — all targets are cross-compiled locally
     using `rustup` + `rust-lld` with zero Docker or C compiler dependencies:
 
@@ -252,7 +252,7 @@ try {
         switch ($target) {
             'windows' {
                 Write-Step "Building windows (x86_64-pc-windows-msvc)"
-                Invoke-Checked 'cargo' @('build', '--release', '-p', 's2-cli')
+                Invoke-Checked 'cargo' @('build', '--release', '-p', 's2-node')
                 $src = Join-Path $RepoRoot 'target\release\s2.exe'
                 $dst = Join-Path $DistDir 's2-windows-x86_64.exe'
                 Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -267,10 +267,10 @@ try {
                     Set-Item -LiteralPath "Env:$linkerVar" -Value 'rust-lld'
                     if ($Check) {
                         Write-Step "Running strict Clippy on $triple"
-                        Invoke-Checked 'cargo' @('clippy', '--target', $triple, '-p', 's2-cli', '-p', 's2-adapter-linux', '--no-deps', '--', '-D', 'warnings')
+                        Invoke-Checked 'cargo' @('clippy', '--target', $triple, '-p', 's2-node', '-p', 's2-adapter-linux', '--no-deps', '--', '-D', 'warnings')
                     }
                     Write-Step "Building $target ($triple via rust-lld)"
-                    Invoke-Checked 'cargo' @('build', '--release', '--target', $triple, '-p', 's2-cli')
+                    Invoke-Checked 'cargo' @('build', '--release', '--target', $triple, '-p', 's2-node')
                 } finally {
                     Set-Item -LiteralPath "Env:$linkerVar" -Value $prevLinker
                 }
@@ -289,10 +289,10 @@ try {
                     $env:CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS = Get-FreeBsdRustFlags
                     if ($Check) {
                         Write-Step "Running strict Clippy on $triple"
-                        Invoke-Checked 'cargo' @('clippy', '--target', $triple, '-p', 's2-cli', '-p', 's2-adapter-freebsd', '--no-deps', '--', '-D', 'warnings')
+                        Invoke-Checked 'cargo' @('clippy', '--target', $triple, '-p', 's2-node', '-p', 's2-adapter-freebsd', '--no-deps', '--', '-D', 'warnings')
                     }
                     Write-Step "Building freebsd ($triple via rust-lld + FreeBSD $FreeBsdRelease sysroot)"
-                    Invoke-Checked 'cargo' @('build', '--release', '--target', $triple, '-p', 's2-cli')
+                    Invoke-Checked 'cargo' @('build', '--release', '--target', $triple, '-p', 's2-node')
                 } finally {
                     $env:CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER = $prevLinker
                     $env:CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS = $prevFlags

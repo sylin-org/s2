@@ -83,7 +83,7 @@ During `postinstall` (or on first launch if deferred), the launcher downloads th
 - `S2_SKIP_DOWNLOAD=1` — defer binary download until first invocation
 - Installation never starts a background service automatically (`s2 install --user --read-only` previews startup setup).
 
-For hosts without Node.js, download the standalone binary from [GitHub Releases](https://github.com/sylin-org/s2/releases) or install via Cargo (`cargo install --locked sylin-s2`).
+For hosts without Node.js, download the standalone binary from [GitHub Releases](https://github.com/sylin-org/s2/releases) or install via Cargo (`cargo install --locked s2-node`).
 
 ## Links
 

@@ -5,7 +5,7 @@ Build on a development machine with Rust 1.92 or newer. Use the MSVC toolchain o
 ```sh
 git clone https://github.com/sylin-org/s2.git
 cd s2
-cargo build --release --locked -p s2-cli
+cargo build --release --locked -p s2-node
 ```
 
 Run `./target/release/s2` on Unix or `.\target\release\s2.exe` in PowerShell. Below, `s2` means that binary on your PATH. For a static Linux or FreeBSD cross-build, see [release builds](../CONTINUATION.md#release-builds).
