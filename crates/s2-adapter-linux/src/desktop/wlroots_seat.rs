@@ -71,7 +71,7 @@ impl Seat {
         Ok(seat)
     }
 
-    fn endpoint(runtime: &str, uid: u32) -> Result<(String, (u64, u64)), String> {
+    pub(super) fn endpoint(runtime: &str, uid: u32) -> Result<(String, (u64, u64)), String> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let meta = std::fs::symlink_metadata(runtime).map_err(|e| e.to_string())?;
         if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {

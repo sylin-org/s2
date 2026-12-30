@@ -26,6 +26,8 @@ pub mod power;
 pub mod probe;
 pub mod processes;
 mod runtime;
+#[cfg(any(target_os = "linux", test))]
+mod seat;
 pub mod services;
 pub mod session;
 pub mod setup;

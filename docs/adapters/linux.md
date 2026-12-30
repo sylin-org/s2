@@ -328,6 +328,12 @@ The [packaged service](../../packaging/guix/s2.scm) sets `S2_STARTUP_SCOPE=machi
 
 ### 23. Debian 13 labwc on a local seat with an elevated systemd service
 
+**Monitor inventory.** For a root machine service without an explicit display environment, [the inventory adapter](../../crates/s2-adapter-linux/src/desktop/inventory.rs) shares the audio adapter's single-seat logind checks. It runs fixed, bounded helpers as the active local desktop user with an isolated environment. It checks the lock state and session before and after enumeration and rejects a changed display socket. X11 uses the display recorded by logind. Gamescope selects its Xwayland server through its runtime environment file, read as the desktop user. Both query RandR. On wlroots the adapter requires a single user-owned Wayland socket and queries `wlr-randr`. An explicit `S2_WLROOTS_USER` selection still takes precedence.
+
+**Verification.** Compare `s2 display.inventory --json` in the active session with the service's loopback response and an authorized fleet query. Check the complete rows and a filtered query. A display socket by itself does not prove a monitor exists. No session credentials or screenshot permissions are needed for this metadata path. Capture and preview retain their independent access requirements.
+
+**Explicit wlroots capture configuration**
+
 - **OS quirk** — labwc can run on a local Wayland seat without a display manager. The desktop user owns the Wayland socket. A system service running as root normally discovers only its own session.
 - **Observed symptom** — On labwc 0.8.3 with `wlr-randr` 0.4.1 the desktop account reported one 800×480 output at 60 Hz. The same query from the system service returned zero rows. Installing `grim` supplied the missing capture helper.
 - **Adapter decision** — For a single local seat, a root service can opt in with `Environment=S2_WLROOTS_USER=<uid>:<gid>` in a systemd service override. Substitute the desktop account's numeric IDs. Leave this unset for normal same-user discovery. The adapter requires one user-owned Wayland socket in a private runtime directory and checks the active seat with logind. It runs only the display helpers and session checks under that account, with an isolated environment. The session must report active, local, Wayland and unlocked. Check the privacy of the serving route before enabling this feature. The setting does not authenticate remote viewers or change the trust policy.

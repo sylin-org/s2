@@ -5,6 +5,8 @@
 //! `gnome`, `x11`, and `headless`) with clean cross-stack fallback ladders.
 
 mod adapter;
+#[cfg(any(target_os = "linux", test))]
+mod inventory;
 
 pub mod cosmic;
 pub mod dbus_portal;

@@ -69,6 +69,17 @@ impl DesktopAdapter for LinuxAdapter {
     }
 
     fn namespace_display_monitors(&self) -> Result<Vec<DisplayMonitorRecord>, S2Error> {
+        #[cfg(target_os = "linux")]
+        if super::inventory::machine() {
+            return super::inventory::monitors().map_err(|reason| {
+                crate::capabilities::capability_unavailable(
+                    &crate::probe::resolve_probe(&self.ns_cache),
+                    &self.host_label(),
+                    "system.display.inventory",
+                    reason,
+                )
+            });
+        }
         desktop::namespace_display_monitors(&self.ns_cache)
     }
 
