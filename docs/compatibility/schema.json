@@ -63,6 +63,7 @@
               "Gaming Mode",
               "Xfce",
               "Windows",
+              "Hyprland",
               "Unrecorded"
             ]
           },
@@ -77,6 +78,7 @@
               "Gamescope",
               "Xfwm4",
               "DWM",
+              "Hyprland",
               "Unknown",
               "N/A"
             ]

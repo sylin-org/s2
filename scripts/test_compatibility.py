@@ -18,6 +18,19 @@ class PublicLedger(unittest.TestCase):
         text = page.render(self.env, self.data)
         self.assertIn(" | Pass | — | Pass | Pass | Pass |", text)
 
+    def test_earlier_installation_is_separate_from_live_release(self):
+        data = {"client": "1.0.1", "releases": {"1.0.0": "a" * 40, "1.0.1": "b" * 40},
+                "observations": [
+                    {"environment": env["id"], "systems": 1, "date": "2026-12-30",
+                     "release": version, "context": context}
+                    for env, version, context in zip(self.env[:2], ["1.0.0", "1.0.1"],
+                                                     ["previous", "peer"])
+                ]}
+        text = page.render(self.env[:2], data)
+        self.assertIn("aaaaaaaa)) · 1 in earlier evidence", text)
+        self.assertIn("bbbbbbbb)) · 1 in the live pass", text)
+        self.assertNotIn("0 in the live pass", text)
+
     def test_rejects_unknown_fields_and_unsafe_values(self):
         for change in [{"hostname": "sample"}, {"os": "sample"},
                        {"id": "sample"}, {"desktop": "name.invalid"},

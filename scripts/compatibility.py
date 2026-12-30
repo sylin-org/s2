@@ -19,9 +19,10 @@ ENV = {
     "arch": ["x86_64", "i686"],
     "init": ["OpenRC", "systemd", "rc.d", "Shepherd", "runit", "SCM"],
     "desktop": ["KDE Plasma", "GDM greeter", "i3", "IceWM", "No GUI observed", "labwc",
-                "LightDM greeter", "Sway", "COSMIC", "Gaming Mode", "Xfce", "Windows", "Unrecorded"],
+                "LightDM greeter", "Sway", "COSMIC", "Gaming Mode", "Xfce", "Windows", "Hyprland",
+                "Unrecorded"],
     "compositor": ["KWin", "Mutter", "Picom", "labwc", "Sway", "cosmic-comp",
-                   "Gamescope", "Xfwm4", "DWM", "Unknown", "N/A"],
+                   "Gamescope", "Xfwm4", "DWM", "Hyprland", "Unknown", "N/A"],
     "session": ["Wayland", "X11", "Win32", "Unknown", "N/A"],
     "installation": ["APK", "rpm-ostree", "Native", "APT", "Declarative", "Native /opt",
                      "XBPS", "Elevated task", "Local DEB"],
@@ -172,8 +173,14 @@ def render(envs, data):
     releases = []
     for version, commit in data["releases"].items():
         n = total(r for r in current if r["release"] == version and "candidate" not in r)
+        earlier = total(r for r in previous if r["release"] == version and "candidate" not in r)
+        if not (n or earlier):
+            continue
+        counts = [f"{n} in the live pass"] if n else []
+        if earlier:
+            counts.append(f"{earlier} in earlier evidence")
         releases.append(f"[{version}]({REPO}/releases/tag/v{version}) "
-                        f"([`{commit[:8]}`]({REPO}/commit/{commit})) · {n} in the live pass")
+                        f"([`{commit[:8]}`]({REPO}/commit/{commit})) · {', '.join(counts)}")
     for revision in sorted({r["candidate"] for r in rows if "candidate" in r}):
         n = total(r for r in current if r.get("candidate") == revision)
         releases.append(f"Unpublished `{revision[:8]}` · {n} in the live pass")

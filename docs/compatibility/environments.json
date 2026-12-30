@@ -41,7 +41,7 @@
     "desktop": "IceWM",
     "compositor": "Unknown",
     "session": "X11",
-    "installation": "Local DEB"
+    "installation": "APT"
   },
   {
     "id": "E05",
@@ -74,7 +74,7 @@
     "desktop": "labwc",
     "compositor": "labwc",
     "session": "Wayland",
-    "installation": "Local DEB"
+    "installation": "APT"
   },
   {
     "id": "E08",
@@ -178,12 +178,12 @@
   {
     "id": "E17",
     "os": "Omarchy",
-    "version": "rolling",
+    "version": "4.6.2",
     "arch": "x86_64",
     "init": "systemd",
-    "desktop": "Unrecorded",
-    "compositor": "Unknown",
-    "session": "Unknown",
+    "desktop": "Hyprland",
+    "compositor": "Hyprland",
+    "session": "Wayland",
     "installation": "Native"
   }
 ]
