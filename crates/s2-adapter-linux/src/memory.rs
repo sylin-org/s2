@@ -39,6 +39,7 @@ pub struct NvidiaGpuInfo {
     pub used_mb: Option<u64>,
     pub free_mb: Option<u64>,
     pub pci_bus_id: String,
+    pub utilization: Option<u8>,
 }
 
 /// Normalizes a PCI bus ID (e.g. `nvidia-smi`'s `00000000:01:00.0`) into Linux sysfs's
@@ -73,6 +74,10 @@ fn parse_mb_field(raw: &str) -> Option<u64> {
 /// Parses CSV lines from:
 /// `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,pci.bus_id --format=csv,noheader,nounits`
 pub fn parse_nvidia_smi_csv(output: &str) -> Vec<NvidiaGpuInfo> {
+    parse_nvidia_rows(output, false)
+}
+
+pub(crate) fn parse_nvidia_rows(output: &str, with_utilization: bool) -> Vec<NvidiaGpuInfo> {
     let mut gpus = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim();
@@ -91,7 +96,17 @@ pub fn parse_nvidia_smi_csv(output: &str) -> Vec<NvidiaGpuInfo> {
             continue;
         };
 
-        let name = name_raw.trim();
+        let (name, utilization) = if with_utilization {
+            let Some((value, name)) = name_raw.split_once(',') else {
+                continue;
+            };
+            (
+                name.trim(),
+                value.trim().parse::<u8>().ok().filter(|v| *v <= 100),
+            )
+        } else {
+            (name_raw.trim(), None)
+        };
         let Some(total_mb) = parse_mb_field(total_raw) else {
             continue;
         };
@@ -110,6 +125,7 @@ pub fn parse_nvidia_smi_csv(output: &str) -> Vec<NvidiaGpuInfo> {
             used_mb,
             free_mb,
             pci_bus_id,
+            utilization,
         });
     }
     gpus
@@ -139,16 +155,43 @@ pub fn query_nvidia_smi_gpus(sys_root: &Path) -> Vec<NvidiaGpuInfo> {
     if !has_nvidia_pci_device(sys_root) {
         return Vec::new();
     }
-    Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.used,memory.free,pci.bus_id",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_nvidia_smi_csv(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu,name,memory.total,memory.used,memory.free,pci.bus_id",
+        "--format=csv,noheader,nounits",
+    ]);
+    crate::command::run_prepared_capture_bounded(
+        cmd,
+        "nvidia-smi",
+        crate::command::PROBE_TIMEOUT,
+        64 * 1024,
+    )
+    .ok()
+    .filter(|o| o.success)
+    .map(|o| parse_nvidia_rows(&String::from_utf8_lossy(&o.stdout), true))
+    .unwrap_or_default()
+}
+
+/// Reserve DRM numbers first, including cards from other vendors. A
+/// headless CUDA device's enumeration index may already belong to an iGPU.
+pub(crate) fn nvidia_indices(
+    gpus: &[NvidiaGpuInfo],
+    mut drm: HashMap<String, usize>,
+) -> HashMap<String, usize> {
+    let mut reserved: HashSet<_> = drm.values().copied().collect();
+    let mut next = 0;
+    for gpu in gpus {
+        drm.entry(gpu.pci_bus_id.clone()).or_insert_with(|| {
+            if reserved.insert(gpu.index) {
+                return gpu.index;
+            }
+            while !reserved.insert(next) {
+                next += 1;
+            }
+            next
+        });
+    }
+    drm
 }
 
 /// Synthesizes `vram-gpu-*` `MemoryPool` rows from parsed `nvidia-smi` GPU telemetry,
@@ -165,15 +208,13 @@ fn memory_pools_from_nvidia_with_context(
 ) -> Vec<MemoryPool> {
     let mut pools = Vec::new();
     let mut emitted_ids = existing_vram_ids.clone();
+    let indices = nvidia_indices(gpus, drm_card_by_pci.clone());
 
     for gpu in gpus {
         if gpu.total_mb == 0 {
             continue;
         }
-        let idx = drm_card_by_pci
-            .get(&gpu.pci_bus_id)
-            .copied()
-            .unwrap_or(gpu.index);
+        let idx = indices[&gpu.pci_bus_id];
         let id = format!("vram-gpu-{idx}");
         if !emitted_ids.insert(id.clone()) {
             continue;
@@ -940,6 +981,23 @@ NVIDIA A100 Both Missing, 81920, [N/A], [N/A], 00000000:03:00.0
         assert_eq!(both_missing.reported_free_mb, None);
         assert_eq!(both_missing.usage_ratio, 0.0);
         assert_eq!(both_missing.pressure, PressureLevel::ok);
+    }
+
+    #[test]
+    fn unbound_gpu_indices_do_not_alias_drm_cards() {
+        let rows = parse_nvidia_rows(
+            "N/A, Board, A, 8192, 0, 8192, 00000000:03:00.0\n100, Board B, 8192, 0, 8192, 00000000:04:00.0\n",
+            true,
+        );
+        assert_eq!(rows[0].name, "Board, A");
+        assert_eq!(rows[0].utilization, None);
+        let drm = HashMap::from([
+            ("0000:02:00.0".to_owned(), 0),
+            ("0000:04:00.0".to_owned(), 1),
+        ]);
+        let indices = nvidia_indices(&rows, drm);
+        assert_eq!(indices["0000:03:00.0"], 2);
+        assert_eq!(indices["0000:04:00.0"], 1);
     }
 
     #[test]

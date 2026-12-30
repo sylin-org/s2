@@ -53,11 +53,11 @@ pub(super) fn device_record_field(name: &str) -> (bool, &'static str) {
         ),
         "bus.max_mbps" => (
             false,
-            "Maximum rated device/link speed in Mbps (when observable)",
+            "Advertised link ceiling in Mbps, constrained by known port and wiring limits when available",
         ),
         "bus.bottlenecked" => (
             true,
-            "Synthesized true when negotiated speed_mbps < rated max_mbps",
+            "Confirmed link shortfall. False also covers missing evidence or power-managed links without load",
         ),
         "link_detail" => (
             false,

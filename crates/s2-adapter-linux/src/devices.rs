@@ -9,12 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PcieLinkInfo {
-    pub speed_mbps: Option<u64>,
-    pub max_mbps: Option<u64>,
-    pub detail: Option<String>,
-}
+mod pcie;
+pub use pcie::{PcieLinkInfo, parse_pcie_link, parse_pcie_link_for_class, parse_pcie_speed_token};
 
 /// Maps well-known PCI vendor hex IDs (`0x10de`, `0x1002`, etc.) to readable vendor names.
 pub fn pci_vendor_name(vendor_hex: &str) -> String {
@@ -72,119 +68,6 @@ pub fn classify_pci_class(class_hex: &str) -> DeviceClass {
         (0x06 | 0x05 | 0x08, _) => DeviceClass::system,
         _ => DeviceClass::other,
     }
-}
-
-/// Parses a Linux sysfs PCIe speed string (e.g. `"8.0 GT/s PCIe"` or `"16.0 GT/s PCIe"`).
-/// Returns `(gen_label, per_lane_mbps)`.
-pub fn parse_pcie_speed_token(raw: &str) -> Option<(&'static str, u64)> {
-    let first = raw.split_whitespace().next()?;
-    let gt_s: f64 = first.parse().ok()?;
-    if !gt_s.is_finite() || gt_s <= 0.0 {
-        return None;
-    }
-    if gt_s < 3.5 {
-        Some(("Gen1", 2_000))
-    } else if gt_s < 6.5 {
-        Some(("Gen2", 4_000))
-    } else if gt_s < 12.0 {
-        Some(("Gen3", 8_000))
-    } else if gt_s < 24.0 {
-        Some(("Gen4", 16_000))
-    } else if gt_s < 48.0 {
-        Some(("Gen5", 32_000))
-    } else {
-        Some(("Gen6", 64_000))
-    }
-}
-
-fn parse_pcie_width(raw: Option<&str>) -> Option<u64> {
-    let w = raw?.trim().parse::<u64>().ok()?;
-    if w == 0 || w >= 255 { None } else { Some(w) }
-}
-
-/// Parses PCIe sysfs `current_link_speed`, `max_link_speed`, `current_link_width`, `max_link_width`
-/// into effective `speed_mbps`, `max_mbps`, and a human-readable link detail string.
-///
-/// When `is_gpu` is `true`, PCIe Gen-only downclocking at full lane width (ASPM/idle power saving)
-/// is annotated as `(idle / max ...)` and NOT flagged as bottlenecked; narrower physical lane width
-/// (`cur_width < max_width`) is still flagged as a genuine PCIe slot bottleneck.
-pub fn parse_pcie_link_for_class(
-    cur_speed: Option<&str>,
-    max_speed: Option<&str>,
-    cur_width: Option<&str>,
-    max_width: Option<&str>,
-    is_gpu: bool,
-) -> PcieLinkInfo {
-    let cur_parsed = cur_speed.and_then(parse_pcie_speed_token);
-    let max_parsed = max_speed.and_then(parse_pcie_speed_token);
-    let cur_w = parse_pcie_width(cur_width);
-    let max_w = parse_pcie_width(max_width).or(cur_w);
-
-    let raw_cur_mbps = match (cur_parsed, cur_w) {
-        (Some((_, per_lane)), Some(w)) => Some(per_lane.saturating_mul(w)),
-        _ => None,
-    };
-    let raw_max_mbps = match (max_parsed, max_w) {
-        (Some((_, per_lane)), Some(w)) => {
-            let max_val = per_lane.saturating_mul(w);
-            Some(raw_cur_mbps.map_or(max_val, |cur| max_val.max(cur)))
-        }
-        _ => None,
-    };
-
-    match (cur_parsed, cur_w, max_parsed, max_w) {
-        (Some((c_gen, c_lane)), Some(cw), Some((m_gen, m_lane)), Some(mw)) => {
-            if cw < mw {
-                // Physical lane width narrower than card capability -> genuine PCIe bottleneck.
-                PcieLinkInfo {
-                    speed_mbps: raw_cur_mbps,
-                    max_mbps: raw_max_mbps,
-                    detail: Some(format!("PCIe {c_gen} x{cw} (max {m_gen} x{mw})")),
-                }
-            } else if c_lane < m_lane {
-                if is_gpu {
-                    // GPUs dynamically downclock PCIe Gen at idle while keeping full lane width.
-                    PcieLinkInfo {
-                        speed_mbps: raw_max_mbps,
-                        max_mbps: raw_max_mbps,
-                        detail: Some(format!("PCIe {c_gen} x{cw} (idle / max {m_gen} x{mw})")),
-                    }
-                } else {
-                    PcieLinkInfo {
-                        speed_mbps: raw_cur_mbps,
-                        max_mbps: raw_max_mbps,
-                        detail: Some(format!("PCIe {c_gen} x{cw} (max {m_gen} x{mw})")),
-                    }
-                }
-            } else {
-                PcieLinkInfo {
-                    speed_mbps: raw_cur_mbps,
-                    max_mbps: raw_max_mbps,
-                    detail: Some(format!("PCIe {c_gen} x{cw}")),
-                }
-            }
-        }
-        (Some((c_gen, _)), Some(cw), _, _) => PcieLinkInfo {
-            speed_mbps: raw_cur_mbps,
-            max_mbps: raw_max_mbps,
-            detail: Some(format!("PCIe {c_gen} x{cw}")),
-        },
-        _ => PcieLinkInfo {
-            speed_mbps: raw_cur_mbps,
-            max_mbps: raw_max_mbps,
-            detail: None,
-        },
-    }
-}
-
-/// Parses PCIe sysfs link speed & width for a non-GPU device.
-pub fn parse_pcie_link(
-    cur_speed: Option<&str>,
-    max_speed: Option<&str>,
-    cur_width: Option<&str>,
-    max_width: Option<&str>,
-) -> PcieLinkInfo {
-    parse_pcie_link_for_class(cur_speed, max_speed, cur_width, max_width, false)
 }
 
 /// Parses USB sysfs `speed` (Mbps) and `version` (`bcdUSB`, e.g. `" 3.20"`) and flags USB 3.x links
@@ -459,6 +342,13 @@ pub fn scan_sysfs_devices_with_nvidia(
 
     let net_by_pci = scan_net_interfaces_by_pci(sys_root);
     let drm_by_pci = scan_drm_cards_by_pci(sys_root);
+    let indices = crate::memory::nvidia_indices(
+        nvidia_gpus,
+        drm_by_pci
+            .iter()
+            .map(|(addr, (idx, _))| (normalize_pci_bus_id(addr), *idx))
+            .collect(),
+    );
     let nvidia_by_pci: HashMap<String, &NvidiaGpuInfo> = nvidia_gpus
         .iter()
         .map(|g| (normalize_pci_bus_id(&g.pci_bus_id), g))
@@ -512,14 +402,6 @@ pub fn scan_sysfs_devices_with_nvidia(
             let driver_service = read_driver_basename(&dev_dir);
             let present_driver = driver_service.is_some();
 
-            let pcie_link = parse_pcie_link_for_class(
-                read_trimmed(&dev_dir.join("current_link_speed")).as_deref(),
-                read_trimmed(&dev_dir.join("max_link_speed")).as_deref(),
-                read_trimmed(&dev_dir.join("current_link_width")).as_deref(),
-                read_trimmed(&dev_dir.join("max_link_width")).as_deref(),
-                class == DeviceClass::gpu,
-            );
-
             let nv_gpu = nvidia_by_pci
                 .get(&normalize_pci_bus_id(&addr))
                 .or_else(|| {
@@ -530,6 +412,17 @@ pub fn scan_sysfs_devices_with_nvidia(
                     }
                 })
                 .copied();
+
+            // PCI processing accelerators (12h), coprocessors (0b40h) and
+            // devices bound to Linux's accel subsystem can power-manage links too.
+            let processing = class_hex.starts_with("0x12")
+                || class_hex.starts_with("0x0b40")
+                || dev_dir.join("accel").is_dir();
+            let pcie_link = pcie::observe(
+                &dev_dir,
+                class == DeviceClass::gpu || processing,
+                nv_gpu.and_then(|gpu| gpu.utilization),
+            );
 
             // Detect DRM card index & VRAM either from /sys/class/drm map or local `drm/card*` subdir.
             let drm_info = drm_by_pci.get(&addr).copied().or_else(|| {
@@ -595,7 +488,7 @@ pub fn scan_sysfs_devices_with_nvidia(
             let id = if let Some((card_idx, _)) = drm_info {
                 format!("gpu-{card_idx}")
             } else if let Some(nv) = nv_gpu {
-                format!("gpu-{}", nv.index)
+                format!("gpu-{}", indices[&nv.pci_bus_id])
             } else {
                 slug_id("pci", &addr)
             };
@@ -615,7 +508,9 @@ pub fn scan_sysfs_devices_with_nvidia(
                 }
                 _ => match nv_gpu {
                     Some(nv) if nv.total_mb > 0 => {
-                        let pool_idx = drm_info.map(|(card_idx, _)| card_idx).unwrap_or(nv.index);
+                        let pool_idx = drm_info
+                            .map(|(card_idx, _)| card_idx)
+                            .unwrap_or_else(|| indices[&nv.pci_bus_id]);
                         let target = format!("vram-gpu-{pool_idx}");
                         exports.push(DeviceExport {
                             id: format!("exp-{export_seq}"),
@@ -659,6 +554,7 @@ pub fn scan_sysfs_devices_with_nvidia(
                         DeviceClass::net => "Network Controller",
                         DeviceClass::usb => "USB Host Controller",
                         DeviceClass::audio => "Audio Controller",
+                        _ if processing => "Processing Accelerator",
                         _ => "PCI Device",
                     };
                     if let Some((ref iface, _, _)) = net_info {
@@ -671,7 +567,7 @@ pub fn scan_sysfs_devices_with_nvidia(
                 }
             };
 
-            devices.push(DeviceRecord::from_atom(RawDeviceAtom {
+            let mut record = DeviceRecord::from_atom(RawDeviceAtom {
                 id,
                 parent_id: None,
                 name,
@@ -690,7 +586,11 @@ pub fn scan_sysfs_devices_with_nvidia(
                 driver_date: None,
                 export_target,
                 native_instance_id: format!("PCI/{addr} ({vendor_hex}:{device_hex})"),
-            }));
+            });
+            // A shortfall against an advertised ceiling alone does not
+            // establish a PCIe fault. Ethernet uses its own negotiated speed.
+            record.bus.bottlenecked &= pcie_link.bottlenecked;
+            devices.push(record);
         }
     }
 
@@ -902,6 +802,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_pci_accelerators_keep_function_scoped_activity_and_ids() {
+        let root = crate::test_support::unique_path("mixed-accelerators");
+        for (addr, class) in [
+            ("0000_01_00.0", "0x030000"),
+            ("0000_01_00.2", "0x120000"),
+            ("0000_02_00.0", "0x0b4000"),
+            ("0001_01_00.0", "0x030200"),
+        ] {
+            let dir = root.join("bus/pci/devices").join(addr);
+            fs::create_dir_all(&dir).unwrap();
+            for (attr, value) in [
+                ("class", class),
+                ("current_link_speed", "2.5 GT/s PCIe"),
+                ("max_link_speed", "16 GT/s PCIe"),
+                ("current_link_width", "8"),
+                ("max_link_width", "16"),
+            ] {
+                fs::write(dir.join(attr), value).unwrap();
+            }
+        }
+        let nv = crate::memory::parse_nvidia_rows(
+            "95, Same model, 8192, 1, 8191, 00000001:01:00.0\n0, Same model, 8192, 1, 8191, 00000000:01:00.0\n",
+            true,
+        );
+        let (rows, _) = scan_sysfs_devices_with_nvidia(&root, &[], &nv);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().map(|r| &r.id).collect::<HashSet<_>>().len(), 4);
+        for row in rows {
+            let expected = match row.id.as_str() {
+                "gpu-0" => "busy sample",
+                "gpu-1" => "idle sample",
+                _ => "activity unknown",
+            };
+            assert!(row.link_detail.unwrap().contains(expected));
+            assert!(!row.bus.bottlenecked);
+        }
+    }
+
+    #[test]
     fn detects_pcie_link_speed_and_width_bottleneck() {
         // Gen3 x4 running on a Gen4 x4 capable device -> bottlenecked!
         let degraded = parse_pcie_link(
@@ -1033,11 +973,13 @@ mod tests {
         assert_eq!(gpu.class, DeviceClass::gpu);
         assert_eq!(gpu.vendor, "AMD");
         assert_eq!(gpu.vram_mb, Some(16_384));
-        // Gen3 x16 on a Gen4 x16 GPU is idle ASPM Gen-downclocking, NOT a slot bottleneck.
         assert!(!gpu.bus.bottlenecked);
-        assert_eq!(
-            gpu.link_detail.as_deref(),
-            Some("PCIe Gen3 x16 (idle / max Gen4 x16)")
+        assert_eq!(gpu.bus.speed_mbps, Some(128_000));
+        assert!(
+            gpu.link_detail
+                .as_deref()
+                .unwrap()
+                .contains("activity unknown")
         );
         assert_eq!(gpu.export_target.as_deref(), Some("memory/vram-gpu-0"));
 
@@ -1074,11 +1016,11 @@ mod tests {
     }
 
     #[test]
-    fn enriches_nvidia_gpu_flags_width_bottleneck_and_skips_companion_hdmi_audio() {
+    fn enriches_nvidia_gpu_preserves_unknown_wiring_and_skips_companion_hdmi_audio() {
         let root = crate::test_support::unique_path("linux-nvidia-sysfs-test");
 
         // NVIDIA RTX 3050 at slot 01:00.0: proprietary driver has no mem_info_vram_total,
-        // and runs at Gen1 x8 on a Gen4 x16 card (genuine x8 vs x16 lane-width bottleneck).
+        // and advertises Gen4 x16 while running at Gen1 x8. Board wiring is unknown.
         let gpu_dir = root.join("bus/pci/devices/0000_01_00.0");
         fs::create_dir_all(gpu_dir.join("drm/card0")).expect("mkdir nv gpu");
         fs::write(gpu_dir.join("vendor"), "0x10de\n").expect("write");
@@ -1118,11 +1060,13 @@ mod tests {
         assert_eq!(gpu.vendor, "NVIDIA");
         assert_eq!(gpu.vram_mb, Some(8_192));
         assert_eq!(gpu.export_target.as_deref(), Some("memory/vram-gpu-0"));
-        // Real lane-width bottleneck (x8 < x16) IS flagged on gpu-0.
-        assert!(gpu.bus.bottlenecked);
-        assert_eq!(
-            gpu.link_detail.as_deref(),
-            Some("PCIe Gen1 x8 (max Gen4 x16)")
+        assert!(!gpu.bus.bottlenecked);
+        assert_eq!(gpu.bus.speed_mbps, Some(16_000));
+        assert!(
+            gpu.link_detail
+                .as_deref()
+                .unwrap()
+                .contains("lane wiring unverified")
         );
         assert!(exports.iter().any(|e| {
             e.device_id == "gpu-0" && e.domain == "memory" && e.target_id == "vram-gpu-0"
@@ -1142,10 +1086,8 @@ mod tests {
             Some("16"),
             true,
         );
-        assert_eq!(idle_gpu_link.speed_mbps, idle_gpu_link.max_mbps);
-        assert_eq!(
-            idle_gpu_link.detail.as_deref(),
-            Some("PCIe Gen1 x16 (idle / max Gen4 x16)")
-        );
+        assert_eq!(idle_gpu_link.speed_mbps, Some(32_000));
+        assert_eq!(idle_gpu_link.max_mbps, Some(256_000));
+        assert!(!idle_gpu_link.bottlenecked);
     }
 }

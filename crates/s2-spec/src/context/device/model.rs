@@ -93,7 +93,7 @@ pub struct DeviceBus {
     pub family: BusFamily,
     pub speed_mbps: Option<u64>,
     pub max_mbps: Option<u64>,
-    /// Synthetic Stage-2 true when negotiated link speed is strictly below rated capability.
+    /// True for an observed shortfall supported by the adapter’s link evidence.
     pub bottlenecked: bool,
 }
 

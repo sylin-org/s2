@@ -85,16 +85,23 @@ The [packaged service](../../packaging/guix/s2.scm) sets `S2_STARTUP_SCOPE=machi
 - OS quirk / trap: two Linux discrete GPU behaviors compound on NVIDIA systems:
   1. Unlike AMD `amdgpu` (`/sys/class/drm/card*/device/mem_info_vram_total`) and Intel `i915`/`xe` (`lmem_total_bytes`), the proprietary NVIDIA Linux kernel driver (`0x10de`) does not publish VRAM capacity or usage in DRM sysfs.
   2. Multi-function PCIe GPUs expose a companion HDMI/DP audio controller on function `.1` (`0000:01:00.1`) sharing the same physical PCIe slot and link width/speed as GPU function `.0` (`0000:01:00.0`).
-- Observed live symptom: on `node-cachyos` (NVIDIA GeForce RTX 3050 8 GiB in an x8-wired x16 slot), dedicated VRAM was invisible (`vram_total_mb: 0`), blinding placement queries and `s2 this`. Function `0000:01:00.1` showed up as a duplicate bottlenecked audio controller repeating `gpu-0`'s PCIe x8-vs-x16 lane warning. Unconditionally invoking `nvidia-smi` would also waste subprocesses on non-NVIDIA headless Stones (`node-debian-srv`, `node-debian-tc`).
-- Adapter decision:
-  1. Run `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,pci.bus_id --format=csv,noheader,nounits` only after a zero-subprocess cold sysfs check (`has_nvidia_pci_device` scanning `/sys/bus/pci/devices/*/vendor` for `0x10de`), so non-NVIDIA hosts incur no subprocess cost.
-  2. Normalize `nvidia-smi`'s 8-hex-digit PCI domain (`00000000:01:00.0` to `0000:01:00.0`) to match sysfs `drm/card*` 1:1, and enforce `used_mb + available_mb == total_mb` despite NVIDIA driver reservation skew.
-  3. Pre-index GPU PCI slot prefixes (`0000:01:00`) and suppress companion `.1` audio functions while keeping standalone motherboard audio (`0000:00:1f.3`). Pair with `parse_pcie_link_for_class(..., is_gpu)` so real lane-width bottlenecks (`x8 < x16`) still fire while idle GPU Gen-only ASPM downclocking does not.
-- Capability handle: `nvidia_vram` *(companion to `drm_vram` and `sysfs_pci_usb`)*
-- Code and test anchor:
-  - `crates/s2-adapter-linux/src/memory.rs`: `has_nvidia_pci_device`, `query_nvidia_smi_gpus`, `parse_nvidia_smi_csv`, `normalize_pci_bus_id`, `memory_pools_from_nvidia`
-  - `crates/s2-adapter-linux/src/devices.rs`: `scan_sysfs_devices_with_nvidia`, `pci_slot_prefix`, `parse_pcie_link_for_class`
-  - Unit tests: `parses_nvidia_smi_csv_and_synthesizes_consistent_vram_pool`, `gates_nvidia_smi_on_pci_vendor_10de`, `enriches_nvidia_gpu_flags_width_bottleneck_and_skips_companion_hdmi_audio`
+- A GPU can expose a PCI function and dedicated memory without DRM memory counters. Match NVIDIA samples by PCI domain, bus, device and function. Reserve DRM indices before assigning fallback indices to GPUs without a DRM card. Keep the existing GPU audio companion exclusion.
+- Use a single bounded `nvidia-smi` query only on hosts with an NVIDIA PCI function. Missing utilization stays unknown even when VRAM data is available. The reported free memory can exclude driver reservations.
+- See [memory.rs](../../crates/s2-adapter-linux/src/memory.rs) and [devices.rs](../../crates/s2-adapter-linux/src/devices.rs). The tests `unbound_gpu_indices_do_not_alias_drm_cards` and `mixed_pci_accelerators_keep_function_scoped_activity_and_ids` cover independent devices.
+
+#### PCIe links on power-managed accelerators
+
+For each PCI function, [the PCIe probe](../../crates/s2-adapter-linux/src/devices/pcie.rs) resolves the endpoint's sysfs path and reads the adjacent bridge. A separate switch uplink carries traffic for multiple endpoints and has its own negotiation. S² describes the endpoint link. Its nominal rates do not measure application throughput.
+
+- `bus.speed_mbps` reflects the current generation and negotiated width, including at idle. `bus.max_mbps` is an upper bound. Combine generation and lane limits independently before computing bandwidth. Apply firmware `of_node/num-lanes` limits where available.
+- A slot designation, advertised width and current lane count describe different things. If an accelerator negotiates fewer lanes and firmware cannot establish wiring, `link_detail` records the uncertainty. A lower lane count alone cannot prove a fault.
+- GPUs, PCI processing accelerators, coprocessors and Linux accel devices can reduce their link speed at idle. A powered device can still be idle. Check per-function utilization and runtime suspension. A busy sample with a known port can establish a generation shortfall, or a width shortfall with firmware evidence. `bus.bottlenecked=false` means no confirmed shortfall in this sample. It does not certify that all lanes work.
+- Compare `s2 device.inventory`, `s2 gpu.inventory` and `s2 doctor` at idle and during a separately initiated workload. The probe runs on demand and never generates load. Native sysfs decoding and PCI link judgments belong in the adapter. LinqR handles filtering, projection and ordering of the resulting records.
+- [Regression fixtures](../../crates/s2-adapter-linux/src/devices/pcie/tests.rs) cover independent port limits, missing and inconsistent evidence, idle samples, firmware wiring and actionable shortfalls under load.
+
+**Live validation on Ubuntu 26.04.1 LTS, x86-64**. With NVIDIA driver 620.85.02, the discrete GPU advertised Gen4 ×16 and its upstream port advertised Gen3 ×16. The same device went from Gen1 ×8 at idle to Gen3 ×8 during a 40-second CUDA workload and returned through Gen2 ×8 to Gen1 ×8. All 39 loaded samples agreed on Gen3 ×8 at both ends. Firmware supplied no lane count, so the advertised ceiling stayed at 128,000 Mbps and the wiring remained unverified.
+
+The CLI, local HTTP endpoint and fleet inventory agreed at idle and under load. The watch retained one device ID throughout. Neither the health report nor the filtered inventory flagged a shortfall. The integrated GPU retained a separate ID with no PCIe speed or dedicated VRAM attributed to it. Fixtures cover multiple discrete accelerators and NPUs.
 
 ### 4. Unprivileged `/proc/<root-pid>/fd/*` blocks mapping root listening sockets to owning PIDs
 
