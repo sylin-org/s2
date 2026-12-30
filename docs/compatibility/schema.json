@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^E[0-9]{2,4}$"
+          },
+          "os": {
+            "enum": [
+              "Alpine Linux",
+              "Bluefin",
+              "CachyOS",
+              "Debian",
+              "FreeBSD",
+              "Guix System",
+              "NixOS",
+              "Omarchy",
+              "Pop!_OS",
+              "SteamOS",
+              "Ubuntu",
+              "Void Linux",
+              "Windows 11 Pro"
+            ]
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^(?:rolling|[0-9]{2}H[12]|[0-9]{1,2}(?:\\.[0-9]{1,8}){0,2}(?:-RELEASE| LTS)?)$"
+          },
+          "arch": {
+            "enum": [
+              "x86_64",
+              "i686"
+            ]
+          },
+          "init": {
+            "enum": [
+              "OpenRC",
+              "systemd",
+              "rc.d",
+              "Shepherd",
+              "runit",
+              "SCM"
+            ]
+          },
+          "desktop": {
+            "enum": [
+              "KDE Plasma",
+              "GDM greeter",
+              "i3",
+              "IceWM",
+              "No GUI observed",
+              "labwc",
+              "LightDM greeter",
+              "Sway",
+              "COSMIC",
+              "Gaming Mode",
+              "Xfce",
+              "Windows",
+              "Unrecorded"
+            ]
+          },
+          "compositor": {
+            "enum": [
+              "KWin",
+              "Mutter",
+              "Picom",
+              "labwc",
+              "Sway",
+              "cosmic-comp",
+              "Gamescope",
+              "Xfwm4",
+              "DWM",
+              "Unknown",
+              "N/A"
+            ]
+          },
+          "session": {
+            "enum": [
+              "Wayland",
+              "X11",
+              "Win32",
+              "Unknown",
+              "N/A"
+            ]
+          },
+          "installation": {
+            "enum": [
+              "APK",
+              "rpm-ostree",
+              "Native",
+              "APT",
+              "Declarative",
+              "Native /opt",
+              "XBPS",
+              "Elevated task"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "os",
+          "version",
+          "arch",
+          "init",
+          "desktop",
+          "compositor",
+          "session",
+          "installation"
+        ]
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "releases": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{40}$"
+          }
+        },
+        "client": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "observations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "environment": {
+                "type": "string",
+                "pattern": "^E[0-9]{2,4}$"
+              },
+              "systems": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "date": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+              },
+              "release": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              },
+              "context": {
+                "enum": [
+                  "peer",
+                  "local",
+                  "previous"
+                ]
+              },
+              "install": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "settings": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "reboot": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "upgrade": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "rename": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "card": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "preview": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "service": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "package": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "metric": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "localDisplay": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "display": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "playback": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "recording": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              },
+              "capture": {
+                "enum": [
+                  "pass",
+                  "partial",
+                  "fail",
+                  "untested",
+                  "denied",
+                  "unavailable",
+                  "empty",
+                  "na"
+                ]
+              }
+            },
+            "required": [
+              "environment",
+              "systems",
+              "date",
+              "release",
+              "context"
+            ]
+          }
+        }
+      },
+      "required": [
+        "releases",
+        "client",
+        "observations"
+      ]
+    }
+  ]
+}

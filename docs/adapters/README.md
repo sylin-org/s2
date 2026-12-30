@@ -1,5 +1,7 @@
 # OS adapter lessons
 
+See [compatibility and validation](../COMPATIBILITY.md) for dated live results by release, desktop, compositor and caller.
+
 A shared resource can have different native evidence on each OS. These notes record observed failure modes, the providers that handle them and useful regression cases. The observations describe tested configurations. Check availability on the target host with `s2 capability.inventory`.
 
 ## Per-OS adapter matrix

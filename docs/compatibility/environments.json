@@ -1,0 +1,189 @@
+[
+  {
+    "id": "E01",
+    "os": "Alpine Linux",
+    "version": "3.24.4",
+    "arch": "x86_64",
+    "init": "OpenRC",
+    "desktop": "KDE Plasma",
+    "compositor": "KWin",
+    "session": "Wayland",
+    "installation": "APK"
+  },
+  {
+    "id": "E02",
+    "os": "Bluefin",
+    "version": "45.20261229",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "GDM greeter",
+    "compositor": "Mutter",
+    "session": "Wayland",
+    "installation": "rpm-ostree"
+  },
+  {
+    "id": "E03",
+    "os": "CachyOS",
+    "version": "rolling",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "i3",
+    "compositor": "Picom",
+    "session": "X11",
+    "installation": "Native"
+  },
+  {
+    "id": "E04",
+    "os": "Debian",
+    "version": "12.15",
+    "arch": "i686",
+    "init": "systemd",
+    "desktop": "IceWM",
+    "compositor": "Unknown",
+    "session": "X11",
+    "installation": "APT"
+  },
+  {
+    "id": "E05",
+    "os": "Debian",
+    "version": "13.5",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "No GUI observed",
+    "compositor": "N/A",
+    "session": "N/A",
+    "installation": "APT"
+  },
+  {
+    "id": "E06",
+    "os": "Debian",
+    "version": "13.8",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "No GUI observed",
+    "compositor": "N/A",
+    "session": "N/A",
+    "installation": "APT"
+  },
+  {
+    "id": "E07",
+    "os": "Debian",
+    "version": "13.8",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "labwc",
+    "compositor": "labwc",
+    "session": "Wayland",
+    "installation": "APT"
+  },
+  {
+    "id": "E08",
+    "os": "FreeBSD",
+    "version": "15.2-RELEASE",
+    "arch": "x86_64",
+    "init": "rc.d",
+    "desktop": "LightDM greeter",
+    "compositor": "Unknown",
+    "session": "X11",
+    "installation": "Native"
+  },
+  {
+    "id": "E09",
+    "os": "Guix System",
+    "version": "rolling",
+    "arch": "x86_64",
+    "init": "Shepherd",
+    "desktop": "Sway",
+    "compositor": "Sway",
+    "session": "Wayland",
+    "installation": "Declarative"
+  },
+  {
+    "id": "E10",
+    "os": "NixOS",
+    "version": "26.11",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "No GUI observed",
+    "compositor": "N/A",
+    "session": "N/A",
+    "installation": "Declarative"
+  },
+  {
+    "id": "E11",
+    "os": "Pop!_OS",
+    "version": "24.04 LTS",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "COSMIC",
+    "compositor": "cosmic-comp",
+    "session": "Wayland",
+    "installation": "APT"
+  },
+  {
+    "id": "E12",
+    "os": "SteamOS",
+    "version": "3.9.10",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "Gaming Mode",
+    "compositor": "Gamescope",
+    "session": "Wayland",
+    "installation": "Native /opt"
+  },
+  {
+    "id": "E13",
+    "os": "Ubuntu",
+    "version": "24.04.5 LTS",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "No GUI observed",
+    "compositor": "N/A",
+    "session": "N/A",
+    "installation": "APT"
+  },
+  {
+    "id": "E14",
+    "os": "Void Linux",
+    "version": "rolling",
+    "arch": "x86_64",
+    "init": "runit",
+    "desktop": "Xfce",
+    "compositor": "Xfwm4",
+    "session": "X11",
+    "installation": "XBPS"
+  },
+  {
+    "id": "E15",
+    "os": "Windows 11 Pro",
+    "version": "26H2",
+    "arch": "x86_64",
+    "init": "SCM",
+    "desktop": "Windows",
+    "compositor": "DWM",
+    "session": "Win32",
+    "installation": "Elevated task"
+  },
+  {
+    "id": "E16",
+    "os": "Debian",
+    "version": "13",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "Unrecorded",
+    "compositor": "Unknown",
+    "session": "Unknown",
+    "installation": "APT"
+  },
+  {
+    "id": "E17",
+    "os": "Omarchy",
+    "version": "rolling",
+    "arch": "x86_64",
+    "init": "systemd",
+    "desktop": "Unrecorded",
+    "compositor": "Unknown",
+    "session": "Unknown",
+    "installation": "Native"
+  }
+]
