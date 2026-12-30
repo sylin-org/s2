@@ -1,5 +1,7 @@
 //! Generate the same plan for preview and application. No shell parses CLI input.
 use super::*;
+#[cfg(target_os = "linux")]
+mod steamos;
 #[cfg(unix)]
 mod unix;
 
@@ -343,8 +345,13 @@ fn plan(
                 home.join(registration::USER_UNIT)
             };
             let target = if machine { "multi-user" } else { "default" };
+            let mounts = if machine && exe == "/opt/s2/bin/s2" {
+                "RequiresMountsFor=/opt/s2/bin\n"
+            } else {
+                ""
+            };
             let mut unit = format!(
-                "{MARKER}\n[Unit]\nDescription=S2 local server\n[Service]\nType=simple\nUMask=0077\n"
+                "{MARKER}\n[Unit]\nDescription=S2 local server\n{mounts}[Service]\nType=simple\nUMask=0077\n"
             );
             if machine {
                 unit += "StateDirectory=s2\nLogsDirectory=s2\nStateDirectoryMode=0700\nLogsDirectoryMode=0700\n"
@@ -590,6 +597,11 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
     }
     #[cfg(unix)]
     if opts.machine && !opts.remove {
+        #[cfg(target_os = "linux")]
+        if target == Path::new(steamos::BIN) {
+            steamos::preflight()?;
+            steamos::configure(false)?;
+        }
         unix::prepare(source, target)?;
     }
     if plan.file == Path::new(registration::NIXOS) {
@@ -648,7 +660,12 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
                 })
                 .status()?,
         )
-    })
+    })?;
+    #[cfg(target_os = "linux")]
+    if opts.machine && opts.remove && steamos::detected() {
+        steamos::configure(true)?;
+    }
+    Ok(())
 }
 
 fn activate(
@@ -710,6 +727,15 @@ pub fn run(opts: Options, json: bool) -> io::Result<()> {
         }
         source.clone()
     };
+    #[cfg(target_os = "linux")]
+    if install && target == Path::new(steamos::BIN) {
+        steamos::preflight()?;
+        if !json {
+            println!(
+                "SteamOS · persistent /opt executable, login PATH and atomic update keep list"
+            );
+        }
+    }
     let staged = source != target;
     let exe = target
         .to_str()
@@ -852,6 +878,20 @@ mod tests {
         verify_windows(Path::new(r"C:\Windows\System32\cmd.exe")).unwrap();
         assert!(verify_windows(&std::env::temp_dir().join("s2-missing.exe")).is_err());
         assert!(verify_windows(Path::new(r"relative\s2.exe")).is_err());
+    }
+
+    #[test]
+    fn persistent_machine_binary_orders_its_mount_only_for_machine_units() {
+        for machine in [false, true] {
+            let flags = if machine { "--machine" } else { "--user" };
+            let opts = parse(false, &[flags.into()]).unwrap();
+            let p = plan("linux", &opts, "/opt/s2/bin/s2", Path::new("/"), &[]).unwrap();
+            assert_eq!(
+                p.definition.contains("RequiresMountsFor=/opt/s2/bin\n"),
+                machine
+            );
+            assert!(p.definition.contains("/opt/s2/bin/s2"));
+        }
     }
 
     #[test]

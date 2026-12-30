@@ -6,6 +6,8 @@ S² is a single executable for inspecting and operating Windows, Linux and FreeB
 
 ## Quick start
 
+For a machine service on SteamOS, follow the [immutable Linux installation guide](docs/adapters/steamos.md). The standard Linux executable handles persistent storage and systemd registration.
+
 Download a [native release](https://github.com/sylin-org/s2/releases) or use the
 [registry installation instructions](packaging/README.md#first-publication-and-installation)
 for `@sylin-org/s2` on npm and `s2-node` on crates.io. Both install the `s2` command.

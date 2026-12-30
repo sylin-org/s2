@@ -63,7 +63,14 @@ fn choose(path: &Path, protected: bool) -> io::Result<PathBuf> {
 }
 
 pub(super) fn select(path: &Path) -> io::Result<PathBuf> {
-    choose(path, inspect(path, false, false)?)
+    let protected = inspect(path, false, false)?;
+    #[cfg(target_os = "linux")]
+    if super::steamos::detected() {
+        let target = Path::new(super::steamos::BIN);
+        inspect(target, true, false)?;
+        return Ok(target.into());
+    }
+    choose(path, protected)
 }
 
 // Never reopen a replaceable upload by name when a running image is available.
