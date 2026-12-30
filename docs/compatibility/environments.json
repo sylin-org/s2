@@ -41,7 +41,7 @@
     "desktop": "IceWM",
     "compositor": "Unknown",
     "session": "X11",
-    "installation": "APT"
+    "installation": "Local DEB"
   },
   {
     "id": "E05",
@@ -74,7 +74,7 @@
     "desktop": "labwc",
     "compositor": "labwc",
     "session": "Wayland",
-    "installation": "APT"
+    "installation": "Local DEB"
   },
   {
     "id": "E08",

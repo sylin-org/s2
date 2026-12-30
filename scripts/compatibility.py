@@ -24,7 +24,7 @@ ENV = {
                    "Gamescope", "Xfwm4", "DWM", "Unknown", "N/A"],
     "session": ["Wayland", "X11", "Win32", "Unknown", "N/A"],
     "installation": ["APK", "rpm-ostree", "Native", "APT", "Declarative", "Native /opt",
-                     "XBPS", "Elevated task"],
+                     "XBPS", "Elevated task", "Local DEB"],
 }
 STATUS = {"pass": "Pass", "partial": "Partial", "fail": "Fail", "untested": "—",
           "denied": "Denied", "unavailable": "Unavailable", "empty": "Empty", "na": "N/A"}
@@ -37,7 +37,7 @@ BASE = {
 LIFECYCLE = ["install", "settings", "reboot", "upgrade", "rename"]
 CORE = ["card", "preview", "service", "package", "metric"]
 MEDIA = ["localDisplay", "display", "playback", "recording", "capture"]
-OBS = {**BASE, **dict.fromkeys(LIFECYCLE + CORE + MEDIA, list(STATUS))}
+OBS = {**BASE, "candidate": COMMIT, **dict.fromkeys(LIFECYCLE + CORE + MEDIA, list(STATUS))}
 
 
 def field(rule):
@@ -120,6 +120,8 @@ def validate(envs, data):
         key = row["environment"]
         require(key in index and key not in seen, "Unknown or repeated observation")
         require(row["release"] in pins, "Missing release pin")
+        if "candidate" in row:
+            require(row["candidate"] not in pins.values(), "Candidate matches a published commit")
         seen.add(key)
     require(seen == set(index), "Missing observation")
     return index
@@ -152,6 +154,9 @@ def render(envs, data):
         parts = [e[k] for k in ("desktop", "compositor", "session") if e[k] != "N/A"]
         return " · ".join(dict.fromkeys(parts))
 
+    def build(r):
+        return "dev · `" + r["candidate"][:8] + "`" if "candidate" in r else r["release"]
+
     def results(items, heads, keys):
         return table(["Environment", *heads], (
             [r["environment"] + " · " + index[r["environment"]]["os"],
@@ -161,14 +166,17 @@ def render(envs, data):
         return table(["ID", "System", "CPU", "Manager", "Desktop / WM · compositor · session",
                       "S²", "Tested", "Count"], (
             [r["environment"], label(r), index[r["environment"]]["arch"],
-             index[r["environment"]]["init"], session(r), r["release"], r["date"], r["systems"]]
+             index[r["environment"]]["init"], session(r), build(r), r["date"], r["systems"]]
             for r in items))
 
     releases = []
     for version, commit in data["releases"].items():
-        n = total(r for r in current if r["release"] == version)
+        n = total(r for r in current if r["release"] == version and "candidate" not in r)
         releases.append(f"[{version}]({REPO}/releases/tag/v{version}) "
                         f"([`{commit[:8]}`]({REPO}/commit/{commit})) · {n} in the live pass")
+    for revision in sorted({r["candidate"] for r in rows if "candidate" in r}):
+        n = total(r for r in current if r.get("candidate") == revision)
+        releases.append(f"Unpublished `{revision[:8]}` · {n} in the live pass")
     install = table(["Environment", "Method", "Install", "Settings", "Reboot", "OS upgrade", "Rename"], (
         [r["environment"] + " · " + index[r["environment"]]["os"],
          index[r["environment"]]["installation"],

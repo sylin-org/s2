@@ -99,7 +99,8 @@
               "Declarative",
               "Native /opt",
               "XBPS",
-              "Elevated task"
+              "Elevated task",
+              "Local DEB"
             ]
           }
         },
@@ -165,6 +166,10 @@
                   "local",
                   "previous"
                 ]
+              },
+              "candidate": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
               },
               "install": {
                 "enum": [

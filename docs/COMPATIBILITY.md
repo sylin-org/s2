@@ -5,14 +5,14 @@
 
 Choose a [tested environment](#tested-environments), then compare [inventory](#inventory-and-fleet-access), [desktop access](#desktop-and-audio) and [installation](#installation-and-persistence). The S² column identifies the version installed on each system. A result applies to that configuration and date. A successful build alone earns no live results.
 
-[0.6.3](https://github.com/sylin-org/s2/releases/tag/v0.6.3) ([`d005d4d9`](https://github.com/sylin-org/s2/commit/d005d4d99eed4c68dc74892cd34e2675b2344140)) · 16 in the live pass · [0.6.4](https://github.com/sylin-org/s2/releases/tag/v0.6.4) ([`ca575b6b`](https://github.com/sylin-org/s2/commit/ca575b6b8910017307b04d0c188f314941d36e96)) · 1 in the live pass
+[0.6.3](https://github.com/sylin-org/s2/releases/tag/v0.6.3) ([`d005d4d9`](https://github.com/sylin-org/s2/commit/d005d4d99eed4c68dc74892cd34e2675b2344140)) · 14 in the live pass · [0.6.4](https://github.com/sylin-org/s2/releases/tag/v0.6.4) ([`ca575b6b`](https://github.com/sylin-org/s2/commit/ca575b6b8910017307b04d0c188f314941d36e96)) · 0 in the live pass · Unpublished `75a2c9bf` · 3 in the live pass
 
 | Live check | Systems passing |
 | --- | ---: |
 | Machine card, rename preview and three core inventories | 17 / 17 |
 | At least one playback endpoint | 9 / 17 |
 | At least one display via local CLI | 4 / 17 |
-| At least one display via fleet query | 1 / 17 |
+| At least one display via fleet query | 4 / 17 |
 
 The denominator includes every system in the pass, including those without a graphical session. See the [result key](#reading-the-results) for empty inventories, policy boundaries and untested checks.
 
@@ -23,15 +23,15 @@ The denominator includes every system in the pass, including those without a gra
 | E01 | Alpine Linux 3.24.4 | x86_64 | OpenRC | KDE Plasma · KWin · Wayland | 0.6.3 | 2026-12-29 | 1 |
 | E02 | Bluefin 45.20261229 | x86_64 | systemd | GDM greeter · Mutter · Wayland | 0.6.3 | 2026-12-29 | 1 |
 | E03 | CachyOS rolling | x86_64 | systemd | i3 · Picom · X11 | 0.6.3 | 2026-12-29 | 1 |
-| E04 | Debian 12.15 | i686 | systemd | IceWM · Unknown · X11 | 0.6.3 | 2026-12-29 | 1 |
+| E04 | Debian 12.15 | i686 | systemd | IceWM · Unknown · X11 | dev · `75a2c9bf` | 2026-12-29 | 1 |
 | E05 | Debian 13.5 | x86_64 | systemd | No GUI observed | 0.6.3 | 2026-12-29 | 1 |
 | E06 | Debian 13.8 | x86_64 | systemd | No GUI observed | 0.6.3 | 2026-12-29 | 3 |
-| E07 | Debian 13.8 | x86_64 | systemd | labwc · Wayland | 0.6.3 | 2026-12-29 | 1 |
+| E07 | Debian 13.8 | x86_64 | systemd | labwc · Wayland | dev · `75a2c9bf` | 2026-12-29 | 1 |
 | E08 | FreeBSD 15.2-RELEASE | x86_64 | rc.d | LightDM greeter · Unknown · X11 | 0.6.3 | 2026-12-29 | 1 |
 | E09 | Guix System rolling | x86_64 | Shepherd | Sway · Wayland | 0.6.3 | 2026-12-29 | 1 |
 | E10 | NixOS 26.11 | x86_64 | systemd | No GUI observed | 0.6.3 | 2026-12-29 | 1 |
 | E11 | Pop!_OS 24.04 LTS | x86_64 | systemd | COSMIC · cosmic-comp · Wayland | 0.6.3 | 2026-12-29 | 1 |
-| E12 | SteamOS 3.9.10 | x86_64 | systemd | Gaming Mode · Gamescope · Wayland | 0.6.4 | 2026-12-29 | 1 |
+| E12 | SteamOS 3.9.10 | x86_64 | systemd | Gaming Mode · Gamescope · Wayland | dev · `75a2c9bf` | 2026-12-29 | 1 |
 | E13 | Ubuntu 24.04.5 LTS | x86_64 | systemd | No GUI observed | 0.6.3 | 2026-12-29 | 1 |
 | E14 | Void Linux rolling | x86_64 | runit | Xfce · Xfwm4 · X11 | 0.6.3 | 2026-12-29 | 1 |
 | E15 | Windows 11 Pro 26H2 | x86_64 | SCM | Windows · DWM · Win32 | 0.6.3 | 2026-12-29 | 1 |
@@ -80,22 +80,32 @@ The live pass used `s2 fleet/all` from Windows. The Windows entry ran locally an
 | E01 · Alpine Linux | Empty | Empty | Pass | Denied | — |
 | E02 · Bluefin | Empty | Empty | Unavailable | Denied | — |
 | E03 · CachyOS | Empty | Empty | Pass | Denied | — |
-| E04 · Debian | Pass | Empty | Unavailable | Denied | — |
+| E04 · Debian | Pass | Pass | Unavailable | Denied | — |
 | E05 · Debian | Empty | Empty | Unavailable | Denied | — |
 | E06 · Debian | Empty | Empty | Unavailable | Denied | — |
-| E07 · Debian | Pass | Empty | Pass | Denied | — |
+| E07 · Debian | Pass | Pass | Pass | Denied | — |
 | E08 · FreeBSD | — | Unavailable | Pass | Denied | — |
 | E09 · Guix System | Empty | Empty | Pass | Denied | — |
 | E10 · NixOS | Empty | Empty | Unavailable | Denied | — |
 | E11 · Pop!_OS | Empty | Empty | Pass | Denied | — |
-| E12 · SteamOS | Pass | Empty | Pass | Denied | — |
+| E12 · SteamOS | Pass | Pass | Pass | Denied | — |
 | E13 · Ubuntu | Empty | Empty | Unavailable | Denied | — |
 | E14 · Void Linux | Empty | Empty | Pass | Denied | — |
 | E15 · Windows 11 Pro | Pass | Pass | Pass | Pass | — |
 
 Local display uses the CLI under an ordinary account with the user's display environment where available. Fleet display, playback and recording use the fleet caller above. Audio columns check endpoint metadata only. No screen contents or audio samples were collected.
 
-**Why the caller matters.** The December 2026 pass found one local display on SteamOS Gaming Mode, Debian IceWM and Debian labwc. Each returned zero display rows through its machine service, including on an unfiltered retry. Use the local CLI when checking those displays. The recording policy denied remote requests on the same pass. These results do not establish whether a microphone is present.
+### Machine service display retest
+
+On 29 December 2026, the published builds returned one display locally and zero through both loopback HTTP and the fleet. Development build `75a2c9bf` returned identical complete records through all three paths. A matching width filter selected the output, and a nonmatching filter returned zero rows with one unfiltered result.
+
+| Environment | Published build | Previous fleet rows | Candidate fleet rows | Verified dimensions |
+| --- | --- | ---: | ---: | --- |
+| E04 · Debian IceWM | 0.6.3 | 0 | 1 | 1600 × 768 |
+| E07 · Debian labwc | 0.6.3 | 0 | 1 | 800 × 480 |
+| E12 · SteamOS Gaming Mode | 0.6.4 | 0 | 1 | 1366 × 768 |
+
+These results apply to the candidate only. The machine service runs the monitor query as the active, unlocked desktop user. Screen capture and recording permissions remain separate.
 
 ## Installation and persistence
 
@@ -104,24 +114,24 @@ Local display uses the CLI under an ordinary account with the user's display env
 | E01 · Alpine Linux | APK | Pass | Pass | — | — | — |
 | E02 · Bluefin | rpm-ostree | Pass | Pass | — | — | — |
 | E03 · CachyOS | Native | Pass | N/A | — | — | Denied |
-| E04 · Debian | APT | Pass | Pass | — | — | — |
+| E04 · Debian | Local DEB | Pass | Pass | — | — | — |
 | E05 · Debian | APT | Pass | Pass | — | — | — |
 | E06 · Debian | APT | Pass | Pass | — | — | — |
-| E07 · Debian | APT | Pass | Pass | — | — | — |
+| E07 · Debian | Local DEB | Pass | Pass | — | — | — |
 | E08 · FreeBSD | Native | Pass | Pass | — | — | — |
 | E09 · Guix System | Declarative | Pass | Pass | — | — | Denied |
 | E10 · NixOS | Declarative | Pass | Pass | — | — | — |
 | E11 · Pop!_OS | APT | Pass | Pass | — | — | — |
-| E12 · SteamOS | Native /opt | Pass | Pass | Pass | — | — |
+| E12 · SteamOS | Native /opt | Pass | Pass | — | — | — |
 | E13 · Ubuntu | APT | Pass | Pass | — | — | Pass |
 | E14 · Void Linux | XBPS | Pass | Pass | — | — | — |
 | E15 · Windows 11 Pro | Elevated task | Pass | Pass | — | — | — |
 | E16 · Debian | APT | Pass | Pass | — | — | — |
 | E17 · Omarchy | Native | Pass | Pass | — | — | — |
 
-Install covers the published executable and active startup registration. Settings covers comparison with the pre-installation configuration where one existed. Rename tracks a live operation separately from planning. Ubuntu completed a temporary rename and restoration. The denied attempts used the existing name.
+Install covers the indicated build and active startup registration. Settings covers comparison with the pre-installation S² configuration where one existed. The candidate retained the existing service definitions and effective policies. Rename tracks a live operation separately from planning. Ubuntu completed a temporary rename and restoration. The denied attempts used the existing name.
 
-The December 2026 [SteamOS installation](adapters/steamos.md) used the standard Linux x86-64 binary on SteamOS 3.9.10, build `20261217.1`. The published service survived reboot with its policy intact. An update-filter simulation passed. **Persistence across an actual OS upgrade remains untested.** Desktop Mode is a separate test from Gaming Mode.
+The December 2026 [SteamOS installation](adapters/steamos.md) used the standard Linux x86-64 binary on SteamOS 3.9.10, build `20261217.1`. Published 0.6.4 survived reboot with its policy intact. The table reserves reboot credit for the installed build. An update-filter simulation passed. **Persistence across an actual OS upgrade remains untested.** Desktop Mode is a separate test from Gaming Mode.
 
 ## Reading the results
 

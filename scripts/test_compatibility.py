@@ -42,6 +42,16 @@ class PublicLedger(unittest.TestCase):
         with self.assertRaises(ValueError):
             page.validate(self.env, self.data)
 
+    def test_candidate_is_distinct_from_its_base_release(self):
+        row = self.data["observations"][0]
+        row["candidate"] = "f" * 40
+        text = page.render(self.env, self.data)
+        self.assertIn("dev · `ffffffff`", text)
+        self.assertIn("Unpublished `ffffffff` · 1 in the live pass", text)
+        row["candidate"] = self.data["releases"][row["release"]]
+        with self.assertRaises(ValueError):
+            page.validate(self.env, self.data)
+
 
 def response(host="sample", rows=None):
     return {"host": host, "response": {"kind": "query_result", "domain": probe.DOMAINS["display"],

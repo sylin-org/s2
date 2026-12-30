@@ -75,7 +75,7 @@
       "environment": "E04",
       "systems": 1,
       "date": "2026-12-29",
-      "release": "0.6.3",
+      "release": "0.6.4",
       "context": "peer",
       "install": "pass",
       "settings": "pass",
@@ -87,11 +87,12 @@
       "service": "pass",
       "package": "pass",
       "metric": "pass",
-      "display": "empty",
+      "display": "pass",
       "playback": "unavailable",
       "recording": "denied",
       "localDisplay": "pass",
-      "capture": "untested"
+      "capture": "untested",
+      "candidate": "75a2c9bfe6406b950b99d56fa81fc18ed0f3867f"
     },
     {
       "environment": "E05",
@@ -141,7 +142,7 @@
       "environment": "E07",
       "systems": 1,
       "date": "2026-12-29",
-      "release": "0.6.3",
+      "release": "0.6.4",
       "context": "peer",
       "install": "pass",
       "settings": "pass",
@@ -153,11 +154,12 @@
       "service": "pass",
       "package": "pass",
       "metric": "pass",
-      "display": "empty",
+      "display": "pass",
       "playback": "pass",
       "recording": "denied",
       "localDisplay": "pass",
-      "capture": "untested"
+      "capture": "untested",
+      "candidate": "75a2c9bfe6406b950b99d56fa81fc18ed0f3867f"
     },
     {
       "environment": "E08",
@@ -255,7 +257,7 @@
       "context": "peer",
       "install": "pass",
       "settings": "pass",
-      "reboot": "pass",
+      "reboot": "untested",
       "upgrade": "untested",
       "card": "pass",
       "preview": "pass",
@@ -263,11 +265,12 @@
       "service": "pass",
       "package": "pass",
       "metric": "pass",
-      "display": "empty",
+      "display": "pass",
       "playback": "pass",
       "recording": "denied",
       "localDisplay": "pass",
-      "capture": "untested"
+      "capture": "untested",
+      "candidate": "75a2c9bfe6406b950b99d56fa81fc18ed0f3867f"
     },
     {
       "environment": "E13",
