@@ -2,6 +2,11 @@
 
 **29 December 2026 · Implementation review · Baseline v0.6.2 at `d518157b64ca`**
 
+**31 December 2026 · [Published pair and fleet acceptance](#published-pair-and-fleet-acceptance)**
+
+S² 0.6.6 and Koi 2.3.6 are installed on all 20 active machines. The original
+name is restored. Windows resolver and SSH timing observations remain open.
+
 ## Assignment for the architecture specialist
 
 Review the hostname patch against the actual admission, transport and adapter
@@ -330,8 +335,8 @@ Both original services were restored after the drill. The installed and
 running digests, systemd definitions, policy, hosts file, verified SSH
 markers and account, pin and identity selections matched the baseline.
 Temporary systemd overrides and staged binaries were removed. All 20
-observers passed the positive discovery check again. The candidate
-features are local source changes pending release and deployment.
+observers passed the positive discovery check again. This closed the
+candidate trial before the public release below.
 
 The final single-threaded workspace test run passed 882 tests. The live
 Windows Koi identity test passed separately. Earlier attempts encountered
@@ -344,3 +349,106 @@ x86-64. With both original services restored and the local release builds
 finished, the installed CLI returned all 20 expected responses for each
 of the three fleet reads (60/60, no skips or failures). All 20 positive
 discovery checks passed again.
+
+## Published pair and fleet acceptance
+
+On 31 December 2026, the fleet moved to [S² 0.6.6](https://github.com/sylin-org/s2/releases/tag/v0.6.6)
+at `c39944a7` and [Koi 2.3.6](https://github.com/sylin-org/koi/releases/tag/v2.3.6)
+at `7ce5bec8`. The signed [Linux repositories](https://github.com/sylin-org/packages/commit/919df14b4eb9df8964202a74c0a9730bcb6e3e35)
+pin both versions. The retired machine remained excluded.
+
+### Release evidence
+
+- The first S² run was superseded before publication. A test invoked a
+  fleet-only API in the minimal build. Separating direct and fleet coverage
+  kept the direct check active in both builds. The corrected revision passed
+  209 minimal tests, 883 workspace tests and the separately run live Windows
+  Koi identity test. Formatting, strict Clippy and the four local release
+  builds passed.
+- The [S² workflow](https://github.com/sylin-org/s2/actions/runs/53029759902)
+  and [Koi workflow](https://github.com/sylin-org/koi/actions/runs/53031429630)
+  completed successfully. All nine S² crates and four Koi crates were
+  confirmed on crates.io. Both npm packages were confirmed. A fresh Windows
+  install of `@sylin-org/s2` reported 0.6.6 and matched the published binary.
+- Koi upgraded first. Both keepers retained their identities and settings.
+  All 20 local operator requests returned HTTP 202. All 380 directed peer
+  links were proven. The workstation verified all 19 remote HTTPS and DNS
+  destinations. The S² preflight records still matched on all 20 machines.
+- The four S² downloads matched the GitHub digests and release checksums.
+  The previous development binaries already reported 0.6.6, so acceptance
+  required a digest match. No test host compiled either application.
+
+### Installed state
+
+| Platform | Machines | S² installation evidence |
+| --- | ---: | --- |
+| Linux x86-64 | 17 | Nine APT upgrades, Alpine APK, Void XBPS, Bluefin RPM and five published binary installs including the Guix and NixOS declarations |
+| Linux i686 | 1 | Signed APT package and matching 32-bit executable |
+| FreeBSD x86-64 | 1 | Release digest and single running service at the expected executable path |
+| Windows x86-64 | 1 | Release digest, one running process and identical elevated task definition |
+
+Void needed an explicit signed index refresh before the dry run. Bluefin
+still selected 0.6.5 after metadata refresh. The published 0.6.6 RPM was
+verified in an isolated RPM database using the existing Sylin key. Its
+payload matched the release binary. The staged package diff contained
+only S². Live activation retained the base, Koi and other layers. The
+signed RPM remains a local layer. Check repository selection on the next
+upgrade. SteamOS retained its read-only mode and sleep configuration.
+
+The installed binaries, native service registrations and S² policies
+passed on all 20 machines. Each local service answered a host rollup, a
+card, a service count and a dry-run hostname plan (80/80). After the
+round trip, a fresh read matched every installed digest and original
+policy. All 20 observers reported 19 distinct verified callable remote
+peers for each of S² and S² MCP (380/380 per service).
+
+### Published hostname round trip
+
+One Debian 13 member was renamed through the installed S² CLI and then
+restored through its new name. The same S², Koi and Suzu processes ran
+through both changes. Windows watches started before each write. The
+times below measure first observed replacement relative to the successful
+S² receipt on Windows. Fleet snapshots were checked separately.
+
+| Observation | Temporary name | Original name |
+| --- | ---: | ---: |
+| Certmesh member under the same key | 253 ms | 455 ms |
+| All four owned DNS records | 254 ms | 580 ms |
+| Verified SSH alias | 410 ms | 6,642 ms |
+| S² mDNS instance, host and address | 1,429 ms | 1,547 ms |
+
+On both legs the target logged one changed observation with
+`source="native" operator_hint=true` about 102 ms after the static
+hostname journal entry. Koi combined the triggers, so these measurements
+cannot isolate either trigger's effect. The card, static and active OS
+names, targeted S² reads and strict SSH login followed both changes.
+
+| Phase | Observers passing | GPU query | Audio schema | Host rollup |
+| --- | ---: | ---: | ---: | ---: |
+| Published baseline | 20/20 | 20/20 | 20/20 | 20/20 |
+| Temporary name | 20/20 | 20/20 | 20/20 | 20/20 |
+| Restored name | 20/20 | 20/20 | 20/20 | 20/20 |
+
+Each phase used a targeted discovery read before inspecting the observers.
+The checks required the expected mDNS entry, membership, DNS ownership,
+link and SSH projection, and checked for stale labels. All 180 fleet
+results arrived without skips or failures. S² rejected the temporary
+name after restoration. The target hosts file initially differed on return, then matched
+its original bytes without intervention. The original service definitions,
+process IDs, SSH account, identity selections and verified markers matched
+on the final check.
+
+### Remaining observations
+
+- The SSH alias file timestamp independently confirms publication about
+  6.596 seconds after the return receipt. The watcher requires a matching
+  verified roster and proven link. Its logs cannot distinguish delayed
+  evidence, reconnect or scheduling in this run. The alias uses the
+  verified address directly.
+- Windows intermittently returned error 11001 for IPv4-only `.local`
+  lookups even with the correct S² service advertisement. An independent
+  address-family-neutral lookup returned the expected IPv4 address.
+  Subsequent checks passed with both address families requested together
+  and IPv4 alone. The restored `.internal` name resolved and the temporary
+  label stopped resolving under both suffixes. Track native resolver behavior separately from
+  the Koi discovery records.
