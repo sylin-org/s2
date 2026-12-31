@@ -32,8 +32,12 @@ fn is_valid_ns_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_valid_item_key(key: &str) -> bool {
-    !key.is_empty() && !key.chars().any(char::is_whitespace) && !key.contains(['/', '[', ']', '\\'])
+impl NamespacePath {
+    pub fn is_valid_item_key(key: &str) -> bool {
+        !key.is_empty()
+            && !key.chars().any(char::is_whitespace)
+            && !key.contains(['/', '[', ']', '\\'])
+    }
 }
 
 fn resolve_head(head: &str) -> Result<String, String> {
@@ -93,7 +97,7 @@ impl NamespacePath {
                     "invalid namespace path `{trimmed}`: multiple `[...]` selectors are not supported"
                 ));
             }
-            if !is_valid_item_key(raw_key) {
+            if !Self::is_valid_item_key(raw_key) {
                 return Err(format!("invalid item key `{raw_key}` in `{trimmed}`"));
             }
 
@@ -143,7 +147,7 @@ impl NamespacePath {
                 (rhs, None)
             };
 
-            if !is_valid_item_key(raw_key) {
+            if !Self::is_valid_item_key(raw_key) {
                 return Err(format!("invalid item key `{raw_key}` in `{trimmed}`"));
             }
 

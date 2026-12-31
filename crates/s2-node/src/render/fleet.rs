@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn render_snapshot(snapshot: &HostSnapshot, saved_to: Option<&str>) -> String {
+pub(super) fn render_snapshot(
+    snapshot: &HostSnapshot,
+    saved_to: Option<&str>,
+    subject: Subject<'_>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "HOST SNAPSHOT: {}", snapshot.hostname);
     if let Some(path) = saved_to {
@@ -24,15 +28,15 @@ pub(super) fn render_snapshot(snapshot: &HostSnapshot, saved_to: Option<&str>) -
     let next_line = match saved_to {
         Some(path) => {
             let diff_cmd = format!("s2 diff {path}");
-            format_next(&[&diff_cmd, "s2 doctor", "s2 watch system.service.inventory"])
+            subject.next(&[&diff_cmd, "s2 doctor", "s2 watch system.service.inventory"])
         }
-        None => format_next(&["s2 doctor", "s2 watch system.service.inventory"]),
+        None => subject.next(&["s2 doctor", "s2 watch system.service.inventory"]),
     };
     out.push_str(&next_line);
     out
 }
 
-pub(super) fn render_diff(diff: &HostDiff) -> String {
+pub(super) fn render_diff(diff: &HostDiff, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let status_tag = if diff.clean {
         "CLEAN"
@@ -111,12 +115,33 @@ pub(super) fn render_diff(diff: &HostDiff) -> String {
     }
 
     out.push('\n');
-    out.push_str(&format_next(&[
+    out.push_str(&subject.next(&[
         "s2 doctor",
         "s2 snapshot",
         "s2 watch system.service.inventory",
     ]));
     out
+}
+
+pub fn render_peer(item: &FleetHostResponse) -> String {
+    format!(
+        "--- {} ---\n{}",
+        item.host,
+        render_for(&item.response, Subject::of(item))
+    )
+}
+
+pub fn render_summary(target: &str, summary: &s2_engine::FleetSummary) -> String {
+    render_fleet_result(
+        target,
+        FleetOrderScope::PerHost,
+        &summary.queried_hosts,
+        &summary.skipped_hosts,
+        &summary.failures,
+        &[],
+        &summary.peer_outcomes,
+        None,
+    )
 }
 
 // Borrow the response fields directly to avoid copying peer results for rendering.
@@ -191,20 +216,22 @@ pub(super) fn render_fleet_result(
                 false,
                 None,
             ));
-            out.push_str(&query_result_next_line(domain_hint, &agg.rows));
+            out.push_str(&query_result_next_line(
+                domain_hint,
+                &agg.rows,
+                Subject::Member(target),
+            ));
             out.push('\n');
         }
     }
 
-    if results.is_empty() && failures.is_empty() {
+    if queried_hosts.is_empty() && failures.is_empty() {
         let _ = writeln!(out, "  (no peers responded)");
         return trim_trailing_newline(out);
     }
 
     for item in results {
-        let _ = writeln!(out, "--- {} ---", item.host);
-        out.push_str(&render_response(&item.response));
-        out.push('\n');
+        let _ = writeln!(out, "{}", render_peer(item));
     }
 
     if !failures.is_empty() {

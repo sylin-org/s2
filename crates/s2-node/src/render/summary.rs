@@ -86,15 +86,21 @@ Operate & Serve
     )
 }
 
-pub(super) fn render_describe_overview(ov: &SubstrateOverview) -> String {
+pub(super) fn render_describe_overview(ov: &SubstrateOverview, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "S2 SUBSTRATE OVERVIEW");
-    let _ = writeln!(out, "  target       : {}", ov.target);
+    let _ = writeln!(out, "  target       : {}", subject.label(&ov.target));
     let _ = writeln!(out, "  adapter      : {} ({})", ov.adapter, ov.os_family);
     let _ = writeln!(
         out,
-        "  caller       : {} ({})",
-        ov.caller_user, ov.elevation
+        "  {:<12} : {} ({})",
+        if matches!(subject, Subject::Local) {
+            "caller"
+        } else {
+            "executor"
+        },
+        ov.caller_user,
+        ov.elevation
     );
     let _ = writeln!(
         out,
@@ -133,7 +139,7 @@ pub(super) fn render_describe_overview(ov: &SubstrateOverview) -> String {
     out.push('\n');
     out.push('\n');
     let _ = writeln!(out, "grammar: {}", ov.grammar_hint);
-    out.push_str(&format_next(&[
+    out.push_str(&subject.next(&[
         "s2 doctor",
         "s2 this",
         "s2 describe <resource>",
@@ -143,7 +149,7 @@ pub(super) fn render_describe_overview(ov: &SubstrateOverview) -> String {
     out
 }
 
-pub(super) fn render_describe_domain(desc: &DomainDescriptor) -> String {
+pub(super) fn render_describe_domain(desc: &DomainDescriptor, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "RESOURCE: {}", resource_heading(&desc.domain));
     let _ = writeln!(out, "  shape        : {}", desc.archetype);
@@ -227,33 +233,37 @@ pub(super) fn render_describe_domain(desc: &DomainDescriptor) -> String {
         let _ = writeln!(out, "EXAMPLES:");
         for ex in &desc.examples {
             let _ = writeln!(out, "  - {}", ex.intent);
-            let _ = writeln!(out, "    cli: {}", ex.cli);
-            let _ = writeln!(out, "    web: {}", ex.web);
+            if let Some(cmd) = subject.command(&ex.cli) {
+                let _ = writeln!(out, "    cli: {cmd}");
+            }
+            if matches!(subject, Subject::Local) {
+                let _ = writeln!(out, "    web: {}", ex.web);
+            }
         }
     }
 
     let next_line = match desc.domain.as_str() {
-        "system.peer.inventory" => format_next(&[
+        "system.peer.inventory" => subject.next(&[
             "s2 peer.inventory",
             "s2 fleet/all doctor",
             "s2 watch system.peer.inventory",
         ]),
-        "system.host.audit" => format_next(&["s2 doctor", "s2 this", "s2 snapshot"]),
+        "system.host.audit" => subject.next(&["s2 doctor", "s2 this", "s2 snapshot"]),
         "system.host" | "system.host.card" => {
             let self_cmd = if desc.domain == "system.host" {
                 "s2 this"
             } else {
                 "s2 card"
             };
-            format_next(&[self_cmd, "s2 doctor", "s2 snapshot"])
+            subject.next(&[self_cmd, "s2 doctor", "s2 snapshot"])
         }
         domain if !ResourcePath::resolve(domain).is_some_and(|r| r.node().keyed_watch()) => {
-            format_next(&[&format!("s2 {domain}"), "s2 capability.inventory"])
+            subject.next(&[&format!("s2 {domain}"), "s2 capability.inventory"])
         }
         domain => {
             let self_cmd = format!("s2 {domain}");
             let watch_cmd = format!("s2 watch {domain}");
-            format_next(&[&self_cmd, &watch_cmd, "s2 doctor"])
+            subject.next(&[&self_cmd, &watch_cmd, "s2 doctor"])
         }
     };
     let mut out = trim_trailing_newline(out);
@@ -262,12 +272,13 @@ pub(super) fn render_describe_domain(desc: &DomainDescriptor) -> String {
     out
 }
 
-pub(super) fn render_ask(ask: &AskResponse) -> String {
+pub(super) fn render_ask(ask: &AskResponse, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
         "ASK CATALOG: \"{}\" (target: {})",
-        ask.query, ask.target
+        ask.query,
+        subject.label(&ask.target)
     );
     let _ = writeln!(
         out,
@@ -290,29 +301,38 @@ pub(super) fn render_ask(ask: &AskResponse) -> String {
                 m.rank, m.score, m.domain, perm_label
             );
             let _ = writeln!(out, "  what   : {}", m.intent);
-            let _ = writeln!(out, "  run    : {}", m.cli);
-            let _ = writeln!(out, "  web    : {}", m.web);
-            let _ = writeln!(out, "  schema : {}", m.schema_cmd);
+            if let Some(cmd) = subject.command(&m.cli) {
+                let _ = writeln!(out, "  run    : {cmd}");
+            }
+            if matches!(subject, Subject::Local) {
+                let _ = writeln!(out, "  web    : {}", m.web);
+            }
+            if let Some(cmd) = subject.command(&m.schema_cmd) {
+                let _ = writeln!(out, "  schema : {cmd}");
+            }
         }
     }
 
     out.push('\n');
-    if !ask.tip.is_empty() {
+    if matches!(subject, Subject::Local) && !ask.tip.is_empty() {
         let _ = writeln!(out, "tip: {}", ask.tip);
     }
     let next_line = match ask.matches.first() {
         Some(first) => {
             let desc_cmd = format!("s2 describe {}", first.domain);
-            format_next(&["run a command above", "s2 doctor", &desc_cmd])
+            subject.next(&["run a command above", "s2 doctor", &desc_cmd])
         }
-        None => format_next(&["run a command above", "s2 doctor", "s2 describe"]),
+        None => subject.next(&["run a command above", "s2 doctor", "s2 describe"]),
     };
     out.push_str(&next_line);
 
     out
 }
 
-pub(super) fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
+pub(super) fn render_describe_namespace(
+    desc: &NamespaceDescriptor,
+    subject: Subject<'_>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -359,7 +379,9 @@ pub(super) fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
     let _ = writeln!(out, "  type      : {}", desc.value_type);
     let _ = writeln!(out, "  elevation : {}", yes_no(desc.elevation_required));
     let _ = writeln!(out, "  summary   : {}", desc.summary);
-    let _ = writeln!(out, "  example   : {}", desc.example);
+    if let Some(cmd) = subject.command(&desc.example) {
+        let _ = writeln!(out, "  example   : {cmd}");
+    }
 
     render_actions(&mut out, &desc.actions);
     render_operations(&mut out, &desc.ops);
@@ -420,14 +442,14 @@ pub(super) fn render_describe_namespace(desc: &NamespaceDescriptor) -> String {
         } else {
             "s2 card"
         };
-        format_next(&[cmd, "s2 doctor", "s2 snapshot"])
+        subject.next(&[cmd, "s2 doctor", "s2 snapshot"])
     } else if desc.namespace == "system.host.audit" {
-        format_next(&["s2 doctor", "s2 this", "s2 snapshot"])
+        subject.next(&["s2 doctor", "s2 this", "s2 snapshot"])
     } else if !example.is_empty() {
-        format_next(&[example, "s2 capability.inventory", "s2 describe"])
+        subject.next(&[example, "s2 capability.inventory", "s2 describe"])
     } else {
         let get_cmd = format!("s2 get {}", desc.namespace);
-        format_next(&[&get_cmd, "s2 capability.inventory", "s2 describe"])
+        subject.next(&[&get_cmd, "s2 capability.inventory", "s2 describe"])
     };
     out.push_str(&next_line);
     out

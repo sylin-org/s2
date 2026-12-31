@@ -26,6 +26,11 @@ impl S2Engine {
             ..
         } = read;
         let name = node.path;
+        if matches!(name, "system.substrate" | "system.substrate.uptime")
+            && let Some(read) = self.substrate_reader
+        {
+            return read(name).map(S2Response::NamespaceRead);
+        }
         match name {
             "system.service.inventory" => {
                 let query = q.unwrap_or_default();
@@ -265,6 +270,10 @@ impl S2Engine {
         let verb = s2_spec::ServiceVerb::parse(path.member.as_deref().unwrap_or_default())
             .ok_or_else(|| err(path, "Unknown action"))?;
         let mut receipt = crate::adapter::invoke_service(self.adapter.as_ref(), id, verb, dry)?;
+        if !receipt.dry_run && receipt.outcome == s2_spec::ReceiptOutcome::converged {
+            // Service actions can change socket exposure and the doctor rollup.
+            self.invalidate_machine(MachineChange::Inventory);
+        }
         self.enrich_receipt_horizontal_routes(id, &mut receipt);
         Ok(S2Response::Mutation(receipt))
     }

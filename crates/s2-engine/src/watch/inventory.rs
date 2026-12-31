@@ -614,23 +614,29 @@ where
     let mut registry = hub.lock().unwrap();
     registry.retain(|_, g| g.strong_count() > 0);
     let key = (domain, spec.interval, spec.point_key.clone());
-    let group = registry
+    // A pump may terminate (or lose its last lease) without the registry lock.
+    // Keep the group guard from the liveness check through client insertion.
+    let fresh = || {
+        Arc::new(Mutex::new(Group {
+            domain,
+            router: Router::new(),
+            clients: HashMap::new(),
+            current: None,
+            task: None,
+            failed: false,
+        }))
+    };
+    let mut group = registry
         .get(&key)
         .and_then(Weak::upgrade)
-        .filter(|g| !g.lock().unwrap().failed)
-        .unwrap_or_else(|| {
-            let group = Arc::new(Mutex::new(Group {
-                domain,
-                router: Router::new(),
-                clients: HashMap::new(),
-                current: None,
-                task: None,
-                failed: false,
-            }));
-            registry.insert(key, Arc::downgrade(&group));
-            group
-        });
+        .unwrap_or_else(fresh);
     let mut g = group.lock().unwrap();
+    if g.failed {
+        drop(g);
+        group = fresh();
+        g = group.lock().unwrap();
+    }
+    registry.insert(key, Arc::downgrade(&group));
     let (tx, rx) = mpsc::channel(4);
     let mut client = Client {
         selection,

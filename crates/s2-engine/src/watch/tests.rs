@@ -147,6 +147,16 @@ async fn dropping_last_subscriber_stops_backing_sampler() {
     assert!(group.lock().unwrap().clients.is_empty());
     tokio::task::yield_now().await;
     assert!(task.is_finished());
+    // Retain the old Arc so a stale registry entry can still upgrade.
+    let mut again = WatchSpec::new(ResourcePath::PROCESS_INVENTORY);
+    again.interval = Duration::from_secs(3600);
+    let mut reopened = engine.watch(again);
+    tokio::time::timeout(Duration::from_secs(2), reopened.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(group.lock().unwrap().clients.is_empty());
 }
 
 #[tokio::test]

@@ -14,6 +14,27 @@ pub fn classify_s2_error_for_fleet(err: &S2Error) -> FleetFailureKind {
     }
 }
 
+/// A one-shot transport capability bound by the provider to a verified
+/// participant. No observation, address or key supplied by the peer can
+/// redirect it. The connection still authenticates at dispatch.
+pub type MemberCall = Box<
+    dyn FnOnce(
+            &str,
+            Option<&ResourceWireQuery>,
+        ) -> futures_util::future::BoxFuture<
+            'static,
+            Result<S2Response, (FleetFailureKind, String)>,
+        > + Send,
+>;
+
+#[derive(Default)]
+pub struct FleetRoster {
+    pub cards: Vec<MachineCard>,
+    pub members: std::collections::BTreeMap<String, MemberCall>,
+    pub failures: Vec<crate::FleetHostFailure>,
+    pub local_id: Option<String>,
+}
+
 /// Fleet discovery & Gear-2 remote execution seam (mDNS `lan cards` + HTTP `fleet/<target>` fan-out).
 pub trait FleetProvider: Send + Sync + 'static {
     /// Gear-1 zero-TCP discovery of peer [`MachineCard`]s (e.g. via mDNS TXT records).
@@ -27,6 +48,20 @@ pub trait FleetProvider: Send + Sync + 'static {
     ) -> Result<(Vec<MachineCard>, Vec<crate::FleetHostFailure>), S2Error> {
         self.discover_cards().map(|cards| (cards, Vec::new()))
     }
+
+    /// Ordinary commands need a route. A full observation is optional.
+    fn roster(&self, target: &str, _require_cards: bool) -> Result<FleetRoster, S2Error> {
+        let (cards, failures) = self.discover_for_query(target)?;
+        Ok(FleetRoster {
+            cards,
+            failures,
+            local_id: self.local_fleet_id(),
+            ..Default::default()
+        })
+    }
+
+    /// Best-effort local wake following a committed OS mutation.
+    fn invalidate_local(&self, _change: crate::MachineChange) {}
 
     /// Current locally attested identity. Never infer this from a peer's address.
     fn local_fleet_id(&self) -> Option<String> {

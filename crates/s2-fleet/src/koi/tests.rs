@@ -294,6 +294,33 @@ fn peer_inventory_is_authoritative_even_when_not_callable() {
     });
     let bridge = KoiBridge::new(Some(server.url.clone()));
     let ctx = bridge.fetch_space_context().unwrap();
+    let provider = crate::MdnsFleetProvider::with_config(std::time::Duration::ZERO, Vec::new())
+        .with_koi_url(Some(server.url.clone()));
+    let before = server.requests().len();
+    let plan = s2_engine::FleetProvider::roster(&provider, "node", false).unwrap();
+    assert!(plan.cards.is_empty() && plan.failures.is_empty());
+    assert_eq!(plan.local_id.as_deref(), Some("desk"));
+    assert!(plan.members.contains_key("node") && !plan.members.contains_key("busy"));
+    assert_eq!(
+        server.requests()[before..]
+            .iter()
+            .filter(|r| r.path.contains("/peers/s2"))
+            .count(),
+        1
+    );
+    let advert = MockKoiServer::start(|_| {
+        (
+            200,
+            serde_json::to_string(&S2Response::Card(sample_card("NoDe", 0))).unwrap(),
+        )
+    });
+    let mixed = MdnsFleetProvider::with_config(Duration::ZERO, vec![advert.url.clone()])
+        .with_koi_url(Some(server.url.clone()))
+        .roster("all", false)
+        .unwrap();
+    assert_eq!(mixed.cards.len(), 1);
+    assert_eq!(mixed.cards[0].id, "node");
+    assert!(mixed.members.contains_key(&mixed.cards[0].id));
     assert_eq!(ctx.verified_identities["node"], "b".repeat(64));
     assert_eq!(ctx.mesh_s2_urls["node"], "https://s2.node.internal");
     assert!(ctx.verified_set.contains("busy") && !ctx.mesh_s2_urls.contains_key("busy"));

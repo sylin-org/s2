@@ -128,6 +128,7 @@ mod tests {
     #[test]
     fn partial_failed_skipped_and_empty_are_distinct() {
         let ok = [FleetHostResponse {
+            local_read: false,
             host: "first".into(),
             response: S2Response::ScalarCount {
                 domain: "sample".into(),

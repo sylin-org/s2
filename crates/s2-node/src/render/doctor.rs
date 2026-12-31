@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn render_doctor(report: &DoctorReport) -> String {
+pub(super) fn render_doctor(report: &DoctorReport, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DOCTOR AUDIT: {}", report.hostname);
     let status = match report.health {
@@ -63,7 +63,7 @@ pub(super) fn render_doctor(report: &DoctorReport) -> String {
         out.push('\n');
         let _ = writeln!(out, "FINDINGS ({}):", report.findings.len());
         for f in &report.findings {
-            write_anomaly_line(&mut out, f, "  ");
+            write_anomaly_line(&mut out, f, "  ", subject);
         }
     }
 
@@ -91,12 +91,12 @@ pub(super) fn render_doctor(report: &DoctorReport) -> String {
         .map(|f| f.inspect_cmd.trim())
         .filter(|cmd| !cmd.is_empty())
     {
-        Some(inspect_cmd) => format_next(&[
+        Some(inspect_cmd) => subject.next(&[
             inspect_cmd,
             "s2 snapshot",
             "s2 watch system.service.inventory",
         ]),
-        None => format_next(&[
+        None => subject.next(&[
             "s2 this",
             "s2 card",
             "s2 snapshot",
@@ -108,7 +108,12 @@ pub(super) fn render_doctor(report: &DoctorReport) -> String {
     out
 }
 
-pub(super) fn write_anomaly_line(out: &mut String, f: &AnomalyFinding, indent: &str) {
+pub(super) fn write_anomaly_line(
+    out: &mut String,
+    f: &AnomalyFinding,
+    indent: &str,
+    subject: Subject<'_>,
+) {
     let sev = match f.severity {
         AnomalySeverity::advisory => "ADVISORY",
         AnomalySeverity::warning => "WARNING",
@@ -120,5 +125,7 @@ pub(super) fn write_anomaly_line(out: &mut String, f: &AnomalyFinding, indent: &
         f.code, f.domain, f.entity_id
     );
     let _ = writeln!(out, "{indent}  summary: {}", f.summary);
-    let _ = writeln!(out, "{indent}  inspect: {}", f.inspect_cmd);
+    if let Some(cmd) = subject.command(&f.inspect_cmd) {
+        let _ = writeln!(out, "{indent}  inspect: {cmd}");
+    }
 }

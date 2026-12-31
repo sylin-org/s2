@@ -22,7 +22,7 @@ use watch_parse::{
 
 #[cfg(feature = "media")]
 use crate::HardwareAccel;
-use crate::codec::{DecodedQuery, S2OutputFormat, codec_err_to_s2, s2_codec};
+use crate::codec::{DecodedQuery, S2OutputFormat, WireFormat, codec_err_to_s2, s2_codec};
 #[cfg(feature = "media")]
 use crate::pipeline::{
     PipelineSource, PipelineSpec, SignalSet, default_pipeline_audio_gain,
@@ -107,6 +107,8 @@ pub enum S2Command {
     FleetExec {
         target_host: String,
         inner_cmd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_format: Option<S2OutputFormat>,
     },
     WorkloadRecommend {
         target_host: String,
@@ -148,6 +150,36 @@ pub enum S2Command {
     },
     Watch(WatchSpec),
     Query(DomainQuery),
+}
+
+impl S2Command {
+    pub fn output_format(&self) -> Option<S2OutputFormat> {
+        match self {
+            Self::FleetExec { output_format, .. }
+            | Self::ActionInvoke { output_format, .. }
+            | Self::SelectAction { output_format, .. }
+            | Self::NamespaceGet { output_format, .. } => *output_format,
+            Self::Query(q) => q.output_format,
+            _ => None,
+        }
+    }
+
+    /// A receipt cannot be emitted as a row schema or row protobuf.
+    /// Reject the request before any clause can dispatch an effect.
+    pub fn validate_format(&self, format: Option<WireFormat>) -> Result<(), S2Error> {
+        if matches!(format, Some(WireFormat::Protobuf | WireFormat::ProtoSchema))
+            && !matches!(
+                self,
+                Self::Query(_) | Self::NamespaceGet { .. } | Self::Card
+            )
+        {
+            return Err(S2Error::Parse {
+                message: "Protobuf requires a typed row response".into(),
+                hint: "Use JSON or CBOR for reports and action receipts.".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 pub fn schema_for_domain(resource: ResourcePath) -> Option<&'static Schema> {
@@ -536,8 +568,8 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
         }) {
             return parse_workload_recommend(target_host, &tail[1..]);
         }
-        let inner_cmd = if tail.is_empty() {
-            "this".to_owned()
+        let (inner_cmd, output_format) = if tail.is_empty() {
+            ("this".to_owned(), None)
         } else {
             let inner = if matches!(
                 tail[0].as_str(),
@@ -569,11 +601,12 @@ fn parse_single_clause(tokens: &[String]) -> Result<S2Command, S2Error> {
                     hint: "Use per_host for a plan or operation.".into(),
                 });
             }
-            join_shell_tokens(tail)
+            (join_shell_tokens(tail), member.output_format())
         };
         return Ok(S2Command::FleetExec {
             target_host,
             inner_cmd,
+            output_format,
         });
     }
 

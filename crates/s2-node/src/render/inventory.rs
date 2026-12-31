@@ -72,7 +72,7 @@ pub(super) fn render_query_result(
     out
 }
 
-pub(super) fn query_result_next_line(domain: &str, rows: &[Value]) -> String {
+pub(super) fn query_result_next_line(domain: &str, rows: &[Value], subject: Subject<'_>) -> String {
     if domain == "system.peer.inventory" {
         let first_id = rows
             .first()
@@ -82,23 +82,23 @@ pub(super) fn query_result_next_line(domain: &str, rows: &[Value]) -> String {
             .filter(|id| !id.is_empty());
         if let Some(id) = first_id {
             let peer_doctor = format!("s2 fleet/{id} doctor");
-            format_next(&[
+            subject.next(&[
                 &peer_doctor,
                 "s2 fleet/all doctor",
                 "s2 watch system.peer.inventory",
             ])
         } else {
-            format_next(&["s2 fleet/all doctor", "s2 watch system.peer.inventory"])
+            subject.next(&["s2 fleet/all doctor", "s2 watch system.peer.inventory"])
         }
     } else if domain == "system.capability.inventory" {
-        format_next(&["s2 describe <resource>", "s2 describe", "s2 this"])
+        subject.next(&["s2 describe <resource>", "s2 describe", "s2 this"])
     } else if !matches!(s2_spec::ResourcePath::resolve(domain),Some(r) if r.node().keyed_watch()) {
         let desc_cmd = format!("s2 describe {domain}");
-        format_next(&[&desc_cmd, "s2 capability.inventory"])
+        subject.next(&[&desc_cmd, "s2 capability.inventory"])
     } else {
         let desc_cmd = format!("s2 describe {domain}");
         let watch_cmd = format!("s2 watch {domain}");
-        format_next(&[&desc_cmd, &watch_cmd, "s2 doctor"])
+        subject.next(&[&desc_cmd, &watch_cmd, "s2 doctor"])
     }
 }
 
@@ -206,7 +206,7 @@ fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
+pub(super) fn render_namespace_read(report: &NamespaceReadReport, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -221,34 +221,34 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
     let next_line = match &report.value {
         NamespaceValue::Integer { value } => {
             let _ = writeln!(out, "  value : {value}");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::Float { value } => {
             let _ = writeln!(out, "  value : {value}");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::Bool { value } => {
             let _ = writeln!(out, "  value : {value}");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::String { value } => {
             let _ = writeln!(out, "  value : {value}");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::Color { value } => {
             let _ = writeln!(out, "  color : {value}");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::Path { value, fit } => {
             let _ = writeln!(out, "  path  : {value}");
             if let Some(f) = fit {
                 let _ = writeln!(out, "  fit   : {f}");
             }
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::DateTime { value } => {
             let _ = writeln!(out, "  time  : {value}");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::MimeList { entries } => {
             if entries.is_empty() {
@@ -263,7 +263,7 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
                 out.push_str(&render_table(&headers, &rows, &right_align));
                 out.push('\n');
             }
-            format_next(&[
+            subject.next(&[
                 "s2 get clipboard.content <mime>",
                 "s2 get clipboard.content --out <file>",
             ])
@@ -289,9 +289,9 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
                     let _ = writeln!(out, "  value   : {content}");
                 }
                 if report.namespace.starts_with("system.clipboard") {
-                    format_next(&["s2 get clipboard.formats", "s2 get clipboard.content --raw"])
+                    subject.next(&["s2 get clipboard.formats", "s2 get clipboard.content --raw"])
                 } else {
-                    format_next(&[&desc_cmd, "s2 capability.inventory"])
+                    subject.next(&[&desc_cmd, "s2 capability.inventory"])
                 }
             } else {
                 let _ = writeln!(
@@ -305,7 +305,7 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
                 }
                 let _ = writeln!(out, "  preview : {preview}");
                 if report.namespace.starts_with("system.clipboard") {
-                    format_next(&[
+                    subject.next(&[
                         "s2 get clipboard.content --out <file>",
                         "s2 get clipboard.formats",
                     ])
@@ -313,14 +313,18 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
                     let file_name = suggested_blob_filename(&report.namespace, mime);
                     let out_cmd = format!("s2 get {} --out {file_name}", report.namespace);
                     let raw_cmd = format!("s2 get {} --raw", report.namespace);
-                    format_next(&[&out_cmd, &raw_cmd, &desc_cmd])
+                    subject.next(&[&out_cmd, &raw_cmd, &desc_cmd])
                 }
             }
         }
         NamespaceValue::Subtree { entries } => {
             if s2_spec::Catalog::lookup(&report.namespace).is_some_and(|n| !n.ops.is_empty())
-                && let Some(text) =
-                    super::receipt::operation_report(&report.namespace, json!(entries), false)
+                && let Some(text) = super::receipt::operation_report(
+                    &report.namespace,
+                    json!(entries),
+                    false,
+                    subject,
+                )
             {
                 return text;
             }
@@ -337,7 +341,7 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
                     let _ = writeln!(out, "  {k:<key_width$} : {}", format_scalar_value(v));
                 }
             }
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
         NamespaceValue::ConsoleScreen(screen) => {
             let enc = if screen.unicode { "unicode" } else { "ascii" };
@@ -364,7 +368,7 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
             } else {
                 format!("s2 watch console[{}].screen", screen.id)
             };
-            format_next(&[
+            subject.next(&[
                 &watch_cmd,
                 "s2 console.inventory",
                 "s2 console.screen as image/png --out console.png",
@@ -372,7 +376,7 @@ pub(super) fn render_namespace_read(report: &NamespaceReadReport) -> String {
         }
         NamespaceValue::Null => {
             let _ = writeln!(out, "  value : null");
-            format_next(&[&desc_cmd, "s2 capability.inventory"])
+            subject.next(&[&desc_cmd, "s2 capability.inventory"])
         }
     };
 

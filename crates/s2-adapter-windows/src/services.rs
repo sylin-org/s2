@@ -165,36 +165,9 @@ pub fn collect_services(
 /// Enumerate directed SCM dependency edges (`service_id` depends on `target_id`).
 pub fn collect_service_dependencies() -> Result<Vec<ServiceDependency>, S2Error> {
     let scm = open_scm(SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT)?;
-    let buf = enum_win32_service_buffer(scm.raw())?;
-    let (entries, _) = slice_service_entries(&buf);
-
-    let mut deps = Vec::new();
-    let mut seq: usize = 0;
-
-    for entry in entries {
-        let id = unsafe { from_pwstr(entry.lpServiceName) };
-        if id.is_empty() {
-            continue;
-        }
-        let name_w = to_wide(&id);
-        let svc =
-            match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) }
-            {
-                Ok(h) if !h.is_invalid() => OwnedScHandle(h),
-                _ => continue,
-            };
-        for target_id in query_service_dependencies_only(svc.raw()) {
-            deps.push(ServiceDependency {
-                id: format!("dep-{seq}"),
-                service_id: id.clone(),
-                target_id,
-                relation: DependencyRelation::Required,
-            });
-            seq += 1;
-        }
-    }
-
-    Ok(deps)
+    collect_scm_graph_for_impact(scm.raw(), false)
+        .map(|(_, deps)| deps)
+        .map_err(S2Error::Adapter)
 }
 
 pub(crate) fn prepare(
@@ -795,11 +768,11 @@ fn query_service_config_details(svc: SC_HANDLE) -> ServiceConfigDetails {
     details
 }
 
-fn query_service_dependencies_only(svc: SC_HANDLE) -> Vec<String> {
+fn query_service_dependencies_only(svc: SC_HANDLE) -> Result<Vec<String>, String> {
     let mut needed: u32 = 0;
     let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
     if needed == 0 {
-        return Vec::new();
+        return Err("QueryServiceConfigW size unavailable".into());
     }
     let mut buf = vec![0u8; needed as usize];
     let ok = unsafe {
@@ -810,11 +783,9 @@ fn query_service_dependencies_only(svc: SC_HANDLE) -> Vec<String> {
             &mut needed,
         )
     };
-    if ok.is_err() {
-        return Vec::new();
-    }
+    ok.map_err(|e| e.to_string())?;
     let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
-    unsafe { parse_multi_sz_dependencies(cfg.lpDependencies) }
+    Ok(unsafe { parse_multi_sz_dependencies(cfg.lpDependencies) })
 }
 
 fn query_start_mode_only(svc: SC_HANDLE) -> Option<ServiceStartMode> {
@@ -1116,6 +1087,20 @@ fn query_dependents_with_state(
     Ok(names)
 }
 
+fn registered_config(id: &str) -> Option<(ServiceStartMode, Vec<String>)> {
+    use crate::win32_util::{read_reg_multi, read_reg_u32};
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE as HKLM;
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\{id}");
+    let start = read_reg_u32(HKLM, &key, "Start")?;
+    let mut mode = map_start_mode(SERVICE_START_TYPE(start));
+    if mode == ServiceStartMode::auto && read_reg_u32(HKLM, &key, "DelayedAutoStart") == Some(1) {
+        mode = ServiceStartMode::delayed_auto;
+    }
+    let mut deps = read_reg_multi(HKLM, &key, "DependOnService")?;
+    deps.extend(read_reg_multi(HKLM, &key, "DependOnGroup")?);
+    Some((mode, deps))
+}
+
 fn collect_scm_graph_for_impact(
     scm: SC_HANDLE,
     caller_elevated: bool,
@@ -1126,8 +1111,6 @@ fn collect_scm_graph_for_impact(
     let mut records = Vec::with_capacity(count);
     let mut deps = Vec::new();
     let mut seq = 0usize;
-    let mut config_opened = 0usize;
-    let mut config_denied = 0usize;
 
     for entry in entries {
         let id = unsafe { from_pwstr(entry.lpServiceName) };
@@ -1138,20 +1121,21 @@ fn collect_scm_graph_for_impact(
         let ssp = entry.ServiceStatusProcess;
 
         let name_w = to_wide(&id);
+        // Some SCM services deny QUERY_CONFIG even when their persisted
+        // registration is readable. Neither failure implies zero edges.
         let (start_mode, depends_on) =
-            match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) } {
-                Ok(h) if !h.is_invalid() => {
-                    config_opened += 1;
+            unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG) }
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .and_then(|h| {
                     let svc = OwnedScHandle(h);
-                    let mode = query_start_mode_only(svc.raw()).unwrap_or(ServiceStartMode::manual);
-                    let d = query_service_dependencies_only(svc.raw());
-                    (mode, d)
-                }
-                _ => {
-                    config_denied += 1;
-                    (ServiceStartMode::manual, Vec::new())
-                }
-            };
+                    Some((
+                        query_start_mode_only(svc.raw())?,
+                        query_service_dependencies_only(svc.raw()).ok()?,
+                    ))
+                })
+                .or_else(|| registered_config(&id))
+                .ok_or_else(|| format!("Service configuration unavailable for {id}"))?;
 
         for target_id in &depends_on {
             deps.push(ServiceDependency {
@@ -1187,12 +1171,6 @@ fn collect_scm_graph_for_impact(
         }));
     }
 
-    if !entries.is_empty() && config_opened == 0 && config_denied > 0 {
-        return Err(format!(
-            "OpenServiceW(SERVICE_QUERY_CONFIG) denied for all {config_denied} services (ERROR_ACCESS_DENIED)"
-        ));
-    }
-
     Ok((records, deps))
 }
 
@@ -1217,7 +1195,7 @@ fn compute_running_dependents_from_scm(scm: SC_HANDLE, target_id: &str) -> Vec<S
             Ok(h) if !h.is_invalid() => OwnedScHandle(h),
             _ => continue,
         };
-        for dep in query_service_dependencies_only(svc.raw()) {
+        for dep in query_service_dependencies_only(svc.raw()).unwrap_or_default() {
             reverse_active
                 .entry(dep.to_ascii_lowercase())
                 .or_default()

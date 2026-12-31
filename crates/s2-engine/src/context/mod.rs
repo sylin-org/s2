@@ -767,10 +767,7 @@ impl S2Engine {
                 .unwrap_or(&path.canonical);
             if path.item_key.is_some()
                 || Catalog::lookup(&format!("{root}.inventory")).is_none()
-                || id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+                || !NamespacePath::is_valid_item_key(id)
             {
                 return Err(err(&path, "Expected a single inventory key"));
             }
@@ -833,8 +830,25 @@ impl S2Engine {
             && !name.starts_with(PLAY)
             && !name.starts_with(REC)
         {
+            // Apply the authorized key predicate before the ordinary page cap.
+            // A second hit is enough to reject an ambiguous instance.
+            let key = path.item_key.as_deref().ok_or_else(|| missing(path))?;
+            let value = if name == "system.process.inventory" {
+                json!(key.parse::<u64>().map_err(|_| missing(path))?)
+            } else {
+                json!(key)
+            };
+            let query = WireQuery {
+                filter: Some(linqr_wire::WireFilter::Predicate {
+                    field: n.presentation.key_column.into(),
+                    op: linqr_wire::WireOp::Eq,
+                    value: Some(value),
+                }),
+                take: Some(2),
+                ..Default::default()
+            };
             let result =
-                self.execute_namespace_get(&provider(name)?, None, None, true, None, None)?;
+                self.execute_namespace_get(&provider(name)?, None, Some(query), true, None, None)?;
             if let S2Response::QueryResult { rows, .. } = result {
                 return self.value(path, select_item(path, &rows)?);
             }
@@ -871,8 +885,13 @@ impl S2Engine {
         details: bool,
     ) -> Result<S2Response, S2Error> {
         let r = self.execute_namespace_get(&provider(list.path)?, None, None, true, None, None)?;
-        if let S2Response::QueryResult { rows: records, .. } = r {
-            let count = records.len() as u64;
+        if let S2Response::QueryResult {
+            rows: records,
+            total_unfiltered,
+            ..
+        } = r
+        {
+            let count = total_unfiltered as u64;
             if q.is_some() {
                 return rows(
                     self.caller_ring,
@@ -880,6 +899,13 @@ impl S2Engine {
                     &[InventorySummary { count }],
                     q,
                     details,
+                );
+            }
+            if records.len() != total_unfiltered {
+                // Never expose a partial-page statistic as a complete aggregate.
+                return self.value(
+                    path,
+                    json!({"count":count,"inventory":records,"complete":false}),
                 );
             }
             let mut data = json!({"count":count,"inventory":records,"complete":true});

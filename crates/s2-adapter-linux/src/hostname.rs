@@ -9,6 +9,8 @@ use serde_json::json;
 use std::fs;
 use std::time::Instant;
 
+mod discovery;
+
 /// Detects whether this Linux host is NixOS (`/etc/NIXOS` or `os-release` mentions NixOS).
 pub fn detect_is_nixos() -> bool {
     if std::path::Path::new("/etc/NIXOS").exists() {
@@ -99,7 +101,7 @@ pub(crate) fn set_system_name_with_context(
             format!("Host is already named `{target}`. No change required.")
         } else {
             format!(
-                "Would rename host `{current}` -> `{target}` via `{native_action}`. Requires elevation. Discovery may take time to reflect the new name."
+                "Would rename host `{current}` -> `{target}` via `{native_action}`. Requires elevation. Update matching loopback aliases and the running Avahi name if they follow the old hostname. Discovery may take time to reflect the new name."
             )
         };
         return Ok(NamespaceReceipt {
@@ -217,6 +219,16 @@ pub(crate) fn set_system_name_with_context(
         }
     }
 
+    let observed = crate::host::read_hostname();
+    if !observed.eq_ignore_ascii_case(&target) {
+        return Err(S2Error::Adapter(format!(
+            "Requested hostname {target}, but the kernel reports {observed}. Local aliases were left unchanged."
+        )));
+    }
+    let mut message = format!(
+        "Renamed host {current} -> {observed}. Discovery may take time to reflect the new name."
+    );
+    discovery::follow_rename(current, &observed, &mut message);
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     Ok(NamespaceReceipt {
         namespace: "system.host.name".into(),
@@ -227,10 +239,8 @@ pub(crate) fn set_system_name_with_context(
         elevation_required: true,
         elapsed_ms,
         previous: Some(json!(current)),
-        current: Some(json!(target)),
-        message: format!(
-            "Renamed host `{current}` -> `{target}`. Discovery may take time to reflect the new name."
-        ),
+        current: Some(json!(observed)),
+        message,
         native_action: Some(native_action),
         inspect_cmd: Some("s2 get system.host.name".into()),
     })
@@ -242,6 +252,9 @@ pub(crate) fn set_system_name(
     name: &s2_engine::intent::HostName,
     dry_run: bool,
 ) -> Result<NamespaceReceipt, S2Error> {
+    // Keep the old label and its dependent updates together across concurrent requests.
+    static RENAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = RENAME.lock().unwrap_or_else(|e| e.into_inner());
     let current = crate::host::read_hostname();
     let is_nixos = detect_is_nixos();
     set_system_name_with_context(init, is_nixos, host, &current, name, dry_run)

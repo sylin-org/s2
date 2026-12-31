@@ -71,19 +71,32 @@ impl NamespaceSensitivity {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ValueType {
-    Float { min: f64, max: f64 },
+    Float {
+        #[serde(deserialize_with = "crate::report::read_float")]
+        min: f64,
+        #[serde(deserialize_with = "crate::report::read_float")]
+        max: f64,
+    },
     Bool,
     String,
     Color,
     Path,
     DateTime,
     Host,
-    Enum { values: Vec<String> },
-    Ref { collection: String },
+    Enum {
+        values: Vec<String>,
+    },
+    Ref {
+        collection: String,
+    },
     MimeBlob,
     MimeList,
-    Collection { record_type: String },
-    Stream { record_type: String },
+    Collection {
+        record_type: String,
+    },
+    Stream {
+        record_type: String,
+    },
     Subtree,
     Action,
 }

@@ -8,6 +8,8 @@ pub mod codec;
 pub use s2_media::{HardwareAccel, MediaAdapter, display, dsp, fmp4, graph, pipeline};
 pub mod battery;
 mod context;
+mod machine;
+pub use machine::{MachineChange, MachineRevision};
 pub mod diagnostics;
 pub mod finite;
 #[cfg(feature = "history")]
@@ -26,6 +28,8 @@ pub mod mcp;
 mod media_controls;
 pub mod operator;
 mod outcome;
+mod response_wire;
+pub use response_wire::encode_document;
 pub mod registration;
 pub mod schedule;
 mod update;
@@ -57,12 +61,13 @@ pub use adapter::{
 };
 pub use adapter::{
     ComputeAdapter, DesktopAdapter, DeviceAdapter, DomainAuditResult, FixtureAdapter,
-    FixtureFleetProvider, FleetProvider, HostAdapter, HostAuditBundle, HostFacts, MetaAdapter,
-    NetworkAdapter, NoopFleetProvider, PackagesAdapter, PowerAdapter, RuntimeAdapter, S2Error,
-    StorageAdapter, SystemAdapter, aggregate_doctor_report, assemble_machine_card,
-    assemble_machine_card_with_policy, assemble_this_rollup, capture_host_snapshot,
-    classify_s2_error_for_fleet, collect_host_audit, enrich_machine_card_with_koi, evaluate_doctor,
-    evaluate_doctor_with_provenance, reconcile_namespace_descriptors,
+    FixtureFleetProvider, FleetProvider, FleetRoster, HostAdapter, HostAuditBundle, HostFacts,
+    MemberCall, MetaAdapter, NetworkAdapter, NoopFleetProvider, PackagesAdapter, PowerAdapter,
+    RuntimeAdapter, S2Error, StorageAdapter, SystemAdapter, aggregate_doctor_report,
+    assemble_host_rollup, assemble_machine_card, assemble_machine_card_with_policy,
+    capture_host_snapshot, classify_s2_error_for_fleet, collect_host_audit,
+    enrich_machine_card_with_koi, evaluate_doctor, evaluate_doctor_with_provenance,
+    reconcile_namespace_descriptors,
 };
 pub use ask::{AskMatch, AskResponse, resolve_ask};
 pub use codec::{
@@ -83,7 +88,7 @@ pub use dsp::{
     is_recoverable_audio_error, quantize_magnitudes,
 };
 #[cfg(feature = "fleet")]
-pub use fleet_exec::parse_fleet_scope_prefix;
+pub use fleet_exec::{FleetSummary, parse_fleet_scope_prefix};
 #[cfg(feature = "media")]
 pub use fmp4::{
     AacTrackConfig, Fmp4Muxer, Fmp4Sample, H264Nal, H264TrackConfig, aac_lc_audio_specific_config,
@@ -131,10 +136,10 @@ use linqr_wire::{WireLimits, WireQuery};
 use s2_spec::{
     AdapterInfo, AudioDirection, CapabilityPolicy, CardMode, DisplayCaptureOptions, DoctorReport,
     DomainDescriptor, ExplainReport, FleetAggregation, FleetFailureKind, FleetOrderScope,
-    FleetPeerOutcome, HostDiff, HostSnapshot, KoiSpaceSummary, MachineCard, MutationReceipt,
-    NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport, NamespaceReceipt,
-    NamespaceValue, PolicyVerb, ResourcePath, S2StreamEvent, SetupCategory, SetupReport,
-    SubstrateOverview, ThisRollup, TrustRing, describe_overview,
+    FleetPeerOutcome, HostDiff, HostRollup, HostSnapshot, KoiSpaceSummary, MachineCard,
+    MutationReceipt, NamespaceDescriptor, NamespaceKind, NamespacePath, NamespaceReadReport,
+    NamespaceReceipt, NamespaceValue, PolicyVerb, ResourcePath, S2StreamEvent, SetupCategory,
+    SetupReport, SubstrateOverview, TrustRing, describe_overview,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -165,6 +170,10 @@ pub struct HelpGuide {
 /// Single peer execution result inside [`S2Response::FleetResult`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetHostResponse {
+    /// Only this execution can attest that it performed a local read.
+    /// A forwarded or reloaded document conveys no such authority.
+    #[serde(skip)]
+    pub local_read: bool,
     pub host: String,
     pub response: S2Response,
 }
@@ -190,13 +199,14 @@ pub enum S2Response {
     DescribeOverview(SubstrateOverview),
     DescribeDomain(DomainDescriptor),
     DescribeNamespace(NamespaceDescriptor),
-    Ask(AskResponse),
-    HostRollup(ThisRollup),
+    Ask(#[serde(deserialize_with = "response_wire::payload")] AskResponse),
+    HostRollup(#[serde(deserialize_with = "response_wire::payload")] HostRollup),
     Card(MachineCard),
     Doctor(DoctorReport),
     Setup(SetupReport),
     Explain(ExplainReport),
     Snapshot {
+        #[serde(deserialize_with = "response_wire::payload")]
         snapshot: HostSnapshot,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         saved_to: Option<String>,
@@ -215,7 +225,9 @@ pub enum S2Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aggregation: Option<FleetAggregation>,
     },
-    WorkloadRecommendation(WorkloadRecommendationReport),
+    WorkloadRecommendation(
+        #[serde(deserialize_with = "response_wire::payload")] WorkloadRecommendationReport,
+    ),
     QueryResult {
         domain: String,
         archetype: String,
@@ -261,6 +273,8 @@ pub enum S2Response {
     WatchRequired(WatchSpec),
 }
 
+type SubstrateReader = fn(&str) -> Result<s2_spec::NamespaceReadReport, S2Error>;
+
 /// Ingest-agnostic S² execution engine shared by CLI and Web/HTTP/SSE adapters.
 #[derive(Clone)]
 pub struct S2Engine {
@@ -273,6 +287,7 @@ pub struct S2Engine {
     fleet: Arc<dyn FleetProvider>,
     policy: Arc<RwLock<CapabilityPolicy>>,
     policy_revision: tokio::sync::watch::Sender<()>,
+    machine: Arc<machine::MachineModel>,
     #[cfg(feature = "media")]
     audio_tap_hub: Arc<AudioTapHub>,
     #[cfg(feature = "media")]
@@ -284,6 +299,7 @@ pub struct S2Engine {
     transition_samples: Arc<transitions::Samples>,
     started_at: std::time::Instant,
     started_at_ms: u64,
+    substrate_reader: Option<SubstrateReader>,
 }
 
 impl S2Engine {
@@ -341,6 +357,7 @@ impl S2Engine {
             fleet,
             policy: Arc::new(RwLock::new(policy)),
             policy_revision: tokio::sync::watch::channel(()).0,
+            machine: Arc::default(),
             #[cfg(feature = "media")]
             audio_tap_hub: Arc::new(AudioTapHub::new()),
             #[cfg(feature = "media")]
@@ -352,6 +369,15 @@ impl S2Engine {
             transition_samples: Default::default(),
             started_at: std::time::Instant::now(),
             started_at_ms,
+            substrate_reader: None,
+        }
+    }
+
+    /// Read managed runtime identity at the authorized clause, before dependent actions.
+    pub fn with_substrate_reader(&self, reader: SubstrateReader) -> Self {
+        Self {
+            substrate_reader: Some(reader),
+            ..self.clone()
         }
     }
 
@@ -438,6 +464,8 @@ impl S2Engine {
         persist(&policy)?;
         self.policy_revision.send_replace(());
         *guard = policy;
+        drop(guard);
+        self.invalidate_machine(MachineChange::Policy);
         self.transition_samples.invalidate();
         crate::codec::bump_policy_epoch();
         Ok(())
@@ -740,6 +768,7 @@ impl S2Engine {
             S2Command::FleetExec {
                 target_host,
                 inner_cmd,
+                ..
             } => self.execute_fleet(&target_host, &inner_cmd),
             #[cfg(feature = "fleet")]
             S2Command::WorkloadRecommend { target_host, spec } => self

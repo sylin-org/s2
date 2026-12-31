@@ -1053,7 +1053,7 @@ impl AudioTapHub {
                                         }
                                         gen_rx = next_rx;
                                         capture_join = Some(new_handle);
-                                        reattach_attempts = 0;
+                                        // Only delivered PCM resets the consecutive failure budget.
                                         reattached = true;
                                         break;
                                     }

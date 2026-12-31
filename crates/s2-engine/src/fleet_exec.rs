@@ -2,6 +2,7 @@ use crate::{
     DEFAULT_WIRE_LIMITS, FleetHostFailure, FleetHostResponse, S2Command, S2Engine, S2Error,
     S2Response, classify_s2_error_for_fleet, parse_command_str,
 };
+use futures_util::{FutureExt, StreamExt};
 use linqr_wire::federated::strip_fields;
 use linqr_wire::{WireQuery, WireResponse};
 use s2_spec::{
@@ -10,6 +11,47 @@ use s2_spec::{
     can_conclusively_prune_peer_for_vram, wire_filter_conclusively_requires_vram,
 };
 use serde_json::Value;
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+
+const FLEET_DEADLINE: Duration = Duration::from_secs(90);
+/// Terminal accounting survives consumption without retaining response payloads.
+#[derive(Default)]
+pub struct FleetSummary {
+    pub queried_hosts: Vec<String>,
+    pub skipped_hosts: Vec<String>,
+    pub failures: Vec<FleetHostFailure>,
+    pub peer_outcomes: Vec<FleetPeerOutcome>,
+}
+
+type Reply = Result<S2Response, (FleetFailureKind, String)>;
+enum Participant {
+    Local,
+    Member(crate::MemberCall),
+    Provider(Box<MachineCard>),
+    Failed(FleetFailureKind, String),
+    Skip(String),
+}
+
+/// A verified local roster identity is sufficient for a self read even
+/// when multicast did not loop back. Never replace a card or a denial.
+pub(crate) fn missing_self_target<'a>(
+    local: Option<&'a str>,
+    target: &str,
+    cards: &[MachineCard],
+    failures: &[FleetHostFailure],
+) -> Option<&'a str> {
+    local.filter(|id| {
+        !id.is_empty()
+            && (target.eq_ignore_ascii_case("all")
+                || target == "*"
+                || target.eq_ignore_ascii_case(id))
+            && !cards.iter().any(|card| card.id.eq_ignore_ascii_case(id))
+            && !failures
+                .iter()
+                .any(|failure| failure.host.eq_ignore_ascii_case(id))
+    })
+}
 
 impl S2Engine {
     pub(super) fn execute_fleet(
@@ -30,11 +72,76 @@ impl S2Engine {
         inner_cmd: &str,
         scope: FleetOrderScope,
     ) -> Result<S2Response, S2Error> {
+        let (summary, results, aggregation) = crate::schedule::wait(self.run_fleet(
+            target_host,
+            inner_cmd,
+            scope,
+            FLEET_DEADLINE,
+            None::<fn(&FleetHostResponse) -> bool>,
+        ))?;
+        Ok(S2Response::FleetResult {
+            target: target_host.into(),
+            scope,
+            results,
+            aggregation,
+            queried_hosts: summary.queried_hosts,
+            skipped_hosts: summary.skipped_hosts,
+            failures: summary.failures,
+            peer_outcomes: summary.peer_outcomes,
+        })
+    }
+
+    /// Observe authorized, complete per-host answers. Returning false cancels
+    /// the remaining source. Global partials are never externally observable.
+    pub async fn observe_fleet(
+        &self,
+        command: &S2Command,
+        receive: impl FnMut(&FleetHostResponse) -> bool,
+    ) -> Result<FleetSummary, S2Error> {
+        command
+            .plan()?
+            .authorize(self, self.caller_ring, self.caller_read_only)?;
+        let S2Command::FleetExec {
+            target_host,
+            inner_cmd,
+            ..
+        } = command
+        else {
+            return Err(S2Error::Adapter("expected a fleet command".into()));
+        };
+        let (scope, text) = parse_fleet_scope_prefix(inner_cmd);
+        if scope != FleetOrderScope::PerHost {
+            return Err(global_error(
+                "system.peer.inventory",
+                "global answers require collection",
+            ));
+        }
+        let (summary, _, _) = self
+            .run_fleet(target_host, text, scope, FLEET_DEADLINE, Some(receive))
+            .await?;
+        Ok(summary)
+    }
+
+    async fn run_fleet(
+        &self,
+        target_host: &str,
+        inner_cmd: &str,
+        scope: FleetOrderScope,
+        budget: Duration,
+        mut receive: Option<impl FnMut(&FleetHostResponse) -> bool>,
+    ) -> Result<
+        (
+            FleetSummary,
+            Vec<FleetHostResponse>,
+            Option<FleetAggregation>,
+        ),
+        S2Error,
+    > {
+        let deadline = Instant::now() + budget;
         let trimmed_cmd = inner_cmd.trim();
         let parsed_inner = parse_command_str(trimmed_cmd)?;
-        parsed_inner
-            .plan_member()?
-            .authorize(self, self.caller_ring, self.caller_read_only)?;
+        let member_plan = parsed_inner.plan_member()?;
+        member_plan.authorize(self, self.caller_ring, self.caller_read_only)?;
         let default_query = WireQuery::default();
         let request = match &parsed_inner {
             S2Command::NamespaceGet {
@@ -137,7 +244,6 @@ impl S2Engine {
         );
 
         let revision = self.policy_revision();
-        let (cards, discovery_failures) = self.fleet.discover_for_query(target_host)?;
         let wake_source = match &parsed_inner {
             S2Command::NamespaceGet {
                 path,
@@ -163,6 +269,21 @@ impl S2Engine {
                 "system.power" | "system.power.wake_on_lan.inventory"
             )
         });
+        let provider = self.fleet.clone();
+        let selection = target_host.to_owned();
+        let require_cards = wake_source.is_some();
+        let crate::FleetRoster {
+            cards,
+            failures: discovery_failures,
+            local_id,
+            mut members,
+        } = timeout_at(
+            deadline,
+            crate::schedule::blocking(move || provider.roster(&selection, require_cards)),
+        )
+        .await
+        .map_err(|_| S2Error::Adapter("fleet deadline expired during discovery".into()))?
+        .map_err(|_| S2Error::Adapter("fleet discovery worker failed".into()))??;
         // Only unique identities from this discovery pass may update the local cache.
         let mut verified = std::collections::HashMap::new();
         if wake_source.is_some() {
@@ -182,189 +303,209 @@ impl S2Engine {
         let is_all = target_host.eq_ignore_ascii_case("all") || target_host == "*";
         let prune_vram = is_all && requires_vram;
 
-        enum PeerSlot {
-            Skipped {
-                host: String,
-                reason: String,
-            },
-            Executed {
-                host: String,
-                outcome: Box<Result<S2Response, (FleetFailureKind, String)>>,
-            },
-        }
-
-        let target_cards: Vec<MachineCard> = if is_all {
-            cards
-        } else {
-            let matched = cards
-                .into_iter()
-                .find(|c| c.id.eq_ignore_ascii_case(target_host));
-            match matched {
-                Some(peer) => vec![peer],
-                None if discovery_failures
-                    .iter()
-                    .any(|f| f.host.eq_ignore_ascii_case(target_host)) =>
+        let local_read = !member_plan.mutates() && !member_plan.streams();
+        let missing_local = missing_self_target(
+            local_id.as_deref(),
+            target_host,
+            &cards,
+            &discovery_failures,
+        )
+        .filter(|_| local_read);
+        let selected = |id: &str| is_all || id.eq_ignore_ascii_case(target_host);
+        let mut participants = Vec::new();
+        for card in cards.into_iter().filter(|c| selected(&c.id)) {
+            let id = card.id.clone();
+            let route = members.remove(&id);
+            let job =
+                if prune_vram && let Some(reason) = can_conclusively_prune_peer_for_vram(&card) {
+                    Participant::Skip(reason)
+                } else if local_read
+                    && card.trust == s2_spec::CardTrust::Verified
+                    && local_id
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&id))
                 {
-                    Vec::new()
-                }
-                None => {
-                    return Err(S2Error::NotFound {
-                        domain: "system.peer.inventory".into(),
-                        id: target_host.to_owned(),
-                    });
-                }
-            }
-        };
-
-        let total_slots = target_cards.len();
-        let mut initial_slots: Vec<Option<PeerSlot>> = (0..total_slots).map(|_| None).collect();
-        for failure in discovery_failures {
-            if is_all || failure.host.eq_ignore_ascii_case(target_host) {
-                initial_slots.push(Some(PeerSlot::Executed {
-                    host: failure.host,
-                    outcome: Box::new(Err((failure.kind, failure.error))),
-                }));
-            }
-        }
-        let mut work_items: Vec<(usize, &MachineCard)> = Vec::new();
-
-        for (idx, card) in target_cards.iter().enumerate() {
-            if prune_vram && let Some(reason) = can_conclusively_prune_peer_for_vram(card) {
-                initial_slots[idx] = Some(PeerSlot::Skipped {
-                    host: card.id.clone(),
-                    reason,
-                });
-            } else {
-                work_items.push((idx, card));
-            }
-        }
-
-        // A verified self slot may preview under this caller's read grants.
-        // Never turn a brokered preview into a local live operation.
-        let local_operation = matches!(
-            &parsed_inner,
-            S2Command::NamespaceSet { dry_run: true, .. }
-                | S2Command::ActionInvoke {
-                    mode: crate::ActionMode::Plan,
-                    ..
-                }
-                | S2Command::SelectAction {
-                    mode: crate::ActionMode::Plan,
-                    ..
-                }
-        );
-        // The signed roster includes this machine. A member tunnel to self
-        // is deliberately impossible. Use the already authorized local
-        // query, retaining the projection and global sort fields for this slot.
-        let local_id = self.fleet.local_fleet_id();
-        let exec_one = |peer: &MachineCard| -> Result<S2Response, (FleetFailureKind, String)> {
-            if peer.trust == s2_spec::CardTrust::Verified
-                && local_id
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&peer.id))
-                && (local_operation
-                    || matches!(
-                        &parsed_inner,
-                        S2Command::Query(_)
-                            | S2Command::Card
-                            | S2Command::HostRollup
-                            | S2Command::Doctor
-                            | S2Command::NamespaceGet { .. }
-                    ))
-            {
-                let result = if let Some(req) = &wire_req {
-                    self.execute_wire_query_with_details(
-                        req.resource,
-                        req.wire_query.clone(),
-                        req.point_key.as_deref(),
-                        req.details,
-                    )
+                    Participant::Local
+                } else if let Some(call) = route {
+                    Participant::Member(call)
                 } else {
-                    self.execute_str(trimmed_cmd)
+                    Participant::Provider(Box::new(card))
                 };
-                return result.map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()));
+            participants.push((id, job));
+        }
+        for (name, call) in members {
+            if selected(&name) {
+                participants.push((name, Participant::Member(call)));
             }
-            if let Some(ref req) = wire_req {
-                self.fleet.remote_wire_query(peer, req)
-            } else {
-                self.fleet
-                    .remote_exec(peer, trimmed_cmd)
-                    .map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))
+        }
+        if participants
+            .iter()
+            .any(|(_, p)| matches!(p, Participant::Member(_)))
+        {
+            participants.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        for failure in discovery_failures {
+            if selected(&failure.host) {
+                participants.push((
+                    failure.host,
+                    Participant::Failed(failure.kind, failure.error),
+                ));
             }
-        };
-
-        let jobs = crate::schedule::indexed_map(
-            work_items.clone(),
-            DEFAULT_FLEET_MAX_CONCURRENCY,
-            || false,
-            |(_, peer)| exec_one(peer),
-        );
-        for ((idx, peer), result) in work_items.into_iter().zip(jobs) {
-            let outcome =
-                result.unwrap_or_else(|err| Err((FleetFailureKind::TransportError, err.into())));
-            initial_slots[idx] = Some(PeerSlot::Executed {
-                host: peer.id.clone(),
-                outcome: Box::new(outcome),
+        }
+        if let Some(name) = missing_local {
+            participants.push((name.to_owned(), Participant::Local));
+        }
+        if !is_all && participants.is_empty() {
+            return Err(S2Error::NotFound {
+                domain: "system.peer.inventory".into(),
+                id: target_host.into(),
             });
         }
-        let mut queried_hosts = Vec::new();
-        let mut skipped_hosts = Vec::new();
-        let mut results = Vec::new();
-        let mut failures = Vec::new();
-        let mut peer_outcomes = Vec::with_capacity(total_slots);
 
-        for slot in initial_slots.into_iter().flatten() {
-            match slot {
-                PeerSlot::Skipped { host, reason } => {
-                    skipped_hosts.push(host.clone());
-                    peer_outcomes.push(FleetPeerOutcome {
-                        host,
-                        status: FleetPeerStatus::SkippedByCapability,
-                        skip_reason: Some(reason),
-                        failure_kind: None,
-                        error: None,
-                        row_count: None,
-                    });
-                }
-                PeerSlot::Executed { host, outcome } => {
-                    queried_hosts.push(host.clone());
-                    match *outcome {
-                        Ok(response) => {
-                            let row_count = match &response {
-                                S2Response::QueryResult { rows, .. } => Some(rows.len()),
-                                S2Response::SelectionActionReceipt(r) => Some(r.matched_count),
-                                S2Response::ScalarCount { count, .. } => {
-                                    usize::try_from(*count).ok()
+        let mut completed = Vec::with_capacity(participants.len());
+        let dispatch = |(index, (host, job))| {
+            let req = wire_req.as_ref();
+            let command = &parsed_inner;
+            async move {
+                let local = matches!(job, Participant::Local);
+                let work = async {
+                    match job {
+                        Participant::Skip(reason) => return Err(reason),
+                        Participant::Failed(kind, error) => return Ok(Err((kind, error))),
+                        _ => {}
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(Err((
+                            FleetFailureKind::Timeout,
+                            "deadline expired before dispatch".into(),
+                        )));
+                    }
+                    let perform = async {
+                        if let Participant::Member(call) = job {
+                            return call(trimmed_cmd, req).await;
+                        }
+                        let engine = self.clone();
+                        let req = req.cloned();
+                        let command = command.clone();
+                        let text = trimmed_cmd.to_owned();
+                        crate::schedule::blocking(move || -> Reply {
+                            if Instant::now() >= deadline {
+                                return Err((
+                                    FleetFailureKind::Timeout,
+                                    "deadline expired before dispatch".into(),
+                                ));
+                            }
+                            let result = if let Participant::Provider(peer) = job {
+                                if let Some(req) = req {
+                                    return engine.fleet.remote_wire_query(&peer, &req);
                                 }
-                                S2Response::ScalarExists { exists, .. } => {
-                                    Some(usize::from(*exists))
-                                }
-                                _ => None,
+                                engine.fleet.remote_exec(&peer, &text)
+                            } else if let Some(req) = req {
+                                engine.execute_wire_query_with_details(
+                                    req.resource,
+                                    req.wire_query,
+                                    req.point_key.as_deref(),
+                                    req.details,
+                                )
+                            } else {
+                                engine.execute_command(command)
                             };
-                            peer_outcomes.push(FleetPeerOutcome {
-                                host: host.clone(),
-                                status: FleetPeerStatus::Queried,
-                                skip_reason: None,
-                                failure_kind: None,
-                                error: None,
-                                row_count,
-                            });
-                            results.push(FleetHostResponse { host, response });
-                        }
-                        Err((kind, error)) => {
-                            peer_outcomes.push(FleetPeerOutcome {
-                                host: host.clone(),
-                                status: FleetPeerStatus::Failed,
-                                skip_reason: None,
-                                failure_kind: Some(kind),
-                                error: Some(error.clone()),
-                                row_count: None,
-                            });
-                            failures.push(FleetHostFailure { host, kind, error });
-                        }
+                            result.map_err(|e| (classify_s2_error_for_fleet(&e), e.to_string()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err((FleetFailureKind::TransportError, "worker panicked".into()))
+                        })
+                    };
+                    Ok(timeout_at(deadline, perform).await.unwrap_or_else(|_| {
+                        Err((
+                            FleetFailureKind::Timeout,
+                            "deadline expired after dispatch, outcome unknown".into(),
+                        ))
+                    }))
+                };
+                let outcome = std::panic::AssertUnwindSafe(work)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Ok(Err((
+                            FleetFailureKind::TransportError,
+                            "worker panicked".into(),
+                        )))
+                    });
+                (index, host, local, outcome)
+            }
+        };
+        let arrivals = crate::schedule::completions(
+            participants.into_iter().enumerate(),
+            DEFAULT_FLEET_MAX_CONCURRENCY,
+            dispatch,
+        );
+        tokio::pin!(arrivals);
+        while let Some((index, host, local_read, outcome)) = arrivals.next().await {
+            let mut record = FleetPeerOutcome {
+                host,
+                status: FleetPeerStatus::Queried,
+                skip_reason: None,
+                failure_kind: None,
+                error: None,
+                row_count: None,
+            };
+            let mut retained = None;
+            match outcome {
+                Err(reason) => {
+                    record.status = FleetPeerStatus::SkippedByCapability;
+                    record.skip_reason = Some(reason);
+                }
+                Ok(Err((kind, error))) => {
+                    record.status = FleetPeerStatus::Failed;
+                    record.failure_kind = Some(kind);
+                    record.error = Some(error);
+                }
+                Ok(Ok(response)) => {
+                    let item = FleetHostResponse {
+                        host: record.host.clone(),
+                        local_read,
+                        response,
+                    };
+                    record.row_count = match &item.response {
+                        S2Response::QueryResult { rows, .. } => Some(rows.len()),
+                        S2Response::SelectionActionReceipt(r) => Some(r.matched_count),
+                        S2Response::ScalarCount { count, .. } => usize::try_from(*count).ok(),
+                        S2Response::ScalarExists { exists, .. } => Some(usize::from(*exists)),
+                        _ => None,
+                    };
+
+                    if let Some(consume) = &mut receive
+                        && !consume(&item)
+                    {
+                        return Err(S2Error::Adapter("fleet consumer closed".into()));
+                    }
+                    if receive.is_none() || wake_source.is_some() {
+                        retained = Some(item);
                     }
                 }
             }
+            completed.push((index, record, retained));
+        }
+        completed.sort_unstable_by_key(|(index, _, _)| *index);
+        let mut summary = FleetSummary::default();
+        let mut results = Vec::new();
+        for (_, record, item) in completed {
+            if record.status == FleetPeerStatus::SkippedByCapability {
+                summary.skipped_hosts.push(record.host.clone());
+            } else {
+                summary.queried_hosts.push(record.host.clone());
+            }
+            if let (Some(kind), Some(error)) = (record.failure_kind, &record.error) {
+                summary.failures.push(FleetHostFailure {
+                    host: record.host.clone(),
+                    kind,
+                    error: error.clone(),
+                });
+            }
+            summary.peer_outcomes.push(record);
+            results.extend(item);
         }
 
         if let Some(source) = wake_source {
@@ -414,7 +555,7 @@ impl S2Engine {
 
         // An unavailable fleet is not evidence of a zero count or empty summary.
         let aggregation = global_query
-            .filter(|_| !results.is_empty() || failures.is_empty())
+            .filter(|_| !results.is_empty() || summary.failures.is_empty())
             .map(|(resource, query, _)| {
                 global_aggregation(
                     resource,
@@ -426,16 +567,7 @@ impl S2Engine {
             })
             .transpose()?;
 
-        Ok(S2Response::FleetResult {
-            target: target_host.to_owned(),
-            scope,
-            queried_hosts,
-            skipped_hosts,
-            failures,
-            results,
-            peer_outcomes,
-            aggregation,
-        })
+        Ok((summary, results, aggregation))
     }
 }
 
@@ -543,7 +675,9 @@ fn global_prefix(domain: &str, query: &WireQuery) -> Result<Option<usize>, S2Err
             message: format!("Global skip + take exceeds the {limit} row peer limit"),
             hint: format!("Reduce skip or take so their sum is at most {limit}."),
         })?;
-    Ok((skip > 0 || query.take.is_some()).then_some(needed))
+    // Even the default window is a row request. An empty wire query
+    // on a singleton such as host.card requests its document form.
+    Ok(Some(needed))
 }
 
 fn global_aggregation(
@@ -688,6 +822,127 @@ mod tests {
         assert!(complete_wake_observation("system.power", &report).is_none());
     }
 
+    struct Gated(std::sync::Arc<tokio::sync::Notify>);
+    impl crate::FleetProvider for Gated {
+        fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+            panic!("no cards needed")
+        }
+        fn remote_exec(&self, _: &MachineCard, _: &str) -> Result<S2Response, S2Error> {
+            panic!("bound member")
+        }
+        fn roster(&self, _: &str, require: bool) -> Result<crate::FleetRoster, S2Error> {
+            assert!(!require);
+            let mut view = crate::FleetRoster::default();
+            for id in ["a-slow", "b-fast"] {
+                let signal = self.0.clone();
+                view.members.insert(
+                    id.into(),
+                    Box::new(move |_, _| {
+                        Box::pin(async move {
+                            if id == "a-slow" {
+                                signal.notified().await;
+                            }
+                            Ok(S2Response::ScalarCount {
+                                domain: "system.service.inventory".into(),
+                                count: 0,
+                            })
+                        })
+                    }),
+                );
+            }
+            Ok(view)
+        }
+    }
+
+    #[tokio::test]
+    async fn completions_release_laggard_without_reordering_the_document() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let engine =
+            S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(Gated(gate.clone())));
+        let mut seen = vec![];
+        let cmd = parse_command_str("fleet/all service.inventory count").unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(4),
+            engine.observe_fleet(&cmd, |item| {
+                seen.push(item.host.clone());
+                if item.host == "b-fast" {
+                    gate.notify_one();
+                }
+                true
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(seen, ["b-fast", "a-slow"]);
+        assert_eq!(response.queried_hosts, ["a-slow", "b-fast"]);
+        assert!(response.failures.is_empty());
+        gate.notify_one();
+        let S2Response::FleetResult { results, .. } = engine.execute_command(cmd.clone()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(results[0].host, "a-slow");
+        let cancelled = engine.observe_fleet(&cmd, |_| false).await;
+        assert!(cancelled.is_err());
+    }
+
+    #[tokio::test]
+    async fn deadline_retains_fast_peer_and_global_never_exposes_partials() {
+        let engine = S2Engine::isolated_with_fleet(
+            Arc::new(FixtureAdapter),
+            Arc::new(Gated(Arc::new(tokio::sync::Notify::new()))),
+        );
+        let response = engine
+            .run_fleet(
+                "all",
+                "service.inventory count",
+                FleetOrderScope::PerHost,
+                Duration::from_secs(1),
+                Some(|item: &FleetHostResponse| {
+                    assert_eq!(item.host, "b-fast");
+                    true
+                }),
+            )
+            .await
+            .unwrap();
+        let (summary, retained, _) = response;
+        assert!(retained.is_empty());
+        assert_eq!(summary.failures[0].kind, FleetFailureKind::Timeout);
+        let cmd =
+            parse_command_str("fleet/all global service.inventory orderby id take 1 select status")
+                .unwrap();
+        assert!(
+            fleet()
+                .observe_fleet(&cmd, |_| panic!("raw partial escaped"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_answers_are_still_terminal_peer_outcomes() {
+        let S2Response::FleetResult {
+            results,
+            peer_outcomes,
+            failures,
+            ..
+        } = fleet()
+            .execute_str("fleet/all service.inventory where id=missing-xyz")
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(failures.is_empty());
+        assert_eq!(results.len(), 3);
+        assert_eq!(peer_outcomes.len(), results.len());
+        assert!(
+            peer_outcomes
+                .iter()
+                .all(|o| o.row_count == Some(0) && o.status == FleetPeerStatus::Queried)
+        );
+    }
+
     fn global(command: &str) -> FleetAggregation {
         let S2Response::FleetResult {
             results,
@@ -764,6 +1019,7 @@ mod tests {
 
     fn partial(host: &str, domain: ResourcePath, rows: Vec<Value>) -> FleetHostResponse {
         FleetHostResponse {
+            local_read: false,
             host: host.into(),
             response: S2Response::QueryResult {
                 domain: domain.name().into(),

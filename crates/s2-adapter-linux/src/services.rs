@@ -423,7 +423,7 @@ pub fn parse_openrc_status(output: &str) -> Vec<OpenRcStatusRow> {
             "stopping" => (ServiceStatus::stopping, false),
             "crashed" | "failed" => (ServiceStatus::down, true),
             "stopped" | "inactive" => (ServiceStatus::down, false),
-            _ => (ServiceStatus::down, false),
+            _ => continue,
         };
         rows.push(OpenRcStatusRow {
             name: name.to_owned(),
@@ -488,7 +488,6 @@ pub fn parse_openrc_init_script_deps(script_content: &str) -> Vec<(String, Depen
 pub fn openrc_rows_to_records(
     status_rows: &[OpenRcStatusRow],
     autostart_services: &HashSet<String>,
-    init_d_scripts: &[String],
     deps_map: &HashMap<String, Vec<(String, DependencyRelation)>>,
     caller_elevated: bool,
 ) -> (Vec<ServiceRecord>, Vec<ServiceDependency>) {
@@ -496,17 +495,6 @@ pub fn openrc_rows_to_records(
     for row in status_rows {
         merged.insert(row.name.clone(), row.clone());
     }
-    for script in init_d_scripts {
-        merged
-            .entry(script.clone())
-            .or_insert_with(|| OpenRcStatusRow {
-                name: script.clone(),
-                status: ServiceStatus::down,
-                crashed: false,
-                runlevel: String::new(),
-            });
-    }
-
     let mut deps = Vec::new();
     let mut dep_seq = 0usize;
     let mut dependents_running: HashMap<String, u32> = HashMap::new();
@@ -1419,16 +1407,32 @@ fn query_openrc_services_and_deps(
     point_key: Option<&str>,
     caller_elevated: bool,
 ) -> Result<ServicesAndDeps, S2Error> {
-    let status_out = Command::new("rc-status")
-        .arg("-a")
-        .output()
-        .map_err(|e| S2Error::Adapter(format!("failed to invoke rc-status -a: {e}")))?;
-
-    let status_rows = if status_out.status.success() {
-        parse_openrc_status(&String::from_utf8_lossy(&status_out.stdout))
-    } else {
-        Vec::new()
-    };
+    // -a lists runlevels, -u reports unassigned scripts. File presence
+    // alone says nothing about the current state of a service.
+    let mut status_rows = Vec::new();
+    for arg in ["-a", "-u"] {
+        let out = Command::new("rc-status")
+            .arg(arg)
+            .env("LC_ALL", "C")
+            .output()
+            .map_err(|e| S2Error::Adapter(format!("failed to invoke rc-status {arg}: {e}")))?;
+        if !out.status.success() {
+            return Err(S2Error::Adapter(format!(
+                "rc-status {arg} failed: {}",
+                out.status
+            )));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let rows = parse_openrc_status(&text);
+        if (arg == "-a" && rows.is_empty())
+            || rows.len() != text.lines().filter(|s| s.contains('[')).count()
+        {
+            return Err(S2Error::Adapter(format!(
+                "incomplete rc-status {arg} response"
+            )));
+        }
+        status_rows.extend(rows);
+    }
 
     let mut autostart = HashSet::new();
     for rl in ["default", "boot", "sysinit"] {
@@ -1440,7 +1444,6 @@ fn query_openrc_services_and_deps(
         }
     }
 
-    let mut init_d_scripts = Vec::new();
     let mut deps_map = HashMap::new();
     let init_d_err = match fs::read_dir("/etc/init.d") {
         Ok(entries) => {
@@ -1455,7 +1458,6 @@ fn query_openrc_services_and_deps(
                         deps_map.insert(name.clone(), deps);
                     }
                 }
-                init_d_scripts.push(name);
             }
             None
         }
@@ -1464,13 +1466,8 @@ fn query_openrc_services_and_deps(
         )),
     };
 
-    let (mut records, deps) = openrc_rows_to_records(
-        &status_rows,
-        &autostart,
-        &init_d_scripts,
-        &deps_map,
-        caller_elevated,
-    );
+    let (mut records, deps) =
+        openrc_rows_to_records(&status_rows, &autostart, &deps_map, caller_elevated);
 
     if let Some(key) = point_key {
         records.retain(|r| r.id.eq_ignore_ascii_case(key));
@@ -1839,10 +1836,11 @@ Runlevel: default
  nginx                                                             [  crashed  ]
 Runlevel: sysinit
  devfs                                                             [  started  ]
+ docker                                                            [  stopped  ]
 Dynamic Runlevel: hotplugged
 ";
         let rows = parse_openrc_status(rc_status);
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].name, "crond");
         assert_eq!(rows[0].status, ServiceStatus::up);
         assert_eq!(rows[2].name, "nginx");
@@ -1872,20 +1870,15 @@ depend() {
         let mut autostart = HashSet::new();
         autostart.insert("sshd".to_owned());
         autostart.insert("nginx".to_owned());
-        let init_d = vec![
-            "crond".to_owned(),
-            "sshd".to_owned(),
-            "nginx".to_owned(),
-            "docker".to_owned(),
-        ];
         let mut deps_map = HashMap::new();
         deps_map.insert(
             "nginx".to_owned(),
             vec![("sshd".to_owned(), DependencyRelation::Required)],
         );
 
-        let (records, deps) = openrc_rows_to_records(&rows, &autostart, &init_d, &deps_map, true);
+        let (records, deps) = openrc_rows_to_records(&rows, &autostart, &deps_map, true);
         assert_eq!(records.len(), 5);
+        let docker = records.iter().find(|r| r.id == "docker").unwrap();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].relation, DependencyRelation::Required);
 
@@ -1894,9 +1887,7 @@ depend() {
         assert!(nginx.autostart);
         assert!(!nginx.elevation_required);
 
-        let docker = records.iter().find(|r| r.id == "docker").expect("docker");
-        assert_eq!(docker.status, ServiceStatus::down);
-        assert!(!docker.autostart);
+        assert!(parse_openrc_status("docker [ unknown ]").is_empty());
 
         let restart_impact =
             plan_service_impact("nginx", ServiceVerb::restart, &records, Ok(&deps));
@@ -2587,12 +2578,6 @@ Runlevel: default
             "logger".to_owned(),
             "backup".to_owned(),
         ]);
-        let init_d = vec![
-            "net".to_owned(),
-            "sshd".to_owned(),
-            "logger".to_owned(),
-            "backup".to_owned(),
-        ];
         let mut deps_map = HashMap::new();
         deps_map.insert(
             "sshd".to_owned(),
@@ -2607,7 +2592,7 @@ Runlevel: default
             parse_openrc_init_script_deps("depend() {\n need net\n}\n"),
         );
 
-        let (records, deps) = openrc_rows_to_records(&rows, &autostart, &init_d, &deps_map, true);
+        let (records, deps) = openrc_rows_to_records(&rows, &autostart, &deps_map, true);
 
         let stop_plan = plan_service_impact("net", ServiceVerb::stop, &records, Ok(&deps));
         assert_eq!(stop_plan.coverage, CoverageState::Available);

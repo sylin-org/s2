@@ -690,8 +690,8 @@ fn read_optional_config_file(path: &str) -> Option<String> {
 
 /// Reads FreeBSD whole-machine update status:
 /// - Checks `/etc/crontab` and `/etc/periodic.conf` (+ `/etc/periodic.conf.local`)
-/// - Reports tracks `["os", "packages"]`, pending package count, `pending_security_count: 0`,
-///   `pending_firmware_count: 0`
+/// - Reports tracks `["os", "packages"]`, pending package count, `pending_security_count: null`,
+///   `pending_firmware_count: null`
 /// - Reuses [`read_power_status`] for kernel/userland `reboot_required`
 /// - Attaches any active or most-recent [`UpdateJobManager`] snapshot.
 pub fn read_system_update_status(
@@ -774,8 +774,8 @@ pub fn read_system_update_status(
         last_outcome,
         tracks: vec!["os".to_owned(), "packages".to_owned()],
         pending_software_count,
-        pending_security_count: 0,
-        pending_firmware_count: 0,
+        pending_security_count: None,
+        pending_firmware_count: None,
         firmware_updates: Vec::new(),
         reboot_required,
         supports_run: true,
@@ -827,8 +827,8 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
         previous: None,
         current: Some(json!({
             "pending_software_count": pending_count,
-            "pending_security_count": 0,
-            "pending_firmware_count": 0,
+            "pending_security_count": null,
+            "pending_firmware_count": null,
             "packages_preview": preview_names,
         })),
         message: format!(
@@ -1344,8 +1344,8 @@ Number of packages to be upgraded: 3
 
         let status = dyn_ref.system_update_status().unwrap();
         assert_eq!(status.tracks, vec!["os".to_owned(), "packages".to_owned()]);
-        assert_eq!(status.pending_security_count, 0);
-        assert_eq!(status.pending_firmware_count, 0);
+        assert_eq!(status.pending_security_count, None);
+        assert_eq!(status.pending_firmware_count, None);
         assert!(status.supports_run);
 
         let check_dry = dyn_ref.system_update_check(true).unwrap();

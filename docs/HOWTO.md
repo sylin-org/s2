@@ -276,6 +276,17 @@ plan. Allow time for discovery to refresh, then try `s2 fleet/node-b hostname`
 from a peer. See the [hostname review](findings/hostname-mutation-review.md)
 for the policy and discovery checks.
 
+On Linux, a live S² rename also updates exact matches for the previous host
+label on existing loopback lines in a regular `/etc/hosts` file. If Avahi
+is running with the inherited name and its system bus is available through
+`busctl`, S² updates the live advertisement. Explicit Avahi names and unrelated
+aliases stay in place. Check the receipt for warnings about partial updates.
+
+The S² daemon refreshes its Koi offers and readiness evidence as Koi adopts
+the new name. An OpenSSH alias is a separate client setting. Automatic alias
+tracking requires a configured client integration bound to the verified
+member and its existing SSH host key.
+
 ### Interpreting update results
 
 Preview the scope on the target host. On Windows, `software` requires winget and excludes Windows Update. The `all` scope dispatches Windows Update requests. Dispatch alone leaves the job `incomplete` and suppresses automatic restart. Verify installation in Windows Update. On FreeBSD, `software` runs pkg and `all` also requires a successful freebsd-update track. FreeBSD supports security review with a dry run. Neither platform supports firmware-only requests. On NixOS use the declarative workflow. Executable plans use the same ordered tracks for preview and execution. A failed step stops the job and prevents an automatic reboot. Job history lasts only for the lifetime of the running instance.
@@ -358,6 +369,12 @@ The peer must have a unique verified identity, available coverage and one usable
 The last qualifying address stays in `wol-cache.json` in the S² state directory until replaced or manually cleared. To clear all addresses, stop processes using the file and remove it. There is no time-based expiration. Review the address before waking a device if hardware or network ownership has changed.
 
 ### Selecting peers
+
+In human-readable output, a standalone `s2 fleet/all` prints each host block as soon as that host responds. The final line or section summarizes participation, skips and failures. Check the exit status even if the first answers looked healthy. Use `--json` for a single document in roster order. Existing finite wire formats keep their framing. Global results wait for the typed merge.
+
+Only a locally executed read shows `(this)`. A remote block names the executor and qualifies its follow-ups, for example `s2 fleet/lab-node doctor`. Use the fleet ID from the block heading even when the OS hostname differs. A member watch is unavailable. The plain terminal output already reports completions without polling.
+
+A fleet command has a 90-second overall budget including discovery. A timeout before dispatch is distinct from losing a reply after dispatch. Check the current state of a member before retrying an action whose outcome is unknown.
 
 Verified fleet reads allow eight seconds for each connection stage and 20 seconds for the HTTP exchange. Verified security update previews allow 50 seconds for that exchange. Live operations and ambient calls retain two-second connection and six-second exchange defaults. Client overrides take precedence. When checking a fleet response, compare the queried members with the expected roster as well as checking failures and skips. A disconnected machine may be absent from discovery.
 

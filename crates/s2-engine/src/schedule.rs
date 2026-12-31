@@ -50,6 +50,69 @@ pub fn indexed_map<T: Send, R: Send + Sync>(
         .collect()
 }
 
+/// Bridge synchronous engine entry points once, outside fan-out. Native
+/// async callers await the source directly. Never nest a runtime on a worker.
+pub fn wait<F: Future + Send>(work: F) -> F::Output
+where
+    F::Output: Send,
+{
+    use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+    static IO: std::sync::LazyLock<Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("fleet IO runtime")
+    });
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(work))
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(|| IO.block_on(work))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+        Err(_) => IO.block_on(work),
+    }
+}
+
+/// Dropping an ordinary JoinHandle detaches even queued work. Abort on drop
+/// so cancellation cannot start a queued native call. A native operation
+/// already executing may finish and must never be replayed automatically.
+pub(crate) async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    struct Cancel(tokio::task::AbortHandle);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let work = tokio::task::spawn_blocking(task);
+    let _guard = Cancel(work.abort_handle());
+    work.await
+}
+
+/// A finite stream owns its work. Dropping it drops pending network futures.
+/// Indexed collection is a consumer choice, never a delivery barrier.
+pub fn completions<I, F, Fut>(
+    items: I,
+    limit: usize,
+    dispatch: F,
+) -> impl futures_core::Stream<Item = Fut::Output>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: Future,
+{
+    use futures_util::StreamExt;
+    futures_util::stream::iter(items)
+        .map(dispatch)
+        .buffer_unordered(limit.max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

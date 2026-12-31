@@ -110,14 +110,15 @@ impl KoiRegistrar {
             .bridge
             .get_https_info()
             .ok_or_else(|| S2Error::Adapter("Koi HTTPS state unavailable".into()))?;
-        if self.host.is_empty() {
-            self.host = koi_wire::sanitize_dns_label(
-                [info.machine_name.as_str(), card_id, "localhost"]
-                    .into_iter()
-                    .find(|s| !s.trim().is_empty())
-                    .unwrap_or("localhost"),
-            );
-        }
+        // A rename does not require a daemon restart or a route change.
+        // Projection-only wakes have no fresh card, so retain the last
+        // acknowledged name when Koi has no machine label of its own.
+        let host = koi_wire::sanitize_dns_label(
+            [info.machine_name.as_str(), card_id, &self.host]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("localhost"),
+        );
         self.space_name = info.space_name.trim().to_owned();
         let route = info
             .routes
@@ -139,6 +140,7 @@ impl KoiRegistrar {
         // Without an instance ID, periodic owner replacement is the only
         // reliable way to recover a restart between two successful probes.
         let replace = ready_instance.is_some()
+            || self.host != host
             || self
                 .renewed
                 .is_some_and(|(_, previous_mesh)| previous_mesh != mesh)
@@ -153,7 +155,7 @@ impl KoiRegistrar {
             });
         if replace || renew {
             self.published_instance = None;
-            self.publish(url.as_deref(), mesh)?;
+            self.publish(&host, url.as_deref(), mesh)?;
             // A projection-only PUT must not postpone the next scheduled
             // lease renewal (it might be just before the health tick).
             let renewed = match self.renewed {
@@ -172,14 +174,14 @@ impl KoiRegistrar {
                     "Koi changed during offer replacement".into(),
                 ));
             }
+            self.host = host;
             self.s2_https_url = url;
             self.published_instance = Some(status.instance_id);
         }
         Ok(replace)
     }
 
-    fn publish(&self, url: Option<&str>, mesh: bool) -> Result<(), S2Error> {
-        let host = &self.host;
+    fn publish(&self, host: &str, url: Option<&str>, mesh: bool) -> Result<(), S2Error> {
         let port = self.port;
         let generation = format!("{host}:{}", self.operator_port);
         // On first publication Koi may not have materialized the route yet.
@@ -202,7 +204,7 @@ impl KoiRegistrar {
             generation: generation.clone(),
             service_name: service.into(),
             kind: kind.into(),
-            host: host.clone(),
+            host: host.to_owned(),
             address: "127.0.0.1".into(),
             port,
             locality: Locality::Loopback,
@@ -295,7 +297,7 @@ impl KoiRegistrar {
     fn report_health(&self, card: &MachineCard) -> Result<(), S2Error> {
         let endpoint_detail = format!(
             "{} s2 endpoint ready (mode={}, health={}, coverage={}, anomalies={})",
-            card.id,
+            self.host,
             card.mode.as_str(),
             card.health.as_str(),
             card.coverage.as_str(),
@@ -307,7 +309,7 @@ impl KoiRegistrar {
         let doctor_detail = if doctor_ok {
             format!(
                 "{} ok (0 anomalies, coverage={}, mode={})",
-                card.id,
+                self.host,
                 card.coverage.as_str(),
                 card.mode.as_str()
             )
@@ -315,14 +317,14 @@ impl KoiRegistrar {
             match card.health {
                 CardHealth::Attention => format!(
                     "{} attention ({} anomalies, coverage={}, mode={})",
-                    card.id,
+                    self.host,
                     card.anomalies,
                     card.coverage.as_str(),
                     card.mode.as_str()
                 ),
                 CardHealth::Indeterminate | CardHealth::Ok => format!(
                     "{} indeterminate ({} anomalies, coverage={}, mode={})",
-                    card.id,
+                    self.host,
                     card.anomalies,
                     card.coverage.as_str(),
                     card.mode.as_str()

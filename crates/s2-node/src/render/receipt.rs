@@ -5,7 +5,7 @@ fn receipt_header(resource: &str, verb: impl std::fmt::Display, dry_run: bool) -
     format!("RECEIPT: {resource} {verb} [{mode}]\n")
 }
 
-pub(super) fn render_mutation(r: &MutationReceipt) -> String {
+pub(super) fn render_mutation(r: &MutationReceipt, subject: Subject<'_>) -> String {
     let target = if r.entity_id.contains('.') {
         format!("service[{}]", r.entity_id)
     } else {
@@ -135,16 +135,20 @@ pub(super) fn render_mutation(r: &MutationReceipt) -> String {
     out.push('\n');
     let watch_cmd = format!("s2 watch {target}");
     let next_line = if r.dry_run {
-        format_next(&[&format!("s2 {target} do {}", r.verb), &watch_cmd])
+        subject.next(&[&format!("s2 {target} do {}", r.verb), &watch_cmd])
     } else {
         let service_cmd = format!("s2 {target}");
-        format_next(&[&service_cmd, &watch_cmd, "s2 doctor"])
+        subject.next(&[&service_cmd, &watch_cmd, "s2 doctor"])
     };
     out.push_str(&next_line);
     out
 }
 
-pub(super) fn render_batch(mode: BatchMode, results: &[S2Response]) -> String {
+pub(super) fn render_batch(
+    mode: BatchMode,
+    results: &[S2Response],
+    subject: Subject<'_>,
+) -> String {
     let mode_label = match mode {
         BatchMode::Sequential => "sequential",
         BatchMode::Concurrent => "concurrent",
@@ -154,7 +158,7 @@ pub(super) fn render_batch(mode: BatchMode, results: &[S2Response]) -> String {
     let _ = writeln!(out, "BATCH ({mode_label}, {total} steps)");
     for (idx, step) in results.iter().enumerate() {
         let _ = writeln!(out, "--- step {}/{total} ---", idx + 1);
-        out.push_str(&render_response(step));
+        out.push_str(&render_for(step, subject));
         out.push('\n');
     }
     trim_trailing_newline(out)
@@ -176,14 +180,19 @@ struct Plan {
     warnings: Vec<String>,
     blockers: Vec<String>,
 }
-pub(super) fn operation_report(path: &str, v: Value, preview: bool) -> Option<String> {
+pub(super) fn operation_report(
+    path: &str,
+    v: Value,
+    preview: bool,
+    subject: Subject<'_>,
+) -> Option<String> {
     let name = "power.policy";
-    let subject = "system.power.policy";
+    let policy = "system.power.policy";
     let p = serde_json::from_value::<Plan>(v).ok()?;
-    let inspect = path == subject && p.operation == "inspect";
+    let inspect = path == policy && p.operation == "inspect";
     if !inspect
         && !s2_spec::Catalog::bindings()
-            .any(|b| b.subject == subject && b.action == path && b.verb == p.operation)
+            .any(|b| b.subject == policy && b.action == path && b.verb == p.operation)
     {
         return None;
     }
@@ -219,18 +228,22 @@ pub(super) fn operation_report(path: &str, v: Value, preview: bool) -> Option<St
         out.push_str("  Prior policy saved on this machine.\n");
     }
     if preview && p.blockers.is_empty() {
-        let _ = write!(out, "Apply with s2 {name} do {}", p.operation);
+        if let Some(cmd) = subject.command(&format!("s2 {name} do {}", p.operation)) {
+            let _ = write!(out, "Apply with {cmd}");
+        }
     } else if !preview {
         let next = if p.checkpoint { "restore" } else { "awake" };
-        let _ = writeln!(out, "Preview with s2 {name} plan {next}");
+        if let Some(cmd) = subject.command(&format!("s2 {name} plan {next}")) {
+            let _ = writeln!(out, "Preview with {cmd}");
+        }
     }
     Some(out)
 }
 
-pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
+pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt, subject: Subject<'_>) -> String {
     if receipt.namespace.starts_with("system.power.policy.")
         && let Some(current) = receipt.current.clone()
-        && let Some(text) = operation_report(&receipt.namespace, current, receipt.dry_run)
+        && let Some(text) = operation_report(&receipt.namespace, current, receipt.dry_run, subject)
     {
         return text;
     }
@@ -253,7 +266,11 @@ pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
     if let Some(ref act) = receipt.native_action {
         let _ = writeln!(out, "  native    : {act}");
     }
-    if let Some(ref cmd) = receipt.inspect_cmd {
+    if let Some(cmd) = receipt
+        .inspect_cmd
+        .as_deref()
+        .and_then(|s| subject.command(s))
+    {
         let _ = writeln!(out, "  inspect   : {cmd}");
     }
 
@@ -266,14 +283,14 @@ pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
     let next_line = if receipt.dry_run {
         match inspect {
             Some(cmd) => {
-                format_next(&["use do for actions or set for assignments", cmd, &desc_cmd])
+                subject.next(&["use do for actions or set for assignments", cmd, &desc_cmd])
             }
-            None => format_next(&["use do for actions or set for assignments", &desc_cmd]),
+            None => subject.next(&["use do for actions or set for assignments", &desc_cmd]),
         }
     } else {
         match inspect {
-            Some(cmd) => format_next(&[cmd, &desc_cmd, "s2 capability.inventory"]),
-            None => format_next(&[&desc_cmd, "s2 capability.inventory"]),
+            Some(cmd) => subject.next(&[cmd, &desc_cmd, "s2 capability.inventory"]),
+            None => subject.next(&[&desc_cmd, "s2 capability.inventory"]),
         }
     };
     let mut out = trim_trailing_newline(out);
@@ -282,7 +299,10 @@ pub(super) fn render_namespace_receipt(receipt: &NamespaceReceipt) -> String {
     out
 }
 
-pub(super) fn render_selection(r: &s2_spec::SelectionActionReceipt) -> String {
+pub(super) fn render_selection(
+    r: &s2_spec::SelectionActionReceipt,
+    subject: Subject<'_>,
+) -> String {
     let mut text = format!(
         "{} {} {} [{}]\n{}\n",
         r.source,
@@ -298,12 +318,12 @@ pub(super) fn render_selection(r: &s2_spec::SelectionActionReceipt) -> String {
     for item in &r.items {
         let _ = writeln!(text, "  {}  {:?}  {}", item.key, item.outcome, item.message);
         for step in &item.steps {
-            text.push_str(&render_mutation(step));
+            text.push_str(&render_mutation(step, subject));
             text.push('\n');
         }
     }
     if let Some(transaction) = &r.transaction_receipt {
-        text.push_str(&render_namespace_receipt(transaction));
+        text.push_str(&render_namespace_receipt(transaction, subject));
     }
     text
 }

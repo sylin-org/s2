@@ -282,6 +282,13 @@ fn deadline_error(stage: &str, limit: Duration) -> io::Error {
     )
 }
 
+fn before_request(error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("KOI/2 connection failed before S² request dispatch ({error})"),
+    )
+}
+
 async fn exchange(
     #[cfg(windows)] koi: &KoiBridge,
     fqdn: &str,
@@ -293,7 +300,8 @@ async fn exchange(
     #[cfg(unix)]
     let stream = tokio::time::timeout(connect_timeout, dial(fqdn, pin))
         .await
-        .map_err(|_| deadline_error("member connection", connect_timeout))??;
+        .map_err(|_| deadline_error("member connection", connect_timeout))?
+        .map_err(before_request)?;
     #[cfg(windows)]
     let stream = {
         let opened = tokio::time::timeout(connect_timeout, s2_adapter_windows::koi_pipe::open())
@@ -320,10 +328,11 @@ async fn exchange(
             let path = format!("/api/v1/member/{name}/metrics/{pin}");
             return request(local, &host, &path, body, read_timeout).await;
         }
-        let mut stream = opened?;
+        let mut stream = opened.map_err(before_request)?;
         tokio::time::timeout(connect_timeout, member::connect_on(&mut stream, fqdn, pin))
             .await
-            .map_err(|_| deadline_error("member handshake", connect_timeout))??;
+            .map_err(|_| deadline_error("member handshake", connect_timeout))?
+            .map_err(before_request)?;
         stream
     };
     request(stream, fqdn, "/api/v1/s2", body, read_timeout).await
@@ -413,6 +422,34 @@ pub async fn open_pinned(
     Ok((fqdn, stream))
 }
 
+/// Use only the locally validated invocation view. KOI/2 still authenticates
+/// this exact key and route on each new connection, including after rotation.
+pub(super) async fn post_pinned(
+    #[cfg_attr(not(windows), allow(unused_variables))] koi: &KoiBridge,
+    fqdn: &str,
+    pin: &str,
+    body: &[u8],
+    limits: http_client::RequestTimeouts,
+) -> Result<S2Response, Failure> {
+    let response = exchange(
+        #[cfg(windows)]
+        koi,
+        fqdn,
+        pin,
+        body,
+        limits.connect_timeout,
+        limits.read_timeout,
+    )
+    .await
+    .map_err(|err| {
+        (
+            http_client::classify_io_error(&err),
+            format!("Koi member transport to {fqdn} failed: {err}"),
+        )
+    })?;
+    http_client::decode_body_classified(fqdn, 443, response, S2Response::from_json)
+}
+
 pub(super) fn post(
     koi: &KoiBridge,
     url: &str,
@@ -421,38 +458,28 @@ pub(super) fn post(
     read_timeout: Duration,
 ) -> Result<S2Response, Failure> {
     let (fqdn, pin) = resolve(koi, Target::Url(url))?;
-    // The synchronous provider may already run inside a Tokio executor.
-    let response = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .spawn_scoped(scope, || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(exchange(
-                        #[cfg(windows)]
-                        koi,
-                        &fqdn,
-                        &pin,
-                        body,
-                        connect_timeout,
-                        read_timeout,
-                    ))
-            })?
-            .join()
-            .map_err(|_| io::Error::other("member worker failed"))?
-    })
-    .map_err(|err| {
-        (
-            http_client::classify_io_error(&err),
-            format!("Koi member transport to {fqdn} failed: {err}"),
-        )
-    })?;
-    http_client::decode_json_response_classified(&fqdn, 443, response)
+    s2_engine::schedule::wait(post_pinned(
+        koi,
+        &fqdn,
+        &pin,
+        body,
+        http_client::RequestTimeouts {
+            connect_timeout,
+            read_timeout,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_close_reports_the_stage_without_changing_classification() {
+        let error = before_request(io::ErrorKind::UnexpectedEof.into());
+        assert!(error.to_string().contains("before S² request dispatch"));
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
     #[test]
     fn exact_authority() {
         assert_eq!(

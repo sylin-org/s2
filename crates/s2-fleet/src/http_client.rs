@@ -285,7 +285,7 @@ pub(crate) fn classify_http_error(status: u16, body: &[u8]) -> (FleetFailureKind
         (403, _) | (_, Some("policy_denied" | "read_only")) => FleetFailureKind::PolicyDenied,
         (408 | 504, _) => FleetFailureKind::Timeout,
         (501, _) | (_, Some("capability_unavailable")) => FleetFailureKind::CapabilityUnavailable,
-        (400, _) | (_, Some("query" | "parse")) => FleetFailureKind::QueryError,
+        (400, _) | (_, Some("query" | "parse" | "not_found")) => FleetFailureKind::QueryError,
         (502 | 503, _) => FleetFailureKind::Unreachable,
         _ => FleetFailureKind::TransportError,
     };
@@ -296,6 +296,15 @@ pub(crate) fn decode_json_response_classified<T: DeserializeOwned>(
     host: &str,
     port: u16,
     resp: HttpResponse,
+) -> Result<T, (FleetFailureKind, String)> {
+    decode_body_classified(host, port, resp, |bytes| serde_json::from_slice(bytes))
+}
+
+pub(crate) fn decode_body_classified<T>(
+    host: &str,
+    port: u16,
+    resp: HttpResponse,
+    decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, (FleetFailureKind, String)> {
     if !(200..300).contains(&resp.status) {
         let (kind, detail) = classify_http_error(resp.status, &resp.body);
@@ -311,10 +320,10 @@ pub(crate) fn decode_json_response_classified<T: DeserializeOwned>(
         resp.body.as_slice()
     };
 
-    serde_json::from_slice(body_slice).map_err(|e| {
+    decode(body_slice).map_err(|e| {
         (
             FleetFailureKind::InvalidResponse,
-            format!("invalid JSON response from peer {host}:{port}: {e}"),
+            format!("cannot decode JSON response from peer {host}:{port}: {e}"),
         )
     })
 }
@@ -385,35 +394,19 @@ fn send_http_request_classified(
     accept: &str,
     timeouts: RequestTimeouts,
 ) -> Result<HttpResponse, (FleetFailureKind, String)> {
-    // A synchronous fleet call can originate inside a single-threaded executor.
-    let run = || -> std::io::Result<HttpResponse> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let result = rt.block_on(async {
-            let name = host.trim().trim_matches(['[', ']']);
-            let stream = tokio::time::timeout(
-                timeouts.connect_timeout,
-                tokio::net::TcpStream::connect((name, port)),
-            )
-            .await?
-            .map_err(|e| match e.kind() {
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => e,
-                _ => std::io::Error::new(ErrorKind::HostUnreachable, e),
-            })?;
-            let request =
-                make_request(method, &format_host_header(host, port), path, body, accept)?;
-            exchange(stream, request, timeouts.read_timeout).await
-        });
-        // A blocking resolver may still be finishing after the connect deadline.
-        rt.shutdown_background();
-        result
-    };
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .spawn_scoped(scope, run)?
-            .join()
-            .map_err(|_| std::io::Error::other("HTTP worker failed"))?
+    s2_engine::schedule::wait(async {
+        let name = host.trim().trim_matches(['[', ']']);
+        let stream = tokio::time::timeout(
+            timeouts.connect_timeout,
+            tokio::net::TcpStream::connect((name, port)),
+        )
+        .await?
+        .map_err(|e| match e.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => e,
+            _ => std::io::Error::new(ErrorKind::HostUnreachable, e),
+        })?;
+        let request = make_request(method, &format_host_header(host, port), path, body, accept)?;
+        exchange(stream, request, timeouts.read_timeout).await
     })
     .map_err(|e| {
         (
@@ -548,6 +541,17 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    #[test]
+    fn typed_not_found_is_a_query_error_only_for_an_s2_response() {
+        assert_eq!(
+            classify_http_error(404, br#"{"kind":"not_found"}"#).0,
+            FleetFailureKind::QueryError
+        );
+        assert_eq!(
+            classify_http_error(404, b"no route").0,
+            FleetFailureKind::TransportError
+        );
+    }
     fn sample_card() -> MachineCard {
         MachineCard {
             id: "test-peer-01".to_owned(),

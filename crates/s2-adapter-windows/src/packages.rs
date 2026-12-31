@@ -1123,6 +1123,12 @@ pub fn read_system_update_status(
     let reboot_required =
         power.reboot_required || active_job.as_ref().is_some_and(|j| j.reboot_required);
 
+    let observed = match pending_software_count {
+        _ if reboot_required => "reboot_required",
+        Some(0) => "up_to_date",
+        Some(_) => "updates_available",
+        None => "unknown",
+    };
     let (state, last_run_at_ms, last_outcome) = if let Some(ref job) = active_job {
         let merged_last_run = match (job.finished_at_ms, reg_last_run_at_ms) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1133,21 +1139,11 @@ pub fn read_system_update_status(
             (job.state.clone(), merged_last_run, "running".into())
         } else if let Some(failure) = job.failure_outcome() {
             (failure.into(), merged_last_run, failure.into())
-        } else if reboot_required {
-            ("reboot_required".into(), merged_last_run, "ok".into())
-        } else if pending_software_count.is_some_and(|count| count > 0) {
-            ("updates_available".into(), merged_last_run, "ok".into())
         } else {
-            ("up_to_date".into(), merged_last_run, "ok".into())
+            (observed.into(), merged_last_run, "ok".into())
         }
     } else {
-        let state = if reboot_required {
-            "reboot_required".into()
-        } else if pending_software_count.is_some_and(|count| count > 0) {
-            "updates_available".into()
-        } else {
-            "idle".into()
-        };
+        let state = observed.into();
         let outcome = if reg_last_run_at_ms.is_some() {
             "ok".into()
         } else {
@@ -1177,8 +1173,8 @@ pub fn read_system_update_status(
         last_outcome,
         tracks,
         pending_software_count,
-        pending_security_count: 0,
-        pending_firmware_count: 0,
+        pending_security_count: None,
+        pending_firmware_count: None,
         firmware_updates: Vec::new(),
         reboot_required,
         supports_run: true,

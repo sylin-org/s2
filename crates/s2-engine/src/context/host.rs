@@ -9,6 +9,11 @@ impl S2Engine {
     ) -> Result<S2Response, S2Error> {
         let name = crate::intent::HostName::parse(args)?;
         let mut receipt = self.adapter.rename_host(&name, dry)?;
+        if !dry && !receipt.dry_run && receipt.outcome == "applied" {
+            self.invalidate_machine(MachineChange::Hostname);
+            // An unavailable observer cannot undo a committed native mutation.
+            self.fleet.invalidate_local(MachineChange::Hostname);
+        }
         if dry {
             // Preview is a read. Explain live admission without granting or caching it.
             // Match HTTP/MCP precedence: caller policy first, then the safety lock.
@@ -46,18 +51,13 @@ impl S2Engine {
         } = read;
         let name = node.path;
         match name {
-            "system.host" => Ok(S2Response::HostRollup(assemble_this_rollup(
+            "system.host" => Ok(S2Response::HostRollup(assemble_host_rollup(
                 self.adapter.as_ref(),
             )?)),
             "system.host.uptime" => self.value(path, json!(self.adapter.host_facts()?.uptime_secs)),
             "system.host.card" => {
-                let policy = self.policy();
-                let mut card = assemble_machine_card_with_policy(
-                    self.adapter.as_ref(),
-                    CardMode::Local,
-                    0,
-                    &policy,
-                )?;
+                let mut card =
+                    self.machine_card(CardMode::Local, 0, std::time::Duration::from_secs(60))?;
                 let koi = self.koi_space_summary();
                 enrich_machine_card_with_koi(&mut card, &koi);
 

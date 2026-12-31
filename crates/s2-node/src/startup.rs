@@ -592,7 +592,18 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
         return Err(io::Error::other("Run as root for --machine"));
     }
     let exists = managed(&plan.file)?;
-    if opts.remove && !exists {
+    let pending = removal_marker(plan);
+    let interrupted = if let Some(path) = &pending {
+        managed(path)?
+    } else {
+        false
+    };
+    if interrupted && (!opts.remove || exists) {
+        return Err(io::Error::other(
+            "Unfinished systemd removal. Finish uninstall before installing.",
+        ));
+    }
+    if opts.remove && !exists && !interrupted {
         return Ok(());
     }
     #[cfg(unix)]
@@ -665,7 +676,22 @@ fn apply(plan: &Plan, opts: &Options, json: bool, source: &Path, target: &Path) 
     if opts.machine && opts.remove && steamos::detected() {
         steamos::configure(true)?;
     }
+    if opts.remove
+        && let Some(marker) = pending
+        && managed(&marker)?
+    {
+        fs::remove_file(marker)?;
+    }
     Ok(())
+}
+
+// Keep the owned unit outside systemd's *.service namespace until both
+// daemon-reload and any persistence cleanup have completed.
+fn removal_marker(plan: &Plan) -> Option<PathBuf> {
+    plan.commands
+        .first()
+        .filter(|c| c[0] == "systemctl")
+        .map(|_| plan.file.with_extension("service.removing"))
 }
 
 fn activate(
@@ -673,7 +699,17 @@ fn activate(
     remove: bool,
     mut run: impl FnMut(&[String]) -> io::Result<()>,
 ) -> io::Result<()> {
-    for (index, args) in plan.commands.iter().enumerate() {
+    let marker = removal_marker(plan);
+    let resume = remove
+        && marker
+            .as_ref()
+            .map(|p| managed(p))
+            .transpose()?
+            .unwrap_or(false);
+    if resume && managed(&plan.file)? {
+        return Err(io::Error::other("Conflicting systemd registrations"));
+    }
+    for (index, args) in plan.commands.iter().enumerate().skip(usize::from(resume)) {
         run(args).map_err(|error| io::Error::new(error.kind(),format!(
             "Startup step {} ({}) failed. Registration may have changed. Check the supervisor before retrying. {error}", index + 1, args[0]
         )))?;
@@ -689,7 +725,14 @@ fn activate(
             if plan.file == Path::new(registration::RUNIT) {
                 fs::remove_file(registration::RUNIT_LINK)?;
             }
-            fs::remove_file(&plan.file)?;
+            if let Some(ref path) = marker {
+                if managed(path)? {
+                    return Err(io::Error::other("Removal already in progress"));
+                }
+                fs::rename(&plan.file, path)?;
+            } else {
+                fs::remove_file(&plan.file)?;
+            }
         }
     }
     Ok(())
@@ -946,6 +989,33 @@ mod tests {
         fs::write(&p.file, "unmanaged").unwrap();
         assert!(write_unit(&p).is_err());
         fs::remove_file(p.file).unwrap();
+    }
+    #[test]
+    fn interrupted_systemd_uninstall_resumes_at_reload() {
+        let opts = parse(true, &["--user".into()]).unwrap();
+        let mut p = plan("linux", &opts, "/bin/s2", Path::new("/"), &[]).unwrap();
+        p.file = crate::test_support::unique_path("retry.service");
+        write_unit(&p).unwrap();
+        let marker = removal_marker(&p).unwrap();
+        assert!(
+            activate(&p, true, |args| {
+                if args.last().unwrap() == "daemon-reload" {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(managed(&marker).unwrap() && !p.file.exists());
+        let mut calls = 0;
+        activate(&p, true, |args| {
+            assert_eq!(args.last().unwrap(), "daemon-reload");
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        fs::remove_file(marker).unwrap();
     }
     #[test]
     fn interruption_and_foreign_replacement_are_not_reported_as_success() {

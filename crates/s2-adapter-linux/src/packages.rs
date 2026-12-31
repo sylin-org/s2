@@ -1071,22 +1071,9 @@ fn strip_simple_html(raw: &str) -> String {
 }
 
 /// Pure unit-testable parser for `fwupdmgr get-updates --json` output.
-pub fn parse_fwupdmgr_updates_json(raw: &str) -> Vec<FirmwareUpdateItem> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    let devices = val
-        .get("Devices")
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(devices) = devices else {
-        return Vec::new();
-    };
-
+pub fn parse_fwupdmgr_updates_json(raw: &str) -> Option<Vec<FirmwareUpdateItem>> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let devices = val.get("Devices").unwrap_or(&val).as_array()?;
     let mut out = Vec::new();
     for dev in devices {
         let device = dev
@@ -1103,16 +1090,19 @@ pub fn parse_fwupdmgr_updates_json(raw: &str) -> Vec<FirmwareUpdateItem> {
             .unwrap_or("")
             .trim()
             .to_owned();
-        let Some(releases) = dev.get("Releases").and_then(|v| v.as_array()) else {
+        dev.as_object()?;
+        let Some(releases) = dev.get("Releases") else {
             continue;
         };
-        let Some(rel) = releases.iter().find(|r| {
+        let releases = releases.as_array()?;
+        if releases.is_empty() {
+            continue;
+        }
+        let rel = releases.iter().find(|r| {
             r.get("Version")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.trim().is_empty())
-        }) else {
-            continue;
-        };
+        })?;
         let available_version = rel
             .get("Version")
             .and_then(|v| v.as_str())
@@ -1140,15 +1130,15 @@ pub fn parse_fwupdmgr_updates_json(raw: &str) -> Vec<FirmwareUpdateItem> {
             summary,
         });
     }
-    out
+    Some(out)
 }
 
 /// Probes pending firmware / UEFI capsule updates via `fwupdmgr get-updates --json` (5s timeout).
-pub fn probe_firmware_updates() -> Vec<FirmwareUpdateItem> {
+pub fn probe_firmware_updates() -> Option<Vec<FirmwareUpdateItem>> {
     #[cfg(unix)]
     {
         if !command_in_path("fwupdmgr") {
-            return Vec::new();
+            return None;
         }
         match run_pkg_cmd(
             "fwupdmgr",
@@ -1157,15 +1147,16 @@ pub fn probe_firmware_updates() -> Vec<FirmwareUpdateItem> {
             FWUPD_TIMEOUT,
             4 * 1024 * 1024,
         ) {
-            Ok(out) if out.success || out.exit_code == Some(2) => {
+            Ok(out) if out.exit_code == Some(2) => Some(Vec::new()),
+            Ok(out) if out.success => {
                 parse_fwupdmgr_updates_json(&String::from_utf8_lossy(&out.stdout))
             }
-            _ => Vec::new(),
+            _ => None,
         }
     }
     #[cfg(not(unix))]
     {
-        Vec::new()
+        None
     }
 }
 
@@ -2370,8 +2361,8 @@ pub fn assemble_system_update_status(
         last_outcome,
         tracks,
         pending_software_count: Some(pending_software_count),
-        pending_security_count,
-        pending_firmware_count,
+        pending_security_count: Some(pending_security_count),
+        pending_firmware_count: has_fwupd.then_some(pending_firmware_count),
         firmware_updates,
         reboot_required: effective_reboot,
         supports_run,
@@ -2496,22 +2487,32 @@ pub fn read_system_update_status(
     let (reboot_required, reboot_reasons) = live_reboot_required();
     let active_job = job_mgr.snapshot();
 
+    let firmware_failed = sig.has_fwupdmgr && firmware.is_none();
     let mut status = assemble_system_update_status(
         &managers,
         sig.has_fwupdmgr,
         &auto_sig,
         pending.as_deref().unwrap_or_default(),
-        firmware,
+        firmware.unwrap_or_default(),
         reboot_required,
         &reboot_reasons,
         active_job,
     );
+    let mut errors = Vec::new();
     if let Err(error) = pending {
         status.pending_software_count = None;
-        if status.active_job.is_none() && !status.reboot_required {
+        status.pending_security_count = None;
+        errors.push(format!("Software count unknown. {error}"));
+    }
+    if firmware_failed {
+        status.pending_firmware_count = None;
+        errors.push("Firmware count unknown. fwupdmgr probe failed.".into());
+    }
+    if !errors.is_empty() {
+        if status.state == "idle" {
             status.state = "unknown".into();
         }
-        status.detail = Some(format!("Software count unknown. {error}"));
+        status.detail = Some(errors.join(" "));
     }
     status
 }
@@ -2590,7 +2591,12 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
     let firmware = probe_firmware_updates();
     let sw_count = pending.len() as u32;
     let sec_count = pending.iter().filter(|p| p.security).count() as u32;
-    let fw_count = firmware.len() as u32;
+    if sig.has_fwupdmgr && firmware.is_none() {
+        return Err(S2Error::Adapter(
+            "Firmware count unknown. fwupdmgr probe failed.".into(),
+        ));
+    }
+    let fw_count = firmware.as_ref().map(Vec::len);
 
     #[cfg(unix)]
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -2613,7 +2619,11 @@ pub fn execute_system_update_check(dry_run: bool) -> Result<NamespaceReceipt, S2
             "firmware_updates": firmware,
         })),
         message: format!(
-            "Checked software and firmware update feeds: {sw_count} software ({sec_count} security), {fw_count} firmware pending."
+            "{sw_count} software updates ({sec_count} security). {}",
+            fw_count.map_or_else(
+                || "Firmware feed unavailable.".to_string(),
+                |n| format!("{n} firmware updates.")
+            )
         ),
         native_action: Some(native_action),
         inspect_cmd: Some("s2 get update".into()),
@@ -2885,7 +2895,7 @@ pub fn execute_system_update_run_with_managers(
                 namespace: "system.update.install".into(),
                 verb: "run".into(),
                 dry_run: false,
-                outcome: "already_satisfied".into(),
+                outcome: "no_op".into(),
                 backend,
                 elevation_required: false,
                 elapsed_ms: 0,
@@ -2966,7 +2976,7 @@ pub fn execute_system_update_run_with_managers(
             move || {
                 let (prog, args, action) = reboot.ok_or("No reboot command")?;
                 power_sched
-                    .schedule("reboot", 5, action, move || {
+                    .schedule_and_wait("reboot", 5, action, move || {
                         let result = Command::new(prog)
                             .args(args)
                             .stdin(Stdio::null())
@@ -2979,7 +2989,6 @@ pub fn execute_system_update_run_with_managers(
                             Err(S2Error::Adapter("Reboot request failed".into()))
                         }
                     })
-                    .map(|_| ())
                     .map_err(|e| e.to_string())
             },
         ))
@@ -3395,7 +3404,7 @@ org.mozilla.firefox\t133.0.3\tx86_64\tFast, Private & Safe Web Browser\n";
                 }
             ]
         }"#;
-        let items = parse_fwupdmgr_updates_json(payload);
+        let items = parse_fwupdmgr_updates_json(payload).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].device, "System Firmware");
         assert_eq!(items[0].current_version, "1.12.0");
@@ -3404,8 +3413,12 @@ org.mozilla.firefox\t133.0.3\tx86_64\tFast, Private & Safe Web Browser\n";
         assert_eq!(items[1].device, "WD_BLACK SN850X NVMe");
         assert_eq!(items[1].summary, "Improves power stability.");
 
-        assert!(parse_fwupdmgr_updates_json("").is_empty());
-        assert!(parse_fwupdmgr_updates_json(r#"{"Devices": []}"#).is_empty());
+        assert!(parse_fwupdmgr_updates_json("").is_none());
+        assert!(
+            parse_fwupdmgr_updates_json(r#"{"Devices": []}"#)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

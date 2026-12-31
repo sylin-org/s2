@@ -88,6 +88,10 @@ impl CommandPlan {
     ) -> Result<(), S2Error> {
         use S2Command::*;
         let read = |name: &str| Effect::Resource(name.to_owned(), PolicyVerb::Read);
+        cmd.validate_format(
+            cmd.output_format()
+                .and_then(crate::S2OutputFormat::as_wire_format),
+        )?;
         let effect = match cmd {
             Batch { mode, clauses } => {
                 if remote

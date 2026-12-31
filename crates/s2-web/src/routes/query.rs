@@ -6,7 +6,9 @@ use axum::body::Body;
 use axum::extract::{Query, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use linqr_wire::{WireResponse, WireSeekPage};
+#[cfg(test)]
+use linqr_wire::WireResponse;
+pub(super) use s2_engine::encode_document;
 use s2_engine::{
     S2Command, S2Engine, S2Error, S2OutputFormat, S2Response, WireFormat, parse_command_str,
 };
@@ -70,97 +72,21 @@ fn encode_s2_response_wire(
     resp: S2Response,
     wire_fmt: Option<WireFormat>,
 ) -> Result<Response, ApiError> {
-    use S2Response::{Card, QueryPage, QueryResult, ScalarCount, ScalarExists};
-    use WireFormat::{ProtoSchema, Protobuf, Sse};
-    use linqr_codec::WireFraming::{BareRows, TaggedAnswer};
-
-    let format = wire_fmt.unwrap_or(WireFormat::Json);
-    let encode_error = |e: serde_json::Error| ApiError::from_s2(S2Error::Adapter(e.to_string()));
-    let answer = match (format, resp) {
-        // V1 JSON always returns the original S² envelope.
-        (WireFormat::Json | WireFormat::MultipartMixedReplace, response) => {
-            return Ok(Json(response).into_response());
-        }
-        (ProtoSchema, QueryResult { domain, .. } | QueryPage { domain, .. }) => {
-            return proto_schema_response(engine, &domain);
-        }
-        (ProtoSchema, Card(_)) => return proto_schema_response(engine, "system.host.card"),
-        (ProtoSchema, _) => {
-            return Err(ApiError::bad_request(
+    if wire_fmt == Some(WireFormat::ProtoSchema) {
+        return match resp {
+            S2Response::QueryResult { domain, .. } | S2Response::QueryPage { domain, .. } => {
+                proto_schema_response(engine, &domain)
+            }
+            S2Response::Card(_) => proto_schema_response(engine, "system.host.card"),
+            _ => Err(ApiError::bad_request(
                 "parse",
                 "proto3 schema output requires a typed entity domain",
-                "Fetch a schema directly via GET /api/v1/proto/{resource} (e.g. system.service.inventory).",
-            ));
-        }
-        (Protobuf, Card(card)) => {
-            let row = serde_json::to_value(card).map_err(encode_error)?;
-            return Ok(binary_wire_response(
-                format.as_mime(),
-                engine.encode_rows_for("system.host.card", &[row], format)?,
-            ));
-        }
-        (Protobuf, QueryResult { domain, rows, .. }) => {
-            return Ok(binary_wire_response(
-                format.as_mime(),
-                engine.encode_rows_for(&domain, &rows, format)?,
-            ));
-        }
-        (Protobuf, _) => {
-            return Err(ApiError::bad_request(
-                "parse",
-                "protobuf encoding requires a typed entity query result",
-                "Query a typed domain (e.g. GET /api/v1/s2?c=system.process.inventory%20as%20protobuf) or use `as cbor`.",
-            ));
-        }
-        (_, QueryResult { rows, .. }) => WireResponse::Rows(rows),
-        (
-            _,
-            QueryPage {
-                rows,
-                next_cursor,
-                has_more,
-                ..
-            },
-        ) => WireResponse::Page(WireSeekPage {
-            items: rows,
-            next_cursor,
-            has_more,
-        }),
-        (_, ScalarCount { count, .. }) => WireResponse::Count(count),
-        (_, ScalarExists { exists, .. }) => WireResponse::Exists(exists),
-        (Sse, response) => return Ok(Json(response).into_response()),
-        // Reports and mutation receipts are single S² documents.
-        (_, response) => {
-            let bytes = encode_document(&response, format).map_err(encode_error)?;
-            return Ok(binary_wire_response(format.as_mime(), bytes));
-        }
-    };
-    let mut bytes = Vec::new();
-    // V1 SSE carries one tagged answer. Other row streams use bare records.
-    let framing = if format == Sse {
-        TaggedAnswer
-    } else {
-        BareRows
-    };
-    format
-        .write_with(&answer, framing, &mut bytes)
-        .map_err(|e| ApiError::from_s2(S2Error::Adapter(e.to_string())))?;
-    Ok(binary_wire_response(format.as_mime(), bytes))
-}
-
-pub(super) fn encode_document(
-    doc: &impl serde::Serialize,
-    format: WireFormat,
-) -> serde_json::Result<Vec<u8>> {
-    if format == WireFormat::Ndjson {
-        let mut bytes = serde_json::to_vec(doc)?;
-        bytes.push(b'\n');
-        return Ok(bytes);
+                "Fetch a schema via GET /api/v1/proto/{resource}.",
+            )),
+        };
     }
-    debug_assert!(matches!(format, WireFormat::Cbor | WireFormat::CborSeq));
-    Ok(linqr_codec::wire::cbor::encode_cbor_seq_item(
-        &serde_json::to_value(doc)?,
-    ))
+    let (mime, bytes) = engine.encode_finite(resp, wire_fmt.unwrap_or(WireFormat::Json))?;
+    Ok(binary_wire_response(mime, bytes))
 }
 
 fn is_raw_blob_output_format(fmt: S2OutputFormat) -> bool {
@@ -411,15 +337,9 @@ async fn execute_parsed_command_response(
         }
     }
 
-    let cmd_output_format = match &parsed {
-        S2Command::ActionInvoke { output_format, .. }
-        | S2Command::SelectAction { output_format, .. } => *output_format,
-        S2Command::Query(dq) => dq.output_format,
-        S2Command::NamespaceGet { output_format, .. } => *output_format,
-        _ => None,
-    };
-
+    let cmd_output_format = parsed.output_format();
     let wire_fmt = resolve_domain_wire_format(explicit_wire_str, cmd_output_format, accept)?;
+    parsed.validate_format(wire_fmt)?;
     if wire_fmt == Some(WireFormat::ProtoSchema)
         && let S2Command::Query(ref dq) = parsed
     {

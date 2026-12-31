@@ -516,6 +516,55 @@ async fn this_rollup_doctor_domain_queries_and_point_lookups() {
 }
 
 #[tokio::test]
+async fn fleet_member_envelopes_round_trip_over_the_real_router() {
+    let srv = spawn_fixture_server().await;
+    for cmd in [
+        "this",
+        "snapshot",
+        "describe audio.playback.volume",
+        "this then this",
+    ] {
+        let response = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &[("Content-Type", "application/json")],
+            Some(&json!({"cmd":cmd}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status, 200, "{cmd}");
+        let decoded = s2_engine::S2Response::from_json(response.body.as_bytes()).unwrap();
+        let again = s2_engine::S2Response::from_json(&decoded.json_bytes().unwrap()).unwrap();
+        assert_eq!(decoded, again);
+    }
+    for (payload, expected) in [
+        (json!({"cmd":"service/RpcSs plan restart as protobuf"}), 400),
+        (
+            json!({"cmd":"service/RpcSs plan restart as cbor","as":"json"}),
+            200,
+        ),
+        (json!({"cmd":"service[example@unit.service]"}), 404),
+        (
+            json!({"resource":"system.service.inventory","point_key":"example@unit.service"}),
+            404,
+        ),
+    ] {
+        let response = http_request(
+            srv.addr,
+            "POST",
+            "/api/v1/s2",
+            &[("Content-Type", "application/json")],
+            Some(&payload.to_string()),
+        )
+        .await;
+        assert_eq!(response.status, expected, "{payload}: {}", response.body);
+        if expected == 200 {
+            s2_engine::S2Response::from_json(response.body.as_bytes()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn post_exec_supports_shell_linq_wire_query_and_watch_redirect_hint() {
     let srv = spawn_fixture_server().await;
 

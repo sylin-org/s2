@@ -299,29 +299,78 @@ pub(super) async fn execute_and_emit_with_tty<W: Write, E: Write>(
             return ExitCode::FAILURE;
         }
     }
-    let requested_format = match &parsed {
-        S2Command::ActionInvoke { output_format, .. }
-        | S2Command::SelectAction { output_format, .. } => *output_format,
-        S2Command::Query(dq) => {
-            if dq.output_format == Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) {
+    let requested_format = parsed.output_format();
+    let wire = requested_format.and_then(S2OutputFormat::as_wire_format);
+    if let Err(err) = parsed.validate_format(wire) {
+        let _ = writeln!(
+            stderr,
+            "{}",
+            render::render_error(&err, opts.json, opts.compact)
+        );
+        return ExitCode::FAILURE;
+    }
+    if wire == Some(WireFormat::ProtoSchema) {
+        match &parsed {
+            S2Command::Query(dq) => {
                 return emit_proto_schema(engine.as_ref(), dq.domain.name(), &opts, stdout, stderr);
             }
-            dq.output_format
-        }
-        S2Command::NamespaceGet {
-            path,
-            output_format,
-            ..
-        } => {
-            if *output_format == Some(S2OutputFormat::Wire(WireFormat::ProtoSchema)) {
+            S2Command::NamespaceGet { path, .. } => {
                 return emit_proto_schema(engine.as_ref(), &path.canonical, &opts, stdout, stderr);
             }
-            *output_format
+            _ => {}
         }
-        _ => None,
-    };
+    }
 
-    let response = match engine.execute_command(parsed).and_then(resolve_runtime) {
+    let runner = engine.with_substrate_reader(read_managed_runtime);
+    // The terminal consumes host completions. A finite wire document, batch
+    // or global merge retains its single, deterministic response contract.
+    if let S2Command::FleetExec {
+        target_host,
+        inner_cmd,
+        ..
+    } = &parsed
+        && !opts.json
+        && !opts.raw
+        && opts.out_path.is_none()
+        && requested_format.is_none()
+        && s2_engine::parse_fleet_scope_prefix(inner_cmd).0 == s2_spec::FleetOrderScope::PerHost
+    {
+        let mut closed = false;
+        let mut failed = false;
+        let answer = runner
+            .observe_fleet(&parsed, |item| {
+                failed |= item.response.action_failed();
+                closed = writeln!(stdout, "{}", render::render_peer(item))
+                    .and_then(|_| stdout.flush())
+                    .is_err();
+                !closed
+            })
+            .await;
+        if closed {
+            return ExitCode::FAILURE;
+        }
+        return match answer {
+            Ok(summary) => {
+                if !write_and_flush(stdout, &render::render_summary(target_host, &summary))
+                    || failed
+                    || !summary.failures.is_empty()
+                {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "{}",
+                    render::render_error(&err, false, opts.compact)
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let response = match runner.execute_command(parsed) {
         Ok(resp) => resp,
         Err(err) => {
             let formatted = render::render_error(&err, opts.json, opts.compact);
@@ -463,163 +512,108 @@ fn write_wire_file_receipt<W: Write, E: Write>(
 
 // The encoder needs typed rows and the original envelope for paged results.
 #[allow(clippy::too_many_arguments)]
-fn emit_query_wire_format<W: Write, E: Write>(
+fn emit_wire_format<W: Write, E: Write>(
     engine: &S2Engine,
-    response: &S2Response,
-    domain: &str,
-    rows: &[serde_json::Value],
+    response: S2Response,
     wire_fmt: WireFormat,
     opts: &CliOptions,
     stdout: &mut W,
     stderr: &mut E,
     stdout_is_tty: bool,
 ) -> ExitCode {
-    match wire_fmt {
-        WireFormat::ProtoSchema => emit_proto_schema(engine, domain, opts, stdout, stderr),
-        WireFormat::Json => {
-            let rendered = render::render_json(response, opts.compact);
-            if let Some(ref dest) = opts.out_path {
-                let mut bytes = rendered.into_bytes();
-                bytes.push(b'\n');
-                return write_wire_file_receipt(
-                    dest,
-                    &bytes,
-                    domain,
-                    wire_fmt.as_mime(),
-                    Some(rows.len()),
-                    opts,
-                    stdout,
+    let (domain, rows) = match &response {
+        S2Response::QueryResult { domain, rows, .. }
+        | S2Response::QueryPage { domain, rows, .. } => (domain.clone(), Some(rows.len())),
+        S2Response::ScalarCount { domain, .. } | S2Response::ScalarExists { domain, .. } => {
+            (domain.clone(), None)
+        }
+        S2Response::NamespaceRead(r) => (r.namespace.clone(), None),
+        S2Response::NamespaceReceipt(r) => (r.namespace.clone(), None),
+        S2Response::Card(_) => ("system.host.card".into(), Some(1)),
+        _ => ("s2".into(), None),
+    };
+    let failed = response.action_failed();
+    let (mime, payload) = if wire_fmt == WireFormat::Json {
+        let mut bytes = render::render_json(&response, opts.compact).into_bytes();
+        bytes.push(b'\n');
+        (wire_fmt.as_mime(), bytes)
+    } else {
+        match engine.encode_finite(response, wire_fmt) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                let _ = writeln!(
                     stderr,
+                    "{}",
+                    render::render_error(&err, opts.json, opts.compact)
                 );
+                return ExitCode::FAILURE;
             }
-            let _ = write_and_flush(stdout, &rendered);
-            ExitCode::SUCCESS
         }
-        WireFormat::Ndjson | WireFormat::Sse => {
-            let payload = match engine.encode_rows_for(domain, rows, wire_fmt) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let formatted = render::render_error(&err, opts.json, opts.compact);
-                    let _ = writeln!(stderr, "{formatted}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if let Some(ref dest) = opts.out_path {
-                return write_wire_file_receipt(
-                    dest,
-                    &payload,
-                    domain,
-                    wire_fmt.as_mime(),
-                    Some(rows.len()),
-                    opts,
-                    stdout,
-                    stderr,
-                );
-            }
-            write_raw_bytes(stdout, &payload, opts, stderr)
-        }
-        WireFormat::Cbor | WireFormat::CborSeq | WireFormat::Protobuf => {
-            let payload = match engine.encode_rows_for(domain, rows, wire_fmt) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let formatted = render::render_error(&err, opts.json, opts.compact);
-                    let _ = writeln!(stderr, "{formatted}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mime = wire_fmt.as_mime();
-            if let Some(ref dest) = opts.out_path {
-                return write_wire_file_receipt(
-                    dest,
-                    &payload,
-                    domain,
-                    mime,
-                    Some(rows.len()),
-                    opts,
-                    stdout,
-                    stderr,
-                );
-            }
-            if opts.raw || !stdout_is_tty {
-                return write_raw_bytes(stdout, &payload, opts, stderr);
-            }
-
-            let summary = if opts.json {
-                json!({
-                    "kind": "binary_wire_summary",
-                    "entity": domain,
-                    "mime": mime,
-                    "rows": rows.len(),
-                    "bytes": payload.len(),
-                    "hint": format!(
-                        "Pass --out {}.{} or --raw (or pipe stdout) to emit raw binary bytes.",
-                        domain.replace('.', "_"),
-                        wire_extension(wire_fmt)
-                    ),
-                })
-                .to_string()
-            } else {
-                render::render_binary_wire_summary(
-                    domain,
-                    mime,
-                    rows.len(),
-                    payload.len(),
-                    wire_extension(wire_fmt),
-                )
-            };
-            let _ = write_and_flush(stdout, &summary);
-            ExitCode::SUCCESS
-        }
-        WireFormat::MultipartMixedReplace => {
-            let err = engine.encode_rows_for(domain, rows, wire_fmt).unwrap_err();
-            let formatted = render::render_error(&err, opts.json, opts.compact);
-            let _ = writeln!(stderr, "{formatted}");
-            ExitCode::FAILURE
-        }
-    }
+    };
+    let code = if let Some(ref dest) = opts.out_path {
+        write_wire_file_receipt(dest, &payload, &domain, mime, rows, opts, stdout, stderr)
+    } else if opts.raw
+        || !stdout_is_tty
+        || !matches!(
+            wire_fmt,
+            WireFormat::Cbor | WireFormat::CborSeq | WireFormat::Protobuf
+        )
+    {
+        write_raw_bytes(stdout, &payload, opts, stderr)
+    } else {
+        let summary = if opts.json {
+            json!({
+                "kind": "binary_wire_summary",
+                "entity": domain,
+                "mime": mime,
+                "rows": rows.unwrap_or(1),
+                "bytes": payload.len(),
+                "hint": format!(
+                    "Pass --out {}.{} or --raw (or pipe stdout) to emit raw binary bytes.",
+                    domain.replace('.', "_"),
+                    wire_extension(wire_fmt)
+                ),
+            })
+            .to_string()
+        } else {
+            render::render_binary_wire_summary(
+                &domain,
+                mime,
+                rows.unwrap_or(1),
+                payload.len(),
+                wire_extension(wire_fmt),
+            )
+        };
+        let _ = write_and_flush(stdout, &summary);
+        ExitCode::SUCCESS
+    };
+    if failed { ExitCode::FAILURE } else { code }
 }
 
 // Only after local policy authorized the read. Fetch a fixed read-only namespace,
 // never forward a command, credentials, mutation or caller-controlled path.
-fn resolve_runtime(response: S2Response) -> Result<S2Response, s2_engine::S2Error> {
-    match response {
-        S2Response::Batch { mode, results } => Ok(S2Response::Batch {
-            mode,
-            results: results
-                .into_iter()
-                .map(resolve_runtime)
-                .collect::<Result<_, _>>()?,
-        }),
-        S2Response::NamespaceRead(ref r)
-            if matches!(
-                r.namespace.as_str(),
-                "system.substrate" | "system.substrate.uptime"
-            ) =>
-        {
-            let unavailable = || {
-                s2_engine::S2Error::Adapter("Cannot confirm S² runtime on loopback port 7722. Check the managed service or query get substrate on its configured listener.".into())
-            };
-            let path = if r.namespace == "system.substrate" {
-                "/api/v1/s2?c=get%20substrate"
-            } else {
-                "/api/v1/s2?c=get%20substrate.uptime"
-            };
-            let reply = s2_fleet::http_client::http_get_json::<S2Response>(
-                "127.0.0.1",
-                7722,
-                path,
-                std::time::Duration::from_secs(1),
-                std::time::Duration::from_secs(3),
-            )
-            .map_err(|_| unavailable())?;
-            match reply {
-                S2Response::NamespaceRead(ref runtime) if runtime.namespace == r.namespace => {
-                    Ok(reply)
-                }
-                _ => Err(unavailable()),
-            }
-        }
-        other => Ok(other),
+fn read_managed_runtime(
+    namespace: &str,
+) -> Result<s2_spec::NamespaceReadReport, s2_engine::S2Error> {
+    let unavailable = || {
+        s2_engine::S2Error::Adapter("Cannot confirm S² runtime on loopback port 7722. Check the managed service or query get substrate on its configured listener.".into())
+    };
+    let path = match namespace {
+        "system.substrate" => "/api/v1/s2?c=get%20substrate",
+        "system.substrate.uptime" => "/api/v1/s2?c=get%20substrate.uptime",
+        _ => return Err(unavailable()),
+    };
+    match s2_fleet::http_client::http_get_json::<S2Response>(
+        "127.0.0.1",
+        7722,
+        path,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(3),
+    )
+    .map_err(|_| unavailable())?
+    {
+        S2Response::NamespaceRead(runtime) if runtime.namespace == namespace => Ok(runtime),
+        _ => Err(unavailable()),
     }
 }
 
@@ -665,29 +659,6 @@ pub(super) async fn emit_response<W: Write, E: Write>(
                 }
             }
             ExitCode::SUCCESS
-        }
-        S2Response::QueryResult {
-            ref domain,
-            ref rows,
-            ..
-        } if requested_format
-            .and_then(S2OutputFormat::as_wire_format)
-            .is_some() =>
-        {
-            let wire_fmt = requested_format
-                .and_then(S2OutputFormat::as_wire_format)
-                .expect("checked is_some");
-            emit_query_wire_format(
-                engine.as_ref(),
-                &response,
-                domain,
-                rows,
-                wire_fmt,
-                opts,
-                stdout,
-                stderr,
-                stdout_is_tty,
-            )
         }
         S2Response::NamespaceRead(ref report)
             if (opts.out_path.is_some() || opts.raw)
@@ -741,13 +712,30 @@ pub(super) async fn emit_response<W: Write, E: Write>(
             }
             ExitCode::SUCCESS
         }
+        other
+            if requested_format
+                .and_then(S2OutputFormat::as_wire_format)
+                .is_some() =>
+        {
+            let wire = requested_format
+                .and_then(S2OutputFormat::as_wire_format)
+                .expect("checked wire format");
+            emit_wire_format(
+                engine.as_ref(),
+                other,
+                wire,
+                opts,
+                stdout,
+                stderr,
+                stdout_is_tty,
+            )
+        }
         other => {
-            let rendered =
-                if opts.json || requested_format == Some(S2OutputFormat::Wire(WireFormat::Json)) {
-                    render::render_json(&other, opts.compact)
-                } else {
-                    render::render_response(&other)
-                };
+            let rendered = if opts.json {
+                render::render_json(&other, opts.compact)
+            } else {
+                render::render_response(&other)
+            };
             let _ = write_and_flush(stdout, &rendered);
             if other.action_failed() {
                 ExitCode::FAILURE

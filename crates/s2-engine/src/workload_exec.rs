@@ -1,7 +1,7 @@
 #[cfg(feature = "fleet")]
 use crate::{
     FleetProvider, PeerWorkloadEvidence, S2Response, WorkloadRecommendationReport, WorkloadSpec,
-    assemble_machine_card_with_policy, classify_s2_error_for_fleet, collect_host_audit,
+    adapter::card_from_audit, classify_s2_error_for_fleet, collect_host_audit,
 };
 use crate::{S2Engine, S2Error};
 #[cfg(feature = "fleet")]
@@ -99,10 +99,9 @@ impl S2Engine {
         now_ms: u64,
         live: bool,
     ) -> Result<WorkloadRecommendationReport, S2Error> {
-        // Charge fleet query time against the available power window.
-        let timed = live && spec.duration_secs.is_some();
-        let at_completion = || {
-            if timed {
+        // Use one clock for the start of each refresh and the final decision.
+        let clock = || {
+            if live {
                 crate::adapter::now_epoch_ms()
             } else {
                 now_ms
@@ -110,17 +109,24 @@ impl S2Engine {
         };
         let want_storage = spec.min_disk_mb.is_some();
 
+        // Scope the sample to one authorized placement request. Reuse the
+        // same facts, findings, and observation time for self and its card.
+        let sample = std::sync::OnceLock::new();
+        let audit = || sample.get_or_init(|| (clock(), collect_host_audit(self.adapter.as_ref())));
         let local_card = || -> Result<MachineCard, S2Error> {
-            let mut card = assemble_machine_card_with_policy(
+            let bundle = audit().1.as_ref().map_err(Clone::clone)?;
+            let mut card = card_from_audit(
                 self.adapter.as_ref(),
                 CardMode::Local,
                 0,
                 &self.policy(),
-            )?;
+                bundle,
+            );
             card.trust = CardTrust::Verified;
             Ok(card)
         };
         let local_evidence = |card: MachineCard| {
+            let (sampled, bundle) = audit();
             let mut ev = PeerWorkloadEvidence {
                 card,
                 power: None,
@@ -129,21 +135,39 @@ impl S2Engine {
                 refresh_error: None,
                 memory_pools: None,
                 storage_volumes: None,
-                anomalies: collect_host_audit(self.adapter.as_ref())
-                    .map(|b| b.doctor.findings)
-                    .unwrap_or_default(),
+                anomalies: Vec::new(),
             };
-            let refresh = self.adapter.memory_pools().and_then(|pools| {
-                ev.memory_pools = Some(pools);
+            let refresh = bundle.as_ref().map_err(Clone::clone).and_then(|b| {
+                ev.anomalies = b.doctor.findings.clone();
+                let require = |path: s2_spec::ResourcePath| {
+                    let source = b
+                        .doctor
+                        .coverage
+                        .sources
+                        .iter()
+                        .find(|s| s.domain == path.name());
+                    if source.is_some_and(|s| s.state == s2_spec::CoverageState::Available) {
+                        Ok(())
+                    } else {
+                        Err(S2Error::Adapter(
+                            source
+                                .and_then(|s| s.reason.clone())
+                                .unwrap_or_else(|| format!("Missing evidence for {}", path.name())),
+                        ))
+                    }
+                };
+                require(s2_spec::ResourcePath::COMPUTE_MEMORY_INVENTORY)?;
+                ev.memory_pools = Some(b.memory.clone());
                 if want_storage {
-                    ev.storage_volumes = Some(self.adapter.storage_volumes()?);
+                    require(s2_spec::ResourcePath::STORAGE_VOLUME_INVENTORY)?;
+                    ev.storage_volumes = Some(b.storage.clone());
                 }
                 Ok(())
             });
             if let Err(e) = refresh {
                 ev.refresh_error = Some((classify_s2_error_for_fleet(&e), e.to_string()));
             } else {
-                ev.observed_at_ms = Some(now_ms);
+                ev.observed_at_ms = Some(*sampled);
                 ev.refreshed = true;
                 ev.power = self
                     .adapter
@@ -158,22 +182,22 @@ impl S2Engine {
             return Ok(evaluate_workload_recommendations(
                 "this",
                 spec,
-                at_completion(),
+                clock(),
                 vec![local],
             ));
         }
 
-        let mut cards = self.fleet.discover_cards()?;
+        let (mut cards, failures) = self.fleet.discover_for_query(target_host)?;
         let local_id = self.fleet.local_fleet_id();
         let is_all = target_host.eq_ignore_ascii_case("all") || target_host == "*";
-        // Koi never opens a member tunnel to self. A daemon may also miss its own
-        // multicast advertisement. Only the authenticated local roster ID fills that slot.
-        if let Some(id) = &local_id
-            && (is_all || id.eq_ignore_ascii_case(target_host))
-            && !cards.iter().any(|c| c.id.eq_ignore_ascii_case(id))
-            && let Ok(mut card) = local_card()
+        if let Some(id) = crate::fleet_exec::missing_self_target(
+            local_id.as_deref(),
+            target_host,
+            &cards,
+            &failures,
+        ) && let Ok(mut card) = local_card()
         {
-            card.id = id.clone();
+            card.id = id.to_owned();
             cards.push(card);
         }
         let target_cards: Vec<MachineCard> = if is_all {
@@ -232,6 +256,7 @@ impl S2Engine {
             {
                 return local_evidence(card);
             }
+            let sampled = clock();
             let mem_res = fetch_peer_domain_rows::<MemoryPool>(
                 self.fleet.as_ref(),
                 &card,
@@ -304,7 +329,7 @@ impl S2Engine {
             };
             PeerWorkloadEvidence {
                 card,
-                observed_at_ms: Some(now_ms),
+                observed_at_ms: Some(sampled),
                 refreshed: true,
                 power,
                 refresh_error: None,
@@ -336,7 +361,7 @@ impl S2Engine {
         Ok(evaluate_workload_recommendations(
             target_host,
             spec,
-            at_completion(),
+            clock(),
             evidences,
         ))
     }

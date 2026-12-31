@@ -110,6 +110,23 @@ impl Drop for OwnedDevInfo {
 
 /// Read a string (`REG_SZ` / `REG_EXPAND_SZ`) value from the Windows Registry.
 pub fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    read_reg_text(root, subkey, value_name, false).map(|wide| from_wide_slice(&wide))
+}
+
+/// A missing value on a readable key means an empty dependency list.
+/// An unreadable key or malformed value is unknown.
+pub fn read_reg_multi(root: HKEY, subkey: &str, value_name: &str) -> Option<Vec<String>> {
+    let wide = read_reg_text(root, subkey, value_name, true)?;
+    if !wide.is_empty() && !wide.ends_with(&[0, 0]) {
+        return None;
+    }
+    wide.split(|&ch| ch == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf16(s).ok())
+        .collect()
+}
+
+fn read_reg_text(root: HKEY, subkey: &str, value_name: &str, multi: bool) -> Option<Vec<u16>> {
     let subkey_w = to_wide(subkey);
     let value_w = to_wide(value_name);
 
@@ -140,10 +157,18 @@ pub fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
             Some(&mut byte_len),
         )
     };
-    if status.is_err() || byte_len == 0 {
+    if multi && status == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+        return Some(Vec::new());
+    }
+    if status.is_err() || byte_len == 0 || !byte_len.is_multiple_of(2) {
         return None;
     }
-    if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+    let expected = value_type;
+    if if multi {
+        value_type != windows::Win32::System::Registry::REG_MULTI_SZ
+    } else {
+        value_type != REG_SZ && value_type != REG_EXPAND_SZ
+    } {
         return None;
     }
 
@@ -158,7 +183,7 @@ pub fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
             Some(&mut byte_len),
         )
     };
-    if status.is_err() {
+    if status.is_err() || value_type != expected || byte_len as usize != buf.len() {
         return None;
     }
 
@@ -168,7 +193,7 @@ pub fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
         .iter()
         .map(|&chunk| u16::from_ne_bytes(chunk))
         .collect();
-    Some(from_wide_slice(&wide))
+    Some(wide)
 }
 
 /// Read a `REG_DWORD` (`u32`) value from the Windows Registry.

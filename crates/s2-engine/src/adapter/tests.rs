@@ -534,7 +534,7 @@ fn single_aggregation_rule_agrees_across_doctor_this_card_and_mdns_txt() {
         ..Default::default()
     };
     let doc_ok = collect_host_audit(&clean).unwrap().doctor;
-    let this_ok = assemble_this_rollup(&clean).unwrap();
+    let this_ok = assemble_host_rollup(&clean).unwrap();
     let card_ok = assemble_machine_card(&clean, CardMode::Ro, 7722).unwrap();
     assert_eq!(doc_ok.health, CardHealth::Ok);
     assert_eq!(this_ok.health, CardHealth::Ok);
@@ -548,7 +548,7 @@ fn single_aggregation_rule_agrees_across_doctor_this_card_and_mdns_txt() {
         ..Default::default()
     };
     let doc_ind = collect_host_audit(&denied).unwrap().doctor;
-    let this_ind = assemble_this_rollup(&denied).unwrap();
+    let this_ind = assemble_host_rollup(&denied).unwrap();
     let card_ind = assemble_machine_card(&denied, CardMode::Ro, 7722).unwrap();
     assert_eq!(doc_ind.health, CardHealth::Indeterminate);
     assert_eq!(this_ind.health, CardHealth::Indeterminate);
@@ -573,7 +573,7 @@ fn single_aggregation_rule_agrees_across_doctor_this_card_and_mdns_txt() {
         ..Default::default()
     };
     let doc_att = collect_host_audit(&partial_with_finding).unwrap().doctor;
-    let this_att = assemble_this_rollup(&partial_with_finding).unwrap();
+    let this_att = assemble_host_rollup(&partial_with_finding).unwrap();
     let card_att = assemble_machine_card(&partial_with_finding, CardMode::Ro, 7722).unwrap();
     assert_eq!(doc_att.health, CardHealth::Attention);
     assert_eq!(this_att.health, CardHealth::Attention);
@@ -673,7 +673,7 @@ fn contract_snapshot_rejects_missing_evidence_but_accepts_empty_inventories() {
         fail_processes: true,
         ..Default::default()
     };
-    assert!(assemble_this_rollup(&lost).is_err());
+    assert!(assemble_host_rollup(&lost).is_err());
     assert!(capture_host_snapshot(&lost).is_err());
     let partial = CoverageFixtureAdapter {
         fail_services: Some("lost".into()),

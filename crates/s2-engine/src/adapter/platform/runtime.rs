@@ -4,7 +4,9 @@ pub trait RuntimeAdapter: HostAdapter {
     fn services(&self, point_key: Option<&str>) -> Result<Vec<ServiceRecord>, S2Error>;
 
     fn service_dependencies(&self) -> Result<Vec<ServiceDependency>, S2Error> {
-        Ok(Vec::new())
+        Err(S2Error::Adapter(
+            "Service dependency data unavailable".into(),
+        ))
     }
 
     fn processes(&self) -> Result<Vec<ProcessRecord>, S2Error>;

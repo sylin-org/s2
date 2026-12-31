@@ -1,8 +1,12 @@
 use super::*;
 
-pub(super) fn render_host_rollup(r: &ThisRollup) -> String {
+pub(super) fn render_host_rollup(r: &HostRollup, subject: Subject<'_>) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "HOST TRIAGE: {} ({})", r.hostname, r.target);
+    let (suffix, caller) = match subject {
+        Subject::Local => (" (this)", "caller"),
+        Subject::Member(_) => ("", "executor"),
+    };
+    let _ = writeln!(out, "HOST TRIAGE: {}{suffix}", r.hostname);
     let os_label = if r
         .os_version
         .to_ascii_lowercase()
@@ -28,7 +32,7 @@ pub(super) fn render_host_rollup(r: &ThisRollup) -> String {
     let _ = writeln!(out, "  uptime       : {}", format_uptime(r.uptime_secs));
     let _ = writeln!(
         out,
-        "  caller       : {} ({:?})",
+        "  {caller:<12} : {} ({:?})",
         r.caller_user, r.elevation
     );
 
@@ -160,7 +164,7 @@ pub(super) fn render_host_rollup(r: &ThisRollup) -> String {
                 );
             }
             for f in &r.top_anomalies {
-                doctor::write_anomaly_line(&mut out, f, "    ");
+                doctor::write_anomaly_line(&mut out, f, "    ", subject);
             }
             if r.anomaly_count > r.top_anomalies.len() {
                 let _ = writeln!(
@@ -184,7 +188,7 @@ pub(super) fn render_host_rollup(r: &ThisRollup) -> String {
     }
 
     out.push('\n');
-    out.push_str(&format_next(&[
+    out.push_str(&subject.next(&[
         "s2 doctor",
         "s2 card",
         "s2 snapshot",
@@ -193,7 +197,7 @@ pub(super) fn render_host_rollup(r: &ThisRollup) -> String {
     out
 }
 
-pub(super) fn render_card(card: &MachineCard) -> String {
+pub(super) fn render_card(card: &MachineCard, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "MACHINE CARD: {} ({})", card.id, card.mode.as_str());
     if card.port > 0 && !card.address.trim().is_empty() {
@@ -281,7 +285,7 @@ pub(super) fn render_card(card: &MachineCard) -> String {
     );
 
     out.push('\n');
-    out.push_str(&format_next(&[
+    out.push_str(&subject.next(&[
         "s2 doctor",
         "s2 peer.inventory",
         "s2 snapshot",

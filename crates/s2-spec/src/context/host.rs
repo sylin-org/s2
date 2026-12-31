@@ -16,7 +16,7 @@ pub const MODULE: ContextModule = ContextModule {
     bindings: &[],
     name: "host",
     nodes: &[
-        node("system.host", Shape::Root, &[Read], "ThisRollup", Access::Shared, None, "Host facts, coverage, totals, exposure, health and findings. A leading this stays a scope."),
+        node("system.host", Shape::Root, &[Read], "HostRollup", Access::Shared, None, "Host facts, coverage, totals, exposure, health and findings. A leading this stays a scope."),
         node("system.host.name", Shape::Control, &[Read,Write], "string", Access::Privileged, None, "Host label with existing privilege and reboot semantics.").params(HOST_NAME_PARAMS).admin().native(),
         node("system.host.uptime", Shape::Read, &[Read], "seconds", Access::Shared, None, "Kernel uptime. Keep login and daemon clocks distinct.").inherit("system.session"),
         node("system.host.card", Shape::Root, &[Read], "MachineCard", Access::Shared, Some(crate::catalog::bind::<crate::MachineCard>()), "Current host’s compact discovery projection.").with_fields(machine_card_field),

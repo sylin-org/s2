@@ -36,6 +36,10 @@ If a user asked you to **audit S² on their machine, report OS/hardware gaps, or
 
 ---
 
+### SteamOS deployment default
+
+Follow the [SteamOS installation guide](docs/adapters/steamos.md). Check the persistent `/opt` mount and available space before transferring an upgrade. Stage machine executables and save verified rollback copies under `/opt/<tool>/`. Keep large binaries off the small `/var` partition and preserve service state and configuration in place.
+
 ## LinqR-first engineering standard
 
 See [LinqR-native execution](docs/epics/linqr-native-execution.md). Before adding a parser, row loop, diff, cache, rule evaluator or time window, check the sibling LinqR examples and the corresponding crate. Prefer deleting a local implementation. Document a concrete semantic or cost gap if custom logic remains.

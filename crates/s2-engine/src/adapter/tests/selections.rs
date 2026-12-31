@@ -412,6 +412,7 @@ fn partial_suggestion_readback_preserves_verified_ids() {
         skipped_hosts: vec![],
         failures: vec![],
         results: vec![crate::FleetHostResponse {
+            local_read: false,
             host: "peer".into(),
             response: reply.clone(),
         }],

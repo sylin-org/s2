@@ -500,10 +500,10 @@ fn live_privileged_service_eventlog_and_sata_parent_linkage() {
 }
 
 #[test]
-fn live_assemble_this_rollup_end_to_end() {
+fn live_assemble_host_rollup_end_to_end() {
     let adapter = WindowsAdapter::new();
-    let rollup = s2_engine::assemble_this_rollup(&adapter).expect("assemble_this_rollup");
-    assert_eq!(rollup.target, "this");
+    let rollup = s2_engine::assemble_host_rollup(&adapter).expect("assemble_host_rollup");
+    assert!(!rollup.hostname.is_empty());
     assert!(!rollup.hostname.is_empty());
     assert!(rollup.dram_total_mb > 0);
     assert!(rollup.storage_volumes >= 1);

@@ -135,6 +135,16 @@
     return targetPrefix ? `${targetPrefix} ${clean}`.trim() : clean;
   }
 
+  // Resolve what the user sees and clicks together. A peer cannot redirect
+  // a follow-up to another member or turn one operation into a batch.
+  function subjectCommand(prefix, hint) {
+    const body = stripS2Prefix(hint).replace(/^this(?:\s+|$)/i, "");
+    if (!prefix) return body || "this";
+    if (!/^fleet\/(?!all$)[a-z0-9_.-]+$/i.test(prefix) ||
+        /^(?:watch\b|fleet\/|lan\/)|[\r\n]|(?:^|\s)(?:then|also)(?:\s|$)/i.test(body)) return "";
+    return prefixCmd(prefix, body);
+  }
+
   function safeTileUrl(raw) {
     return /^\/api\/v1\/member\/[a-z0-9-]+\/s2\?/.test(raw) ? raw : safeHttpUrl(raw);
   }
@@ -1634,7 +1644,7 @@
           }));
         }
         if (domain === "system.device.inventory" && row.id) {
-          const devCmd = prefixCmd(targetPrefix, `device[${row.id}]`);
+          const devCmd = prefixCmd(targetPrefix, quoteShellArg(instancePath("device", row.id)));
           acts.appendChild(el("button", {
             class: "ghost-button sm",
             type: "button",
@@ -2112,22 +2122,19 @@
           ? "Advisory (should)"
           : "Warning (should)";
       const item = el("div", { class: `triage-item ${sevRaw}` });
+      const inspect = finding.inspect_cmd && subjectCommand(targetPrefix, finding.inspect_cmd);
       const details = el("div", { class: "triage-expand", hidden: true },
         el("p", { class: "triage-summary", text: finding.summary || "" }),
         el("div", { class: "triage-expand-foot" },
-          el("span", { class: "triage-cmd", text: finding.inspect_cmd || "" }),
-          finding.inspect_cmd
+          el("span", { class: "triage-cmd", text: inspect ? `s2 ${inspect}` : "" }),
+          inspect
             ? el("button", {
                 class: "ghost-button sm",
                 type: "button",
                 text: "Inspect in Workbench",
                 on: {
                   click: () => {
-                    let cmd = stripS2Prefix(finding.inspect_cmd);
-                    if (cmd.startsWith("this ")) {
-                      cmd = cmd.slice(5);
-                    }
-                    openWorkbenchAndRun(prefixCmd(targetPrefix, cmd));
+                    openWorkbenchAndRun(inspect);
                   }
                 }
               })
@@ -4515,8 +4522,8 @@
 
       // Pending counts strip: Software, Security (amber if >0), Firmware (amber if >0)
       const swCount = update.pending_software_count ?? "Unknown";
-      const secCount = Number(update.pending_security_count || 0);
-      const fwCount = Number(update.pending_firmware_count || 0);
+      const secCount = update.pending_security_count ?? "Unknown";
+      const fwCount = update.pending_firmware_count ?? "Unknown";
 
       card.appendChild(el("div", { class: "ops-update-counts" },
         el("div", { class: `ops-update-count-cell${swCount > 0 ? " is-active" : ""}` },
@@ -9096,16 +9103,17 @@
       ));
     }
 
-    if (receipt.native_action || receipt.inspect_cmd) {
+    const inspect = receipt.inspect_cmd && subjectCommand(targetPrefix, receipt.inspect_cmd);
+    if (receipt.native_action || inspect) {
       card.appendChild(el("div", { class: "ns-receipt-foot" },
         el("span", { text: receipt.native_action || "" }),
-        receipt.inspect_cmd
+        inspect
           ? el("button", {
               class: "ghost-button sm",
               type: "button",
               text: "Inspect in Workbench",
               on: {
-                click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, stripS2Prefix(receipt.inspect_cmd)))
+                click: () => openWorkbenchAndRun(inspect)
               }
             })
           : null
@@ -9168,15 +9176,16 @@
       }));
     }
 
-    if (desc.example) {
+    const example = desc.example && subjectCommand(targetPrefix, desc.example);
+    if (example) {
       body.appendChild(el("div", { class: "ns-receipt-foot" },
-        el("span", { text: `Example: ${desc.example}` }),
+        el("span", { text: `Example: s2 ${example}` }),
         el("button", {
           class: "ghost-button sm",
           type: "button",
           text: "Try example",
           on: {
-            click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, stripS2Prefix(desc.example)))
+            click: () => openWorkbenchAndRun(example)
           }
         })
       ));
@@ -9452,7 +9461,7 @@
       trace.appendChild(el("p", { class: "muted-note", text: "No diagnostic steps reported for this target." }));
     }
 
-    const inspectCmds = Array.isArray(report.inspect_cmds) ? report.inspect_cmds : [];
+    const inspectCmds = (Array.isArray(report.inspect_cmds) ? report.inspect_cmds : []).map(cmd => subjectCommand(targetPrefix, cmd)).filter(Boolean);
 
     return el("article", { class: "machine-hero explain-card" },
       el("div", { class: "machine-hero-top" },
@@ -9478,12 +9487,11 @@
             el("span", { class: "kicker", text: "INSPECT NEXT" }),
             el("div", { class: "chip-row" },
               inspectCmds.map((cmd) => {
-                const clean = stripS2Prefix(cmd);
                 return el("button", {
                   class: "preset-chip",
                   type: "button",
-                  text: cmd,
-                  on: { click: () => openWorkbenchAndRun(prefixCmd(targetPrefix, clean)) }
+                  text: `s2 ${cmd}`,
+                  on: { click: () => openWorkbenchAndRun(cmd) }
                 });
               })
             )

@@ -8,7 +8,7 @@ pub(crate) fn storage_totals_gb(volumes: &[StorageVolume]) -> (f64, f64) {
     )
 }
 
-pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S2Error> {
+pub fn assemble_host_rollup(adapter: &dyn SystemAdapter) -> Result<HostRollup, S2Error> {
     let bundle = collect_host_audit(adapter)?;
     let processes = adapter.processes()?;
     let HostAuditBundle {
@@ -63,8 +63,7 @@ pub fn assemble_this_rollup(adapter: &dyn SystemAdapter) -> Result<ThisRollup, S
     let mut top_anomalies = doctor.findings;
     top_anomalies.truncate(5);
 
-    Ok(ThisRollup {
-        target: "this".into(),
+    Ok(HostRollup {
         hostname: facts.hostname,
         os_family: facts.os_family,
         os_version: facts.os_version,
@@ -302,96 +301,144 @@ pub fn assemble_machine_card_with_policy(
     port: u64,
     policy: &CapabilityPolicy,
 ) -> Result<MachineCard, S2Error> {
-    let HostAuditBundle {
-        info,
-        facts,
-        memory,
-        storage,
-        devices,
-        doctor,
-        ..
-    } = collect_host_audit(adapter)?;
+    let bundle = collect_host_audit(adapter)?;
+    Ok(card_from_audit(adapter, mode, port, policy, &bundle))
+}
 
-    let dram_mb = memory
-        .iter()
-        .find(|m| m.medium == MemoryMedium::dram)
-        .map_or(0, |m| m.total_mb);
-    let vram_mb: u64 = memory
-        .iter()
-        .filter(|m| m.medium == MemoryMedium::vram)
-        .map(|m| m.total_mb)
-        .sum();
-    let gpu = devices
-        .iter()
-        .filter(|d| d.class == DeviceClass::gpu)
-        .max_by_key(|g| g.vram_mb.unwrap_or(0))
-        .map_or_else(|| "none".to_owned(), |g| g.name.clone());
+pub(crate) fn card_from_audit(
+    adapter: &dyn SystemAdapter,
+    mode: CardMode,
+    port: u64,
+    policy: &CapabilityPolicy,
+    bundle: &HostAuditBundle,
+) -> MachineCard {
+    MachineProfile::observe(adapter, bundle).project(mode, port, policy)
+}
 
-    let storage_total_mb: u64 = storage.iter().map(|s| s.total_mb).sum();
-    let storage_gb = ((storage_total_mb as f64) / 1024.0).round() as u64;
+/// Compact source for all card projections. Never retain raw device, socket,
+/// process or service inventories, caller grants, or mesh credentials.
+pub(crate) struct MachineProfile {
+    base: MachineCard,
+    descriptors: Vec<NamespaceDescriptor>,
+    setup: Option<SetupReport>,
+}
 
-    let buses: BTreeSet<String> = storage.iter().map(|s| format!("{:?}", s.bus)).collect();
-    let storage_buses = buses.into_iter().collect();
-    let init = infer_init_system(&info, &facts.os_family);
-    let mut cap_entries: Vec<String> = Vec::new();
-    let mut cap_seen: BTreeSet<String> = BTreeSet::new();
-    for c in &info.capabilities {
-        let trimmed = c.trim();
-        if !trimmed.is_empty() && cap_seen.insert(trimmed.to_owned()) {
-            cap_entries.push(trimmed.to_owned());
+impl MachineProfile {
+    pub(crate) fn observe(adapter: &dyn SystemAdapter, bundle: &HostAuditBundle) -> Self {
+        let HostAuditBundle {
+            info,
+            facts,
+            memory,
+            storage,
+            devices,
+            doctor,
+            ..
+        } = bundle;
+
+        let dram_mb = memory
+            .iter()
+            .find(|m| m.medium == MemoryMedium::dram)
+            .map_or(0, |m| m.total_mb);
+        let vram_mb: u64 = memory
+            .iter()
+            .filter(|m| m.medium == MemoryMedium::vram)
+            .map(|m| m.total_mb)
+            .sum();
+        let gpu = devices
+            .iter()
+            .filter(|d| d.class == DeviceClass::gpu)
+            .max_by_key(|g| g.vram_mb.unwrap_or(0))
+            .map_or_else(|| "none".to_owned(), |g| g.name.clone());
+
+        let storage_total_mb: u64 = storage.iter().map(|s| s.total_mb).sum();
+        let storage_gb = ((storage_total_mb as f64) / 1024.0).round() as u64;
+
+        let buses: BTreeSet<String> = storage.iter().map(|s| format!("{:?}", s.bus)).collect();
+        let storage_buses = buses.into_iter().collect();
+        let init = infer_init_system(info, &facts.os_family);
+        let anomalies = doctor.anomaly_count as u64;
+        let health = doctor.health;
+        let coverage = doctor.coverage.state;
+
+        let base = MachineCard {
+            id: facts.hostname.clone(),
+            address: "127.0.0.1".to_owned(),
+            port: 0,
+            os: facts.os_family.clone(),
+            distro: facts.os_version.clone(),
+            arch: facts.arch.clone(),
+            init,
+            mode: CardMode::Local,
+            cpu_brand: facts.cpu_brand.clone(),
+            cpu_cores: u64::from(facts.physical_cores),
+            cpu_threads: u64::from(facts.logical_cpus),
+            dram_mb,
+            gpu,
+            vram_mb,
+            storage_gb,
+            storage_buses,
+            caps: info.capabilities.clone(),
+            health,
+            anomalies,
+            coverage,
+            trust: CardTrust::Local,
+            https_url: String::new(),
+        };
+        Self {
+            base,
+            descriptors: adapter.namespace_capabilities(),
+            setup: adapter.setup_check().ok(),
         }
     }
 
-    let setup = adapter.setup_check().ok();
-    let reconciled = reconcile_namespace_descriptors(
-        adapter.namespace_capabilities(),
-        policy,
-        setup.as_ref(),
-        TrustRing::Local,
-        false,
-    );
-    let mut ns_roots: BTreeSet<String> = BTreeSet::new();
-    for desc in reconciled {
-        if desc.availability.status == CapabilityStatus::Available
-            && let Ok(parsed) = NamespacePath::parse(&desc.namespace)
-            && let Some(root) = parsed.top_level_namespace()
-        {
-            ns_roots.insert(root);
-        }
+    pub(crate) fn set_hostname(&mut self, name: String) {
+        self.base.id = name;
     }
-    for root in ns_roots {
-        if cap_seen.insert(root.clone()) {
-            cap_entries.push(root);
-        }
-    }
-    let anomalies = doctor.anomaly_count as u64;
-    let health = doctor.health;
-    let coverage = doctor.coverage.state;
 
-    Ok(MachineCard {
-        id: facts.hostname,
-        address: "127.0.0.1".to_owned(),
-        port,
-        os: facts.os_family,
-        distro: facts.os_version,
-        arch: facts.arch,
-        init,
-        mode,
-        cpu_brand: facts.cpu_brand,
-        cpu_cores: u64::from(facts.physical_cores),
-        cpu_threads: u64::from(facts.logical_cpus),
-        dram_mb,
-        gpu,
-        vram_mb,
-        storage_gb,
-        storage_buses,
-        caps: cap_entries,
-        health,
-        anomalies,
-        coverage,
-        trust: CardTrust::Local,
-        https_url: String::new(),
-    })
+    pub(crate) fn project(
+        &self,
+        mode: CardMode,
+        port: u64,
+        policy: &CapabilityPolicy,
+    ) -> MachineCard {
+        let mut cap_entries: Vec<String> = Vec::new();
+        let mut cap_seen: BTreeSet<String> = BTreeSet::new();
+        for c in &self.base.caps {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && cap_seen.insert(trimmed.to_owned()) {
+                cap_entries.push(trimmed.to_owned());
+            }
+        }
+
+        let reconciled = reconcile_namespace_descriptors(
+            self.descriptors.clone(),
+            policy,
+            self.setup.as_ref(),
+            TrustRing::Local,
+            false,
+        );
+        let mut ns_roots: BTreeSet<String> = BTreeSet::new();
+        for desc in reconciled {
+            if desc.availability.status == CapabilityStatus::Available
+                && let Ok(parsed) = NamespacePath::parse(&desc.namespace)
+                && let Some(root) = parsed.top_level_namespace()
+            {
+                ns_roots.insert(root);
+            }
+        }
+        for root in ns_roots {
+            if cap_seen.insert(root.clone()) {
+                cap_entries.push(root);
+            }
+        }
+
+        MachineCard {
+            mode,
+            port,
+            caps: cap_entries,
+            ..self.base.clone()
+        }
+    }
 }
 
 /// Enriches a locally assembled [`MachineCard`] with cryptographic trust and MeshHttps URL

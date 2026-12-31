@@ -68,8 +68,7 @@ impl DoctorReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ThisRollup {
-    pub target: String,
+pub struct HostRollup {
     pub hostname: String,
     pub os_family: String,
     pub os_version: String,

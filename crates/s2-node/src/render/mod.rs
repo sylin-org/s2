@@ -17,6 +17,7 @@ use card::{render_card, render_host_rollup};
 use doctor::render_doctor;
 use explain::render_explain;
 use fleet::{render_diff, render_fleet_result, render_snapshot, render_workload_recommendation};
+pub use fleet::{render_peer, render_summary};
 pub use inventory::render_binary_wire_summary;
 use inventory::{query_result_next_line, render_namespace_read, render_query_result};
 use receipt::{render_batch, render_mutation, render_namespace_receipt};
@@ -33,10 +34,10 @@ use s2_engine::{
 use s2_spec::{
     AnomalyFinding, AnomalySeverity, AudioDirection, CardHealth, ConsoleDiffEvent, CoverageState,
     DoctorReport, DomainDescriptor, ExplainReport, FleetAggregation, FleetOrderScope,
-    FleetPeerOutcome, FleetPeerStatus, HostDiff, HostSnapshot, MachineCard, MutationReceipt,
-    NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue, ReceiptOutcome,
-    ResourcePath, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport, SubstrateOverview,
-    ThisRollup, WorkloadRecommendationReport,
+    FleetPeerOutcome, FleetPeerStatus, HostDiff, HostRollup, HostSnapshot, MachineCard,
+    MutationReceipt, NamespaceDescriptor, NamespaceReadReport, NamespaceReceipt, NamespaceValue,
+    ReceiptOutcome, ResourcePath, S2StreamEvent, SetupCategory, SetupItemStatus, SetupReport,
+    SubstrateOverview, WorkloadRecommendationReport,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -44,21 +45,93 @@ use std::fmt::Write as _;
 
 /// Renders any [`S2Response`] into a clean, token-dense plain-text view (zero ANSI escapes).
 pub fn render_response(resp: &S2Response) -> String {
+    render_for(resp, Subject::Local)
+}
+
+#[derive(Clone, Copy)]
+enum Subject<'a> {
+    Local,
+    Member(&'a str),
+}
+
+impl<'a> Subject<'a> {
+    fn label(self, local: &'a str) -> &'a str {
+        match self {
+            Self::Local => local,
+            Self::Member(name) => name,
+        }
+    }
+
+    /// Resolve a suggestion against its subject before presenting it. Do not
+    /// concatenate arbitrary text into a fleet command or nest a fleet scope.
+    fn command(self, hint: &str) -> Option<String> {
+        let Self::Member(id) = self else {
+            return Some(hint.to_owned());
+        };
+        if id.is_empty()
+            || id.eq_ignore_ascii_case("all")
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        {
+            return None;
+        }
+        let body = hint.trim().strip_prefix("s2 ")?.trim();
+        let body = if body == "this" {
+            ""
+        } else {
+            body.strip_prefix("this ").unwrap_or(body)
+        };
+        if body.contains(['\n', '\r']) {
+            return None;
+        }
+        let text = format!("fleet/{id} {body}");
+        let parsed = s2_engine::parse_command_str(text.trim_end()).ok()?;
+        if !matches!(&parsed, s2_engine::S2Command::FleetExec {target_host, ..} if target_host == id)
+        {
+            return None;
+        }
+        parsed.plan().ok()?;
+        Some(format!("s2 {}", text.trim_end()))
+    }
+
+    fn next(self, items: &[&str]) -> String {
+        let items = items
+            .iter()
+            .filter_map(|cmd| self.command(cmd))
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!("next: {}", items.join("  |  "))
+        }
+    }
+
+    fn of(peer: &'a FleetHostResponse) -> Self {
+        if peer.local_read {
+            Self::Local
+        } else {
+            Self::Member(&peer.host)
+        }
+    }
+}
+
+fn render_for(resp: &S2Response, subject: Subject<'_>) -> String {
     match resp {
         S2Response::Help(guide) => render_help(guide),
-        S2Response::DescribeOverview(ov) => render_describe_overview(ov),
-        S2Response::DescribeDomain(desc) => render_describe_domain(desc),
-        S2Response::DescribeNamespace(desc) => render_describe_namespace(desc),
-        S2Response::Ask(ask) => render_ask(ask),
-        S2Response::HostRollup(rollup) => render_host_rollup(rollup),
-        S2Response::Card(card) => render_card(card),
-        S2Response::Doctor(report) => render_doctor(report),
+        S2Response::DescribeOverview(ov) => render_describe_overview(ov, subject),
+        S2Response::DescribeDomain(desc) => render_describe_domain(desc, subject),
+        S2Response::DescribeNamespace(desc) => render_describe_namespace(desc, subject),
+        S2Response::Ask(ask) => render_ask(ask, subject),
+        S2Response::HostRollup(rollup) => render_host_rollup(rollup, subject),
+        S2Response::Card(card) => render_card(card, subject),
+        S2Response::Doctor(report) => render_doctor(report, subject),
         S2Response::Setup(report) => render_setup(report),
-        S2Response::Explain(report) => render_explain(report),
+        S2Response::Explain(report) => render_explain(report, subject),
         S2Response::Snapshot { snapshot, saved_to } => {
-            render_snapshot(snapshot, saved_to.as_deref())
+            render_snapshot(snapshot, saved_to.as_deref(), subject)
         }
-        S2Response::Diff(diff) => render_diff(diff),
+        S2Response::Diff(diff) => render_diff(diff, subject),
         S2Response::FleetResult {
             target,
             scope,
@@ -145,16 +218,16 @@ pub fn render_response(resp: &S2Response) -> String {
                 }
                 result.push('\n');
             }
-            result.push_str(&query_result_next_line(domain, rows));
+            result.push_str(&query_result_next_line(domain, rows, subject));
             result
         }
         S2Response::ScalarCount { domain, count } => format!("COUNT ({domain}): {count}"),
         S2Response::ScalarExists { domain, exists } => format!("EXISTS ({domain}): {exists}"),
-        S2Response::Mutation(receipt) => render_mutation(receipt),
-        S2Response::NamespaceRead(report) => render_namespace_read(report),
-        S2Response::SelectionActionReceipt(r) => receipt::render_selection(r),
-        S2Response::NamespaceReceipt(receipt) => render_namespace_receipt(receipt),
-        S2Response::Batch { mode, results } => render_batch(*mode, results),
+        S2Response::Mutation(receipt) => render_mutation(receipt, subject),
+        S2Response::NamespaceRead(report) => render_namespace_read(report, subject),
+        S2Response::SelectionActionReceipt(r) => receipt::render_selection(r, subject),
+        S2Response::NamespaceReceipt(receipt) => render_namespace_receipt(receipt, subject),
+        S2Response::Batch { mode, results } => render_batch(*mode, results, subject),
         S2Response::ClauseFailure { index, error } => format!("Step {} failed: {error}", index + 1),
         S2Response::WatchRequired(spec) => render_watch_summary(spec),
     }
@@ -162,12 +235,8 @@ pub fn render_response(resp: &S2Response) -> String {
 
 /// Serializes any [`S2Response`] to deterministic pretty or compact JSON.
 pub fn render_json(resp: &S2Response, compact: bool) -> String {
-    if compact {
-        serde_json::to_string(resp).unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
-    } else {
-        serde_json::to_string_pretty(resp)
-            .unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
-    }
+    resp.json_text(!compact)
+        .unwrap_or_else(|e| json!({"error": e.to_string()}).to_string())
 }
 
 /// Serializes a single [`S2StreamEvent`] as 1-line NDJSON.

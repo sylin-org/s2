@@ -35,6 +35,21 @@ pub trait VerifiedHttpsTransport: Send + Sync + 'static {
     }
 }
 
+fn peer_failure(host: &str, kind: FleetFailureKind, detail: String) -> (FleetFailureKind, String) {
+    let message = if matches!(
+        kind,
+        FleetFailureKind::TransportError
+            | FleetFailureKind::Unreachable
+            | FleetFailureKind::Timeout
+    ) && !detail.contains("verified Koi HTTPS")
+    {
+        format!("verified Koi HTTPS transport unavailable for {host}: {detail}")
+    } else {
+        detail
+    };
+    (kind, message)
+}
+
 pub struct KoiVerifiedTransport {
     koi: KoiBridge,
 }
@@ -61,7 +76,7 @@ impl VerifiedHttpsTransport for KoiVerifiedTransport {
         connect_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<S2Response, S2Error> {
-        let payload = serde_json::to_vec(&ExecRequest { cmd }).map_err(|e| {
+        let payload = serde_json::to_vec(&ExecRequest::new(cmd)).map_err(|e| {
             S2Error::Adapter(format!(
                 "failed to serialize verified exec request JSON: {e}"
             ))
@@ -149,8 +164,8 @@ impl MdnsFleetProvider {
         let key = peer.id.trim().to_ascii_lowercase();
 
         if self.koi.is_enabled() {
-            match self.koi.fetch_space_context() {
-                Some(ctx) => {
+            match self.koi.query_context() {
+                Ok(ctx) => {
                     if ctx.roster_stale || ctx.expired_or_revoked_set.contains(&key) {
                         return Err(S2Error::Adapter(format!(
                             "verified Koi HTTPS transport unavailable for `{}`: Koi trust or route has expired or been revoked (no downgrade to ambient HTTP)",
@@ -186,13 +201,13 @@ impl MdnsFleetProvider {
                         ))
                     });
                 }
-                None if !self.transport.is_custom() => {
+                Err(error) if !self.transport.is_custom() => {
                     return Err(S2Error::Adapter(format!(
-                        "verified Koi HTTPS transport unavailable for `{}`: local Koi daemon is unreachable (no downgrade to ambient HTTP)",
+                        "verified Koi HTTPS transport unavailable for `{}`: {error} (no downgrade to ambient HTTP)",
                         peer.id
                     )));
                 }
-                None => {}
+                Err(_) => {}
             }
         }
 
@@ -245,12 +260,13 @@ impl MdnsFleetProvider {
 
         transport
             .post_exec_verified(&https_url, cmd, limits.connect_timeout, limits.read_timeout)
-            .map_err(|err| S2Error::Peer {
-                kind: s2_engine::classify_s2_error_for_fleet(&err),
-                message: format!(
-                    "verified Koi HTTPS transport unavailable for {host}: {err}",
-                    host = peer.id
-                ),
+            .map_err(|err| {
+                let (kind, message) = peer_failure(
+                    &peer.id,
+                    s2_engine::classify_s2_error_for_fleet(&err),
+                    err.to_string(),
+                );
+                S2Error::Peer { kind, message }
             })
     }
 
@@ -280,18 +296,6 @@ impl MdnsFleetProvider {
                 self.member_reads.connect_timeout,
                 self.member_reads.read_timeout,
             )
-            .map_err(|(kind, msg)| {
-                if msg.contains("verified Koi HTTPS") {
-                    (kind, msg)
-                } else {
-                    (
-                        kind,
-                        format!(
-                            "verified Koi HTTPS transport unavailable for `{}`: {msg}",
-                            peer.id
-                        ),
-                    )
-                }
-            })
+            .map_err(|(kind, msg)| peer_failure(&peer.id, kind, msg))
     }
 }

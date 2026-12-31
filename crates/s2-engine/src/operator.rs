@@ -445,6 +445,28 @@ impl PowerActionScheduler {
         Ok(info)
     }
 
+    /// Keep the enclosing update job active through the cancellable delay.
+    /// Dropping the timer closure (cancel or replacement) wakes its owner.
+    pub fn schedule_and_wait(
+        &self,
+        action: &str,
+        delay_secs: u64,
+        native_action: impl Into<String>,
+        execute: impl FnOnce() -> Result<(), crate::S2Error> + Send + 'static,
+    ) -> Result<(), crate::S2Error> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.schedule(action, delay_secs, native_action, move || {
+            let result = execute();
+            let _ = tx.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            result
+        })?;
+        rx.recv()
+            .map_err(|_| {
+                crate::S2Error::Adapter("Power timer cancelled, replaced or interrupted".into())
+            })?
+            .map_err(crate::S2Error::Adapter)
+    }
+
     /// Cancels any pending scheduled power action and returns it if one was active.
     pub fn cancel(&self) -> Option<PendingPowerAction> {
         let mut guard = self
@@ -559,6 +581,10 @@ impl UpdateJobHandle {
         Ok((out.status, last_error))
     }
 
+    pub(crate) fn require_reboot(&self) {
+        self.update(|job| job.reboot_required = true);
+    }
+
     /// Marks the job as completed successfully.
     pub(crate) fn finish_ok(&self, phase: impl Into<String>, reboot_required: bool) {
         let phase = phase.into();
@@ -666,6 +692,8 @@ impl UpdateJobManager {
                     job.job_id
                 ),
             )
+        } else if job.reboot_required {
+            ("applied_pending_reboot", job.phase.clone())
         } else {
             ("applied", job.phase.clone())
         };
@@ -867,6 +895,33 @@ mod tests {
         assert_eq!(last.request.action, "suspend");
         s.schedule("reboot", 0, "now", || Ok(())).unwrap();
         assert_eq!(s.last_dispatch().unwrap().state, "dispatched");
+    }
+
+    #[test]
+    fn update_timer_waits_for_dispatch_or_cancellation() {
+        let scheduler = Arc::new(PowerActionScheduler::new());
+        let s = scheduler.clone();
+        let job = std::thread::spawn(move || {
+            s.schedule_and_wait("reboot", 60, "test", || {
+                panic!("cancelled timer dispatched")
+            })
+        });
+        let start = std::time::Instant::now();
+        while scheduler.pending().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        assert!(!job.is_finished());
+        scheduler.cancel().unwrap();
+        assert!(job.join().unwrap().is_err());
+        assert!(
+            scheduler
+                .schedule_and_wait("reboot", 0, "test", || Err(crate::S2Error::Adapter(
+                    "native failure".into()
+                )))
+                .is_err()
+        );
+        assert_eq!(scheduler.last_dispatch().unwrap().state, "failed");
     }
 
     #[test]

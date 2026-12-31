@@ -1,4 +1,52 @@
 use super::*;
+
+#[test]
+fn same_instance_rename_replaces_both_offers_and_evidence_without_churn() {
+    let renamed = Arc::new(AtomicBool::new(false));
+    let state = renamed.clone();
+    let server = MockKoiServer::start(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/status") => (200, r#"{"version":"2.3","api_version":"v1","counts":{},"revision":1,"uptime_ms":1,"attention_count":0,"instance_id":"same"}"#.into()),
+            ("GET", "/v1/certmesh/https-info") => (200, serde_json::json!({
+                "active":false,
+                "machine_name": if state.load(Ordering::SeqCst) { "new-name" } else { "" }
+            }).to_string()),
+            ("PUT", "/v1/offers") | ("POST", "/v1/evidence/readiness/batch") => (200, r#"{"revision":1}"#.into()),
+            _ => (404,"{}".into()),
+        }
+    });
+    let card = sample_card("old-name", 0);
+    let mut reg = KoiRegistrar::register(Some(&server.url), &card, 7722, 17722).unwrap();
+    assert!(!reg.refresh_projection().unwrap());
+    renamed.store(true, Ordering::SeqCst);
+    let offset = server.requests().len();
+    assert!(reg.refresh_projection().unwrap());
+    assert!(!reg.refresh_projection().unwrap());
+    assert!(!reg.refresh(&card, None).unwrap());
+    let calls = server.requests();
+    let changes: Vec<_> = calls[offset..]
+        .iter()
+        .filter(|r| r.method != "GET")
+        .collect();
+    assert_eq!(changes.len(), 3);
+    let offers: Value = serde_json::from_str(&changes[0].body).unwrap();
+    let pair = offers["offers"].as_array().unwrap();
+    assert_eq!(pair.len(), 2);
+    for offer in pair {
+        assert_eq!(offer["host"], "new-name");
+        assert_eq!(offer["generation"], "new-name:7722");
+    }
+    for (req, count) in changes[1..].iter().zip([2, 3]) {
+        assert!(!req.body.contains("old-name"));
+        let reports: Vec<Value> = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(reports.len(), count);
+        assert!(reports.iter().all(|r| r["generation"] == "new-name:7722"));
+    }
+    renamed.store(false, Ordering::SeqCst);
+    assert!(reg.refresh(&sample_card("card-only", 0), None).unwrap());
+    assert!(!reg.refresh_projection().unwrap());
+}
+
 #[test]
 fn koi_republishes_both_offers_on_restart_and_retries_interrupted_replacements() {
     use std::sync::atomic::AtomicUsize;
@@ -329,4 +377,24 @@ fn koi_registrar_decouples_endpoint_readiness_from_attention_and_indeterminate_h
 
     assert_eq!(readiness_evs[5]["observer"], "s2.endpoint");
     assert_eq!(readiness_evs[5]["ok"], false);
+}
+
+#[test]
+fn hostname_hint_has_no_value_and_requires_local_management_origin() {
+    use s2_engine::MachineChange;
+    for status in [202, 403, 404] {
+        let server = MockKoiServer::start(move |_| (status, String::new()));
+        let bridge = KoiBridge::new(Some(server.url.clone()));
+        bridge.invalidate_local(MachineChange::Policy);
+        bridge.invalidate_local(MachineChange::Inventory);
+        KoiBridge::new(Some(format!("{}/proxy", server.url)))
+            .invalidate_local(MachineChange::Hostname);
+        assert!(server.requests().is_empty());
+        bridge.invalidate_local(MachineChange::Hostname);
+        let calls = server.requests();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].path, "/v1/machine/invalidate");
+        assert_eq!(calls[0].body, r#"{"kind":"hostname"}"#);
+    }
 }

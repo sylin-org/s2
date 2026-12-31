@@ -411,28 +411,28 @@ async fn start_mdns_background(
 )> {
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
+        let mut changes = engine.machine_revision();
         let mut advertiser: Option<MdnsAdvertiser> = None;
         let mut last_card = Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
+            let invalidated = tokio::select! {
                 _ = &mut stop_rx => break,
-                _ = ticker.tick() => {}
-            }
-            let refresh = advertiser.is_none() || last_card.elapsed() >= MDNS_REFRESH_INTERVAL;
-            if refresh {
+                _ = ticker.tick() => false,
+                Ok(()) = changes.changed() => true,
+            };
+            let periodic = advertiser.is_none() || last_card.elapsed() >= MDNS_REFRESH_INTERVAL;
+            // A projection change must not postpone periodic recovery.
+            let refresh = periodic || invalidated;
+            if periodic {
                 last_card = Instant::now();
             }
             let source = Arc::clone(&engine);
             let old = advertiser.as_ref().and_then(MdnsAdvertiser::address);
             let result = tokio::task::spawn_blocking(move || {
                 let card = if refresh {
-                    match assemble_machine_card(
-                        source.adapter().as_ref(),
-                        mode,
-                        u64::from(addr.port()),
-                    ) {
+                    match source.machine_card(mode, addr.port().into(), MDNS_REFRESH_INTERVAL) {
                         Ok(card) => {
                             let member = if use_koi {
                                 source.fleet().local_fleet_id()

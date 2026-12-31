@@ -104,6 +104,147 @@ fn cold_discovery_help_describe_and_ask() {
 }
 
 #[test]
+fn response_wire_entry_points_agree() {
+    let engine = fixture_engine();
+    for cmd in [
+        "this",
+        "card",
+        "doctor",
+        "snapshot",
+        "describe audio.playback.volume",
+        "get audio.playback.volume",
+        "get power",
+        "service.inventory take 2",
+        "get power then this",
+    ] {
+        let response = engine.execute_str(cmd).expect(cmd);
+        let bytes = response.json_bytes().unwrap();
+        assert_eq!(bytes, response.json_text(false).unwrap().as_bytes());
+        for wire in [bytes, response.json_text(true).unwrap().into_bytes()] {
+            assert_eq!(S2Response::from_json(&wire).expect(cmd), response, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn tagged_peer_numbers_survive_json_bytes_and_fleet_nesting() {
+    let engine = fixture_engine();
+    let mut response = engine.execute_str("this").unwrap();
+    let S2Response::HostRollup(host) = &mut response else {
+        panic!()
+    };
+    host.cpu_usage_ratio = 0.115;
+    host.dram_usage_ratio = 0.388;
+    host.storage_total_gb = 2816.0;
+    host.storage_available_gb = 912.875;
+    // Decode the actual JSON bytes. Going through a Value first can mask
+    // how Serde buffers numbers for an internally tagged response.
+    let bytes = serde_json::to_vec(&response).unwrap();
+    let direct: HostRollup = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(direct.cpu_usage_ratio, 0.115);
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["cpu_usage_ratio"].as_f64(), Some(0.115));
+    assert_eq!(
+        serde_json::from_slice::<S2Response>(&bytes).unwrap(),
+        response
+    );
+    let mut value = serde_json::to_value(&response).unwrap();
+    for bad in [
+        json!({"value": 0.25}),
+        json!("0.25"),
+        json!(true),
+        json!(null),
+    ] {
+        value["cpu_usage_ratio"] = bad;
+        assert!(
+            serde_json::from_slice::<S2Response>(&serde_json::to_vec(&value).unwrap()).is_err()
+        );
+    }
+    value["cpu_usage_ratio"] = json!(0);
+    let integer =
+        serde_json::from_slice::<S2Response>(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(matches!(integer, S2Response::HostRollup(h) if h.cpu_usage_ratio == 0.0));
+    let fleet = S2Response::FleetResult {
+        target: "fleet/all".into(),
+        scope: Default::default(),
+        queried_hosts: vec!["peer".into()],
+        skipped_hosts: vec![],
+        failures: vec![],
+        results: vec![FleetHostResponse {
+            local_read: false,
+            host: "peer".into(),
+            response,
+        }],
+        peer_outcomes: vec![],
+        aggregation: None,
+    };
+    assert_eq!(
+        serde_json::from_slice::<S2Response>(&serde_json::to_vec(&fleet).unwrap()).unwrap(),
+        fleet
+    );
+}
+
+#[test]
+fn tagged_peer_numbers_in_ask() {
+    let mut ask = fixture_engine().ask("gpu vram");
+    ask.matches[0].score = 0.875;
+    let response = S2Response::Ask(ask);
+    assert_eq!(
+        serde_json::from_slice::<S2Response>(&serde_json::to_vec(&response).unwrap()).unwrap(),
+        response
+    );
+}
+
+#[cfg(feature = "fleet")]
+#[test]
+fn tagged_peer_numbers_in_recommendation() {
+    let mut report = fixture_engine()
+        .recommend_workload_at(
+            "this",
+            WorkloadSpec::for_profile(WorkloadProfile::Inference),
+            1_750_000_000_000,
+        )
+        .unwrap();
+    report.candidates[0].thermal = Some(s2_spec::ThermalPressure {
+        component: "gpu".into(),
+        state: "warm".into(),
+        temperature_c: 75.5,
+        headroom_c: Some(8.75),
+    });
+    report.candidates[0].power = Some(
+        serde_json::from_value(json!({
+            "workload": "clear", "workload_reason": "ok", "observed_at_ms": 1,
+            "battery_watts": -12.5, "gpu_temperature_c": 75.5, "energy_wh": null
+        }))
+        .unwrap(),
+    );
+    let response = S2Response::WorkloadRecommendation(report);
+    assert_eq!(
+        serde_json::from_slice::<S2Response>(&serde_json::to_vec(&response).unwrap()).unwrap(),
+        response
+    );
+}
+
+#[test]
+fn managed_runtime_failure_is_a_clause_failure_before_dependent_actions() {
+    let engine =
+        fixture_engine().with_substrate_reader(|_| Err(S2Error::Adapter("offline".into())));
+    let S2Response::Batch { results, .. } = engine
+        .execute_str("session plan lock then get substrate then session plan lock")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        results.as_slice(),
+        [
+            S2Response::NamespaceReceipt(_),
+            S2Response::ClauseFailure { index: 1, .. }
+        ]
+    ));
+}
+
+#[test]
 fn host_rollup_and_doctor_anomalies() {
     let engine = fixture_engine();
 
@@ -1387,6 +1528,55 @@ fn implicit_and_explicit_this_parse_and_execute_identically() {
 
 #[cfg(feature = "fleet")]
 #[test]
+fn verified_self_read_survives_missing_multicast_but_never_overrides_a_denial() {
+    struct NoEcho(bool);
+    impl FleetProvider for NoEcho {
+        fn local_fleet_id(&self) -> Option<String> {
+            Some("garden".into())
+        }
+        fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+            Ok(vec![])
+        }
+        fn discover_for_query(
+            &self,
+            _: &str,
+        ) -> Result<(Vec<MachineCard>, Vec<FleetHostFailure>), S2Error> {
+            let denied = FleetHostFailure {
+                host: "GARDEN".into(),
+                kind: FleetFailureKind::PolicyDenied,
+                error: "not available".into(),
+            };
+            Ok((vec![], if self.0 { vec![denied] } else { vec![] }))
+        }
+        fn remote_exec(&self, _: &MachineCard, _: &str) -> Result<S2Response, S2Error> {
+            panic!("unexpected tunnel")
+        }
+    }
+    for denied in [false, true] {
+        let engine =
+            S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(NoEcho(denied)));
+        for cmd in [
+            "fleet/all",
+            "fleet/Garden card",
+            "fleet/* service.inventory count",
+        ] {
+            let S2Response::FleetResult {
+                results, failures, ..
+            } = engine.execute_str(cmd).unwrap()
+            else {
+                panic!("expected fleet")
+            };
+            assert_eq!(
+                (results.len(), failures.len()),
+                if denied { (0, 1) } else { (1, 0) }
+            );
+        }
+        assert!(engine.execute_str("fleet/other card").is_err());
+    }
+}
+
+#[cfg(feature = "fleet")]
+#[test]
 fn roster_self_query_never_opens_a_member_tunnel() {
     struct SelfProvider;
     impl FleetProvider for SelfProvider {
@@ -1410,6 +1600,9 @@ fn roster_self_query_never_opens_a_member_tunnel() {
     for cmd in [
         "fleet/all system.metric.inventory select id,current_value",
         "fleet/garden card",
+        "fleet/garden ask gpu",
+        "fleet/garden describe audio.playback.volume",
+        "fleet/garden snapshot",
         "fleet/all service.inventory where id=Spooler plan restart",
     ] {
         let S2Response::FleetResult {
@@ -3544,6 +3737,7 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
     struct SelfHealingAudioAdapter {
         attempts: Arc<AtomicUsize>,
         fatal_on_reattach: bool,
+        immediate_eof: bool,
     }
 
     impl HostAdapter for SelfHealingAudioAdapter {
@@ -3623,6 +3817,16 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
             stop: Arc<AtomicBool>,
         ) -> Result<(AudioCaptureInfo, std::thread::JoinHandle<()>), S2Error> {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.immediate_eof {
+                return Ok((
+                    AudioCaptureInfo {
+                        device_id: "silent".into(),
+                        sample_rate_hz: 48000,
+                        native_channels: 2,
+                    },
+                    std::thread::spawn(move || drop(tx)),
+                ));
+            }
             if attempt == 0 {
                 let info = AudioCaptureInfo {
                     device_id: "bt-headset".into(),
@@ -3685,6 +3889,7 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
     let adapter: Arc<dyn crate::MediaAdapter> = Arc::new(SelfHealingAudioAdapter {
         attempts: Arc::clone(&attempts),
         fatal_on_reattach: false,
+        immediate_eof: false,
     });
     let hub = AudioTapHub::new();
     let mut sub = hub
@@ -3721,11 +3926,29 @@ async fn audio_tap_hub_self_heals_on_device_invalidation_and_exits_on_fatal_erro
     drop(sub);
     assert_eq!(hub.active_tap_count(), 0);
 
+    // An opened source can immediately close without producing any PCM.
+    let silent_attempts = Arc::new(AtomicUsize::new(0));
+    let silent: Arc<dyn crate::MediaAdapter> = Arc::new(SelfHealingAudioAdapter {
+        attempts: silent_attempts.clone(),
+        fatal_on_reattach: false,
+        immediate_eof: true,
+    });
+    let mut sub = hub
+        .subscribe_analyzed(&silent, None, AudioDirection::Playback)
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(4), sub.rx.recv()).await,
+        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
+    ));
+    assert_eq!(silent_attempts.load(Ordering::SeqCst), 6);
+    drop(sub);
+
     // 2. Fatal CapabilityUnavailable on re-attach stops retrying immediately and closes rx
     let fatal_attempts = Arc::new(AtomicUsize::new(0));
     let fatal_adapter: Arc<dyn crate::MediaAdapter> = Arc::new(SelfHealingAudioAdapter {
         attempts: Arc::clone(&fatal_attempts),
         fatal_on_reattach: true,
+        immediate_eof: false,
     });
     let fatal_hub = AudioTapHub::new();
     let mut fatal_sub = fatal_hub
@@ -5907,6 +6130,7 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
         S2Command::FleetExec {
             target_host: "all".into(),
             inner_cmd: "update plan install".into(),
+            output_format: None,
         }
     );
     assert_eq!(
@@ -5914,6 +6138,7 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
         S2Command::FleetExec {
             target_host: "office-laptop".into(),
             inner_cmd: "package.updates".into(),
+            output_format: None,
         }
     );
 
@@ -6024,4 +6249,67 @@ fn slice2_fleet_scope_packages_and_system_update_end_to_end() {
         });
         assert_eq!(parsed, resp, "round-trip mismatch for `{cmd}`");
     }
+}
+
+#[test]
+fn root_and_point_lookups_are_independent_of_inventory_pagination() {
+    use s2_spec::MachineCard;
+    use std::sync::Arc;
+    struct Many;
+    impl FleetProvider for Many {
+        fn discover_cards(&self) -> Result<Vec<MachineCard>, S2Error> {
+            let demo = FixtureFleetProvider::sample_cards().remove(0);
+            Ok((1..=1001)
+                .map(|i| MachineCard {
+                    id: format!("host-{i:04}"),
+                    ..demo.clone()
+                })
+                .collect())
+        }
+        fn remote_exec(&self, _: &MachineCard, _: &str) -> Result<S2Response, S2Error> {
+            unreachable!()
+        }
+    }
+
+    let eng = S2Engine::isolated_with_fleet(Arc::new(FixtureAdapter), Arc::new(Many));
+
+    let root = eng.execute_str("peer").unwrap();
+    let entries = &serde_json::to_value(root).unwrap()["value"]["entries"].clone();
+    assert_eq!(entries["count"], 1001);
+    assert_eq!(entries["complete"], false);
+    eng.execute_str("peer/host-1001").unwrap();
+    assert!(eng.execute_str("peer/host-1002").is_err());
+}
+
+#[test]
+fn output_belongs_to_the_fleet_envelope_and_receipts_are_preflighted_in_batches() {
+    let command = parse_command_str("fleet/all service.inventory count as ndjson").unwrap();
+    assert_eq!(
+        command.output_format(),
+        Some(S2OutputFormat::Wire(WireFormat::Ndjson))
+    );
+    for text in [
+        "fleet/all service/RpcSs plan restart as protobuf",
+        "this then service/RpcSs plan restart as protobuf",
+    ] {
+        assert!(parse_command_str(text).unwrap().plan().is_err(), "{text}");
+    }
+}
+
+#[test]
+fn global_card_demands_rows_but_direct_card_is_a_document() {
+    let eng = S2Engine::isolated_with_fleet(
+        std::sync::Arc::new(FixtureAdapter),
+        std::sync::Arc::new(FixtureFleetProvider),
+    );
+    assert!(matches!(
+        eng.execute_str("card").unwrap(),
+        S2Response::Card(_)
+    ));
+    let r = eng
+        .execute_fleet_with_scope("all", "host.card", FleetOrderScope::Global)
+        .unwrap();
+    assert!(
+        matches!(r,S2Response::FleetResult{aggregation:Some(a),failures,..} if a.returned_rows>0 && failures.is_empty())
+    );
 }

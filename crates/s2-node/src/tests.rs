@@ -22,6 +22,39 @@ fn fixture_engine() -> Arc<S2Engine> {
     Arc::new(S2Engine::isolated(Arc::new(FixtureAdapter)))
 }
 
+#[tokio::test]
+async fn human_fleet_delivers_each_block_once_and_documents_stay_whole() {
+    let engine = Arc::new(S2Engine::isolated_with_fleet(
+        Arc::new(FixtureAdapter),
+        Arc::new(s2_engine::FixtureFleetProvider),
+    ));
+    for json in [false, true] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_and_emit(
+            &engine,
+            &args(&["fleet/all", "service.inventory", "count"]),
+            CliOptions {
+                json,
+                ..Default::default()
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).unwrap();
+        if json {
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(answer["results"].as_array().unwrap().len(), 3);
+        } else {
+            assert_eq!(text.matches("COUNT (").count(), 3, "{text}");
+            assert_eq!(text.matches("FLEET RESULT").count(), 1);
+            assert!(text.lines().last().unwrap().starts_with("FLEET RESULT"));
+        }
+    }
+}
+
 #[test]
 fn parses_global_flags_anywhere_in_argv() {
     let (opts, action) = parse_cli_args(&args(&[
@@ -1705,6 +1738,7 @@ fn local_and_fleet_collection_nouns_share_the_typed_query() {
             let S2Command::FleetExec {
                 target_host,
                 inner_cmd,
+                ..
             } = parse_tokens(&remote).unwrap()
             else {
                 panic!()

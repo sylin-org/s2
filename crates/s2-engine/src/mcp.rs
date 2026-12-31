@@ -380,7 +380,7 @@ fn finish_mcp_exec_response(resp: S2Response) -> Value {
 }
 
 fn mcp_tool_response(resp: &S2Response) -> Value {
-    match serde_json::to_string(resp) {
+    match resp.json_text(false) {
         Ok(text) => mcp_tool_ok(text),
         Err(err) => mcp_tool_error(&format!("failed to serialize S² response: {err}")),
     }

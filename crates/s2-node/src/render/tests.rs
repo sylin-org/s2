@@ -7,6 +7,80 @@ fn fixture_engine() -> Arc<S2Engine> {
 }
 
 #[test]
+fn member_guidance_round_trips_and_cannot_escape_scope() {
+    let subject = Subject::Member("lab-node");
+    for cmd in [
+        "this",
+        "doctor",
+        "card",
+        "snapshot",
+        "describe",
+        "ask gpu",
+        "service.inventory",
+    ] {
+        let response = fixture_engine().execute_str(cmd).unwrap();
+        let text = render_for(&response, subject);
+        assert!(!text.contains("(this)"), "{text}");
+        assert!(!text.contains("s2 watch"), "{text}");
+        for line in text.lines().map(str::trim) {
+            if let Some(hints) = line
+                .strip_prefix("next: ")
+                .or_else(|| line.strip_prefix("inspect: "))
+            {
+                for hint in hints.split("  |  ") {
+                    assert!(hint.starts_with("s2 fleet/lab-node"), "{hint}");
+                    s2_engine::parse_command_str(&hint[3..])
+                        .unwrap()
+                        .plan()
+                        .unwrap();
+                }
+            }
+        }
+        if cmd == "this" {
+            assert!(text.contains("s2 fleet/lab-node doctor"));
+            assert!(text.contains("s2 fleet/lab-node snapshot"));
+            assert!(text.contains("inspect: s2 fleet/lab-node"));
+        }
+    }
+    for bad in [
+        "s2 watch service.inventory",
+        "s2 fleet/all doctor",
+        "s2 doctor then snapshot",
+        "s2 doctor\ns2 card",
+    ] {
+        assert!(subject.command(bad).is_none(), "{bad}");
+    }
+    for name in ["all", "*", "", "a then b", "x/y"] {
+        assert!(Subject::Member(name).command("s2 doctor").is_none());
+    }
+}
+
+#[test]
+fn observer_identity_cannot_be_supplied_by_a_peer() {
+    let response = fixture_engine().execute_str("this").unwrap();
+    assert!(
+        !response
+            .json_text(false)
+            .unwrap()
+            .contains(r#""target":"this""#)
+    );
+    let mut peer = FleetHostResponse {
+        host: "different-name".into(),
+        local_read: true,
+        response,
+    };
+    let encoded = serde_json::to_value(&peer).unwrap();
+    assert!(encoded.get("local_read").is_none());
+    assert!(render_for(&peer.response, Subject::of(&peer)).contains("(this)"));
+    let mut spoofed = encoded;
+    spoofed["local_read"] = json!(true);
+    peer = serde_json::from_value(spoofed).unwrap();
+    let remote = render_for(&peer.response, Subject::of(&peer));
+    assert!(!remote.contains("(this)"));
+    assert!(remote.contains("executor"));
+}
+
+#[test]
 fn renders_all_cold_discovery_responses_without_ansi() {
     let engine = fixture_engine();
 
@@ -560,6 +634,7 @@ fn renders_snapshot_diff_and_fleet_result() {
             error: "connection refused".into(),
         }],
         results: vec![FleetHostResponse {
+            local_read: false,
             host: "gpu-rig-01".into(),
             response: S2Response::ScalarCount {
                 domain: "system.compute.memory.inventory".into(),
@@ -1101,6 +1176,7 @@ fn s2_04_renders_fleet_failure_kind_skip_reason_and_global_aggregation() {
             error: "read timed out".into(),
         }],
         results: vec![FleetHostResponse {
+            local_read: false,
             host: "gpu-rig-01".into(),
             response: S2Response::ScalarCount {
                 domain: "system.compute.memory.inventory".into(),

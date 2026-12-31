@@ -178,8 +178,8 @@ pub struct SystemUpdateStatus {
     #[serde(default)]
     pub tracks: Vec<String>,
     pub pending_software_count: Option<u32>,
-    pub pending_security_count: u32,
-    pub pending_firmware_count: u32,
+    pub pending_security_count: Option<u32>,
+    pub pending_firmware_count: Option<u32>,
     #[serde(default)]
     pub firmware_updates: Vec<FirmwareUpdateItem>,
     pub reboot_required: bool,

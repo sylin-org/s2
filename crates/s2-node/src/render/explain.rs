@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn render_explain(report: &ExplainReport) -> String {
+pub(super) fn render_explain(report: &ExplainReport, subject: Subject<'_>) -> String {
     let mut out = String::new();
     let axis_label = if report.koi_connected {
         "mesh + host"
@@ -18,7 +18,10 @@ pub(super) fn render_explain(report: &ExplainReport) -> String {
             out.push_str(if previous == "horizontal" {
                 "\nNetwork and routing\n"
             } else {
-                "\nThis machine\n"
+                match subject {
+                    Subject::Local => "\nThis machine\n",
+                    Subject::Member(_) => "\nRemote machine\n",
+                }
             });
         }
         let _ = writeln!(out, "  [{}] {}  {}", step.status, step.layer, step.detail);
@@ -31,9 +34,9 @@ pub(super) fn render_explain(report: &ExplainReport) -> String {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
     let next_line = match first_inspect {
-        Some(cmd) if cmd.eq_ignore_ascii_case("s2 doctor") => format_next(&["s2 doctor"]),
-        Some(cmd) => format_next(&[cmd, "s2 doctor"]),
-        None => format_next(&["s2 doctor"]),
+        Some(cmd) if cmd.eq_ignore_ascii_case("s2 doctor") => subject.next(&["s2 doctor"]),
+        Some(cmd) => subject.next(&[cmd, "s2 doctor"]),
+        None => subject.next(&["s2 doctor"]),
     };
     out.push('\n');
     out.push_str(&next_line);

@@ -1020,6 +1020,59 @@ pub fn evaluate_workload_recommendations(
                 eval.best_gpu_measurement_kind = Some(largest.measurement_kind);
             }
 
+            let measured = |p: &MemoryPool| {
+                p.available_measured
+                    && (spec.permissible_gpu_scopes.is_empty()
+                        || spec.permissible_gpu_scopes.contains(&p.measurement_kind))
+            };
+            // Measured availability is a lower bound. Only call the machine
+            // busy if even the most optimistic unmeasured device cannot help.
+            let bound = |optimistic: bool| {
+                let free = vram_pools.iter().map(|p| {
+                    if measured(p) {
+                        p.available_mb.min(p.total_mb)
+                    } else if optimistic {
+                        p.total_mb
+                    } else {
+                        0
+                    }
+                });
+                if spec.allow_multi_gpu_split {
+                    free.fold(0u64, u64::saturating_add)
+                } else {
+                    free.max().unwrap_or_default()
+                }
+            };
+            let observed = bound(false);
+            let any_measured = vram_pools.iter().any(|p| measured(p));
+            let installed_total = vram_pools
+                .iter()
+                .fold(0u64, |n, p| n.saturating_add(p.total_mb));
+            // A profile can require a GPU without setting a minimum VRAM size.
+            // In that case a zero lower bound alone is not a measurement.
+            if (!any_measured || observed < req_vram_mb) && bound(true) >= req_vram_mb {
+                eval.decision = WorkloadDecision::Unknown;
+                let capacity_only = vram_pools.iter().any(|p| {
+                    (spec.allow_multi_gpu_split || vram.installed(p.total_mb))
+                        && p.measurement_kind == MemoryMeasurementKind::capacity_only
+                });
+                eval.reason_codes.push(if capacity_only {
+                    WorkloadReasonCode::VramCapacityOnlyUnmeasured
+                } else {
+                    WorkloadReasonCode::VramMeasurementScopeInsufficient
+                });
+                eval.explanation = "unknown: live VRAM availability is not proven for every potentially sufficient placement".into();
+                observations.push(SourceObservation::unavailable(
+                    host,
+                    "workload.memory",
+                    peer.observed_at_ms.unwrap_or(now_ms),
+                    None,
+                    eval.explanation.clone(),
+                ));
+                candidates.push(eval);
+                continue;
+            }
+
             if !spec.allow_multi_gpu_split {
                 // Single-device capacity check: two 8 GiB GPUs CANNOT satisfy 12 GiB!
                 let capable_devices: Vec<&MemoryPool> = vram_pools
@@ -1030,7 +1083,7 @@ pub fn evaluate_workload_recommendations(
 
                 if capable_devices.is_empty() {
                     let max_dev_total = vram_pools.iter().map(|p| p.total_mb).max().unwrap_or(0);
-                    let sum_total: u64 = vram_pools.iter().map(|p| p.total_mb).sum();
+                    let sum_total = installed_total;
                     eval.decision = WorkloadDecision::InsufficientPerDevice;
                     eval.reason_codes
                         .push(WorkloadReasonCode::InsufficientPerDeviceVram);
@@ -1057,43 +1110,8 @@ pub fn evaluate_workload_recommendations(
                 let measured_devices: Vec<&MemoryPool> = capable_devices
                     .iter()
                     .copied()
-                    .filter(|p| {
-                        p.available_measured
-                            && (spec.permissible_gpu_scopes.is_empty()
-                                || spec.permissible_gpu_scopes.contains(&p.measurement_kind))
-                    })
+                    .filter(|p| measured(p))
                     .collect();
-
-                if measured_devices.is_empty() {
-                    let any_cap_only = capable_devices
-                        .iter()
-                        .any(|p| p.measurement_kind == MemoryMeasurementKind::capacity_only);
-                    eval.decision = WorkloadDecision::Unknown;
-                    if any_cap_only {
-                        eval.reason_codes
-                            .push(WorkloadReasonCode::VramCapacityOnlyUnmeasured);
-                        eval.explanation =
-                            "unknown: GPU reports total capacity only (live VRAM usage counters unavailable; never assumed free)"
-                                .to_owned();
-                    } else {
-                        eval.reason_codes
-                            .push(WorkloadReasonCode::VramMeasurementScopeInsufficient);
-                        eval.explanation = format!(
-                            "unknown: GPU VRAM measurement scope `{}` is not permissible for `{}`",
-                            capable_devices[0].measurement_kind.as_str(),
-                            spec.profile
-                        );
-                    }
-                    observations.push(SourceObservation::unavailable(
-                        host,
-                        "workload.memory",
-                        peer.observed_at_ms.unwrap_or(now_ms),
-                        None,
-                        eval.explanation.clone(),
-                    ));
-                    candidates.push(eval);
-                    continue;
-                }
 
                 // Choose the capable measured GPU with the highest available VRAM.
                 let best_gpu = measured_devices
@@ -1135,7 +1153,7 @@ pub fn evaluate_workload_recommendations(
                 chosen_vram_avail = best_gpu.available_mb;
             } else {
                 // Multi-GPU split explicitly allowed by caller/profile.
-                let total_installed: u64 = vram_pools.iter().map(|p| p.total_mb).sum();
+                let total_installed = installed_total;
                 if !vram.installed(total_installed) {
                     eval.decision = WorkloadDecision::InsufficientPerDevice;
                     eval.reason_codes
@@ -1156,15 +1174,7 @@ pub fn evaluate_workload_recommendations(
                     candidates.push(eval);
                     continue;
                 }
-                let measured_sum: u64 = vram_pools
-                    .iter()
-                    .filter(|p| {
-                        p.available_measured
-                            && (spec.permissible_gpu_scopes.is_empty()
-                                || spec.permissible_gpu_scopes.contains(&p.measurement_kind))
-                    })
-                    .map(|p| p.available_mb)
-                    .sum();
+                let measured_sum = observed;
                 if !vram.sufficient(total_installed, measured_sum) {
                     eval.decision = WorkloadDecision::Busy;
                     eval.reason_codes
@@ -1724,6 +1734,51 @@ mod tests {
         assert_eq!(parse_capacity_mb("4096MiB").unwrap(), 4_096);
         assert_eq!(parse_capacity_mb("8192").unwrap(), 8_192);
         assert!(parse_capacity_mb("abc").is_err());
+    }
+
+    #[test]
+    fn unmeasured_gpu_is_neither_busy_nor_proven_free() {
+        let mut unknown = vram_pool(1, "unmeasured", 16, 0);
+        unknown.available_measured = false;
+        unknown.measurement_kind = MemoryMeasurementKind::capacity_only;
+        for split in [false, true] {
+            let mut spec = WorkloadSpec::for_profile(WorkloadProfile::Inference);
+            spec.min_vram_mb = Some(8192);
+            spec.allow_multi_gpu_split = split;
+            for free in [1, 12] {
+                let peer = PeerWorkloadEvidence {
+                    card: synthetic_card("gpu", CardTrust::Verified, "gpu", 16384, CardHealth::Ok),
+                    observed_at_ms: Some(1000),
+                    refreshed: true,
+                    power: None,
+                    refresh_error: None,
+                    memory_pools: Some(vec![
+                        dram_pool(32, 24),
+                        vram_pool(0, "measured", 16, free),
+                        unknown.clone(),
+                    ]),
+                    storage_volumes: None,
+                    anomalies: vec![],
+                };
+                let mut unmeasured = peer.clone();
+                unmeasured.memory_pools = Some(vec![dram_pool(32, 24), unknown.clone()]);
+                let mut no_minimum = spec.clone();
+                no_minimum.min_vram_mb = None;
+                let missing =
+                    evaluate_workload_recommendations("this", no_minimum, 1000, vec![unmeasured]);
+                assert_eq!(missing.candidates[0].decision, WorkloadDecision::Unknown);
+                let report =
+                    evaluate_workload_recommendations("this", spec.clone(), 1000, vec![peer]);
+                assert_eq!(
+                    report.candidates[0].decision,
+                    if free == 1 {
+                        WorkloadDecision::Unknown
+                    } else {
+                        WorkloadDecision::Recommend
+                    }
+                );
+            }
+        }
     }
 
     #[test]

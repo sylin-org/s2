@@ -5,7 +5,7 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use koi_wire::{ClientError, DaemonLifecycle, Source, StreamEvent};
-use s2_engine::{S2Engine, assemble_machine_card};
+use s2_engine::{MachineChange, S2Engine};
 use s2_fleet::{KoiBridge, KoiRegistrar};
 use s2_spec::CardMode;
 use std::{sync::Arc, time::Duration};
@@ -71,7 +71,10 @@ async fn run(
                 let ready = instance.take();
                 let work = tokio::task::spawn_blocking(move || {
                     let result = if tick {
-                        assemble_machine_card(source.adapter().as_ref(), mode, port.into())
+                        // Share concurrent startup acquisition, but never extend a
+                        // health lease using a minute-old discovery card.
+                        source
+                            .machine_card(mode, port.into(), Duration::from_secs(5))
                             .and_then(|card| registrar.refresh(&card, ready.as_deref()))
                     } else {
                         registrar.refresh_projection()
@@ -82,6 +85,11 @@ async fn run(
                     return;
                 };
                 registrar = reg;
+                if matches!(result, Ok(true)) {
+                    // Re-read local facts and verified membership after the
+                    // authoritative projection commits. Never echo a hint.
+                    engine.invalidate_machine(MachineChange::Hostname);
+                }
                 match result {
                     Ok(true) => eprintln!(
                         "s2 koi published web and MCP offers ({})",
@@ -295,6 +303,7 @@ mod tests {
         let engine = Arc::new(S2Engine::isolated(Arc::new(s2_engine::FixtureAdapter)));
         let (tx, rx) = oneshot::channel();
         let mut stop = Some(tx);
+        let mut revisions = engine.machine_revision();
         let task = tokio::spawn(run(engine, CardMode::Ro, 7722, registrar, bridge, rx));
         let mut events = None;
         let mut epoch = 0;
@@ -396,6 +405,10 @@ mod tests {
                 if terminate {break;}
                 if doctor && stop.is_some() {
                     if watches {
+                        if counts[epoch]>1 {
+                            assert!(revisions.has_changed().unwrap(), "changed projection must wake card publishers");
+                        }
+                        revisions.borrow_and_update();
                         match counts[epoch] {
                             1 => {
                                 // Enrollment after the initial local publication has completed.

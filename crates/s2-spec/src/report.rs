@@ -2,7 +2,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 // Internally tagged enums may buffer arbitrary-precision JSON numbers as maps.
-fn read_float<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+pub(crate) fn read_float<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     serde_json::Value::deserialize(d)?
         .as_f64()
         .ok_or_else(|| serde::de::Error::custom("expected a number"))

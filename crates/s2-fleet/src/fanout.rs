@@ -138,7 +138,18 @@ impl MdnsFleetProvider {
 }
 #[derive(Serialize)]
 pub(crate) struct ExecRequest<'a> {
-    pub(crate) cmd: &'a str,
+    cmd: &'a str,
+    #[serde(rename = "as", skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+}
+
+impl<'a> ExecRequest<'a> {
+    pub(crate) fn new(cmd: &'a str) -> Self {
+        // Peer requests return typed envelopes. Keep the canonical {"cmd":"card"}
+        // request byte-for-byte for the restricted local discovery broker.
+        let format = (cmd != "card").then_some("json");
+        Self { cmd, format }
+    }
 }
 
 /// Only an authenticated member result can supersede an ambient alias.
@@ -159,6 +170,10 @@ pub(crate) fn reconcile_cards(cards: &mut std::collections::BTreeMap<String, Mac
 }
 
 impl FleetProvider for MdnsFleetProvider {
+    fn invalidate_local(&self, change: s2_engine::MachineChange) {
+        self.koi.invalidate_local(change);
+    }
+
     fn local_fleet_id(&self) -> Option<String> {
         let (host, _) = self.koi.local_member()?;
         let label = host.split('.').nth(1)?;
@@ -173,112 +188,12 @@ impl FleetProvider for MdnsFleetProvider {
         &self,
         target: &str,
     ) -> Result<(Vec<MachineCard>, Vec<s2_engine::FleetHostFailure>), S2Error> {
-        let all = target.eq_ignore_ascii_case("all") || target == "*";
-        let mut cards = self.ordinary_cards();
-        let mut failures = Vec::new();
-        let context = self.koi.fetch_space_context();
-        if let Some(ctx) = &context {
-            if let Some(addr) = ctx.local_endpoint
-                && !ctx.roster_stale
-                && ctx.verified_set.contains(&ctx.summary.machine_name)
-            {
-                let alias = cards
-                    .iter()
-                    .find(|(key, c)| {
-                        !ctx.verified_set.contains(*key)
-                            && !ctx.expired_or_revoked_set.contains(*key)
-                            && c.port == u64::from(addr.port())
-                            && c.address.parse().ok() == Some(addr.ip())
-                    })
-                    .map(|(k, _)| k.clone());
-                if let Some(alias) = alias
-                    && let Some(mut card) = cards.remove(&alias)
-                {
-                    card.id = ctx.summary.machine_name.clone();
-                    cards.entry(card.id.clone()).or_insert(card);
-                }
-            }
-            cards.retain(|key, card| {
-                // An advertisement cannot replace a denied roster identity.
-                if ctx.expired_or_revoked_set.contains(key) {
-                    if all || key.eq_ignore_ascii_case(target) {
-                        failures.push(s2_engine::FleetHostFailure {
-                            host: key.clone(),
-                            kind: FleetFailureKind::PolicyDenied,
-                            error: "Koi membership is stale or unverified".into(),
-                        });
-                    }
-                    return false;
-                }
-                if ctx.verified_set.contains(key) {
-                    card.trust = CardTrust::Verified;
-                    card.https_url = ctx.mesh_s2_urls.get(key).cloned().unwrap_or_default();
-                } else {
-                    card.trust = CardTrust::Ambient;
-                    card.https_url.clear();
-                }
-                true
-            });
-        }
-        // Koi may have a current route even when this process received no
-        // multicast cards. Fetch missing cards only through member IPC.
-        if matches!(self.transport, TransportSlot::DefaultFromKoi(Some(_)))
-            && let Some(ctx) = context.filter(|ctx| !ctx.roster_stale)
-        {
-            let missing: Vec<_> = ctx
-                .mesh_s2_urls
-                .iter()
-                .filter(|(key, _)| {
-                    (all || key.eq_ignore_ascii_case(target))
-                        && !key.eq_ignore_ascii_case(&ctx.summary.machine_name)
-                        && ctx.verified_set.contains(*key)
-                        && !cards.contains_key(*key)
-                })
-                .collect();
-            let responses = s2_engine::schedule::indexed_map(
-                missing.clone(),
-                s2_spec::DEFAULT_FLEET_MAX_CONCURRENCY,
-                || false,
-                |(key, url)| {
-                    let response = member::post(
-                        &self.koi,
-                        url,
-                        br#"{"cmd":"card"}"#,
-                        self.member_reads.connect_timeout,
-                        self.member_reads.read_timeout,
-                    )?;
-                    if let S2Response::Card(mut card) = response
-                        && !card.id.is_empty()
-                    {
-                        card.trust = CardTrust::Verified;
-                        // The pinned KOI/2 handshake identifies the member even if
-                        // its OS hostname differs from the roster name.
-                        card.id = (*key).clone();
-                        card.https_url = (*url).clone();
-                        Ok(card)
-                    } else {
-                        Err((
-                            FleetFailureKind::InvalidResponse,
-                            "Koi member card identity mismatch".to_owned(),
-                        ))
-                    }
-                },
-            );
-            for ((name, _), result) in missing.into_iter().zip(responses) {
-                match result.unwrap_or_else(|e| Err((FleetFailureKind::TransportError, e.into()))) {
-                    Ok(card) => {
-                        cards.insert(name.clone(), card);
-                    }
-                    Err((kind, error)) => failures.push(s2_engine::FleetHostFailure {
-                        host: name.clone(),
-                        kind,
-                        error,
-                    }),
-                }
-            }
-        }
-        reconcile_cards(&mut cards);
-        Ok((cards.into_values().collect(), failures))
+        let view = self.plan_roster(target, true, false)?;
+        Ok((view.cards, view.failures))
+    }
+
+    fn roster(&self, target: &str, require_cards: bool) -> Result<s2_engine::FleetRoster, S2Error> {
+        self.plan_roster(target, require_cards, true)
     }
 
     fn remote_exec(&self, peer: &MachineCard, cmd: &str) -> Result<S2Response, S2Error> {
@@ -297,11 +212,7 @@ impl FleetProvider for MdnsFleetProvider {
 
         // Rule 2: Verified peers ALWAYS route through verified Koi HTTPS (never silently downgrade to ambient HTTP).
         if peer.trust == CardTrust::Verified {
-            let mut limits = self.member_reads;
-            if request.security_preview {
-                limits.read_timeout = self.security_preview_timeout;
-            }
-            return self.exec_verified(peer, cmd, false, limits);
+            return self.exec_verified(peer, cmd, false, self.limits(request));
         }
 
         // Rule 3: Ambient/standalone read-only telemetry executes over ambient HTTP cleanly without Koi.
@@ -330,7 +241,7 @@ impl FleetProvider for MdnsFleetProvider {
             host,
             port,
             "/api/v1/s2",
-            &ExecRequest { cmd },
+            &ExecRequest::new(cmd),
             self.ordinary.connect_timeout,
             self.ordinary.read_timeout,
         )
@@ -392,5 +303,197 @@ impl FleetProvider for MdnsFleetProvider {
 
     fn koi_explain(&self, target: &str) -> Option<serde_json::Value> {
         self.koi.explain(target)
+    }
+}
+
+impl MdnsFleetProvider {
+    fn plan_roster(
+        &self,
+        target: &str,
+        require_cards: bool,
+        for_execution: bool,
+    ) -> Result<s2_engine::FleetRoster, S2Error> {
+        let all = target.eq_ignore_ascii_case("all") || target == "*";
+        let mut cards = self.ordinary_cards();
+        let mut failures = Vec::new();
+        let context = if for_execution {
+            self.koi.discovery_context()?
+        } else {
+            self.koi.fetch_space_context()
+        };
+        let mut view = s2_engine::FleetRoster::default();
+        if let Some(ctx) = &context {
+            if let Some(addr) = ctx.local_endpoint
+                && !ctx.roster_stale
+                && ctx.verified_set.contains(&ctx.summary.machine_name)
+            {
+                let alias = cards
+                    .iter()
+                    .find(|(key, c)| {
+                        !ctx.verified_set.contains(*key)
+                            && !ctx.expired_or_revoked_set.contains(*key)
+                            && c.port == u64::from(addr.port())
+                            && c.address.parse().ok() == Some(addr.ip())
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(alias) = alias
+                    && let Some(mut card) = cards.remove(&alias)
+                {
+                    card.id = ctx.summary.machine_name.clone();
+                    cards.entry(card.id.clone()).or_insert(card);
+                }
+            }
+            cards.retain(|key, card| {
+                // An advertisement cannot replace a denied roster identity.
+                if ctx.expired_or_revoked_set.contains(key) {
+                    if all || key.eq_ignore_ascii_case(target) {
+                        failures.push(s2_engine::FleetHostFailure {
+                            host: key.clone(),
+                            kind: FleetFailureKind::PolicyDenied,
+                            error: "Koi membership is stale or unverified".into(),
+                        });
+                    }
+                    return false;
+                }
+                if ctx.verified_set.contains(key) {
+                    card.trust = CardTrust::Verified;
+                    card.https_url = ctx.mesh_s2_urls.get(key).cloned().unwrap_or_default();
+                } else {
+                    card.trust = CardTrust::Ambient;
+                    card.https_url.clear();
+                }
+                true
+            });
+        }
+        // Keep aliases until there is enough evidence to reconcile them.
+        // An absent capability card cannot be used to prune a participant.
+        let native = matches!(self.transport, TransportSlot::DefaultFromKoi(Some(_)));
+        if let Some(ctx) = &context
+            && for_execution
+            && self.koi.is_local()
+        {
+            if ctx.inventory_backed {
+                let name = &ctx.summary.machine_name;
+                if !ctx.roster_stale && ctx.verified_set.contains(name) {
+                    view.local_id = Some(name.clone());
+                }
+                if native && !ctx.roster_stale {
+                    for (name, fqdn) in &ctx.callable {
+                        if (all || name.eq_ignore_ascii_case(target))
+                            && let Some(key) = ctx.verified_identities.get(name)
+                        {
+                            view.members
+                                .insert(name.clone(), self.bind_member(fqdn.clone(), key.clone()));
+                        }
+                    }
+                }
+            } else {
+                view.local_id = self.local_fleet_id();
+            }
+        }
+        reconcile_cards(&mut cards);
+        let need_alias_evidence =
+            all && cards.values().any(|card| card.trust == CardTrust::Ambient);
+        // Koi may have a current route even when this process received no
+        // multicast cards. Fetch missing cards only through member IPC.
+        if native && let Some(ctx) = context.filter(|ctx| !ctx.roster_stale) {
+            let missing: Vec<_> = ctx
+                .mesh_s2_urls
+                .iter()
+                .filter(|(key, _)| {
+                    (all || key.eq_ignore_ascii_case(target))
+                        && !key.eq_ignore_ascii_case(&ctx.summary.machine_name)
+                        && ctx.verified_set.contains(*key)
+                        && !cards.contains_key(*key)
+                        && (require_cards
+                            || need_alias_evidence
+                            || !view.members.contains_key(*key))
+                })
+                .collect();
+            let responses = s2_engine::schedule::indexed_map(
+                missing.clone(),
+                s2_spec::DEFAULT_FLEET_MAX_CONCURRENCY,
+                || false,
+                |(key, url)| {
+                    let response = member::post(
+                        &self.koi,
+                        url,
+                        br#"{"cmd":"card"}"#,
+                        self.member_reads.connect_timeout,
+                        self.member_reads.read_timeout,
+                    )?;
+                    if let S2Response::Card(mut card) = response
+                        && !card.id.is_empty()
+                    {
+                        card.trust = CardTrust::Verified;
+                        // The pinned KOI/2 handshake identifies the member even if
+                        // its OS hostname differs from the roster name.
+                        card.id = (*key).clone();
+                        card.https_url = (*url).clone();
+                        Ok(card)
+                    } else {
+                        Err((
+                            FleetFailureKind::InvalidResponse,
+                            "Koi member card identity mismatch".to_owned(),
+                        ))
+                    }
+                },
+            );
+            for ((name, _), result) in missing.into_iter().zip(responses) {
+                match result.unwrap_or_else(|e| Err((FleetFailureKind::TransportError, e.into()))) {
+                    Ok(card) => {
+                        cards.insert(name.clone(), card);
+                    }
+                    Err((kind, error)) => failures.push(s2_engine::FleetHostFailure {
+                        host: name.clone(),
+                        kind,
+                        error,
+                    }),
+                }
+            }
+        }
+        reconcile_cards(&mut cards);
+        for failure in &failures {
+            view.members.remove(&failure.host);
+        }
+        // Map the advertised spelling back to the authoritative identity
+        // before the engine consumes the route. Otherwise "Node" (card) and
+        // "node" (route) could dispatch the same live action twice.
+        for (key, card) in &mut cards {
+            if view.members.contains_key(key) || view.local_id.as_ref() == Some(key) {
+                card.id.clone_from(key);
+            }
+        }
+        view.cards = cards.into_values().collect();
+        view.failures = failures;
+        Ok(view)
+    }
+
+    fn bind_member(&self, fqdn: String, key: String) -> s2_engine::MemberCall {
+        let provider = self.clone();
+        Box::new(move |cmd, query| {
+            let (body, limits) = match query {
+                Some(q) => (serde_json::to_vec(q), provider.member_reads),
+                None => (
+                    serde_json::to_vec(&ExecRequest::new(cmd)),
+                    provider.limits(crate::trust::classify(cmd)),
+                ),
+            };
+            Box::pin(async move {
+                let body = body.map_err(|e| (FleetFailureKind::QueryError, e.to_string()))?;
+                member::post_pinned(&provider.koi, &fqdn, &key, &body, limits).await
+            })
+        })
+    }
+
+    fn limits(&self, request: crate::trust::RemoteCommand) -> RequestTimeouts {
+        if request.mutating {
+            return self.ordinary;
+        }
+        let mut limits = self.member_reads;
+        if request.security_preview {
+            limits.read_timeout = self.security_preview_timeout;
+        }
+        limits
     }
 }

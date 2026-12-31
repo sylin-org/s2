@@ -157,6 +157,9 @@ impl<T: Send + 'static> UpdatePlan<T> {
                 return;
             }
             let required = reboot_required();
+            if required {
+                handle.require_reboot();
+            }
             if required && let Some(action) = self.reboot {
                 if let Err(error) = reboot() {
                     handle.finish_err(format!(
@@ -189,10 +192,35 @@ impl<T: Send + 'static> UpdatePlan<T> {
 mod tests {
     use super::*;
     #[test]
+    fn reboot_dispatch_failure_preserves_pending_reboot() {
+        let jobs = UpdateJobManager::foreground();
+        let plan = UpdatePlan {
+            scope: UpdateScope::All,
+            backend: "fixture".into(),
+            elevation_required: true,
+            reboot: Some("restart".into()),
+            steps: vec![UpdateStep {
+                track: "os",
+                display: "install".into(),
+                command: (),
+                proof: UpdateProof::Completed,
+            }],
+        };
+        let receipt = plan.run(
+            &jobs,
+            |_, _| Ok(()),
+            || true,
+            || Err("dispatch failed".into()),
+        );
+        assert_eq!(receipt.outcome, "failed");
+        assert!(jobs.snapshot().unwrap().reboot_required);
+    }
+
+    #[test]
     fn ordered_tracks_gate_reboot_and_restart_has_no_implicit_replay() {
         use UpdateProof::*;
         for (proof, fail, outcome) in [
-            (Completed, false, "applied"),
+            (Completed, false, "applied_pending_reboot"),
             (Dispatched, false, "incomplete"),
             (Completed, true, "failed"),
             (Dispatched, true, "failed"),
@@ -247,7 +275,7 @@ mod tests {
             let job = jobs.snapshot().unwrap();
             assert_eq!(
                 job.log_tail.iter().any(|s| s.contains("Reboot requested")),
-                outcome == "applied"
+                outcome == "applied_pending_reboot"
             );
             assert!(job.log_tail.iter().all(|s| s.len() <= 2048));
             assert!(UpdateJobManager::new().snapshot().is_none());

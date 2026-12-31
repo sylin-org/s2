@@ -60,6 +60,9 @@ struct KoiEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KoiSpaceContext {
     pub summary: KoiSpaceSummary,
+    /// Only current, validated inventory rows can bind a one-shot call.
+    pub(crate) inventory_backed: bool,
+    pub(crate) callable: BTreeMap<String, String>,
     pub(crate) local_endpoint: Option<std::net::SocketAddr>,
     pub verified_set: HashSet<String>,
     pub verified_identities: BTreeMap<String, String>,
@@ -206,30 +209,14 @@ impl KoiBridge {
     }
 
     // FleetProvider also runs inside Tokio. Never enter a nested runtime on its worker.
-    fn call<T: Send, F: Future<Output = Result<T, ClientError>>>(
+    fn call<T: Send, F: Future<Output = Result<T, ClientError>> + Send>(
         &self,
         op: impl FnOnce(KoiClient) -> F + Send,
     ) -> Result<T, ClientError> {
         let client = self
             .client()
             .ok_or_else(|| ClientError::InvalidRequest("Koi client unavailable".into()))?;
-        let run = move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| ClientError::Transport("Koi runtime unavailable".into()))?;
-            rt.block_on(op(client))
-        };
-        if tokio::runtime::Handle::try_current().is_err() {
-            return run();
-        }
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .spawn_scoped(scope, run)
-                .ok()
-                .and_then(|t| t.join().ok())
-                .ok_or_else(|| ClientError::Transport("Koi worker unavailable".into()))?
-        })
+        s2_engine::schedule::wait(op(client))
     }
 
     /// Returns a disabled bridge that performs no network I/O.
@@ -257,8 +244,27 @@ impl KoiBridge {
     }
 
     pub(crate) fn fetch_space_context_at(&self, now_unix_ms: u64) -> Option<KoiSpaceContext> {
-        let endpoint = self.endpoint.as_ref()?;
-        let status = self.get_status()?;
+        self.checked_context(now_unix_ms).ok().flatten()
+    }
+
+    pub(crate) fn query_context(&self) -> Result<KoiSpaceContext, S2Error> {
+        self.checked_context(current_unix_ms())?
+            .ok_or_else(|| S2Error::Adapter("Koi status unavailable".into()))
+    }
+
+    pub(crate) fn discovery_context(&self) -> Result<Option<KoiSpaceContext>, S2Error> {
+        self.checked_context(current_unix_ms())
+    }
+
+    fn checked_context(&self, now_unix_ms: u64) -> Result<Option<KoiSpaceContext>, S2Error> {
+        // Standalone mDNS remains available when no daemon answers. Once a
+        // daemon answers, a failed inventory cannot authorize ambient fallback.
+        let Some(endpoint) = self.endpoint.as_ref() else {
+            return Ok(None);
+        };
+        let Some(status) = self.get_status() else {
+            return Ok(None);
+        };
         let now_unix_secs = now_unix_ms / 1_000;
 
         let snapshot = self.get_https_info();
@@ -271,7 +277,12 @@ impl KoiBridge {
         let https_info = snapshot.unwrap_or_default();
         // A denied, malformed or unavailable inventory must never be replaced
         // with less authoritative legacy route hints.
-        let inventory = self.inventory().ok()?;
+        let inventory = self.inventory().map_err(|e| {
+            S2Error::Adapter(format!(
+                "Koi peer inventory unavailable or invalid ({})",
+                api_error(e)
+            ))
+        })?;
         let legacy = inventory.is_none();
         let machines = legacy.then(|| self.machines(None, now_unix_secs)).flatten();
         let roster_stale = match &inventory {
@@ -396,6 +407,7 @@ impl KoiBridge {
         let mut uninstrumented_machines = Vec::new();
         let mut endpoint_readiness = BTreeMap::new();
         let mut members = BTreeMap::new();
+        let mut callable = BTreeMap::new();
         let remote_route_count = if let Some(view) = inventory {
             let mut count = 0;
             for peer in view.peers {
@@ -409,6 +421,7 @@ impl KoiBridge {
                 }
                 if !peer.is_local && peer.member_callable && peer.endpoint_ready != Some(false) {
                     count += 1;
+                    callable.insert(key.clone(), peer.fqdn);
                     mesh_s2_urls.insert(key.clone(), peer.https_url);
                 }
                 members.insert(key, (peer.machine_name, peer.machine_key_id, peer.is_local));
@@ -486,7 +499,9 @@ impl KoiBridge {
                     port,
                 ))
             });
-        Some(KoiSpaceContext {
+        Ok(Some(KoiSpaceContext {
+            inventory_backed: !legacy,
+            callable,
             local_endpoint,
             summary,
             verified_set,
@@ -496,7 +511,7 @@ impl KoiBridge {
             mesh_s2_urls,
             endpoint_readiness,
             roster_stale,
-        })
+        }))
     }
 
     /// Queries `GET /v1/explain/{percent_encoded_target}` on the local Koi daemon.
@@ -673,6 +688,26 @@ impl KoiBridge {
     }
     fn get_https_info(&self) -> Option<KoiHttpsInfoResponse> {
         self.get_json("/v1/certmesh/https-info").ok()
+    }
+
+    /// No user-provided name or network destination. Old daemons retain
+    /// their normal reconciliation schedule if the hint is unsupported.
+    pub(crate) fn invalidate_local(&self, change: s2_engine::MachineChange) {
+        if !self.endpoint.as_ref().is_some_and(|ep| ep.local) {
+            return;
+        }
+        let s2_engine::MachineChange::Hostname = change else {
+            return;
+        };
+        let _ = self.call(|c| async move {
+            c.request_bytes(
+                "POST",
+                "/v1/machine/invalidate",
+                Some(br#"{"kind":"hostname"}"#.to_vec()),
+                None,
+            )
+            .await
+        });
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, S2Error> {

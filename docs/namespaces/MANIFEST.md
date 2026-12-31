@@ -16,7 +16,7 @@ Nested monikers include `hostname` → `system.host.name`, `card` → `system.ho
 
 | Canonical path | Shape | Value | Read / stream / write / run |
 | --- | --- | --- | --- |
-| `system.host` | Root | `ThisRollup` | mesh / mesh / off / off |
+| `system.host` | Root | `HostRollup` | mesh / mesh / off / off |
 | `system.host.name` | Control | `string` | mesh / mesh / local / off |
 | `system.host.uptime` | Read | `seconds` | mesh / mesh / off / off |
 | `system.host.card` | Root | `MachineCard` | mesh / mesh / off / off |

@@ -22,7 +22,7 @@ mod setup;
 use futures_util::StreamExt;
 use s2_engine::{
     PipelineSpec, S2Command, S2Engine, S2OutputFormat, S2Response, SystemAdapter, WatchSpec,
-    WireFormat, assemble_machine_card, parse_tokens,
+    WireFormat, parse_tokens,
 };
 use s2_fleet::http_client;
 use s2_fleet::{MdnsAdvertiser, MdnsFleetProvider};

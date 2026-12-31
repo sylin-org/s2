@@ -42,8 +42,8 @@ pub use crate::context::device::{
 };
 pub use crate::context::host::{
     AdapterInfo, AnomalyFinding, AnomalySeverity, CardHealth, CardMode, CardTrust, DoctorReport,
-    ElevationLevel, HostDiff, HostSnapshot, MachineCard, ServiceDelta, SnapshotMemorySource,
-    ThisRollup,
+    ElevationLevel, HostDiff, HostRollup, HostSnapshot, MachineCard, ServiceDelta,
+    SnapshotMemorySource,
 };
 pub use crate::context::meta::MetricSample;
 pub use crate::context::meta::{

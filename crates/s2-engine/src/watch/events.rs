@@ -1,4 +1,25 @@
 use super::*;
+
+fn service_transition(old: ServiceStatus, new: ServiceStatus) -> &'static str {
+    use ServiceStatus::*;
+    match (old, new) {
+        (down | starting, up) => "started",
+        (up | stopping | paused, down) => "stopped",
+        _ => "changed",
+    }
+}
+
+#[test]
+fn service_events_require_terminal_evidence() {
+    use ServiceStatus::*;
+    assert_eq!(service_transition(up, stopping), "changed");
+    assert_eq!(service_transition(stopping, down), "stopped");
+    assert_eq!(service_transition(up, paused), "changed");
+    assert_eq!(service_transition(paused, up), "changed");
+    assert_eq!(service_transition(starting, up), "started");
+    assert_eq!(service_transition(up, down), "stopped");
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MonitorSnap {
     name: String,
@@ -249,14 +270,8 @@ impl EventViews {
         >| match (old, new) {
             (None, Some(s)) => ("added", format!("{} ({:?})", s.display_name, s.status)),
             (Some(s), None) => ("removed", format!("{} removed", s.display_name)),
-            (Some(o), Some(s))
-                if (o.status == ServiceStatus::up) != (s.status == ServiceStatus::up) =>
-            {
-                let event = if s.status == ServiceStatus::up {
-                    "started"
-                } else {
-                    "stopped"
-                };
+            (Some(o), Some(s)) if o.status != s.status => {
+                let event = service_transition(o.status, s.status);
                 (
                     event,
                     format!(

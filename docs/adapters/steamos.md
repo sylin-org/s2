@@ -12,6 +12,7 @@ Use a regular desktop account with sudo access. Obtain the standard Linux artifa
 uname -m
 steamos-readonly status
 findmnt --mountpoint /opt
+df -h /opt /var
 chmod +x ./suzu ./koi ./s2
 ./suzu install --dry-run --user "$(id -un)"
 ./koi install --machine
@@ -25,6 +26,23 @@ Check that protection is enabled and each plan names the path below. Stop if a p
 | `/opt/suzu/bin/suzu` | `suzu@<user>.service` | `/var/lib/suzu/<user>/` |
 | `/opt/koi/bin/koi` | `koi.service` | `/var/lib/koi/` |
 | `/opt/s2/bin/s2` | `s2.service` | `/var/lib/s2/` |
+
+### Storage for installs and upgrades
+
+Use the persistent `/opt/<tool>` mount tree for each machine executable,
+its replacement and any rollback copies. The installers stage replacements
+beside the executable. When deploying a candidate manually, check the free
+space on that filesystem **before** copying or stopping a service. Allow for
+the candidate, a copy of the installed binary, atomic replacement and free
+space for normal operation. Keep backups in a root-only directory such as
+`/opt/s2/backup-<build-id>/` and verify the saved binary against the installed
+one before switching. Leave service state and configuration in place.
+
+On the tested image, `/var` was only 230 MiB. Three previous S² binaries
+occupied about 130 MiB. Avoid `/var/backups` and `/var/tmp` for these large
+files. If the executable offload is unavailable or full, stop the upgrade.
+
+### Activate and verify
 
 For a fresh installation with Suzu defaults and a loopback S² listener using the trusted mesh posture, run the following.
 
