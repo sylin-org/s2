@@ -6297,15 +6297,20 @@ fn output_belongs_to_the_fleet_envelope_and_receipts_are_preflighted_in_batches(
 }
 
 #[test]
-fn global_card_demands_rows_but_direct_card_is_a_document() {
+fn direct_card_is_a_document() {
+    assert!(matches!(
+        fixture_engine().execute_str("card").unwrap(),
+        S2Response::Card(_)
+    ));
+}
+
+#[cfg(feature = "fleet")]
+#[test]
+fn global_card_demands_rows() {
     let eng = S2Engine::isolated_with_fleet(
         std::sync::Arc::new(FixtureAdapter),
         std::sync::Arc::new(FixtureFleetProvider),
     );
-    assert!(matches!(
-        eng.execute_str("card").unwrap(),
-        S2Response::Card(_)
-    ));
     let r = eng
         .execute_fleet_with_scope("all", "host.card", FleetOrderScope::Global)
         .unwrap();

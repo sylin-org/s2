@@ -81,6 +81,7 @@ where
 /// Dropping an ordinary JoinHandle detaches even queued work. Abort on drop
 /// so cancellation cannot start a queued native call. A native operation
 /// already executing may finish and must never be replayed automatically.
+#[cfg(feature = "fleet")]
 pub(crate) async fn blocking<T: Send + 'static>(
     task: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
