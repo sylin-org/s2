@@ -90,3 +90,13 @@ node --test packaging/npm/test/launcher.test.js
 python -B packaging/stage_cargo.py HEAD .build/s2-package-check
 cargo publish --manifest-path .build/s2-package-check/Cargo.toml --workspace --locked --dry-run
 ```
+
+## Windows signing
+
+The Windows build defers its manifest and sends only `s2-windows-x86_64.exe`
+to the [Sylin signing workflow](https://github.com/sylin-org/.github/tree/main/signing).
+The isolated package job requires all four returned binaries, then computes
+`SHA256SUMS.txt`. Registry retries reuse the existing release. Developer builds
+still write checksums locally. Before cutover, `enforce: false` keeps production
+unsigned. Dispatch `signing_proof` only on a preauthorized main commit to test
+without publishing. Require signing on main pushes after the proof.

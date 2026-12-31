@@ -1,6 +1,12 @@
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      signing_proof:
+        description: Sign a preauthorized commit without publishing
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -13,6 +19,7 @@ permissions:
 
 jobs:
   checks:
+    if: github.event_name == 'push' || (github.ref == 'refs/heads/main' && inputs.signing_proof)
     uses: ./.github/workflows/ci.yml
 
   verify:
@@ -33,13 +40,92 @@ jobs:
           persist-credentials: false
       - name: Plan version and verify any existing release
         id: plan
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B packaging/publish.py plan
 
-  release:
+  build:
     needs: verify
-    if: needs.verify.outputs.active == 'true'
+    if: inputs.signing_proof || needs.verify.outputs.native == 'true'
+    runs-on: windows-latest
+    outputs:
+      windows: ${{ steps.windows.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Check and build all four binaries
+        run: |
+          cargo fetch --locked
+          .\scripts\build-release.ps1 -Check -DeferChecksums
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: windows
+        with:
+          name: windows-input-${{ github.run_attempt }}
+          path: |
+            dist/s2-windows-x86_64.exe
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unix
+          path: |
+            dist/s2-linux-*
+            dist/s2-freebsd-*
+          if-no-files-found: error
+
+  sign-windows:
+    needs: build
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: sylin-org/.github/.github/workflows/sign-windows.yml@33b501a16179f2b7ade6ec6368f3f1f6bb361b8e # reviewed signing workflow
+    with:
+      artifact: ${{ needs.build.outputs.windows }}
+      proof: ${{ inputs.signing_proof || false }}
+      enforce: false # Switch to the production event condition after the signed proof.
+
+  package:
+    needs: sign-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unix
+          path: dist
+      - name: Require selected Windows artifact
+        shell: pwsh
+        env:
+          ID: ${{ needs.sign-windows.outputs.artifact }}
+        run: if ($env:ID -notmatch '^[1-9][0-9]*$') { throw 'Missing selected artifact' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+          digest-mismatch: error
+      - name: Hash all four final files
+        run: ./scripts/write-checksums.ps1 -Directory dist -RequireAll
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: complete
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [verify, package]
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' &&
+      needs.verify.outputs.active == 'true' &&
+      (needs.package.result == 'success' || needs.verify.outputs.native == 'false')
     runs-on: windows-latest
     permissions:
       contents: write
@@ -49,17 +135,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Set up Rust
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.verify.outputs.native == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-      - name: Check and build all four binaries
-        if: needs.verify.outputs.native == 'true'
-        run: |
-          cargo fetch --locked
-          .\scripts\build-release.ps1 -Check
-          git diff --exit-code -- Cargo.lock
+        with:
+          name: complete
+          path: dist
       - name: Publish new binaries and checksums at the verified commit
         if: needs.verify.outputs.native == 'true'
         env:
