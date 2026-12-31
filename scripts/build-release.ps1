@@ -50,6 +50,8 @@ param(
 
     [switch]$Check,
 
+    [switch]$DeferChecksums,
+
     [string]$FreeBsdRelease = '15.1-RELEASE',
 
     [switch]$RefreshSysroot
@@ -314,15 +316,9 @@ try {
         }
     }
 
-    # Refresh dist/SHA256SUMS.txt across all present artifacts in dist/
-    $sumLines = Get-ChildItem -Path $DistDir -File |
-        Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
-        Sort-Object Name |
-        ForEach-Object {
-            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$h  $($_.Name)"
-        }
-    Set-Content -Path (Join-Path $DistDir 'SHA256SUMS.txt') -Value ($sumLines -join "`n") -NoNewline
+    if (!$DeferChecksums) {
+        & "$PSScriptRoot/write-checksums.ps1" -Directory $DistDir
+    }
 
     Write-Host ""
     Write-Host "Release artifacts ready in dist/:" -ForegroundColor Green
